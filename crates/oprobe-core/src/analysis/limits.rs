@@ -461,8 +461,15 @@ fn best_rate(
     // rates from 0.85 of what was served: a bucket of 50/s with a burst of 200 read as 64/s,
     // one of 200/s with a burst of 1 000 as 276/s. (Lower than 0.7, a short-burst bucket
     // trades its rate for a burst it does not have.)
+    //
+    // Per key the grid reaches up to 1.6 of it (B3, 9.4.1): a key's demand runs only a little
+    // above its bucket's rate, so in a 250 ms bin with a throttled response the bucket was
+    // not empty the whole bin long, and what the key was served there reads under its rate
+    // (`lab://hotkey`, 40/s per key: 22–27/s served, and the fit capped at 1.15 of it read
+    // 16–42/s over 15 runs; up to 1.6, 34–46/s; up to 2.0, 31–47/s).
+    let top = if by.is_some() { 1.6 } else { 1.15 };
     let mut best = None;
-    for r in log_grid(base * 0.7, base * 1.15, 11) {
+    for r in log_grid(base * 0.7, base * top, 11) {
         for bf in BURST_FACTORS {
             best = better(&best, eval(r, (r * bf).max(1.0)));
         }
