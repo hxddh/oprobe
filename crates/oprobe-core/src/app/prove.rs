@@ -1116,6 +1116,12 @@ fn remedy_change(run: &Run, f: &Finding) -> Result<Change> {
             );
         }
         "hung_requests" => {
+            // A timed-out request is retried only by a RetryLayer: without one the timeout
+            // fails the operation instead of waiting it out, and the error gate refuses the
+            // change (9.4.0 tested the timeout alone, as `tail_stragglers` once did).
+            if !retry_on {
+                c.fixed.push(("layers.retry".into(), "on".into()));
+            }
             let median = evidence(f, "median_request_ms").unwrap_or(100.0);
             let start = ((median * 20.0) as u64).clamp(200, 30_000);
             c.sized = Some(SizedPath {
@@ -1825,6 +1831,22 @@ async fn eval_at(
     };
     evals.insert(v, r.clone());
     Ok(Some(r))
+}
+
+/// What a sizing search that ran `ran` trials found: its `(value, feasible)`, or, when no
+/// trial ran (the trial limit or the budget came first), the start value, unmeasured. 9.4.0
+/// read a search without a trial as infeasible and said "no value met --max-throttle" of
+/// values it never tested.
+fn sizing_outcome(searched: (u64, bool), ran: usize, start: u64) -> (u64, bool, Option<String>) {
+    if ran == 0 {
+        (
+            start,
+            true,
+            Some("no sizing trial ran (the trial limit or the budget came first): the start value is tested".into()),
+        )
+    } else {
+        (searched.0, searched.1, None)
+    }
 }
 
 /// The bracket search over one value (step 2) with sizing trials of the change.
@@ -2646,8 +2668,12 @@ async fn prove_run(
         let (v, feasible, unmeasured) = match &s.unmeasured {
             Some(why) => (s.domain.clamp(s.start), true, Some(why.clone())),
             None => {
-                let (v, f) = size(&mut t, &change, s, obj, defaults.max_sizing_trials).await?;
-                (v, f, None)
+                let sizing_trials =
+                    |t: &Trials<'_>| t.out.iter().filter(|x| x.kind == TrialKind::Sizing).count();
+                let before = sizing_trials(&t);
+                let searched = size(&mut t, &change, s, obj, defaults.max_sizing_trials).await?;
+                let ran = sizing_trials(&t) - before;
+                sizing_outcome(searched, ran, s.domain.clamp(s.start))
             }
         };
         if !feasible {
@@ -3012,6 +3038,45 @@ mod tests {
             backend_bytes: 0,
             logical_bytes: 0,
         }
+    }
+
+    /// B2: a sizing that ran no trial is unmeasured, never "no value met --max-throttle".
+    #[test]
+    fn a_sizing_without_a_trial_is_unmeasured_not_infeasible() {
+        let (v, feasible, why) = sizing_outcome((8, false), 0, 8);
+        assert_eq!((v, feasible), (8, true));
+        assert!(why.unwrap().contains("no sizing trial ran"));
+        assert_eq!(sizing_outcome((16, false), 3, 8), (16, false, None));
+        assert_eq!(sizing_outcome((16, true), 3, 8), (16, true, None));
+    }
+
+    /// B1: `hung_requests` on an operator without a RetryLayer proves the timeout with a retry
+    /// to re-issue what it cuts, as its remedy says; with one, the operator's own retry stays.
+    #[test]
+    fn a_hung_request_remedy_brings_a_retry_when_the_operator_has_none() {
+        let mut run = crate::report::fixture::run();
+        let f = Finding {
+            code: "hung_requests".into(),
+            remedy: crate::analysis::findings::remedy("hung_requests", None),
+            ..Default::default()
+        };
+        run.report.spec.profile.operator.layers.retry = None;
+        let c = remedy_change(&run, &f).unwrap();
+        assert!(
+            c.fixed
+                .iter()
+                .any(|(p, v)| p == "layers.retry" && v == "on"),
+            "{:?}",
+            c.fixed
+        );
+        assert_eq!(c.sized.as_ref().unwrap().path, "layers.timeout.io");
+        run.report.spec.profile.operator.layers.retry = Some(Default::default());
+        let c = remedy_change(&run, &f).unwrap();
+        assert!(
+            c.fixed.iter().all(|(p, _)| p != "layers.retry"),
+            "{:?}",
+            c.fixed
+        );
     }
 
     /// The decision shows the cost side (9.4): a change that sends twice the requests per

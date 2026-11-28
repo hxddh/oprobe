@@ -4,6 +4,27 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## v9.4.1 — 2026-11-28
+
+The plan of `docs/design/v9.4.1-plan.md`: two `prove` fixes, a limit per key read closer to its
+rate, and the lab tests' failure rates measured (20 runs each). No command, flag, finding,
+preset, config key or file field was added.
+
+### Fixed
+
+- **`prove hung_requests` brings a retry when the operator has none**: the remedy is a timeout
+  that cuts a hung attempt *and* a retry that re-issues it. Without a retry the cut attempt
+  failed the operation, and the trial measured errors instead of the remedy.
+- **A sizing that ran no trial is unmeasured, not infeasible**: when the trial limit or the
+  budget came before the first sizing trial, `prove` said no value met the goal. It now tests
+  the start value and says why it was not sized.
+- **A limit per key reads closer to its rate** (B3): `lab://hotkey` (40/s per key) read
+  16–43/s, mean ≈ 30, and once fell under the test's band on Windows CI. It now reads
+  26–53/s, mean ≈ 38. Each throttled key now weighs its throttled responses: the plain median
+  was the cold keys', which a burst throttled once. The fit's search also reaches further
+  above what a key was served while throttled. The figure is still rough, and `prove` never
+  sizes it: the remedy is the key layout.
+
 ## v9.4.0 — 2026-11-28
 
 The plan of `docs/design/v9.4-plan.md`: current dependencies, a trace and an OTel feed that
