@@ -302,7 +302,7 @@ fn log_grid(lo: f64, hi: f64, n: usize) -> Vec<f64> {
 }
 
 /// Served requests per second over the 250 ms bins that saw throttling — overall, or the
-/// median over the keys that were throttled. Under a token bucket this is its rate: while the
+/// median over the keys that were throttled, weighted by their throttled responses. Under a token bucket this is its rate: while the
 /// bucket is empty the service serves exactly what refills.
 fn served_rate(obs: &[Obs], by: Option<&dyn Fn(&Obs) -> u32>, nkeys: usize) -> f64 {
     const BIN_US: i64 = 250_000;
@@ -324,19 +324,47 @@ fn served_rate(obs: &[Obs], by: Option<&dyn Fn(&Obs) -> u32>, nkeys: usize) -> f
         e.0 += u64::from(!o.thr);
         e.1 += u64::from(o.thr);
     }
-    let rates: Vec<f64> = per
+    // (rate, throttled responses) per throttled key.
+    let mut rates: Vec<(f64, u64)> = per
         .iter()
         .filter_map(|bins| {
             let mut hot: Vec<(&i64, &(u64, u64))> = bins.iter().filter(|b| b.1.1 > 0).collect();
             // In time order: the sum is the same on every run (U9).
             hot.sort_unstable_by_key(|b| *b.0);
             (!hot.is_empty()).then(|| {
-                hot.iter().map(|b| b.1.0).sum::<u64>() as f64
-                    / hot.iter().map(|b| cover(*b.0)).sum::<f64>()
+                (
+                    hot.iter().map(|b| b.1.0).sum::<u64>() as f64
+                        / hot.iter().map(|b| cover(*b.0)).sum::<f64>(),
+                    hot.iter().map(|b| b.1.1).sum::<u64>(),
+                )
             })
         })
         .collect();
-    super::stats::median(&rates)
+    weighted_median(&mut rates)
+}
+
+/// The median of `(value, weight)` pairs, each value counted `weight` times.
+///
+/// Per key, the weight is the key's throttled responses (B3, 9.4.1). Under Zipf traffic most
+/// throttled keys are cold: a key throttled once, by a short burst, served a request or two in
+/// that 250 ms bin, well under its bucket's rate. The plain median over keys was theirs, and
+/// `lab://hotkey` (40/s per key) read as 21–43/s. A key that is throttled again and again sits
+/// on an empty bucket, which serves exactly what refills, so the throttled responses say where
+/// the rate was measured.
+fn weighted_median(v: &mut [(f64, u64)]) -> f64 {
+    v.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let total: u64 = v.iter().map(|x| x.1).sum();
+    if total == 0 {
+        return super::stats::median(&v.iter().map(|x| x.0).collect::<Vec<_>>());
+    }
+    let mut acc = 0u64;
+    for (x, w) in v.iter() {
+        acc += w;
+        if 2 * acc >= total {
+            return *x;
+        }
+    }
+    v.last().map_or(0.0, |x| x.0)
 }
 
 /// Median served requests per second over the fully covered 250 ms bins of `obs` that saw
@@ -1873,6 +1901,23 @@ pub(crate) mod tests {
         );
         let hs = fit(&reqs, &ops, (i64::MIN, i64::MAX), &FitInputs::default());
         assert_eq!(selected(&hs).kind, HypothesisKind::None, "{hs:#?}");
+    }
+
+    #[test]
+    fn the_rate_per_key_is_read_where_the_throttling_is() {
+        // A hot key on an empty bucket (40/s, throttled 30 times) and five cold keys a burst
+        // throttled once each: the rate is the hot key's.
+        let mut v = vec![
+            (40.0, 30),
+            (8.0, 1),
+            (4.0, 1),
+            (12.0, 1),
+            (4.0, 1),
+            (8.0, 1),
+        ];
+        assert_eq!(weighted_median(&mut v), 40.0);
+        let mut even = vec![(10.0, 1), (20.0, 1), (30.0, 1)];
+        assert_eq!(weighted_median(&mut even), 20.0);
     }
 
     #[test]
