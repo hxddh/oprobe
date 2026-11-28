@@ -35,6 +35,10 @@ added; the file formats take only optional fields.
 - **The rate a `rate_limit` reports is the service's** (A3, open since 9.3.3):
   `lab://ratelimit` (100/s) read as ≈172/s; it now reads 99–100/s. The reported rate is at most
   what the service served over its throttled stretch.
+- **A limit per key wins over a global one when the throttling concentrates on a key**: the
+  key fit now counts that its hot key took more of the throttled responses than of the
+  requests, which no global limit explains. On `lab://hotkey` the global bucket tied with
+  it and won on one run in four (the first 9.4.0 release run stopped on it).
 - The lab counts a request in flight until its response body is sent, not only its headers.
 - An operation that started before `save_and_reset` lands in the interval it ended in, not
   its whole latency into the new window.

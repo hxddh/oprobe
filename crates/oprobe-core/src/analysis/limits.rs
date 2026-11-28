@@ -367,6 +367,24 @@ fn served_rate_median(obs: &[Obs]) -> f64 {
     super::stats::median(&rates)
 }
 
+/// The log-likelihood ratio of `hot` throttled responses out of `k` on a key that carried a
+/// `share` of the requests: binomial at their own share (a limit per key) against binomial at
+/// the request share (a limit that ignores keys). 0 when the throttling follows the share;
+/// it grows as `z²/2` when it concentrates. Only concentration counts: a key throttled less
+/// than its share is no evidence for a limit per key.
+fn concentration_ll(hot: u64, k: u64, share: f64) -> f64 {
+    if k == 0 || !(share > 0.0 && share < 1.0) {
+        return 0.0;
+    }
+    let (h, k) = (hot as f64, k as f64);
+    let q = h / k;
+    if q <= share {
+        return 0.0;
+    }
+    let term = |x: f64, a: f64, b: f64| if x > 0.0 { x * (a / b).ln() } else { 0.0 };
+    term(h, q, share) + term(k - h, 1.0 - q, 1.0 - share)
+}
+
 /// Requests per second the service served from the first throttled request to the last:
 /// while a token bucket is empty it serves exactly what refills, so over its throttled stretch
 /// this is its rate (plus what it refilled in the stretch's lulls). `None` for a stretch too
@@ -671,6 +689,15 @@ fn throttle_family(
                 names.len(),
             ));
         }
+        // What only a limit per key explains: the throttling concentrates on the hot key
+        // beyond its share of the requests. Every other model throttles a request whatever
+        // its key, so the hot key's throttled responses are binomial in its request share;
+        // a limit per key has them at their observed share. The log-likelihood ratio of the
+        // two is this fit's due (9.4: without it a global bucket tied with the per-key one,
+        // and won on its fewer parameters, on about one `lab://hotkey` run in four).
+        let concentration = hot.as_ref().map_or(0.0, |(_, nreq, nthr)| {
+            concentration_ll(*nthr, k, *nreq as f64 / n.max(1) as f64)
+        });
         let fit = Fit {
             kind: HypothesisKind::KeyLimit,
             params: HypothesisParams {
@@ -680,7 +707,7 @@ fn throttle_family(
                 key: hot.map(|h| h.0),
                 ..Default::default()
             },
-            ll: s.ll(),
+            ll: s.ll() + concentration,
             k: 6.0,
             explains: s.recall(),
             evidence,
@@ -1445,6 +1472,21 @@ fn fit_rows(reqs: &[&ReqRow], ops: &[&OpRow], inputs: &FitInputs) -> Vec<Hypothe
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// The concentration term is 0 when the throttling follows the hot key's share of the
+    /// requests, grows with how far above it the throttling lies, and never rewards a key
+    /// throttled less than its share.
+    #[test]
+    fn throttling_concentrated_on_a_key_counts_for_a_limit_per_key() {
+        assert_eq!(concentration_ll(15, 35, 15.0 / 35.0), 0.0);
+        assert_eq!(concentration_ll(5, 35, 0.44), 0.0);
+        assert_eq!(concentration_ll(0, 0, 0.5), 0.0);
+        // `lab://hotkey` as release CI saw it: 78 % of the throttled responses on 44 % of the
+        // requests, where the global bucket won by a likelihood difference of 0.1.
+        let hot = concentration_ll(27, 35, 0.436);
+        assert!(hot > 6.0 && hot < 12.0, "{hot}");
+        assert!(concentration_ll(30, 35, 0.436) > hot);
+    }
 
     fn req(t_ms: f64, ttfb_ms: f64, status: u16, op_id: u64) -> ReqRow {
         let mut r = crate::analysis::outliers::test_req(
