@@ -34,7 +34,8 @@ is `schemas/report.json`).
 
 `OPERATOR` is a URL (`s3://bucket/prefix`, `lab://demo`, `fs:///tmp/x`, `memory://`) or an
 operator file ([`op.toml`](operator.md), the recommended way to describe your operator). A name
-from the config file's `[operators.NAME]` also works.
+from the config file's `[operators.NAME]` also works. A URL's path is the root, percent-decoded
+(`s3://bucket/my%20data` is the prefix `my data`); a `?root=` beside a path is refused.
 
 **Workload** ([concepts](concepts.md#workload))
 

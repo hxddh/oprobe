@@ -17,7 +17,7 @@ meter).
 
 ```toml
 [dependencies]
-oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v9.4.1" }
+oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v9.5.0" }
 ```
 
 `oprobe-trace` is not on crates.io yet: the git dependency above is the one that resolves today
@@ -190,6 +190,11 @@ let cfg = oprobe_trace::Config::default().exporter(std::sync::Arc::new(Slow));
     (seconds, 9.4): each retry a `RetryLayer` with `handle.retry_notify()` makes, by
     `oprobe.retry.reason`: `throttled` (429/503), `server_error`, `timeout`, `tail_cut`,
     `network` or `other`. Your own `Exporter` hears them in `on_retry`.
+  - `http.client.active_requests` (an up-down counter, 9.5): the HTTP requests in flight now,
+    by `http.request.method`, `server.address` and `server.port`: the live count behind the
+    in-flight ceiling oprobe fits. Your own `Exporter` hears each request's start and end in
+    `on_request_start` and `on_request_end` (exactly one end per start, however the request
+    ends).
 
   Backend calls of `memory` and `fs` are not HTTP requests and are in neither. Operation
   durations and cache metrics are not repeated: use OpenDAL's own metrics layers for them.

@@ -4,6 +4,49 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## v9.5.0 — 2026-11-29
+
+The plan of `docs/design/v9.5-plan.md`: the bugs 9.4.1 left "to confirm", each reproduced first,
+CI off Node 20, one live OpenTelemetry metric, and a shorter `prove`. No command, flag,
+finding, preset, config key or file field was added.
+
+### Added
+
+- **`http.client.active_requests`** (OpenTelemetry, the HTTP semantic conventions' up-down
+  counter): the HTTP requests in flight now, by method, server address and port. It is the
+  live count behind the in-flight ceiling oprobe fits. Your own `Exporter` hears each
+  request's start and end in the new `on_request_start` and `on_request_end` hooks. Both have
+  no-op defaults, so existing exporters build unchanged.
+
+### Fixed
+
+- **A write that timed out but was stored is no longer `corrupted`.** A failed write kept the
+  CRC of its slot's previous write, so the integrity check reported false corruption in
+  exactly the timeout and tail-cut runs oprobe is for.
+- **A multipart upload is no longer orphaned when a timer cuts its creation.** A `TimeoutLayer`
+  or `TailCutLayer` that cut the write creating the upload lost the upload id. The upload then
+  stayed on the target, billed, with nothing reported. The write now runs to its end beneath
+  the timers, and the abort finds the upload.
+- **oprobe-trace: an attempt that a timeout beneath `RetryLayer` cuts is the same operation.**
+  It counted as a second operation, `cancelled`, and its retry went unscoped. This affected
+  applications that embed the layer with `retry_notify`.
+- oprobe-trace: a scope held for a retry that never came expires at the next snapshot. It is
+  never linked to a later, unrelated retry.
+- A stopped open-loop run no longer counts the next arrival as missed, at 1 µs.
+
+### Changed
+
+- **A target URL's path is percent-decoded**: `s3://bucket/my%20data` profiles the prefix
+  `my data`, as every SDK reads it, not `my%20data`. `s3://bucket/my data` was encoded into the
+  prefix `my%20data` before. `fs://` keeps a plain path verbatim, Windows paths included. A
+  `?root=` beside a path, which the path silently overrode, is now a usage error.
+- `prove` keeps the note on its method (the order of the pairs and the interval) out of its
+  summary. The JSON (`notes`) and `show PROVE` keep it.
+- CI actions moved to their Node 24 majors: `checkout` 7, `upload-artifact` 7,
+  `download-artifact` 8, `cache` 6, `setup-go` 7, `attest-build-provenance` 4,
+  `action-gh-release` 3. Dependencies: `jsonschema` 0.63 (tests), `percent-encoding` (already
+  in the build through `url`), and every compatible update.
+
 ## v9.4.1 — 2026-11-28
 
 The plan of `docs/design/v9.4.1-plan.md`: two `prove` fixes, a limit per key read closer to its
