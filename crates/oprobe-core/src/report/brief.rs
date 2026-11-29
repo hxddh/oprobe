@@ -114,6 +114,18 @@ pub fn render_width(r: &Report, width: usize) -> String {
             None => format!("remedy: {}", f.remedy),
         };
         prose(&mut lines, &remedy, "      ", "        ", |s| s.to_owned());
+        // What the remedy costs, where the user decides whether to prove it (9.6: only `show`
+        // and the app said it). `prove` measures the cost itself (requests per operation,
+        // bytes moved per byte).
+        if let Some(note) = f.trade_off_text() {
+            prose(
+                &mut lines,
+                &format!("note: {note}"),
+                "      ",
+                "        ",
+                dim,
+            );
+        }
         if let Some(c) = &f.next {
             // Whole, on its own line: a command is copied, never cut or wrapped.
             lines.push(format!("      {} {c}", dim("next:")));
@@ -198,6 +210,30 @@ mod tests {
         // A finding: its own next step, no ceiling line.
         r.findings.push(Finding::default());
         assert!(!render_width(&r, 100).contains("no layer to add"));
+    }
+
+    /// 9.6: a remedy with a cost says it where the user decides whether to prove it.
+    #[test]
+    fn a_remedy_with_a_cost_names_it_in_the_brief() {
+        set(false);
+        let mut r = crate::report::fixture::report();
+        r.findings = vec![Finding {
+            code: "tail_stragglers".into(),
+            remedy: crate::model::Remedy {
+                path: Some("layers.tail_cut".into()),
+                text: "re-issue requests far slower than their peers".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }];
+        let out = render_width(&r, 100);
+        let flat: String = out.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            flat.contains("note: each cut request is sent again"),
+            "{out}"
+        );
+        r.findings[0].remedy.path = Some("layers.concurrent_limit.http".into());
+        assert!(!render_width(&r, 100).contains("note:"));
     }
 
     #[test]
