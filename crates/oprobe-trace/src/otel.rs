@@ -39,7 +39,7 @@
 use std::sync::Arc;
 
 use opentelemetry::KeyValue;
-use opentelemetry::metrics::{Counter, Histogram, Meter};
+use opentelemetry::metrics::{Counter, Histogram, Meter, UpDownCounter};
 
 use crate::record::{Protocol, RequestRecord};
 use crate::recorder::Exporter;
@@ -58,6 +58,10 @@ pub const RESPONSE_BODY_SIZE: &str = "http.client.response.body.size";
 
 /// Retries, by `oprobe.retry.reason`.
 pub const RETRIES: &str = "oprobe.http.client.retries";
+
+/// The standard count of requests in flight (HTTP semantic conventions): the quantity oprobe's
+/// capacity model is built on (the in-flight ceiling), live (9.5).
+pub const ACTIVE_REQUESTS: &str = "http.client.active_requests";
 
 /// The wait before each retry (seconds), by `oprobe.retry.reason`.
 pub const RETRY_BACKOFF_DURATION: &str = "oprobe.http.client.retry.backoff.duration";
@@ -83,6 +87,7 @@ pub struct OtelExporter {
     response_body: Histogram<u64>,
     retries: Counter<u64>,
     retry_backoff: Histogram<f64>,
+    active: UpDownCounter<i64>,
 }
 
 impl std::fmt::Debug for OtelExporter {
@@ -126,7 +131,23 @@ impl OtelExporter {
                 .with_description("Wait before each retry of an OpenDAL call.")
                 .with_boundaries(DURATION_BOUNDARIES_S.to_vec())
                 .build(),
+            active: meter
+                .i64_up_down_counter(ACTIVE_REQUESTS)
+                .with_unit("{request}")
+                .with_description("Number of active HTTP requests.")
+                .build(),
         }
+    }
+
+    /// The attributes of [`ACTIVE_REQUESTS`]: the same at a request's start and end.
+    fn active_attrs(r: &RequestRecord) -> Vec<KeyValue> {
+        let mut attrs = Vec::with_capacity(3);
+        attrs.push(KeyValue::new("http.request.method", method(&r.method)));
+        if let Some((address, port)) = &r.server {
+            attrs.push(KeyValue::new("server.address", address.to_string()));
+            attrs.push(KeyValue::new("server.port", i64::from(*port)));
+        }
+        attrs
     }
 }
 
@@ -176,6 +197,14 @@ fn error_type(r: &RequestRecord) -> Option<String> {
 }
 
 impl Exporter for OtelExporter {
+    fn on_request_start(&self, r: &RequestRecord) {
+        self.active.add(1, &Self::active_attrs(r));
+    }
+
+    fn on_request_end(&self, r: &RequestRecord) {
+        self.active.add(-1, &Self::active_attrs(r));
+    }
+
     fn on_request(&self, r: &RequestRecord) {
         // A backend call of `memory` or `fs` is not an HTTP request.
         if r.protocol == Protocol::InProcess {
@@ -368,6 +397,87 @@ mod tests {
             }
             (unit, n, total, attrs)
         }
+    }
+
+    impl Meters {
+        /// An `i64` up-down counter: its unit, its value (the sum over its attributes), and
+        /// every attribute with its values.
+        fn gauge(&self, name: &str) -> (String, i64, BTreeMap<String, BTreeSet<String>>) {
+            self.exporter.reset();
+            self.provider.force_flush().unwrap();
+            let (mut unit, mut v, mut attrs) = (
+                String::new(),
+                0i64,
+                BTreeMap::<String, BTreeSet<String>>::new(),
+            );
+            for rm in &self.exporter.get_finished_metrics().unwrap() {
+                for m in rm.scope_metrics().flat_map(|sm| sm.metrics()) {
+                    if m.name() != name {
+                        continue;
+                    }
+                    unit = m.unit().to_owned();
+                    let AggregatedMetrics::I64(MetricData::Sum(c)) = m.data() else {
+                        panic!("{name} is not an i64 sum");
+                    };
+                    for p in c.data_points() {
+                        v += p.value();
+                        for kv in p.attributes() {
+                            attrs
+                                .entry(kv.key.to_string())
+                                .or_default()
+                                .insert(kv.value.to_string());
+                        }
+                    }
+                }
+            }
+            (unit, v, attrs)
+        }
+    }
+
+    /// 9.5 O1: the requests in flight, live: 1 while a request waits on its server, 0 once
+    /// every request ended (answered, or its future dropped).
+    #[tokio::test]
+    async fn active_requests_follow_the_requests_in_flight() {
+        let hold = Arc::new(tokio::sync::Notify::new());
+        let arrived = Arc::new(tokio::sync::Notify::new());
+        let server = {
+            let (hold, arrived) = (hold.clone(), arrived.clone());
+            testserver::serve(move |_req| {
+                let (hold, arrived) = (hold.clone(), arrived.clone());
+                async move {
+                    arrived.notify_one();
+                    hold.notified().await;
+                    testserver::respond(200, "hello")
+                }
+            })
+            .await
+        };
+        let meters = Meters::new();
+        let cfg = config(&meters.meter()).https(false).proxy(None);
+        let (layer, _handle) = crate::layer(cfg);
+        let op = opendal_core::Operator::new(
+            opendal_service_http::Http::default().endpoint(&format!("http://{}", server.addr)),
+        )
+        .unwrap()
+        .layer(layer);
+        let read = tokio::spawn({
+            let op = op.clone();
+            async move { op.read("k").await.map(|b| b.to_vec()) }
+        });
+        arrived.notified().await;
+        let (unit, v, attrs) = meters.gauge(ACTIVE_REQUESTS);
+        assert_eq!((unit.as_str(), v), ("{request}", 1));
+        for k in ["http.request.method", "server.address", "server.port"] {
+            assert!(attrs.contains_key(k), "{k}: {attrs:?}");
+        }
+        hold.notify_one();
+        assert_eq!(read.await.unwrap().unwrap(), b"hello");
+        assert_eq!(meters.gauge(ACTIVE_REQUESTS).1, 0);
+        // A request whose future is dropped while it waits ends too.
+        let cut = tokio::time::timeout(std::time::Duration::from_millis(50), op.read("k")).await;
+        assert!(cut.is_err());
+        assert_eq!(meters.gauge(ACTIVE_REQUESTS).1, 0);
+        hold.notify_waiters();
     }
 
     /// The body sizes are recorded per request (bytes, with the duration's attributes), and
