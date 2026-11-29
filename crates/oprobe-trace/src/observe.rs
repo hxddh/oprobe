@@ -181,6 +181,15 @@ impl Drop for ActiveRead<'_> {
             x.active = x.active.saturating_sub(1);
             x.last_end = Some(Instant::now());
             x.cancelled = true;
+            // A `TimeoutLayer` beneath `RetryLayer` drops the attempt it cuts: a retry may
+            // follow, as after a failed attempt, and resumes this group (9.6: after a backoff
+            // over `READ_COALESCE_IDLE` the retry was a second operation, and a fast retry that
+            // succeeded still left the group `cancelled`).
+            if self.slot.obs.linker.enabled() {
+                let cut = Error::new(ErrorKind::Unexpected, "cancelled").set_temporary();
+                self.slot.obs.failed_call(&x.st, &cut);
+                x.retry_mark = Some(x.st.scope.with(|d| d.retries));
+            }
         }
     }
 }
@@ -240,6 +249,18 @@ struct Parked {
     ended: Instant,
     error: String,
     retrying: bool,
+    /// When the retry is due (the end of its backoff), once marked retrying.
+    due: Option<Instant>,
+}
+
+impl Parked {
+    /// Marked retrying, and the retry never came: [`NOT_RETRIED`] past the end of its backoff
+    /// (the caller dropped the operation while it backed off), or stale. 9.5 waited
+    /// [`STALE_RETRY`] (10 minutes) in every case, and the operation stayed in flight and out of
+    /// every snapshot meanwhile.
+    fn retry_overdue(&self) -> bool {
+        self.due.is_some_and(|d| d.elapsed() > NOT_RETRIED) || self.ended.elapsed() > STALE_RETRY
+    }
 }
 
 /// Links the attempts of a retried call (see the module documentation).
@@ -357,7 +378,7 @@ impl Linker {
             let mut done = Vec::new();
             for calls in p.values_mut() {
                 done.extend(take_where(calls, |x| {
-                    !x.retrying || x.ended.elapsed() > STALE_RETRY
+                    !x.retrying || x.retry_overdue()
                 }));
             }
             p.retain(|_, calls| !calls.is_empty());
@@ -390,7 +411,7 @@ impl Linker {
             for calls in p.values_mut() {
                 done.extend(take_where(calls, |x| {
                     let age = x.ended.elapsed();
-                    (!x.retrying && age > NOT_RETRIED) || age > STALE_RETRY
+                    (!x.retrying && age > NOT_RETRIED) || x.retry_overdue()
                 }));
             }
             p.retain(|_, calls| !calls.is_empty());
@@ -455,7 +476,7 @@ impl RetryNotify {
     pub fn retrying(&self, err: &Error, backoff: std::time::Duration) {
         let throttled = err.kind() == ErrorKind::RateLimited;
         let tail_cut = err.message().contains("tail cut");
-        let scope = self.retried_scope();
+        let scope = self.retried_scope(backoff);
         if let Some(e) = self.recorder.exporter() {
             // The status of the attempt that failed tells 503 from a network error.
             let last = scope
@@ -473,7 +494,7 @@ impl RetryNotify {
     /// trace layer above the retry layer); else the call that just failed on this task (the
     /// last one parked and not yet retrying, now marked retrying); else the multi-call
     /// operation whose call failed last.
-    fn retried_scope(&self) -> Option<Arc<OpScope>> {
+    fn retried_scope(&self, backoff: std::time::Duration) -> Option<Arc<OpScope>> {
         if let Some(s) = OpScope::current() {
             return Some(s);
         }
@@ -485,6 +506,7 @@ impl RetryNotify {
             .and_then(|calls| calls.iter_mut().rev().find(|p| !p.retrying))
         {
             p.retrying = true;
+            p.due = Some(Instant::now() + backoff);
             return Some(p.op.scope.clone());
         }
         self.linker.take_scope(id)
@@ -630,6 +652,7 @@ impl Observer {
                 ended: end,
                 error: class,
                 retrying: false,
+                due: None,
             });
         }
         for x in done {
@@ -927,6 +950,7 @@ impl Service for OpService {
             obs: self.obs.clone(),
             st,
             error: None,
+            in_call: false,
         })
     }
 
@@ -980,6 +1004,7 @@ impl oio::Read for OpReader {
                         inner: Some(stream),
                         obs: self.obs.clone(),
                         st,
+                        in_call: false,
                     }) as Box<dyn oio::ReadStreamDyn>,
                 ))
             }
@@ -1029,6 +1054,10 @@ impl oio::Read for OpReader {
             if let Some(x) = g.as_mut() {
                 x.active += 1;
                 x.retry_mark = None;
+                if retry {
+                    // The retry of a dropped attempt: the group goes on.
+                    x.cancelled = false;
+                }
                 if !retry {
                     x.calls += 1;
                     if verb == "read.range" || x.calls > 1 {
@@ -1113,6 +1142,8 @@ pub struct OpStream {
     inner: Option<Box<dyn oio::ReadStreamDyn>>,
     obs: Observer,
     st: Option<OpState>,
+    /// A `read` is in flight (set until it returns): dropped then, the read was cut.
+    in_call: bool,
 }
 
 impl oio::ReadStream for OpStream {
@@ -1121,7 +1152,9 @@ impl oio::ReadStream for OpStream {
             return Ok(Buffer::new());
         };
         // Keep the operation scope active while reading so mid-stream retries link here.
+        self.in_call = true;
         let r = in_scope(&self.st, inner.read_dyn()).await;
+        self.in_call = false;
         match &r {
             Ok(b) if b.is_empty() => {
                 drop(self.inner.take());
@@ -1152,8 +1185,11 @@ impl Drop for OpStream {
         if let Some(inner) = self.inner.take() {
             in_sync_scope(&self.st, || drop(inner));
         }
+        // Dropped between reads, the application stopped reading (not a failure); inside one,
+        // the read was cut (9.6: it read as a success).
+        let error = self.in_call.then(|| "cancelled".to_owned());
         if let Some(st) = self.st.take() {
-            complete(&self.obs.recorder, st, Instant::now(), None);
+            complete(&self.obs.recorder, st, Instant::now(), error);
         }
     }
 }
@@ -1240,6 +1276,8 @@ pub struct OpLister {
     obs: Observer,
     st: Option<OpState>,
     error: Option<String>,
+    /// A `next` is in flight (set until it returns): dropped then, the call was cut.
+    in_call: bool,
 }
 
 impl oio::List for OpLister {
@@ -1247,7 +1285,9 @@ impl oio::List for OpLister {
         let Some(inner) = self.inner.as_mut() else {
             return Ok(None);
         };
+        self.in_call = true;
         let r = in_scope(&self.st, inner.next()).await;
+        self.in_call = false;
         match (&r, &self.st) {
             (Ok(Some(_)), _) => self.error = None,
             (Ok(None), _) => {
@@ -1267,11 +1307,13 @@ impl oio::List for OpLister {
 
 impl Drop for OpLister {
     fn drop(&mut self) {
-        // Dropped part-way: the application stopped listing (not a failure).
+        // Dropped between pages: the application stopped listing (not a failure); inside a
+        // `next`, the call was cut (9.6: it read as a success).
         if let Some(inner) = self.inner.take() {
             in_sync_scope(&self.st, || drop(inner));
         }
-        let error = self.error.take();
+        let cut = self.in_call.then(|| "cancelled".to_owned());
+        let error = self.error.take().or(cut);
         end_multi(&self.obs, &mut self.st, error);
     }
 }
@@ -1325,11 +1367,13 @@ impl oio::Delete for OpDeleter {
 }
 
 impl Drop for OpDeleter {
+    /// Dropped before `close`: the deletes it queued were never sent, so the operation did not
+    /// complete, as for a writer (9.6: it read as a success). `close` ends it otherwise.
     fn drop(&mut self) {
         if let Some(inner) = self.inner.take() {
             in_sync_scope(&self.st, || drop(inner));
         }
-        let error = self.error.take();
+        let error = self.error.take().or_else(|| Some("cancelled".into()));
         end_multi(&self.obs, &mut self.st, error);
     }
 }
@@ -1387,11 +1431,13 @@ impl oio::Copy for OpCopier {
 }
 
 impl Drop for OpCopier {
+    /// Dropped before `close` or `abort`: the copy did not complete, as for a writer (9.6: it
+    /// read as a success).
     fn drop(&mut self) {
         if let Some(inner) = self.inner.take() {
             in_sync_scope(&self.st, || drop(inner));
         }
-        let error = self.error.take();
+        let error = self.error.take().or_else(|| Some("cancelled".into()));
         end_multi(&self.obs, &mut self.st, error);
     }
 }
@@ -1498,6 +1544,139 @@ mod tests {
         let s = rec.snapshot();
         assert_eq!(s.summary.ops, 1);
         assert_eq!(s.resilience.error_classes.get("cancelled"), Some(&1));
+    }
+
+    /// 9.6: a read attempt that a timeout beneath `RetryLayer` drops, then retried, is one
+    /// operation that succeeded, whether the retry comes after a backoff longer than
+    /// `READ_COALESCE_IDLE` or at once.
+    #[tokio::test]
+    async fn a_read_attempt_cut_beneath_a_retry_is_the_same_read() {
+        struct HangOnce(std::sync::atomic::AtomicUsize);
+        impl oio::Read for HangOnce {
+            async fn open(&self, _: BytesRange) -> Result<(RpRead, Box<dyn oio::ReadStreamDyn>)> {
+                Err(Error::new(ErrorKind::Unsupported, "no streams"))
+            }
+            async fn read(&self, _: BytesRange) -> Result<(RpRead, Buffer)> {
+                if self.0.fetch_add(1, Ordering::Relaxed) == 0 {
+                    futures::future::pending().await
+                } else {
+                    Ok((RpRead::default(), Buffer::from(vec![0u8; 10])))
+                }
+            }
+        }
+        for backoff_ms in [30u64, 0] {
+            let (rec, obs, notify) = linked();
+            let reader = OpReader {
+                inner: Box::new(HangOnce(Default::default())),
+                obs: obs.clone(),
+                path: "a/b".into(),
+                slot: std::sync::OnceLock::new(),
+            };
+            let cut = tokio::time::timeout(
+                std::time::Duration::from_millis(5),
+                oio::Read::read(&reader, BytesRange::new(0, None)),
+            )
+            .await;
+            assert!(cut.is_err());
+            let timeout = Error::new(ErrorKind::Unexpected, "operation timeout").set_temporary();
+            notify.retrying(&timeout, std::time::Duration::from_millis(backoff_ms));
+            tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+            assert!(oio::Read::read(&reader, BytesRange::new(0, None)).await.is_ok());
+            drop(reader);
+            obs.linker.flush(&rec);
+            let s = rec.snapshot();
+            assert_eq!(s.summary.ops, 1, "backoff {backoff_ms} ms: {:?}", s.summary);
+            assert_eq!(s.summary.failed_ops, 0, "backoff {backoff_ms} ms");
+            assert_eq!(s.resilience.retries, 1);
+            assert_eq!(s.resilience.error_classes.get("cancelled"), None);
+        }
+    }
+
+    /// 9.6: a call whose retry never comes (the caller dropped the operation during the
+    /// backoff) completes at the next snapshot once its backoff is long past, not 10 minutes on.
+    #[test]
+    fn a_retry_abandoned_during_its_backoff_completes_when_its_backoff_is_long_past() {
+        let (rec, obs, notify) = linked();
+        let st = obs.start("stat", "a/b").unwrap();
+        obs.finish(st, Some(&slow_down()));
+        notify.retrying(&slow_down(), std::time::Duration::from_millis(10));
+        obs.linker.flush(&rec);
+        assert_eq!(rec.snapshot().summary.ops, 0, "its retry is still due");
+        for calls in obs.linker.parked().values_mut() {
+            for p in calls {
+                p.due = p.due.map(|d| d - NOT_RETRIED - std::time::Duration::from_millis(100));
+            }
+        }
+        obs.linker.flush(&rec);
+        let s = rec.snapshot();
+        assert_eq!((s.summary.ops, s.summary.failed_ops), (1, 1));
+    }
+
+    /// 9.6: a stream dropped inside a `read` was cut; dropped between reads, the application
+    /// stopped reading. A deleter dropped before `close` never sent its deletes.
+    #[tokio::test]
+    async fn a_call_cut_part_way_is_cancelled_and_a_stop_between_calls_is_not() {
+        struct Chunks;
+        impl oio::ReadStream for Chunks {
+            async fn read(&mut self) -> Result<Buffer> {
+                Ok(Buffer::from(vec![0u8; 4]))
+            }
+        }
+        struct Hang;
+        impl oio::ReadStream for Hang {
+            async fn read(&mut self) -> Result<Buffer> {
+                futures::future::pending().await
+            }
+        }
+        let stream = |obs: &Observer, inner: Box<dyn oio::ReadStreamDyn>| OpStream {
+            inner: Some(inner),
+            obs: obs.clone(),
+            st: obs.start("read.full", "a/b"),
+            in_call: false,
+        };
+        // Stopped between reads: a success.
+        let (rec, obs, _) = linked();
+        let mut s = stream(&obs, Box::new(Chunks));
+        assert!(oio::ReadStream::read(&mut s).await.is_ok());
+        drop(s);
+        let snap = rec.snapshot();
+        assert_eq!((snap.summary.ops, snap.summary.failed_ops), (1, 0));
+        // Cut inside a read: cancelled.
+        let (rec, obs, _) = linked();
+        let mut s = stream(&obs, Box::new(Hang));
+        let cut = tokio::time::timeout(
+            std::time::Duration::from_millis(5),
+            oio::ReadStream::read(&mut s),
+        )
+        .await;
+        assert!(cut.is_err());
+        drop(s);
+        let snap = rec.snapshot();
+        assert_eq!((snap.summary.ops, snap.summary.failed_ops), (1, 1));
+        assert_eq!(snap.resilience.error_classes.get("cancelled"), Some(&1));
+        // A deleter dropped before `close`: its deletes never went out.
+        struct Queue;
+        impl oio::Delete for Queue {
+            async fn delete(&mut self, _: &str, _: OpDelete) -> Result<()> {
+                Ok(())
+            }
+            async fn close(&mut self) -> Result<()> {
+                Ok(())
+            }
+        }
+        let (rec, obs, _) = linked();
+        let mut d = OpDeleter {
+            inner: Some(Box::new(Queue)),
+            obs: obs.clone(),
+            st: None,
+            started: false,
+            error: None,
+        };
+        oio::Delete::delete(&mut d, "a/b", OpDelete::default()).await.unwrap();
+        drop(d);
+        let snap = rec.snapshot();
+        assert_eq!((snap.summary.ops, snap.summary.failed_ops), (1, 1));
+        assert_eq!(snap.resilience.error_classes.get("cancelled"), Some(&1));
     }
 
     /// A read whose first attempt fails and is retried after a backoff (OpenDAL's default
