@@ -10,8 +10,9 @@ It is the only crate oprobe publishes, and it has a semver promise.
 **Requirements.** OpenDAL 0.59 (`opendal` or `opendal-core`; another minor shows up as trait
 errors about `Layer` or `Servicer`), the Tokio runtime, Rust 1.91 or later (OpenDAL 0.59's own
 minimum; the oprobe workbench itself needs 1.97), and, for the `otel` feature, `opentelemetry`
-0.32 (the version OpenDAL's `opendal-layer-otelmetrics` uses, so both layers share one global
-meter).
+0.32. It is the version OpenDAL 0.59's `opendal-layer-otelmetrics` uses, so one meter provider
+feeds both layers. Each OpenTelemetry 0.x minor is a separate crate with its own provider types and
+global, and oprobe-trace moves with OpenDAL (9.4.0 took 0.33, and 9.6 went back to 0.32).
 
 ## Three lines
 
