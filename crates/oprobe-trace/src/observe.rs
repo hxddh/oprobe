@@ -283,7 +283,12 @@ impl Linker {
             return None;
         }
         let mut s = self.scopes();
-        let out = s.remove(&id).map(|(scope, _)| scope);
+        // A retry follows its failure at once: a scope held this long belongs to an operation
+        // whose task went on to other work (a thread-keyed one, to an unrelated later call).
+        let out = s
+            .remove(&id)
+            .filter(|(_, at)| at.elapsed() <= STALE_RETRY)
+            .map(|(scope, _)| scope);
         self.held_scopes.store(s.len(), Ordering::Relaxed);
         out
     }
@@ -340,6 +345,12 @@ impl Linker {
         }
         if !self.enabled() {
             return;
+        }
+        // Scopes whose retry never came (9.5 C4: they stayed until the map filled up).
+        {
+            let mut s = self.scopes();
+            s.retain(|_, (_, at)| at.elapsed() <= STALE_RETRY);
+            self.held_scopes.store(s.len(), Ordering::Relaxed);
         }
         let done: Vec<Parked> = {
             let mut p = self.parked();
@@ -1744,6 +1755,28 @@ mod tests {
         let s = rec.snapshot();
         assert_eq!(s.summary.ops, 4);
         assert_eq!(s.summary.failed_ops, 3, "the exhausted retry, the not-found and the abandoned call");
+    }
+
+    /// 9.5 C4: a scope held for a retry that never came goes at the next flush (a snapshot),
+    /// and a stale one is never handed to a later retry.
+    #[test]
+    fn a_held_scope_whose_retry_never_came_expires() {
+        let (rec, obs, _) = linked();
+        let scope = OpScope::new_at(true, Instant::now(), None);
+        obs.linker.hold_scope(key(), scope.clone());
+        obs.linker.flush(&rec);
+        assert_eq!(obs.linker.scopes().len(), 1, "fresh: kept for its retry");
+        for (_, at) in obs.linker.scopes().values_mut() {
+            *at -= STALE_RETRY + std::time::Duration::from_secs(1);
+        }
+        assert!(obs.linker.take_scope(key()).is_none(), "stale: no retry links to it");
+        obs.linker.hold_scope(key(), scope);
+        for (_, at) in obs.linker.scopes().values_mut() {
+            *at -= STALE_RETRY + std::time::Duration::from_secs(1);
+        }
+        obs.linker.flush(&rec);
+        assert!(obs.linker.scopes().is_empty());
+        assert_eq!(obs.linker.held_scopes.load(Ordering::Relaxed), 0);
     }
 
     /// Calls running concurrently in one task (`join_all`) under throttling: each call's
