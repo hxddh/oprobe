@@ -426,7 +426,9 @@ jobs:
           # tag's own line (a lightweight tag). Read into variables first: the status of
           # `if x=$(a | b)` is `b`'s: v9.3.3's first run took a missing tag for one on "".
           peeled=$(git ls-remote --tags origin "refs/tags/$TAG^{}" | cut -f1)
-          plain=$(git ls-remote --tags origin "refs/tags/$TAG" | grep -v '\^{}' | cut -f1)
+          # awk, not `grep -v`: grep exits 1 when no tag exists yet, which fails the step
+          # under `pipefail`.
+          plain=$(git ls-remote --tags origin "refs/tags/$TAG" | awk '$2 !~ /\^\{\}$/ {print $1}')
           remote=${peeled:-$plain}
           if [ -n "$remote" ]; then
             if [ "$remote" != "$REF" ]; then

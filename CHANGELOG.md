@@ -4,6 +4,42 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## v9.6.0 — 2026-11-29
+
+`docs/design/v9.6-review.md`: twelve claims checked, each reproduced before it was fixed, and
+four rejected with the evidence. No command, flag, finding, preset, config key or file field was
+added.
+
+### Fixed
+
+- **oprobe-trace's `otel` feature is on `opentelemetry` 0.32 again**, the version OpenDAL 0.59's
+  `opendal-layer-otelmetrics` uses. Since 9.4.0's move to 0.33, one meter provider could not
+  feed both layers.
+- **A limit's rate is the rate it served while its bucket was empty.** Traffic in bursts with
+  idle lulls read low: 77/s for a bucket of 300/s. `lab://ratelimit` now selects `rate_limit` in
+  19 runs of 20 (13 in 9.5), at 96.7–99.7/s.
+- **A time-varying limit is no longer taken for an in-flight cap.** A cap throttles nothing
+  below its ceiling on either side of the change. `lab://timevarying` now selects
+  `time_varying` in 19 runs of 20 (16), and `inflight_limit` never (3).
+- oprobe-trace: the requests, throttled answers and retries of an operation spanning a
+  `save_and_reset` land where they happened, not as far into the new window as it had run
+  before it.
+- oprobe-trace: one rule for calls cut in flight:
+  - A stream or lister cut inside a call, and a deleter or copier dropped before `close`, are
+    `cancelled`. All of them read as successes before.
+  - A stop between calls is still a success.
+  - A read attempt that a timeout cuts beneath `RetryLayer` is retried as the same read.
+  - A retry abandoned during its backoff settles a second after the backoff ends, not
+    10 minutes later.
+- oprobe-trace: redaction sees through a second percent-encoding. A doubly quoted GCS path is
+  a path, and credentials in a value encoded twice are removed.
+
+### Changed
+
+- The brief names what a remedy costs (a dim `note:` line), where you decide whether to prove
+  it: FoyerLayer's whole-object fetches, a tail cut's re-sent requests, and chunked reads' extra
+  requests.
+
 ## v9.5.0 — 2026-11-29
 
 The plan of `docs/design/v9.5-plan.md`: the bugs 9.4.1 left "to confirm", each reproduced first,

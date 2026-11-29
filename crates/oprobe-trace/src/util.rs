@@ -230,11 +230,16 @@ fn is_name_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '%' | '~' | '+')
 }
 
-/// Whether `name` holds a percent-encoded `/` (`%2F`, `%2f`).
+/// Whether `name` holds a percent-encoded `/` (`%2F`, `%2f`), also encoded twice (`%252F`: a
+/// path quoted again, 9.6: a doubly quoted GCS object path read as a parameter list, and its
+/// rest was redacted).
 fn has_encoded_slash(name: &str) -> bool {
-    name.as_bytes()
-        .windows(3)
-        .any(|w| w[0] == b'%' && w[1] == b'2' && w[2].eq_ignore_ascii_case(&b'f'))
+    let once = |n: &str| {
+        n.as_bytes()
+            .windows(3)
+            .any(|w| w[0] == b'%' && w[1] == b'2' && w[2].eq_ignore_ascii_case(&b'f'))
+    };
+    once(name) || percent_decoded(name).is_some_and(|d| once(&d))
 }
 
 /// Where the name that ends at `end` starts (not before `floor`).
@@ -352,7 +357,9 @@ fn clean_value(value: &str, depth: u8) -> Option<String> {
     if depth >= MAX_NESTING {
         return Some(REDACTED.to_owned());
     }
-    let clean = strip(&decoded, depth + 1)?;
+    // Encoded once more (`https%253A%252F%252Fu%253Ap%2540h`): its credentials are one level
+    // further down (9.6: they stayed).
+    let clean = strip(&decoded, depth + 1).or_else(|| clean_value(&decoded, depth + 1))?;
     Some(url::form_urlencoded::byte_serialize(clean.as_bytes()).collect())
 }
 
@@ -599,6 +606,14 @@ mod tests {
     /// the parameters that only describe a request or a grant are not.
     /// A Hive-partitioned key names a place: its `name=value` segments stay whole, whatever
     /// their names, while the query, prose and headers around it are still redacted.
+    /// 9.6: credentials in a parameter value encoded twice are found one level down.
+    #[test]
+    fn credentials_encoded_twice_are_removed() {
+        let out = strip_url_credentials("https://h/k?next=https%253A%252F%252Fu%253Ap%2540h%252F");
+        assert!(!out.contains("u%253Ap") && !out.contains("u%3Ap"), "{out}");
+        assert!(out.starts_with("https://h/k?next="), "{out}");
+    }
+
     #[test]
     fn hive_partitions_in_a_path_are_not_parameters() {
         for path in [
@@ -610,6 +625,8 @@ mod tests {
             // `session_id`'s value and the query after it).
             "GET /b/o/dt=2026-01-01%2Fsession_id=abc HTTP/1.1",
             "https://storage.googleapis.com/storage/v1/b/b/o/dt=1%2fsession_id=abc?alt=media",
+            // Quoted twice (9.6: read as a parameter list, and the rest redacted).
+            "GET https://h/o/dt=2026-01-01%252Fsession_id=abc?alt=media",
         ] {
             assert_eq!(strip_url_credentials(path), path);
         }
@@ -953,3 +970,4 @@ mod tests {
         );
     }
 }
+

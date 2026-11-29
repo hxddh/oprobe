@@ -1523,6 +1523,16 @@ impl Recorder {
         let end_us = (c.started + ran)
             .saturating_duration_since(window_start)
             .as_micros() as u64;
+        // Every event of the operation is an instant `off` µs after its start, placed in the
+        // window like its end (9.6): one that started before a `snapshot_and_reset` has
+        // `start_us` clamped to 0, and adding its offsets to that put its requests, throttled
+        // answers and retries as much later as it had run before the reset (9.5: a request sent
+        // 50 ms into the window by an operation 3 s old landed 3 s in).
+        let since = |off: u64| {
+            (c.started + std::time::Duration::from_micros(off))
+                .saturating_duration_since(window_start)
+                .as_micros() as u64
+        };
         let frozen = self.frozen_elapsed_us.load(Ordering::Acquire);
         let at = |us: u64| event_bucket(us, frozen);
         let idx = at(start_us);
@@ -1563,8 +1573,7 @@ impl Recorder {
             b.verb(c.verb).errors += 1;
         }
         for r in &c.data.requests {
-            let sent = start_us + r.start_offset_us;
-            let i = at(sent);
+            let i = at(since(r.start_offset_us));
             self.ensure_bucket(&mut a, i, window_start);
             a.bucket(i).requests += 1;
             // A new connection lands where the request that dialed it was sent.
@@ -1572,7 +1581,7 @@ impl Recorder {
                 a.bucket(i).dials += 1;
             }
             if r.is_throttle() {
-                let i = at(sent + r.timing.total_us);
+                let i = at(since(r.start_offset_us + r.timing.total_us));
                 self.ensure_bucket(&mut a, i, window_start);
                 let b = a.bucket(i);
                 b.throttled += 1;
@@ -1582,7 +1591,7 @@ impl Recorder {
         // Retries: when the next attempt was issued (the end of its backoff); retries beyond
         // the kept backoff intervals count when the operation ended.
         for &(_, issued) in &c.data.retry_waits {
-            let i = at(start_us + issued);
+            let i = at(since(issued));
             self.ensure_bucket(&mut a, i, window_start);
             a.bucket(i).retries += 1;
         }
@@ -2411,6 +2420,49 @@ mod tests {
         let snap = rec.snapshot();
         let last = snap.timeline.iter().map(|p| p.t_s).fold(0.0, f64::max);
         assert!(last < 1.0, "intervals up to {last} s in a window {} s old", snap.elapsed_s);
+    }
+
+    /// 9.6: the requests, throttled answers and retries of an operation that started before a
+    /// reset land where they happened: in the new window's first interval when they came
+    /// after the reset, never seconds into its future.
+    #[test]
+    fn the_events_of_an_operation_spanning_a_reset_land_where_they_happened() {
+        let rec = Recorder::always_on(1000);
+        let started = Instant::now() - std::time::Duration::from_secs(3);
+        rec.op_started_at(1, started);
+        rec.snapshot_and_reset();
+        let off = started.elapsed().as_micros() as u64;
+        let mut thr = req(off - 100_000, 0, 50_000);
+        thr.status = 503;
+        let data = OpScopeData {
+            // Sent before the reset, sent after it (throttled), and the retry after it.
+            requests: vec![req(1_000, 0, 1_000), thr, req(off, 0, 1_000)],
+            retries: 1,
+            retry_waits: vec![(off - 50_000, off)],
+            throttled: true,
+            ..Default::default()
+        };
+        rec.complete_op(
+            true,
+            OpCompletion {
+                verb: "stat",
+                op_id: 1,
+                started,
+                latency_us: off + 2_000,
+                logical_read: 0,
+                logical_write: 0,
+                error: None,
+                key: String::new(),
+                data,
+                schedule_us: None,
+            },
+        );
+        let snap = rec.snapshot();
+        let tl = &snap.timeline;
+        assert_eq!(tl.len(), 1, "every event in the first interval: {tl:#?}");
+        assert_eq!(tl[0].requests_count, 3);
+        assert_eq!(tl[0].throttled, 1);
+        assert_eq!(tl[0].retries_count, 1);
     }
 
     /// Windows saved while operations complete on other threads: each window's rows are the
