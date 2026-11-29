@@ -413,24 +413,51 @@ fn concentration_ll(hot: u64, k: u64, share: f64) -> f64 {
     term(h, q, share) + term(k - h, 1.0 - q, 1.0 - share)
 }
 
-/// Requests per second the service served from the first throttled request to the last:
-/// while a token bucket is empty it serves exactly what refills, so over its throttled stretch
-/// this is its rate (plus what it refilled in the stretch's lulls). `None` for a stretch too
-/// short or too sparse to tell (under 0.5 s or 10 served requests).
+/// Requests per second the service served while its bucket was empty: between two throttled
+/// responses the bucket is empty at both ends, so what it served in between is exactly what
+/// refilled, `rate × gap`, unless it sat full on the way and wasted tokens. It sits full only
+/// when nothing comes for it, so a gap with an idle stretch in it (no arrival for 20 median
+/// inter-arrival times, and at least 50 ms) is left out. `None` when the rest adds up to under
+/// 0.5 s or 10 served requests.
 ///
 /// A3 (open since 9.3.3): the likelihood fit with a free threshold read `lab://ratelimit`
 /// (100/s, burst 30) as ≈172/s. The fit assumes a full bucket at the window's start, while
 /// the warm-up runs on into the window and leaves it partly drained, and a free threshold
 /// trades the rate for an earlier cut-off. Widening its search did not move it (9.3.4); the
-/// served rate over the stretch does not depend on either.
+/// served rate does not depend on either. 9.4 counted the whole span from the first throttled
+/// response to the last: traffic in bursts with idle lulls between them read low (9.6: 77/s for
+/// a bucket of 300/s met in 200 ms bursts once a second).
 fn stretch_rate(obs: &[Obs]) -> Option<f64> {
-    let t0 = obs.iter().find(|o| o.thr)?.t;
-    let t1 = obs.iter().rev().find(|o| o.thr)?.t;
-    let span_s = (t1 - t0) as f64 / 1e6;
-    let served = obs
-        .iter()
-        .filter(|o| !o.thr && o.t >= t0 && o.t <= t1)
-        .count();
+    let mut gaps: Vec<i64> = obs.windows(2).map(|w| w[1].t - w[0].t).collect();
+    if gaps.is_empty() {
+        return None;
+    }
+    let mid = gaps.len() / 2;
+    let median = *gaps.select_nth_unstable(mid).1;
+    let idle = (20 * median).max(50_000);
+    let (mut span_us, mut served) = (0i64, 0u64);
+    // Since the last throttled response: served arrivals, the longest wait between arrivals.
+    let (mut since, mut longest, mut prev, mut last_t) = (0u64, 0i64, None::<i64>, None::<i64>);
+    for o in obs {
+        if let Some(t) = last_t {
+            longest = longest.max(o.t - t);
+        }
+        last_t = Some(o.t);
+        if !o.thr {
+            since += 1;
+            continue;
+        }
+        if let Some(p) = prev
+            && longest < idle
+        {
+            span_us += o.t - p;
+            served += since;
+        }
+        prev = Some(o.t);
+        since = 0;
+        longest = 0;
+    }
+    let span_s = span_us as f64 / 1e6;
     (span_s >= 0.5 && served >= 10).then(|| served as f64 / span_s)
 }
 
@@ -555,6 +582,21 @@ fn little_matches(rate: f64, service_s: f64, c: f64) -> bool {
 /// ([`peak_served_ratio`]: with OpenDAL's default retry the workers sleep 1 s after a 503 and
 /// wake in step, so a bucket of rate `r` throttles only above ≈ r·S in flight and its fitted
 /// burst sits on the grid's floor — the request rate is what tells it from a cap).
+/// Whether `seg` throttled (almost) nothing at or below `c` requests in flight: at most 3 % of
+/// its (≥ 20) arrivals there, as for the whole run's step. A cap throttles only what exceeds
+/// it, before a change point and after it, whatever the client's back-off does to its rate. A
+/// rate limit that drops throttles the arrivals that come at low concurrency after the drop
+/// (9.6: on `lab://timevarying`, 600/s then 150/s, a step at 4 of 16 workers took the drop's
+/// likelihood and was selected, 1 run in 20, and 5 in 20 once the drop was fitted better). A
+/// segment with too few arrivals at or below `c` tells nothing either way.
+fn clean_below(seg: &[Obs], c: u32) -> bool {
+    let (n, k) = seg
+        .iter()
+        .filter(|o| o.level <= c)
+        .fold((0u64, 0u64), |x, o| (x.0 + 1, x.1 + u64::from(o.thr)));
+    n < 20 || (k as f64) <= 0.03 * n as f64
+}
+
 fn rate_restatement(obs: &[Obs], fits: &mut [Fit], step: Step) -> Option<(f64, f64)> {
     let (c, step_ll, lo_share, hi_share) = step;
     let cf = f64::from(c);
@@ -581,6 +623,8 @@ fn rate_restatement(obs: &[Obs], fits: &mut [Fit], step: Step) -> Option<(f64, f
                 true && segs.len() == 2
                     && little_matches(segs[0], served_service_s(&a), cf)
                     && little_matches(segs[1], served_service_s(&b), cf)
+                    && clean_below(&a, c)
+                    && clean_below(&b, c)
             }
             _ => false,
         };
@@ -669,10 +713,9 @@ fn throttle_family(
         });
     }
     // Rate: a sliding-window limiter over all requests. The likelihood picks the model and
-    // the burst; the rate it reports is at most what the service served from the first
-    // throttled request to the last (A3).
-    let global = best_rate(obs, None, 0)
-        .map(|(r, b, s)| (stretch_rate(obs).map_or(r, |st| st.min(r)), b, s));
+    // the burst; the rate it reports is what the service served while its bucket was empty
+    // (A3, 9.6), the fit's own rate when that is too short to tell.
+    let global = best_rate(obs, None, 0).map(|(r, b, s)| (stretch_rate(obs).unwrap_or(r), b, s));
     if let Some((r, b, s)) = &global {
         fits.push(Fit {
             kind: HypothesisKind::RateLimit,
@@ -1607,6 +1650,45 @@ pub(crate) mod tests {
         assert!(s.explains_ratio > 0.6, "{}", s.explains_ratio);
     }
 
+    /// 9.6: a bucket met in bursts with idle lulls between them reads at its rate. Its bucket
+    /// refills to full in each lull and serves nothing then: the requests served from the
+    /// first throttled response to the last, over that whole span, read low.
+    #[test]
+    fn a_bucket_met_in_bursts_reads_at_its_rate() {
+        let mut tokens = 10.0f64;
+        let mut last = 0.0;
+        let (mut reqs, mut ops) = (Vec::new(), Vec::new());
+        let mut i = 0u64;
+        let mut t = 0.0f64;
+        while t < 6000.0 {
+            // 200 ms of 1 000 arrivals/s once a second.
+            if t % 1000.0 < 200.0 {
+                tokens = (tokens + (t - last) / 1000.0 * 300.0).min(10.0);
+                last = t;
+                let thr = if tokens >= 1.0 {
+                    tokens -= 1.0;
+                    false
+                } else {
+                    true
+                };
+                i += 1;
+                reqs.push(req(
+                    t,
+                    if thr { 0.2 } else { 5.0 },
+                    if thr { 503 } else { 200 },
+                    i,
+                ));
+                ops.push(op(i, "k0", t));
+            }
+            t += 1.0;
+        }
+        let hs = fit(&reqs, &ops, (i64::MIN, i64::MAX), &FitInputs::default());
+        let s = selected(&hs);
+        assert_eq!(s.kind, HypothesisKind::RateLimit, "{hs:#?}");
+        let rps = s.params.requests_per_s.unwrap();
+        assert!((rps - 300.0).abs() < 45.0, "{rps}");
+    }
+
     #[test]
     fn crossing_a_concurrency_is_an_inflight_limit() {
         // Synthetic levels come from overlapping intervals: build them explicitly.
@@ -1754,6 +1836,33 @@ pub(crate) mod tests {
         // A rate no cap of 24 carries at this service time is a bucket's own.
         let mut fits = vec![bucket(vec![4000.0, 3600.0], 48)];
         assert_eq!(rate_restatement(&obs, &mut fits, step), None);
+    }
+
+    /// 9.6: a cap throttles nothing at or below its ceiling on either side of a change point;
+    /// a rate limit that drops throttles low-concurrency arrivals after the drop.
+    #[test]
+    fn a_cap_is_clean_below_its_ceiling_and_a_drop_is_not() {
+        let obs = |level: u32, thr: bool| Obs {
+            t: 0,
+            level,
+            thr,
+            ok: !thr,
+            ttfb_us: 0,
+            key: 0,
+            prefix: 0,
+            api: 0,
+            body: (0, 0),
+            bytes_down: 0,
+            upload: (0, 0),
+            bytes_up: 0,
+            svc_us: 0,
+        };
+        let cap: Vec<Obs> = (0..100).map(|i| obs(1 + i % 8, i % 8 >= 4)).collect();
+        assert!(clean_below(&cap, 4));
+        let drop: Vec<Obs> = (0..100).map(|i| obs(1 + i % 8, i % 3 == 0)).collect();
+        assert!(!clean_below(&drop, 4));
+        // Too few arrivals at or below the ceiling to tell.
+        assert!(clean_below(&drop[..10], 4));
     }
 
     /// The same blurred client against a genuine bucket (300/s, burst 15): still a rate limit.
