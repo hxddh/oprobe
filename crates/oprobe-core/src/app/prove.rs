@@ -385,12 +385,6 @@ fn pct(x: f64) -> String {
     format!("{:+.1}", x * 100.0)
 }
 
-impl CommandOutput for ProveOutput {
-    fn text(&self) -> String {
-        self.render(false)
-    }
-}
-
 impl ProveOutput {
     /// The proof as text; with `method`, the note on the proof's method too (`show PROVE`).
     pub fn render(&self, method: bool) -> String {
@@ -503,6 +497,12 @@ impl ProveOutput {
             o += &format!("{} {dest}\n", green("saved"));
         }
         o
+    }
+}
+
+impl CommandOutput for ProveOutput {
+    fn text(&self) -> String {
+        self.render(false)
     }
 
     fn exit_code(&self) -> u8 {
