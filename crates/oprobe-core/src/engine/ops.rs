@@ -266,6 +266,9 @@ pub async fn execute(
             let data = payload(ctx, kind, rng)?;
             let len = data.len() as u64;
             let crc = (ctx.verify && slot.is_multiple_of(16)).then(|| crate::util::crc32c(&data));
+            if crc.is_some() && !ctx.state.unique_writes {
+                forget_written(ctx, &path);
+            }
             if spec.write.is_default() {
                 // One request (OpenDAL splits nothing without a chunk size): nothing to abort.
                 ctx.op.write(&path, data).await?;
@@ -288,6 +291,9 @@ pub async fn execute(
             let data = payload(ctx, kind, rng)?;
             let len = data.len() as u64;
             let crc = (ctx.verify && slot.is_multiple_of(8)).then(|| crate::util::crc32c(&data));
+            if crc.is_some() {
+                forget_written(ctx, &path);
+            }
             stream_write(ctx, &path, data).await?;
             if let Some(crc) = crc {
                 push_written(ctx, path, crc);
@@ -498,6 +504,15 @@ async fn execute_more(
         }
         _ => unreachable!("handled by execute"),
     }
+}
+
+/// Stop verifying `path` while it is rewritten: a write that fails may still have been stored
+/// (the server kept it and the client timed out), and its bytes then match no CRC the run
+/// knows. Only a write that succeeds registers the path again ([`push_written`]). Before 9.5
+/// the previous write's CRC stayed, and a stored write that timed out read as `corrupted`.
+fn forget_written(ctx: &OpCtx, path: &str) {
+    let mut w = ctx.written.lock().unwrap_or_else(|e| e.into_inner());
+    w.retain(|(p, _)| p != path);
 }
 
 fn push_written(ctx: &OpCtx, path: String, crc: u32) {

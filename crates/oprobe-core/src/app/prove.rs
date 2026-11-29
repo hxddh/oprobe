@@ -376,12 +376,18 @@ impl ProveOutput {
     }
 }
 
+/// How the note on the proof's method starts: the order of the pairs and what the interval
+/// is. It says nothing about this result, so `prove` keeps it out of its summary; the JSON and
+/// `show PROVE` carry it (9.5 U1: the longest line of every proof).
+const METHOD_NOTE: &str = "the A/B order of the pairs is";
+
 fn pct(x: f64) -> String {
     format!("{:+.1}", x * 100.0)
 }
 
-impl CommandOutput for ProveOutput {
-    fn text(&self) -> String {
+impl ProveOutput {
+    /// The proof as text; with `method`, the note on the proof's method too (`show PROVE`).
+    pub fn render(&self, method: bool) -> String {
         let d = &self.objective_delta;
         let measured = self.pairs_count > 0;
         let verdict = match self.verdict {
@@ -468,7 +474,11 @@ impl CommandOutput for ProveOutput {
                 sec.join(" · ")
             ));
         }
-        for n in &self.notes {
+        for n in self
+            .notes
+            .iter()
+            .filter(|n| method || !n.starts_with(METHOD_NOTE))
+        {
             o += &dim(&format!("note: {n}\n"));
         }
         if !measured {
@@ -487,6 +497,12 @@ impl CommandOutput for ProveOutput {
             o += &format!("{} {dest}\n", green("saved"));
         }
         o
+    }
+}
+
+impl CommandOutput for ProveOutput {
+    fn text(&self) -> String {
+        self.render(false)
     }
 
     fn exit_code(&self) -> u8 {
@@ -2709,7 +2725,7 @@ async fn prove_run(
     let candidate_value = sizing.as_ref().map(|s| s.value.clone());
     let seed = run.report.spec.seed;
     let mut method = format!(
-        "the A/B order of the pairs is balanced in blocks of two (one AB, one BA), the order within a block drawn from the run's seed ({seed}); the interval is the sequential, order-adjusted 95 % interval of a prove of at most {max_pairs} pairs, and the verdict is whether it excludes no change"
+        "{METHOD_NOTE} balanced in blocks of two (one AB, one BA), the order within a block drawn from the run's seed ({seed}); the interval is the sequential, order-adjusted 95 % interval of a prove of at most {max_pairs} pairs, and the verdict is whether it excludes no change"
     );
     if change.long_warmup {
         method += "; the changed operator's TailCutLayer keeps its warmed state from one of its trials to the next, as a long-lived operator's does";

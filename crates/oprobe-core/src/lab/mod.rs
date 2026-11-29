@@ -202,6 +202,9 @@ pub struct LabConfig {
     /// Create multipart uploads but never answer `CreateMultipartUpload`: the client does not
     /// learn the upload id, so it can neither use the upload nor abort it.
     pub create_never_answers: bool,
+    /// Create multipart uploads at once but answer `CreateMultipartUpload` only after this
+    /// long (a slow create: a client that gives up on it first does not learn the upload id).
+    pub create_delay: Duration,
     /// Carry out and answer `AbortMultipartUpload` only after this long (a slow abort: a
     /// client that gives up on it first leaves the upload).
     pub abort_delay: Duration,
@@ -1538,6 +1541,9 @@ async fn handle_s3_request<'a>(
         }
         if faults.create_never_answers {
             std::future::pending::<()>().await;
+        }
+        if !faults.create_delay.is_zero() {
+            tokio::time::sleep(faults.create_delay).await;
         }
         let init_xml = format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\

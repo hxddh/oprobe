@@ -458,6 +458,35 @@ mod tests {
         assert_eq!(lab.multipart_counts().aborted, 1);
     }
 
+    /// A write that a timer above cuts while `CreateMultipartUpload` is in flight keeps the
+    /// upload id: beneath the timer the write runs on to its end, and the abort that follows
+    /// finds the upload (9.5 C2: the id was lost with the dropped write, the abort found
+    /// nothing to abort, and the upload stayed on the target, unreported).
+    #[tokio::test]
+    async fn a_timer_above_cannot_lose_an_upload_being_created() {
+        let faults = LabConfig {
+            create_delay: Duration::from_millis(800),
+            ..Default::default()
+        };
+        let lab = LabServer::spawn("127.0.0.1:0", faults).await.unwrap();
+        let target = lab.profile("b").operator.target().unwrap();
+        let aborts = Aborts::new();
+        let op = base_operator(&target)
+            .unwrap()
+            .layer(trace_layer(&target, &Default::default(), None, None).unwrap())
+            .layer(aborts.shield_layer())
+            .layer(TimeoutLayer::new().with_io_timeout(Duration::from_millis(300)));
+        let w = op.writer_with("k").chunk(PART).await.unwrap();
+        let mut upload = Upload::new(&op, w, "k", &aborts);
+        let data = bytes::Bytes::from(vec![7u8; 5 * PART]);
+        assert!(upload.write_in_pieces(data, PART).await.is_err());
+        aborts.settle(&Cancel::new()).await;
+        assert_eq!(aborts.failure(), None);
+        let c = lab.multipart_counts();
+        assert_eq!((c.created, c.aborted), (1, 1), "{c:?}");
+        assert_eq!(lab.open_uploads(), 0);
+    }
+
     /// An upload whose next write waits in `ThrottleLayer` (or a retry's backoff) when the
     /// run is cancelled has sent nothing the gate could stop: it is aborted at once, and the
     /// session does not wait for the throttle (9.3.2 waited out `SETTLE_GRACE`, then reported

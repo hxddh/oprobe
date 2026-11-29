@@ -1060,6 +1060,9 @@ impl Finisher {
         scope: &Option<Arc<OpScope>>,
         rec: &Option<Arc<Recorder>>,
     ) {
+        if let Some(r) = rec {
+            r.export_request_end(&record);
+        }
         match scope {
             Some(s) => s.push_request(record),
             None => {
@@ -1295,6 +1298,9 @@ impl Entered {
             tcp: None,
             detail: None,
         };
+        if let Some(r) = recorder {
+            r.export_request_start(&record);
+        }
         let cancel = CancelGuard {
             record: Some(record.clone()),
             t_start,

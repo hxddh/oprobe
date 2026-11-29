@@ -283,7 +283,12 @@ impl Linker {
             return None;
         }
         let mut s = self.scopes();
-        let out = s.remove(&id).map(|(scope, _)| scope);
+        // A retry follows its failure at once: a scope held this long belongs to an operation
+        // whose task went on to other work (a thread-keyed one, to an unrelated later call).
+        let out = s
+            .remove(&id)
+            .filter(|(_, at)| at.elapsed() <= STALE_RETRY)
+            .map(|(scope, _)| scope);
         self.held_scopes.store(s.len(), Ordering::Relaxed);
         out
     }
@@ -340,6 +345,12 @@ impl Linker {
         }
         if !self.enabled() {
             return;
+        }
+        // Scopes whose retry never came (9.5 C4: they stayed until the map filled up).
+        {
+            let mut s = self.scopes();
+            s.retain(|_, (_, at)| at.elapsed() <= STALE_RETRY);
+            self.held_scopes.store(s.len(), Ordering::Relaxed);
         }
         let done: Vec<Parked> = {
             let mut p = self.parked();
@@ -581,43 +592,49 @@ impl Observer {
         };
         let class = class_of(&st.scope, e);
         if may_park && e.is_temporary() && self.linker.enabled() {
-            let id = key();
-            // An earlier failure of a multi-call operation on this task was not retried.
-            self.linker.take_scope(id);
-            let mut done = self.linker.take_not_retried(id);
-            {
-                let mut p = self.linker.parked();
-                if p.values().map(Vec::len).sum::<usize>() >= MAX_PARKED {
-                    // Full: the oldest parked call completes as failed.
-                    let oldest = p
-                        .iter()
-                        .flat_map(|(k, calls)| {
-                            calls.iter().enumerate().map(move |(i, x)| (*k, i, x.ended))
-                        })
-                        .min_by_key(|(_, _, ended)| *ended)
-                        .map(|(k, i, _)| (k, i));
-                    if let Some((k, i)) = oldest
-                        && let Some(calls) = p.get_mut(&k)
-                    {
-                        done.push(calls.remove(i));
-                        if calls.is_empty() {
-                            p.remove(&k);
-                        }
-                    }
-                }
-                p.entry(id).or_default().push(Parked {
-                    op: st,
-                    ended: end,
-                    error: class,
-                    retrying: false,
-                });
-            }
-            for x in done {
-                complete(&self.recorder, x.op, x.ended, Some(x.error));
-            }
+            self.park(st, end, class);
             return;
         }
         complete(&self.recorder, st, end, Some(class));
+    }
+
+    /// Park a failed call of this task while a retry may follow ([`Linker`] on): a retry links
+    /// to it, and it completes as `class` when none comes.
+    fn park(&self, st: OpState, end: Instant, class: String) {
+        let id = key();
+        // An earlier failure of a multi-call operation on this task was not retried.
+        self.linker.take_scope(id);
+        let mut done = self.linker.take_not_retried(id);
+        {
+            let mut p = self.linker.parked();
+            if p.values().map(Vec::len).sum::<usize>() >= MAX_PARKED {
+                // Full: the oldest parked call completes as failed.
+                let oldest = p
+                    .iter()
+                    .flat_map(|(k, calls)| {
+                        calls.iter().enumerate().map(move |(i, x)| (*k, i, x.ended))
+                    })
+                    .min_by_key(|(_, _, ended)| *ended)
+                    .map(|(k, i, _)| (k, i));
+                if let Some((k, i)) = oldest
+                    && let Some(calls) = p.get_mut(&k)
+                {
+                    done.push(calls.remove(i));
+                    if calls.is_empty() {
+                        p.remove(&k);
+                    }
+                }
+            }
+            p.entry(id).or_default().push(Parked {
+                op: st,
+                ended: end,
+                error: class,
+                retrying: false,
+            });
+        }
+        for x in done {
+            complete(&self.recorder, x.op, x.ended, Some(x.error));
+        }
     }
 
     /// Creating a writer (lister, copier) failed: the operation ends there.
@@ -700,8 +717,16 @@ impl OpGuard {
 }
 
 impl Drop for OpGuard {
+    /// Dropped before it returned. With retries linked the call is parked, as `cancelled`:
+    /// `TimeoutLayer` beneath `RetryLayer` drops the attempt it cuts, and the retry that
+    /// follows is the same operation (9.5 C3: it counted as a second one, the first
+    /// `cancelled`, and the retry went unscoped). Without a retry it completes as `cancelled`.
     fn drop(&mut self) {
         if let Some(st) = self.st.take() {
+            if self.obs.linker.enabled() {
+                self.obs.park(st, Instant::now(), "cancelled".into());
+                return;
+            }
             complete(
                 &self.obs.recorder,
                 st,
@@ -1434,11 +1459,45 @@ mod tests {
         .await;
         assert!(cut.is_err(), "the read hangs");
         drop(reader);
+        // Parked while a retry may follow; a snapshot (`Handle::snapshot`) flushes it.
+        obs.linker.flush(&rec);
         let s = rec.snapshot();
         assert_eq!(s.summary.ops, 1, "{:?}", s.summary);
         assert_eq!(s.summary.failed_ops, 1);
         assert_eq!(s.resilience.error_classes.get("cancelled"), Some(&1));
         assert_eq!(s.summary.inflight_ops, 0);
+    }
+
+    /// 9.5 C3: an attempt that a timeout beneath `RetryLayer` drops, then retried, is one
+    /// operation with one retry; dropped and never retried, it is one `cancelled` failure.
+    #[tokio::test]
+    async fn an_attempt_cut_beneath_a_retry_is_the_same_operation() {
+        let (rec, obs, notify) = linked();
+        let g = OpGuard::new(&obs, "stat", "a/b");
+        let cut = tokio::time::timeout(
+            std::time::Duration::from_millis(5),
+            in_scope(&g.st, futures::future::pending::<()>()),
+        )
+        .await;
+        assert!(cut.is_err());
+        drop(g);
+        let timeout = Error::new(ErrorKind::Unexpected, "operation timeout").set_temporary();
+        notify.retrying(&timeout, std::time::Duration::from_millis(1));
+        OpGuard::new(&obs, "stat", "a/b").finish(None);
+        obs.linker.flush(&rec);
+        let s = rec.snapshot();
+        assert_eq!(s.summary.ops, 1, "{:?}", s.summary);
+        assert_eq!(s.summary.failed_ops, 0);
+        assert_eq!(s.resilience.retries, 1);
+        assert_eq!(s.resilience.error_classes.get("cancelled"), None);
+        assert_eq!(s.verbs[0].retries, 1);
+
+        let (rec, obs, _) = linked();
+        drop(OpGuard::new(&obs, "stat", "a/b"));
+        obs.linker.flush(&rec);
+        let s = rec.snapshot();
+        assert_eq!(s.summary.ops, 1);
+        assert_eq!(s.resilience.error_classes.get("cancelled"), Some(&1));
     }
 
     /// A read whose first attempt fails and is retried after a backoff (OpenDAL's default
@@ -1696,6 +1755,28 @@ mod tests {
         let s = rec.snapshot();
         assert_eq!(s.summary.ops, 4);
         assert_eq!(s.summary.failed_ops, 3, "the exhausted retry, the not-found and the abandoned call");
+    }
+
+    /// 9.5 C4: a scope held for a retry that never came goes at the next flush (a snapshot),
+    /// and a stale one is never handed to a later retry.
+    #[test]
+    fn a_held_scope_whose_retry_never_came_expires() {
+        let (rec, obs, _) = linked();
+        let scope = OpScope::new_at(true, Instant::now(), None);
+        obs.linker.hold_scope(key(), scope.clone());
+        obs.linker.flush(&rec);
+        assert_eq!(obs.linker.scopes().len(), 1, "fresh: kept for its retry");
+        for (_, at) in obs.linker.scopes().values_mut() {
+            *at -= STALE_RETRY + std::time::Duration::from_secs(1);
+        }
+        assert!(obs.linker.take_scope(key()).is_none(), "stale: no retry links to it");
+        obs.linker.hold_scope(key(), scope);
+        for (_, at) in obs.linker.scopes().values_mut() {
+            *at -= STALE_RETRY + std::time::Duration::from_secs(1);
+        }
+        obs.linker.flush(&rec);
+        assert!(obs.linker.scopes().is_empty());
+        assert_eq!(obs.linker.held_scopes.load(Ordering::Relaxed), 0);
     }
 
     /// Calls running concurrently in one task (`join_all`) under throttling: each call's

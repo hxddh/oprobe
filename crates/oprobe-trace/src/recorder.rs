@@ -697,6 +697,17 @@ pub trait Budget: Send + Sync {
 /// runs on the request path.
 pub trait Exporter: Send + Sync {
     fn on_request(&self, r: &RequestRecord);
+    /// An HTTP request entered the transport (9.5). Every one ends in exactly one
+    /// [`Exporter::on_request_end`] with the same method and server, however it ends (a
+    /// response, an error, its future dropped). `on_request` may come later, with its
+    /// operation.
+    fn on_request_start(&self, r: &RequestRecord) {
+        let _ = r;
+    }
+    /// The HTTP request [`Exporter::on_request_start`] announced ended (9.5).
+    fn on_request_end(&self, r: &RequestRecord) {
+        let _ = r;
+    }
     /// A completed operation (`verb`, latency, failed).
     fn on_op(&self, verb: &'static str, latency_us: u64, failed: bool) {
         let _ = (verb, latency_us, failed);
@@ -1192,6 +1203,20 @@ impl Recorder {
         }
         if tls_us > 0 {
             rec(&mut a.tls, tls_us);
+        }
+    }
+
+    /// An HTTP request entered the transport ([`Exporter::on_request_start`]).
+    pub fn export_request_start(&self, r: &RequestRecord) {
+        if let Some(e) = self.exporter.get() {
+            e.on_request_start(r);
+        }
+    }
+
+    /// An HTTP request ended ([`Exporter::on_request_end`]).
+    pub fn export_request_end(&self, r: &RequestRecord) {
+        if let Some(e) = self.exporter.get() {
+            e.on_request_end(r);
         }
     }
 

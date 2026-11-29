@@ -30,6 +30,8 @@ pub struct Cancel(Arc<CancelState>);
 #[derive(Debug, Default)]
 struct CancelState {
     cancelled: AtomicBool,
+    /// When [`Cancel::cancel`] was first called.
+    at: std::sync::OnceLock<Instant>,
     wake: tokio::sync::Notify,
 }
 
@@ -38,11 +40,16 @@ impl Cancel {
         Self::default()
     }
     pub fn cancel(&self) {
+        let _ = self.0.at.set(Instant::now());
         self.0.cancelled.store(true, Ordering::Release);
         self.0.wake.notify_waiters();
     }
     pub fn is_cancelled(&self) -> bool {
         self.0.cancelled.load(Ordering::Acquire)
+    }
+    /// When the run was cancelled (`None`: it was not).
+    pub fn cancelled_at(&self) -> Option<Instant> {
+        self.0.at.get().copied()
     }
     /// Resolves once [`Cancel::cancel`] has been called (at once: every waiter is woken).
     pub async fn cancelled(&self) {
@@ -882,7 +889,12 @@ impl Session {
                         tokio::time::sleep_until(wake.into()).await;
                     }
                 }
-                let window_end = Instant::now().min(deadline);
+                // A stopped run's window ends when it was stopped, not when the loop noticed
+                // (up to 100 ms later): an arrival due in between was never the run's to miss
+                // (9.5 C6: it counted as missed, at a latency of 1 µs).
+                let window_end = Instant::now()
+                    .min(deadline)
+                    .min(self.cancel.cancelled_at().unwrap_or(deadline));
                 close_window();
                 // Arrivals that were due inside the window but never started: censored at
                 // (window end − intended start).
@@ -1240,6 +1252,49 @@ mod tests {
         }
     }
 
+    /// 9.5 C1: a write the client timed out but the server stored is not `corrupted`. Writes
+    /// reuse their slot's key; before 9.5 a failed write kept the slot's previous CRC, and the
+    /// re-read found the new bytes (the lab's straggler stores first, then delays the answer).
+    #[tokio::test]
+    async fn a_stored_write_that_timed_out_is_not_corrupted() {
+        for every in [3usize, 9] {
+            let lab = crate::lab::LabServer::spawn(
+                "127.0.0.1:0",
+                crate::lab::LabConfig {
+                    straggler_every_n: every,
+                    straggler_delay: Duration::from_millis(400),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            let mut p = lab.profile("b");
+            p.workload = profile("memory://").workload;
+            p.workload.verify = true;
+            p.workload.mix = vec![crate::config::OpSpec {
+                weight: 1,
+                op: crate::config::OpKind::Write {
+                    size: crate::util::ByteSize::kib(16),
+                },
+            }];
+            p.operator.set("layers.retry", "off").unwrap();
+            p.operator.set("layers.timeout.io", "100ms").unwrap();
+            p.operator.set("layers.timeout.op", "100ms").unwrap();
+            let s = Session::open(p, Cancel::new(), quiet()).await.unwrap();
+            let knobs = Knobs::of(&s.profile);
+            let mut o = opts(5_000, None);
+            o.max_ops = Some(12);
+            let snap = s.run(&knobs, &o, None).await.unwrap();
+            assert!(
+                snap.summary.failed_ops > 0,
+                "a straggler timed out: {every}"
+            );
+            let (ok, bad) = s.verify_writes(None).await;
+            assert_eq!(bad, 0, "straggler every {every}: {ok} verified");
+            s.close().await;
+        }
+    }
+
     #[tokio::test]
     async fn closed_loop_runs_say_so() {
         let p = profile("memory://");
@@ -1255,6 +1310,30 @@ mod tests {
         assert!(snap.open_loop.is_none());
         let sched = crate::model::ScheduleStats::from_open_loop(snap.open_loop.as_ref(), 0.15);
         assert!(!sched.open_loop);
+    }
+
+    /// 9.5 C6: an open loop that is stopped misses no arrival that was due after the stop:
+    /// its samples are its operations. The window ended when the loop noticed the stop, and
+    /// the next arrival counted as missed, at 1 µs.
+    #[tokio::test]
+    async fn a_stopped_open_loop_misses_no_arrival_after_the_stop() {
+        let p = profile("memory://");
+        let cancel = Cancel::new();
+        let s = Session::open(p, cancel.clone(), quiet()).await.unwrap();
+        let knobs = Knobs::of(&s.profile);
+        let stop = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(330)).await;
+            cancel.cancel();
+        });
+        let snap = s.run(&knobs, &opts(5_000, Some(40.0)), None).await.unwrap();
+        stop.await.unwrap();
+        let ol = snap.open_loop.clone().expect("open-loop stats");
+        assert_eq!(ol.missed, 0, "{ol:?}");
+        assert_eq!(
+            snap.summary.latency.count, snap.summary.ops,
+            "{:?}",
+            snap.summary
+        );
     }
 
     #[tokio::test]

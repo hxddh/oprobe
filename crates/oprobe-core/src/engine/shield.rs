@@ -209,6 +209,9 @@ impl Service for ShieldService {
 /// Where an upload stands.
 enum State {
     Live(oio::Writer),
+    /// A write runs on a task: the writer comes back with its result. A write that a timer
+    /// above cut is still running here, and the next call waits for it.
+    Writing(oneshot::Receiver<(oio::Writer, Result<()>)>),
     /// Its abort runs on a task: the writer comes back with the abort's result.
     Aborting(oneshot::Receiver<(oio::Writer, Result<()>)>),
     /// Aborted (or there was nothing to abort).
@@ -234,9 +237,58 @@ fn stopped() -> Error {
 }
 
 impl Slot {
+    /// Wait for a write a dropped call left running (`state` is this slot's, locked): its
+    /// writer comes back, with the upload id it may have created. Its result is nobody's
+    /// any more: the call that started it is gone.
+    async fn settle(&self, state: &mut State) {
+        if let State::Writing(rx) = state {
+            *state = match rx.await {
+                Ok((writer, _)) => State::Live(writer),
+                Err(_) => State::Lost,
+            };
+        }
+    }
+
+    /// Write `bs` on a task no caller can drop (9.5 C2). OpenDAL's multipart writer creates the
+    /// upload inside a write: a `TimeoutLayer` or `TailCutLayer` above that cut the write while
+    /// `CreateMultipartUpload` was in flight lost the upload id, and the abort that followed
+    /// found nothing to abort, so the upload stayed on the target, unreported.
+    async fn write(&self, state: &mut State, bs: opendal::Buffer) -> Result<()> {
+        self.settle(state).await;
+        if !matches!(state, State::Live(_)) {
+            return Err(not_live(state));
+        }
+        let State::Live(mut writer) = std::mem::replace(state, State::Lost) else {
+            unreachable!()
+        };
+        let (tx, rx) = oneshot::channel();
+        self.executor.execute(Box::pin(async move {
+            let res = oio::Write::write(&mut writer, bs).await;
+            let _ = tx.send((writer, res));
+        }));
+        *state = State::Writing(rx);
+        let State::Writing(rx) = state else {
+            unreachable!()
+        };
+        match rx.await {
+            Ok((writer, res)) => {
+                *state = State::Live(writer);
+                res
+            }
+            Err(_) => {
+                *state = State::Lost;
+                Err(Error::new(
+                    ErrorKind::Unexpected,
+                    "the write's task ended without an answer",
+                ))
+            }
+        }
+    }
+
     /// Abort the upload (`state` is this slot's, locked), on a task no caller can drop. A
     /// call dropped while it waits leaves the abort running, and the next call waits for it.
     async fn abort(&self, state: &mut State) -> Result<()> {
+        self.settle(state).await;
         if let State::Live(_) = state {
             let State::Live(mut writer) = std::mem::replace(state, State::Lost) else {
                 unreachable!()
@@ -269,7 +321,7 @@ impl Slot {
                 ErrorKind::Unexpected,
                 "the writer was lost in a dropped call",
             )),
-            State::Live(_) => unreachable!("handled above"),
+            State::Live(_) | State::Writing(_) => unreachable!("handled above"),
         }
     }
 }
@@ -295,14 +347,12 @@ fn not_live(state: &State) -> Error {
 impl oio::Write for ShieldWriter {
     async fn write(&mut self, bs: opendal::Buffer) -> Result<()> {
         let mut state = self.slot.state.lock().await;
-        match &mut *state {
-            State::Live(writer) => oio::Write::write(writer, bs).await,
-            other => Err(not_live(other)),
-        }
+        self.slot.write(&mut state, bs).await
     }
 
     async fn copy_from(&mut self, path: &str, args: OpRead, range: BytesRange) -> Result<()> {
         let mut state = self.slot.state.lock().await;
+        self.slot.settle(&mut state).await;
         match &mut *state {
             State::Live(writer) => oio::Write::copy_from(writer, path, args, range).await,
             other => Err(not_live(other)),
@@ -311,6 +361,7 @@ impl oio::Write for ShieldWriter {
 
     async fn close(&mut self) -> Result<Metadata> {
         let mut state = self.slot.state.lock().await;
+        self.slot.settle(&mut state).await;
         let State::Live(writer) = &mut *state else {
             return Err(not_live(&state));
         };

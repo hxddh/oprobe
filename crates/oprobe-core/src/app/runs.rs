@@ -537,7 +537,7 @@ pub struct ShownProve(pub super::prove::ProveOutput);
 
 impl CommandOutput for ShownProve {
     fn text(&self) -> String {
-        self.0.text()
+        self.0.render(true)
     }
     fn next(&self) -> Vec<crate::output::NextStep> {
         self.0.next()
