@@ -1240,6 +1240,49 @@ mod tests {
         }
     }
 
+    /// 9.5 C1: a write the client timed out but the server stored is not `corrupted`. Writes
+    /// reuse their slot's key; before 9.5 a failed write kept the slot's previous CRC, and the
+    /// re-read found the new bytes (the lab's straggler stores first, then delays the answer).
+    #[tokio::test]
+    async fn a_stored_write_that_timed_out_is_not_corrupted() {
+        for every in [3usize, 9] {
+            let lab = crate::lab::LabServer::spawn(
+                "127.0.0.1:0",
+                crate::lab::LabConfig {
+                    straggler_every_n: every,
+                    straggler_delay: Duration::from_millis(400),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            let mut p = lab.profile("b");
+            p.workload = profile("memory://").workload;
+            p.workload.verify = true;
+            p.workload.mix = vec![crate::config::OpSpec {
+                weight: 1,
+                op: crate::config::OpKind::Write {
+                    size: crate::util::ByteSize::kib(16),
+                },
+            }];
+            p.operator.set("layers.retry", "off").unwrap();
+            p.operator.set("layers.timeout.io", "100ms").unwrap();
+            p.operator.set("layers.timeout.op", "100ms").unwrap();
+            let s = Session::open(p, Cancel::new(), quiet()).await.unwrap();
+            let knobs = Knobs::of(&s.profile);
+            let mut o = opts(5_000, None);
+            o.max_ops = Some(12);
+            let snap = s.run(&knobs, &o, None).await.unwrap();
+            assert!(
+                snap.summary.failed_ops > 0,
+                "a straggler timed out: {every}"
+            );
+            let (ok, bad) = s.verify_writes(None).await;
+            assert_eq!(bad, 0, "straggler every {every}: {ok} verified");
+            s.close().await;
+        }
+    }
+
     #[tokio::test]
     async fn closed_loop_runs_say_so() {
         let p = profile("memory://");
