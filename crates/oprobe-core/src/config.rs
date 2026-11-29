@@ -821,12 +821,28 @@ impl Sla {
     }
 }
 
+/// `path` with its `%XX` escapes decoded (invalid UTF-8 stays escaped: the path is kept as
+/// given). `+` is a plus sign in a path, not a space.
+fn decode_path(path: &str) -> String {
+    percent_encoding::percent_decode_str(path)
+        .decode_utf8()
+        .map_or_else(|_| path.to_owned(), |p| p.into_owned())
+}
+
+fn root_twice(raw: &str) -> anyhow::Error {
+    crate::input::invalid(format!(
+        "`{raw}` names its root twice: in its path and in `?root=`"
+    ))
+    .with_hint("give the root in the path only, e.g. `s3://bucket/prefix`")
+    .into()
+}
+
 impl TargetSpec {
     /// `fs://PATH` / `file://PATH`: the path is taken verbatim (not parsed as a URL), so Windows
     /// paths keep their drive and separators: `fs://C:\\bench`, `fs:///C:/bench`, `fs:///tmp/x`,
     /// `fs://relative/dir`. Empty → a directory under the temp dir. Query parameters become
     /// options like for other schemes.
-    fn from_fs_url(raw: &str) -> Option<Self> {
+    fn from_fs_url(raw: &str) -> Option<Result<Self>> {
         let lower = raw.to_ascii_lowercase();
         let rest = ["fs://", "file://"]
             .iter()
@@ -848,6 +864,10 @@ impl TargetSpec {
         } else {
             path
         };
+        // Percent-decoded where it holds an escape (`fs:///x/a%20b` is `/x/a b`, as every other
+        // tool reads it); a plain path stays verbatim, Windows separators and all.
+        let decoded = decode_path(path);
+        let path = decoded.as_str();
         let trimmed = path.trim_end_matches(['/', '\\']);
         let root = if trimmed.is_empty() {
             // `fs://` or `fs:///`: never the filesystem root.
@@ -861,13 +881,16 @@ impl TargetSpec {
         } else {
             trimmed.to_owned()
         };
-        options.insert("root".into(), root);
-        Some(Self {
+        if options.contains_key("root") && !trimmed.is_empty() {
+            return Some(Err(root_twice(raw)));
+        }
+        options.entry("root".into()).or_insert(root);
+        Some(Ok(Self {
             url: Some(raw.to_owned()),
             scheme: "fs".into(),
             options,
             ..Default::default()
-        })
+        }))
     }
 
     /// Build a target from a storage URL such as `s3://bucket/prefix`, `gcs://bucket`,
@@ -877,7 +900,7 @@ impl TargetSpec {
     /// Query parameters become service options: `s3://b/p?region=eu-west-1`.
     pub fn from_url(raw: &str) -> Result<Self> {
         if let Some(t) = Self::from_fs_url(raw) {
-            return Ok(t);
+            return t;
         }
         crate::input::storage_url(raw)?;
         // A pasted `https://` address of a cloud bucket is that bucket's storage URL.
@@ -897,12 +920,19 @@ impl TargetSpec {
             Some((base, _)) => base,
             None => raw,
         };
-        let path = u.path().trim_end_matches('/');
+        // Percent-decoded (9.5 C7): `url` keeps the escapes, and even adds them (`s3://b/a b`
+        // was the prefix `a%20b`). Every SDK and console reads `a%20b` in a URL as `a b`.
+        let decoded = decode_path(u.path());
+        let path = decoded.trim_end_matches('/');
         let root = if path.is_empty() {
             None
         } else {
             Some(path.to_owned())
         };
+        // A `?root=` and a path both name the root: the path silently won.
+        if root.is_some() && options.contains_key("root") {
+            return Err(root_twice(raw));
+        }
         let host = u.host_str().map(str::to_owned).filter(|h| !h.is_empty());
         let need = |h: Option<String>, what: &str| -> Result<String> {
             h.ok_or_else(|| crate::input::missing_bucket(&scheme, what).into())
@@ -1697,5 +1727,32 @@ mod fs_url_tests {
         assert!(root("fs:///").ends_with("oprobe"));
         let t = TargetSpec::from_url("fs:///tmp/x?atomic_write_dir=/tmp/w").unwrap();
         assert_eq!(t.options["atomic_write_dir"], "/tmp/w");
+    }
+
+    /// 9.5 C7: a path is percent-decoded, for every scheme; a root named twice is refused.
+    #[test]
+    fn paths_are_percent_decoded_and_the_root_is_named_once() {
+        assert_eq!(root("fs:///x/a%20b"), "/x/a b");
+        assert_eq!(root("fs:///x/a b"), "/x/a b");
+        assert_eq!(
+            root("fs:///x/a+b"),
+            "/x/a+b",
+            "a plus sign is no space in a path"
+        );
+        let opt = |u: &str| TargetSpec::from_url(u).unwrap().options["root"].clone();
+        assert_eq!(opt("s3://bkt/a%20b"), "/a b");
+        assert_eq!(opt("s3://bkt/a b"), "/a b");
+        assert_eq!(opt("azblob://c/a b"), "/a b");
+        assert_eq!(opt("gcs://bkt/caf%C3%A9"), "/café");
+        assert_eq!(
+            opt("s3://bkt/bad%FF"),
+            "/bad%FF",
+            "invalid UTF-8 stays as given"
+        );
+        assert_eq!(opt("s3://bkt?root=/q%20r"), "/q r");
+        for twice in ["s3://bkt/p?root=/q", "fs:///x?root=/y"] {
+            let e = TargetSpec::from_url(twice).unwrap_err().to_string();
+            assert!(e.contains("names its root twice"), "{twice}: {e}");
+        }
     }
 }

@@ -36,6 +36,8 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls", "h
 tower-layer = "0.3"
 tower-service = "0.3"
 url = "2.5"
+# Target paths are percent-decoded (`s3://b/a%20b` is the prefix `a b`); `url` never decodes them.
+percent-encoding = "2.3"
 bytes = "1.10"
 futures = "0.3"
 tokio = { version = "1.52", features = ["rt-multi-thread", "net", "sync", "time", "macros", "fs", "io-util", "signal", "process"] }

@@ -4500,6 +4500,7 @@ dependencies = [
  "opendal-core",
  "opendal-http-transport-reqwest",
  "oprobe-trace",
+ "percent-encoding",
  "rand 0.10.4",
  "rcgen",
  "reqwest",
