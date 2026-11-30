@@ -1067,7 +1067,7 @@
             "format": "double",
             "type": "number"
           },
-          "description": "Named measurements (unit-suffixed keys).",
+          "description": "Named measurements (unit-suffixed keys). A `_ratio` is 0–1 and a `_pct` 0–100 (the\nolder keys; they keep their names until the next report major).",
           "type": "object"
         },
         "windows": {

@@ -29,7 +29,27 @@ oprobe prove last                # 对首要发现的补救措施做 A/B 测试�
 oprobe                           # 应用：运行记录、Profile、Operator、对比
 ```
 
-`oprobe demo` 即 `oprobe run lab://demo`：一个本地 S3，让每第 40 个请求变成等待 250 ms 的拖尾（并在超过 40 个并发请求时限流）。简报最多列出三条发现，每条附上以 `op.toml` 路径表示的补救措施和下一条命令。`prove last` 交替运行当前 operator（A）与补救后的 operator（B）的试验，最后给出 diff（这次用时 31 秒）：
+`oprobe demo` 即 `oprobe run lab://demo`：一个本地 S3，让每第 40 个请求变成等待 250 ms 的拖尾（并在超过 40 个并发请求时限流）。简报最多列出三条发现，每条附上以 `op.toml` 路径表示的补救措施和下一条命令：
+
+```text
+[Attention] 2.6% of GetObject, 2.4% of PutObject and 2.3% of HeadObject requests wait far longer for
+  the server's first byte than their peers (stragglers).
+  lab://demo · small-files · 8.0 s · run 20261130-102347-bb72
+  ▲ 1 tail_stragglers (high confidence)
+      123 GetObject stragglers wait ~261ms for the first byte against ~9.57ms for a typical
+      GetObject; 59 PutObject stragglers wait ~261ms for the first byte against ~9.52ms for a
+      typical PutObject; 18 HeadObject stragglers wait ~260ms for the first byte against ~9.52ms for
+      a typical HeadObject; operation p50 9.71ms · p99 261ms
+      remedy: layers.tail_cut + layers.retry.min_delay — re-issue requests far slower than their
+        peers, after a short retry backoff (TailCutLayer + RetryLayer::with_min_delay)
+      note: each cut request is sent again: more requests per operation, and more bytes when the cut
+        one had started its body
+      next: oprobe prove 20261130-102347-bb72 tail_stragglers
+  1001.7 ops/s · 56.4 MiB/s · p50 9.71ms · p99 261ms · errors 0.00%
+  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v9.7.0/docs/concepts.md#glossary
+```
+
+`prove last` 交替运行当前 operator（A）与补救后的 operator（B）的试验，最后给出 diff（这次用时 31 秒）：
 
 ```text
 improved on goodput: +35.0 %, 95 % interval [+22.2, +49.2] (3 pairs of trials, noise ±2.0 %) · lab://demo (local lab)
@@ -51,7 +71,7 @@ oprobe run op.toml --preset range-reads           # 你的 operator，类 parque
 oprobe run s3://a/x r2://b/x fs:///nvme/x         # 多个 operator 跑同一负载：一场比赛
 ```
 
-写入都落在全新的 `oprobe-run-<id>/` 前缀下并会被清理；`--dry-run` 打印计划，`--read-only` 拒绝任何写入，`--max-requests/--max-bytes/--max-duration` 是硬性预算。
+写入都落在全新的 `oprobe-run-<id>/` 前缀下并会被清理；`--dry-run` 打印计划，`--read-only` 拒绝任何写入，`--max-requests/--max-bytes/--max-duration` 是硬性预算（对 `prove` 而言，`--max-duration` 是整个证明的墙钟时间预算）。
 
 ## 你的 operator：`op.toml`
 
@@ -79,6 +99,7 @@ version = "auto"                # auto | h1 | h2
 | 发现 | 原因 | 补救措施（`op.toml` 路径） |
 |---|---|---|
 | `throttling` | 并发超过某个水平后出现 429/503 | `layers.concurrent_limit.http`，并开启 `layers.retry.jitter` |
+| `throttling` | 服务端排队超出其同时处理能力，但没有 429/503 | 限制在途请求数，仅作建议：它只是转移等待，没有可证明的东西 |
 | `rate_limit` | 请求速率上限 | `layers.concurrent_limit.http` |
 | `key_limit` | 热点前缀或热点 key | key 的布局（建议，而非 layer） |
 | `bandwidth_cap` | 带宽上限 | 上行受限（写入）：`layers.throttle.bandwidth`；下行受限：不是 layer |
@@ -90,6 +111,7 @@ version = "auto"                # auto | h1 | h2
 | `cold_connections` | 握手落在关键路径上、HTTP 版本 | `http.keep_alive` / `http.version` |
 | `client_bound` | 瓶颈在你的进程 | 存储侧无补救，如实报告 |
 | `errors` | 重试后恢复的 5xx 或断开的连接 | `layers.retry.min_delay`，加 `layers.retry.jitter` |
+| `errors` | 超过 `layers.throttle.burst` 的写入被 `ThrottleLayer` 拒绝 | 调大 `layers.throttle.burst` |
 | `errors` | 应用侧看到的失败 | 无：修复其原因（`show RUN --by api`） |
 
 `run` 只给出补救措施；只有 `prove` 会给出数字。

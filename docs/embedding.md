@@ -341,7 +341,8 @@ byte range it asked for (`detail.range_bytes`) and, when it failed, its class
 **Keys are hashed.** An operation's `key` is its first path segment (at most 32 bytes) and a
 48-bit hash of the whole key: `logs/2026/11/a.parquet` is recorded as `logs/#3f2a…`. Prefixes and
 hot keys still slice the traffic, and repeated reads are still told apart, but the file never
-holds a key. Request IDs and remote addresses can be in it; credentials never are: an error
+holds a key: an error text has every path it names hashed the same way (OpenDAL's `path`,
+`from`, `to` and `source`, and a key in a URL, however the service encoded it). Request IDs and remote addresses can be in it; credentials never are: an error
 text loses the credentials of every URL in it (`user:password@`, the signature of a presigned
 URL, an SAS `sig`, STS and access tokens) when it is recorded, before any exporter, snapshot or
 file sees it, and the errors the instrumented client returns to your code quote URLs the same

@@ -22,20 +22,21 @@ every 40th request is a straggler that waits 250 ms for its first byte, and it t
 with 16 workers for 8 seconds:
 
 ```text
-[Attention] 2.4% of HeadObject, 2.4% of PutObject and 2.6% of GetObject requests wait far longer for
+[Attention] 2.6% of GetObject, 2.4% of PutObject and 2.3% of HeadObject requests wait far longer for
   the server's first byte than their peers (stragglers).
-  lab://demo · small-files · 8.0 s · run 20261123-135409-4b57
-  ▲ 1 tail_stragglers (high confidence) — 2.4% of HeadObject, 2.4% of PutObject and 2.6% of
-      GetObject requests wait far longer for the server's first byte than their peers (stragglers).
-      33 HeadObject stragglers wait ~260ms for the first byte against ~9.48ms for a typical
-      HeadObject; 100 PutObject stragglers wait ~260ms for the first byte against ~9.55ms for a
-      typical PutObject; 214 GetObject stragglers wait ~260ms for the first byte against ~9.54ms for
-      a typical GetObject; operation p50 9.65ms · p99 261ms
+  lab://demo · small-files · 8.0 s · run 20261130-102347-bb72
+  ▲ 1 tail_stragglers (high confidence)
+      123 GetObject stragglers wait ~261ms for the first byte against ~9.57ms for a typical
+      GetObject; 59 PutObject stragglers wait ~261ms for the first byte against ~9.52ms for a
+      typical PutObject; 18 HeadObject stragglers wait ~260ms for the first byte against ~9.52ms for
+      a typical HeadObject; operation p50 9.71ms · p99 261ms
       remedy: layers.tail_cut + layers.retry.min_delay — re-issue requests far slower than their
         peers, after a short retry backoff (TailCutLayer + RetryLayer::with_min_delay)
-      next: oprobe prove 20261123-135409-4b57 tail_stragglers
-  1733.6 ops/s · 97.6 MiB/s · p50 9.65ms · p99 261ms · errors 0.00%
-  full profile: oprobe show 20261123-135409-4b57 --detail · terms: https://github.com/hxddh/oprobe/blob/v7.0.0/docs/concepts.md#glossary
+      note: each cut request is sent again: more requests per operation, and more bytes when the cut
+        one had started its body
+      next: oprobe prove 20261130-102347-bb72 tail_stragglers
+  1001.7 ops/s · 56.4 MiB/s · p50 9.71ms · p99 261ms · errors 0.00%
+  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v9.7.0/docs/concepts.md#glossary
 ```
 
 The brief that `run` prints has three parts:
@@ -66,7 +67,7 @@ out. It starts with the
 number of trials and the ETA of the whole proof, and prints each trial as it ends (on stderr):
 
 ```text
-prove tail_stragglers · goodput · run 20261123-135409-4b57 · prove 20261123-135419-219a
+prove tail_stragglers · goodput · run 20261130-102347-bb72 · prove 20261130-102358-5c1e
 6–12 trials (3–6 pairs of A and B) · ETA 57s – 1m 53s
 · A #1 : 1757.9 ops/s · p99 261ms · 0.00 % throttled
 · B #1 : 2354.5 ops/s · p99 82.2ms · 0.00 % throttled
@@ -81,8 +82,8 @@ for `throttling` and `rate_limit`, goodput otherwise; `--objective` overrides it
 `improved` result ends with the diff:
 
 ```text
-improved on goodput: +33.3 %, 95 % interval [+26.9, +40.1] (3 pairs of trials, noise ±2.0 %) · lab://demo (local lab)
-secondary (not decisive; 95 % intervals): p99 -68.5 % [-70.0, -66.9] · throttled 0.00 % → 0.00 % · errors 0.00 % → 0.00 %
+improved on goodput: +35.0 %, 95 % interval [+22.2, +49.2] (3 pairs of trials, noise ±2.0 %) · lab://demo (local lab)
+secondary (not decisive; 95 % intervals): p99 -68.4 % [-70.0, -66.8] · requests/op +2.6 % [-2.4, +7.8] · bytes moved/byte +0.8 % [-4.1, +6.0] · throttled 0.00 % → 0.00 % · errors 0.00 % → 0.00 %
 note: TailCutLayer re-issues through RetryLayer: its first backoff is shortened so a cut request is retried at once; trials warm up 11.5 s because the layer ignores its first 10 s
 + TailCutLayer::builder().safety_factor(1.5).min_samples(32).min_deadline(Duration::from_millis(50)).max_deadline(Duration::from_secs(10)).build()
 ~ RetryLayer::new().with_min_delay(Duration::from_millis(20))

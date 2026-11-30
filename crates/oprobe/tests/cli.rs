@@ -1507,8 +1507,8 @@ fn show_compares_multiple_runs_and_prove_saves_when_improved() {
     let saved = std::fs::read_to_string(&save_path).unwrap();
     assert!(saved.contains("operations = 64"), "{saved}");
     assert_eq!(pv["saved_to"].as_str(), save_path.to_str());
-    // W7: the next profile replays the run's workload on the proven operator, saved (9.7: the
-    // saved file, with the change last so the run's own `--set` cannot undo it).
+    // W7: the next profile replays the run's workload on the proven operator, saved: the file
+    // holds the change, and nothing repeats or undoes it (9.8: it came again as `--set`).
     let next = pv["run_command"].as_str().unwrap();
     assert!(
         next.starts_with(&format!(
@@ -1518,17 +1518,11 @@ fn show_compares_multiple_runs_and_prove_saves_when_improved() {
         "{next}"
     );
     assert!(
-        next.rsplit("--set")
-            .next()
-            .unwrap()
-            .contains("layers.concurrent_limit.operations=64"),
+        !next.contains("layers.concurrent_limit.operations"),
         "{next}"
     );
     assert!(
-        next.starts_with("oprobe run ")
-            && next.contains("-c 16")
-            && next.contains("-d 800ms")
-            && next.contains("layers.concurrent_limit.operations=64"),
+        next.starts_with("oprobe run ") && next.contains("-c 16") && next.contains("-d 800ms"),
         "{next}"
     );
     let stored: Value = serde_json::from_slice(
