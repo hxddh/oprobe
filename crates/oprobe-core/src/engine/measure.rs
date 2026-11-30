@@ -168,6 +168,23 @@ async fn sweep_pending(
             continue;
         }
         let prefix = s.marker.run_prefix.clone();
+        if !s.marker.open_uploads.is_empty() {
+            // OpenDAL cannot list multipart uploads in progress, so no sweep can abort them:
+            // say so once (9.7 E1: the prefix read as clean, and they stayed billed).
+            let shown: Vec<&str> = s
+                .marker
+                .open_uploads
+                .iter()
+                .take(3)
+                .map(String::as_str)
+                .collect();
+            notes.push(format!(
+                "a run stopped hard left {} write(s) open under {prefix} ({}{}): a multipart upload among them stays billed until a bucket lifecycle rule (AbortIncompleteMultipartUpload) aborts it",
+                s.marker.open_uploads.len(),
+                shown.join(", "),
+                if s.marker.open_uploads.len() > 3 { ", …" } else { "" }
+            ));
+        }
         progress(crate::engine::Progress::Message(format!(
             "deleting the test data a stopped run left under {prefix}"
         )));
@@ -770,6 +787,33 @@ mod tests {
         // The retry's own cleanup removed the prefix, the killed attempt's leftovers with it.
         assert!(m.run.report.cleanup.verified, "{:?}", m.run.report.cleanup);
         assert!(!root.path().join(&prefix).join("old").exists());
+    }
+
+    /// 9.7 E1: the writes a hard stop left open are named once by the next run's sweep (no
+    /// sweep can list or abort a multipart upload), with the rule that reclaims them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sweep_names_the_writes_a_hard_stop_left_open() {
+        use crate::store::pending::{Marker, Pending};
+        let data = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let pending = data.path().join("pending");
+        let p = quick(&format!("fs://{}", root.path().display()));
+        let target = p.operator.target().unwrap();
+        let prefix = "oprobe-run-20200101-000000-dead/";
+        let mut m = Marker::of(&target, prefix).unwrap();
+        m.open_uploads = vec![format!("{prefix}scratch/w-00000.bin")];
+        drop(Pending::create(&pending, "20200101-000000-dead", &m).unwrap());
+        let rails = Rails::new(&p, false, None, Budgets::default()).unwrap();
+        let mut req = Request::new(p, rails, Cancel::new(), silent());
+        req.pending_dir = Some(pending.clone());
+        let out = measure(req).await.unwrap();
+        let note = out
+            .warnings
+            .iter()
+            .find(|w| w.contains("AbortIncompleteMultipartUpload"))
+            .unwrap_or_else(|| panic!("{:?}", out.warnings));
+        assert!(note.contains("w-00000.bin"), "{note}");
+        assert!(!pending.join("20200101-000000-dead").exists(), "named once");
     }
 
     #[test]

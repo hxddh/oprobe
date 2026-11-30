@@ -325,10 +325,23 @@ fn install_ctrl_c(cancel: crate::engine::Cancel) {
                 yellow("■")
             ));
             if signals.next().await {
+                // Nothing aborts what is still open now, and OpenDAL cannot list multipart
+                // uploads in progress for a later run to abort: name them, here and in the
+                // run's marker, which the next run against the target reports (9.7 E1).
+                let open = crate::engine::upload::open_uploads();
+                crate::store::pending::note_open_uploads(&open);
                 stderr_line(format_args!(
                     "{} aborted; test data may be left under oprobe-run-*/",
                     red("■")
                 ));
+                if !open.is_empty() {
+                    stderr_line(format_args!(
+                        "  {} write(s) were still open ({}{}): a multipart upload among them stays billed until a bucket lifecycle rule (AbortIncompleteMultipartUpload) aborts it",
+                        open.len(),
+                        open.iter().take(3).cloned().collect::<Vec<_>>().join(", "),
+                        if open.len() > 3 { ", …" } else { "" }
+                    ));
+                }
                 // Queued, never blocking: a stderr nobody reads does not hold the exit.
                 crate::output::flush_stderr(std::time::Duration::from_millis(200));
                 std::process::exit(EXIT_INTERRUPTED.into());
