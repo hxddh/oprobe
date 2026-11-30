@@ -135,6 +135,10 @@ Each operation's wall time is split exactly; an instant counts once even when re
   line and `verdict.sla.breaches` carry the same sentence, and the verdict is Critical. The
   bound is the run's own p99. The finding beside it says who fell behind: the service, when it
   queues (`throttling`), or the client (`client_bound`).
+- **The checks** (`verdict.sla`) hold every run, closed or open loop, to two limits: no
+  corrupted data, and at most 1 % of operations failed (`max_error_ratio`). A breach is in the
+  `checks` line and `verdict.sla.breaches`, and makes the verdict Critical. It is never an exit
+  code: oprobe is not a CI gate.
 - **A service that queues** (`throttling` with no 429/503) is read from timing alone, so it is
   held to more than a rejection is. The time to first byte is fitted against the requests in
   flight with one service time per storage API (a HEAD is quicker than a ranged GET at any

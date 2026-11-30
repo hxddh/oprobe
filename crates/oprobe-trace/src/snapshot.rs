@@ -578,7 +578,7 @@ pub struct OpenLoopStats {
     #[serde(rename = "achieved_per_s")]
     pub achieved_rate: f64,
     /// Arrivals that never started: still queued behind `concurrency` busy slots when the
-    /// window ended, or dropped after falling more than `knobs.timeout` behind schedule.
+    /// window ended, or dropped after falling more than the operation timeout behind schedule.
     /// Arrivals that waited for a slot and then ran are not missed: their queueing delay is
     /// part of their latency (measured from the intended start).
     #[serde(rename = "missed_count")]
@@ -705,7 +705,7 @@ pub struct Snapshot {
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[cfg_attr(not(feature = "__internal"), non_exhaustive)]
 pub struct EffectiveKnobs {
-    /// `knobs.chunk_size` as requested (bytes).
+    /// The chunk size the workload asked for (bytes).
     #[serde(rename = "requested_chunk_bytes")]
     pub requested_chunk_size: u64,
     /// Chunk (multipart part size) OpenDAL writes with: the requested chunk clamped to the

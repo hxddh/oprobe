@@ -527,7 +527,7 @@ pub struct MixEntry {
 /// Service level objectives the run was checked against.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SlaInfo {
-    /// A breach fails the command (exit 3).
+    /// A breach makes the verdict critical (it is never an exit code).
     pub enforced: bool,
     pub max_error_ratio: f64,
     /// Throttled responses / requests the run may have (`sla.max_throttle_rate`).

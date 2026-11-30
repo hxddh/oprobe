@@ -161,7 +161,7 @@ pub enum CapacitySource {
     /// Estimated from this run's rows.
     #[default]
     ThisRun,
-    /// From a tuner search.
+    /// From a tuner search (oprobe 5 and earlier).
     Tune,
     /// Loaded from `<data>/capacity.toml` (an earlier run of the same target and workload).
     History,

@@ -19,7 +19,7 @@ pub struct ReportInput<'a> {
     /// Configured target name, when the command used one.
     pub target_name: Option<String>,
     pub profile: &'a Profile,
-    /// Knobs the window ran with (the tuner's winner for `tune`).
+    /// Knobs the window ran with.
     pub knobs: &'a Knobs,
     pub snapshot: Snapshot,
     pub trace: TraceRows,
