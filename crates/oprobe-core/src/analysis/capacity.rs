@@ -387,8 +387,8 @@ pub fn estimate_pooled(trials: &[PooledTrial<'_>], inputs: &FitInputs) -> Capaci
     c
 }
 
-fn estimate_ceiling(reqs: &[ReqRow], ops: &[OpRow], window: Window) -> Capacity {
-    let reqs: Vec<&ReqRow> = reqs.iter().filter(|q| window.contains(q.t_us)).collect();
+fn estimate_ceiling(all: &[ReqRow], ops: &[OpRow], window: Window) -> Capacity {
+    let reqs: Vec<&ReqRow> = all.iter().filter(|q| window.contains(q.t_us)).collect();
     let ops: Vec<&OpRow> = ops.iter().filter(|o| window.contains(o.t_us)).collect();
     let mut cap = Capacity {
         per_op: op_shape(&reqs, &ops),
@@ -398,17 +398,30 @@ fn estimate_ceiling(reqs: &[ReqRow], ops: &[OpRow], window: Window) -> Capacity 
         cap.confidence_reason = "no request rows in the window".into();
         return cap;
     }
-    // Arrival levels: requests in flight when each request arrived (itself included).
+    // Arrival levels: requests in flight when each request arrived (itself included), those
+    // that started before the window and still ran in it included (9.7 A1: they were cut
+    // with the rows, so a window that starts mid-run read levels 1, 2, 3… at its start, and
+    // a cap's throttles there read as throttles far below it). They are in flight; they are
+    // not arrivals of the window.
     let iv: Vec<(i64, i64)> = reqs.iter().map(|q| interval(q)).collect();
     let mut ev: Vec<(i64, i32, usize)> = Vec::with_capacity(iv.len() * 2);
     for (i, (s, e)) in iv.iter().enumerate() {
         ev.push((*s, 1, i));
         ev.push((*e, -1, i));
     }
+    let from = iv.iter().map(|x| x.0).min().unwrap_or(0);
+    let mut carried = 0i64;
+    for q in all.iter().filter(|q| q.t_us < window.from_us) {
+        let (s, e) = interval(q);
+        if s < from && e > from {
+            carried += 1;
+            ev.push((e, -1, usize::MAX));
+        }
+    }
     // At the same instant, ends (-1) come before starts (+1).
     ev.sort_unstable_by_key(|e| (e.0, e.1));
     let mut levels: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
-    let (mut cur, mut peak) = (0i64, 0i64);
+    let (mut cur, mut peak) = (carried, carried);
     let (mut area, mut last) = (0f64, ev[0].0);
     let first = ev[0].0;
     let mut end_t = first;
@@ -418,7 +431,7 @@ fn estimate_ceiling(reqs: &[ReqRow], ops: &[OpRow], window: Window) -> Capacity 
         end_t = *t;
         cur += i64::from(*d);
         peak = peak.max(cur);
-        if *d > 0 {
+        if *d > 0 && *i != usize::MAX {
             let e = levels.entry(cur.max(1) as u64).or_default();
             e.0 += 1;
             if reqs[*i].is_throttle() {
@@ -868,6 +881,31 @@ mod tests {
         }
         reqs.sort_by_key(|q| q.t_us);
         (reqs, ops)
+    }
+
+    /// 9.7 A1: a window that starts while requests are in flight counts them. Rows were cut
+    /// to the window before the in-flight sweep, so its first arrivals read levels 1, 2, 3…,
+    /// and the cap's throttles there landed "below the ceiling".
+    #[test]
+    fn a_window_that_starts_mid_run_counts_what_is_already_in_flight() {
+        let (reqs, ops) = synthetic(30, 24, &[1], 5, 60);
+        let mid = reqs[reqs.len() / 2].t_us;
+        let c = estimate(
+            &reqs,
+            &ops,
+            Window {
+                from_us: mid,
+                to_us: i64::MAX,
+            },
+        );
+        assert!(c.observed.throttled_requests_count > 0);
+        let lowest = c.observed.min_throttled_inflight_count.unwrap();
+        assert!(
+            lowest > 24,
+            "a throttle at {lowest} in flight, the cap is 24"
+        );
+        let ce = c.inflight_ceiling.expect("ceiling");
+        assert!(ce.lo <= 24.0 && 24.0 < ce.hi, "{ce:?}");
     }
 
     #[test]

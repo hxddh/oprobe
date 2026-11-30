@@ -99,7 +99,13 @@ fn prefix_of(key: &str) -> &str {
 }
 
 /// The rows as observations, in arrival order, with their in-flight levels.
-fn observations(reqs: &[&ReqRow], ops: &[&OpRow]) -> (Vec<Obs>, Vec<String>, Vec<String>) {
+/// `carried`: the ends of requests that started before the rows and still ran then; they are
+/// in flight at the rows' first arrivals, not arrivals themselves (9.7 A1).
+fn observations(
+    reqs: &[&ReqRow],
+    ops: &[&OpRow],
+    carried: &[i64],
+) -> (Vec<Obs>, Vec<String>, Vec<String>) {
     let key_of: HashMap<u64, &str> = ops.iter().map(|o| (o.op_id, o.key.as_str())).collect();
     let mut keys: Vec<String> = Vec::new();
     let mut prefixes: Vec<String> = Vec::new();
@@ -112,9 +118,12 @@ fn observations(reqs: &[&ReqRow], ops: &[&OpRow]) -> (Vec<Obs>, Vec<String>, Vec
         ev.push((*s, 1, i));
         ev.push((*e, -1, i));
     }
+    for e in carried {
+        ev.push((*e, -1, usize::MAX));
+    }
     ev.sort_unstable_by_key(|e| (e.0, e.1));
     let mut level = vec![1u32; reqs.len()];
-    let mut cur = 0i64;
+    let mut cur = carried.len() as i64;
     for (_, d, i) in &ev {
         cur += i64::from(*d);
         if *d > 0 {
@@ -1101,7 +1110,7 @@ pub fn queue_wait(reqs: &[ReqRow], window: (i64, i64), servers: u64) -> Option<Q
         .iter()
         .filter(|q| q.t_us >= window.0 && q.t_us < window.1)
         .collect();
-    let (obs, _, _) = observations(&rows, &[]);
+    let (obs, _, _) = observations(&rows, &[], &[]);
     let answered = || obs.iter().filter(|o| o.ok && !o.thr && o.ttfb_us > 0);
     let wait = |o: &Obs| o.ttfb_us as f64 * (1.0 - 1.0 / queue_factor(o.level, servers));
     let mut per_level: HashMap<u32, (f64, f64)> = HashMap::new();
@@ -1159,7 +1168,7 @@ pub fn ttfb_growth(reqs: &[ReqRow], window: (i64, i64)) -> Option<TtfbGrowth> {
         .iter()
         .filter(|q| q.t_us >= window.0 && q.t_us < window.1)
         .collect();
-    let (obs, _, _) = observations(&rows, &[]);
+    let (obs, _, _) = observations(&rows, &[], &[]);
     // (API, level, ln level, ln ttfb ms)
     let pts: Vec<(u32, u32, f64, f64)> = obs
         .iter()
@@ -1403,9 +1412,23 @@ pub fn fit(
     inputs: &FitInputs,
 ) -> Vec<Hypothesis> {
     let inw = |t: i64| t >= window.0 && t < window.1;
-    let reqs: Vec<&ReqRow> = reqs.iter().filter(|q| inw(q.t_us)).collect();
-    let ops: Vec<&OpRow> = ops.iter().filter(|o| inw(o.t_us)).collect();
-    fit_rows(&reqs, &ops, inputs)
+    let all = reqs;
+    let reqs: Vec<&ReqRow> = all.iter().filter(|q| inw(q.t_us)).collect();
+    // The operations of the window's requests, whenever they started (9.7 A5: one that started
+    // in the warm-up lost its key, and its requests pooled into a pseudo-key `""` that could
+    // fit a limit per key on a single-object workload).
+    let ids: std::collections::HashSet<u64> = reqs.iter().map(|q| q.op_id).collect();
+    let ops: Vec<&OpRow> = ops.iter().filter(|o| ids.contains(&o.op_id)).collect();
+    // Requests still in flight at the window's first arrival (9.7 A1).
+    let from = reqs.iter().map(|q| server_interval(q).0).min().unwrap_or(0);
+    let carried: Vec<i64> = all
+        .iter()
+        .filter(|q| q.t_us < window.0)
+        .map(server_interval)
+        .filter(|(s, e)| *s < from && *e > from)
+        .map(|(_, e)| e)
+        .collect();
+    fit_rows(&reqs, &ops, inputs, &carried)
 }
 
 fn none_hypothesis(evidence: String, confidence: Confidence) -> Hypothesis {
@@ -1418,14 +1441,19 @@ fn none_hypothesis(evidence: String, confidence: Confidence) -> Hypothesis {
     }
 }
 
-fn fit_rows(reqs: &[&ReqRow], ops: &[&OpRow], inputs: &FitInputs) -> Vec<Hypothesis> {
+fn fit_rows(
+    reqs: &[&ReqRow],
+    ops: &[&OpRow],
+    inputs: &FitInputs,
+    carried: &[i64],
+) -> Vec<Hypothesis> {
     if reqs.is_empty() {
         return vec![none_hypothesis(
             "no request rows in the window".into(),
             Confidence::Low,
         )];
     }
-    let (obs, keys, prefixes) = observations(reqs, ops);
+    let (obs, keys, prefixes) = observations(reqs, ops, carried);
     let n = obs.len() as f64;
     let thr = obs.iter().filter(|o| o.thr).count() as u64;
     let thr_ratio = thr as f64 / n;
@@ -1620,6 +1648,40 @@ pub(crate) mod tests {
         hs.iter().find(|h| h.selected).expect("one selected")
     }
 
+    /// 9.7 A5: the window's requests of an operation that started in the warm-up keep its key.
+    /// They pooled into a pseudo-key `""`, which could take a limit per key of its own.
+    #[test]
+    fn requests_of_an_operation_started_in_the_warm_up_keep_its_key() {
+        let mut tokens = 10.0f64;
+        let mut last = 0.0;
+        let (reqs, mut ops) = synth(
+            1.0,
+            4000.0,
+            |_| 5.0,
+            1,
+            |t, _, _| {
+                tokens = (tokens + (t - last) / 1000.0 * 300.0).min(10.0);
+                last = t;
+                if tokens >= 1.0 {
+                    tokens -= 1.0;
+                    false
+                } else {
+                    true
+                }
+            },
+        );
+        // Every other operation started before the window.
+        for o in ops.iter_mut().step_by(2) {
+            o.t_us = -1_000;
+        }
+        let hs = fit(&reqs, &ops, (0, i64::MAX), &FitInputs::default());
+        assert!(
+            hs.iter().all(|h| h.params.key.as_deref() != Some("")),
+            "{hs:#?}"
+        );
+        assert_eq!(selected(&hs).kind, HypothesisKind::RateLimit, "{hs:#?}");
+    }
+
     #[test]
     fn a_token_bucket_is_a_rate_limit() {
         // 1000 arrivals/s against a bucket of 300/s.
@@ -1811,7 +1873,7 @@ pub(crate) mod tests {
     fn a_bucket_slower_than_an_unsaturated_cap_restates_it() {
         let (reqs, ops) = closed_loop(48, 10.0, 1.0, 1000.0, 2300.0, |_, n| n < 24);
         let (r, o): (Vec<&ReqRow>, Vec<&OpRow>) = (reqs.iter().collect(), ops.iter().collect());
-        let (obs, _, _) = observations(&r, &o);
+        let (obs, _, _) = observations(&r, &o, &[]);
         let bucket = |segs: Vec<f64>, burst: u64| Fit {
             kind: HypothesisKind::TimeVarying,
             params: HypothesisParams {
@@ -1928,7 +1990,7 @@ pub(crate) mod tests {
         let peak = |reqs: &[ReqRow], ops: &[OpRow], c: f64| {
             let r: Vec<&ReqRow> = reqs.iter().collect();
             let o: Vec<&OpRow> = ops.iter().collect();
-            let (obs, _, _) = observations(&r, &o);
+            let (obs, _, _) = observations(&r, &o, &[]);
             peak_served_ratio(&obs, c, served_service_s(&obs)).0
         };
         for (c, late) in [(24usize, 3.0), (24, 0.3), (8, 1.0), (2, 0.3)] {
