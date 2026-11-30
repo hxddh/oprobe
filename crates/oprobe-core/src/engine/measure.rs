@@ -153,11 +153,11 @@ async fn sweep_pending(
     rails: &Rails,
     admin: &opendal::Operator,
     progress: &ProgressFn,
-) -> Vec<String> {
+) -> Swept {
     use crate::store::pending;
-    let mut notes = Vec::new();
+    let mut out = Swept::default();
     if rails.read_only {
-        return notes;
+        return out;
     }
     for s in pending::stale(dir, target, &rails.run_id.to_string()) {
         if s.marker.run_prefix == rails.run_prefix {
@@ -178,7 +178,7 @@ async fn sweep_pending(
                 .take(3)
                 .map(String::as_str)
                 .collect();
-            notes.push(format!(
+            out.billed.push(format!(
                 "a run stopped hard left {} write(s) open under {prefix} ({}{}): a multipart upload among them stays billed until a bucket lifecycle rule (AbortIncompleteMultipartUpload) aborts it",
                 s.marker.open_uploads.len(),
                 shown.join(", "),
@@ -191,15 +191,33 @@ async fn sweep_pending(
         let c = super::cleanup::delete_prefix(admin, &prefix).await;
         if c.verified {
             if c.deleted > 0 {
-                notes.push(format!(
+                out.notes.push(format!(
                     "deleted {} test objects a stopped run left under {prefix}",
                     c.deleted
                 ));
             }
-            s.finish();
+            if s.marker.open_uploads.is_empty() {
+                s.finish();
+            } else {
+                // Until this run is saved with the note: a run that fails first leaves the
+                // marker, and the next one says it again (9.8 E3: it was said once, on stderr
+                // only, and not at all when this run failed).
+                out.keep.push(s);
+            }
         }
     }
-    notes
+    out
+}
+
+/// What [`sweep_pending`] found.
+#[derive(Default)]
+struct Swept {
+    /// The open writes stopped runs left (billed): saved in this run's report.
+    billed: Vec<String>,
+    /// What it deleted: said, not saved.
+    notes: Vec<String>,
+    /// The markers that named open writes, removed once this run is saved.
+    keep: Vec<crate::store::pending::Stale>,
 }
 
 /// The spec of measuring `profile` at `target_name` (or the profile's own URL).
@@ -376,7 +394,7 @@ pub async fn measure(req: Request) -> Result<Measured> {
         (Some(dir), Some(m)) => {
             sweep_pending(dir, &m.target, &rails, &session.cleaner, &progress).await
         }
-        _ => Vec::new(),
+        _ => Swept::default(),
     };
     let knobs = crate::config::Knobs::of(&session.profile);
     // The run file is written while the run is in progress (design v5 §2).
@@ -459,7 +477,12 @@ pub async fn measure(req: Request) -> Result<Measured> {
         snapshot: snap,
         trace: session.take_trace().unwrap_or_default(),
         cleanup,
-        warnings: session.warnings.clone(),
+        warnings: session
+            .warnings
+            .iter()
+            .chain(&swept.billed)
+            .cloned()
+            .collect(),
         started_at,
         ended_at: SystemTime::now(),
         spec: Some(spec),
@@ -486,12 +509,21 @@ pub async fn measure(req: Request) -> Result<Measured> {
         Some(r) => Some(r.map_err(|e| e.context(CANNOT_SAVE))?),
         None => None,
     };
+    for s in swept.keep {
+        s.finish();
+    }
     Ok(Measured {
         run,
         path,
         breach,
         cancelled,
-        warnings: session.warnings.iter().cloned().chain(swept).collect(),
+        warnings: session
+            .warnings
+            .iter()
+            .chain(&swept.billed)
+            .chain(&swept.notes)
+            .cloned()
+            .collect(),
     })
 }
 
@@ -790,7 +822,8 @@ mod tests {
     }
 
     /// 9.7 E1: the writes a hard stop left open are named once by the next run's sweep (no
-    /// sweep can list or abort a multipart upload), with the rule that reclaims them.
+    /// sweep can list or abort a multipart upload), with the rule that reclaims them, in the
+    /// run's report too (9.8 E3).
     #[tokio::test(flavor = "multi_thread")]
     async fn a_sweep_names_the_writes_a_hard_stop_left_open() {
         use crate::store::pending::{Marker, Pending};
@@ -813,6 +846,12 @@ mod tests {
             .find(|w| w.contains("AbortIncompleteMultipartUpload"))
             .unwrap_or_else(|| panic!("{:?}", out.warnings));
         assert!(note.contains("w-00000.bin"), "{note}");
+        // 9.8 E3: saved with the run, for the app and `show`, which never see stderr.
+        assert!(
+            out.run.report.warnings.contains(note),
+            "{:?}",
+            out.run.report.warnings
+        );
         assert!(!pending.join("20200101-000000-dead").exists(), "named once");
     }
 
