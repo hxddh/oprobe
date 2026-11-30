@@ -99,12 +99,12 @@ fn prefix_of(key: &str) -> &str {
 }
 
 /// The rows as observations, in arrival order, with their in-flight levels.
-/// `carried`: the ends of requests that started before the rows and still ran then; they are
-/// in flight at the rows' first arrivals, not arrivals themselves (9.7 A1).
+/// `carried`: the server intervals of requests issued before the rows that ran while they
+/// arrived; they are in flight then, not arrivals themselves (9.7 A1).
 fn observations(
     reqs: &[&ReqRow],
     ops: &[&OpRow],
-    carried: &[i64],
+    carried: &[(i64, i64)],
 ) -> (Vec<Obs>, Vec<String>, Vec<String>) {
     let key_of: HashMap<u64, &str> = ops.iter().map(|o| (o.op_id, o.key.as_str())).collect();
     let mut keys: Vec<String> = Vec::new();
@@ -118,15 +118,17 @@ fn observations(
         ev.push((*s, 1, i));
         ev.push((*e, -1, i));
     }
-    for e in carried {
+    for (s, e) in carried {
+        ev.push((*s, 1, usize::MAX));
         ev.push((*e, -1, usize::MAX));
     }
-    ev.sort_unstable_by_key(|e| (e.0, e.1));
+    // At one instant: ends first, then what was carried, then the rows' own arrivals.
+    ev.sort_unstable_by_key(|e| (e.0, e.1, e.2 != usize::MAX));
     let mut level = vec![1u32; reqs.len()];
-    let mut cur = carried.len() as i64;
+    let mut cur = 0i64;
     for (_, d, i) in &ev {
         cur += i64::from(*d);
-        if *d > 0 {
+        if *d > 0 && *i != usize::MAX {
             level[*i] = cur.max(1) as u32;
         }
     }
@@ -1464,16 +1466,29 @@ pub fn fit(
     // fit a limit per key on a single-object workload).
     let ids: std::collections::HashSet<u64> = reqs.iter().map(|q| q.op_id).collect();
     let ops: Vec<&OpRow> = ops.iter().filter(|o| ids.contains(&o.op_id)).collect();
-    // Requests still in flight at the window's first arrival (9.7 A1).
-    let from = reqs.iter().map(|q| server_interval(q).0).min().unwrap_or(0);
-    let carried: Vec<i64> = all
-        .iter()
-        .filter(|q| q.t_us < window.0)
-        .map(server_interval)
-        .filter(|(s, e)| *s < from && *e > from)
-        .map(|(_, e)| e)
-        .collect();
+    let carried = carried_intervals(all, &reqs, inw);
     fit_rows(&reqs, &ops, inputs, &carried)
+}
+
+/// The server intervals of the requests outside the window (`inw`: whether a row's issue
+/// time is in it) that ran while the window's requests arrived: in flight then, not arrivals
+/// of the window (9.7 A1). Rows are chosen by issue time and the levels counted on the
+/// server's, so one issued just before the window can reach the server after its first
+/// arrival (a cold connect, a queue wait): it counts from then (9.8 A3: it was dropped).
+pub(crate) fn carried_intervals(
+    all: &[ReqRow],
+    window: &[&ReqRow],
+    inw: impl Fn(i64) -> bool,
+) -> Vec<(i64, i64)> {
+    let iv = window.iter().map(|q| server_interval(q).0);
+    let (Some(from), Some(to)) = (iv.clone().min(), iv.max()) else {
+        return Vec::new();
+    };
+    all.iter()
+        .filter(|q| !inw(q.t_us))
+        .map(server_interval)
+        .filter(|(s, e)| *e > from && *s < to)
+        .collect()
 }
 
 fn none_hypothesis(evidence: String, confidence: Confidence) -> Hypothesis {
@@ -1490,7 +1505,7 @@ fn fit_rows(
     reqs: &[&ReqRow],
     ops: &[&OpRow],
     inputs: &FitInputs,
-    carried: &[i64],
+    carried: &[(i64, i64)],
 ) -> Vec<Hypothesis> {
     if reqs.is_empty() {
         return vec![none_hypothesis(
@@ -1647,6 +1662,24 @@ pub(crate) mod tests {
         r.op_id = op_id;
         r.status = status;
         r
+    }
+
+    /// 9.8 A3: a request issued before the window that reached the server after the window's
+    /// first arrival (it queued) is in flight from then on: the arrivals after it count it.
+    #[test]
+    fn a_request_issued_before_the_window_counts_from_its_server_start() {
+        let mut early = req(0.9, 50.0, 200, 1);
+        early.queue_us = 300; // at the server from 1.2 ms, after the window opens at 1.0 ms
+        let first = req(1.0, 50.0, 200, 2);
+        let later = req(2.0, 1.0, 200, 3);
+        let all = vec![early, first, later];
+        let inw = |t: i64| t >= 1_000;
+        let window: Vec<&ReqRow> = all.iter().filter(|q| inw(q.t_us)).collect();
+        let carried = carried_intervals(&all, &window, inw);
+        let ops: Vec<OpRow> = (1..=3).map(|i| op(i, "k", 0.0)).collect();
+        let ops: Vec<&OpRow> = ops.iter().collect();
+        let (obs, ..) = observations(&window, &ops, &carried);
+        assert_eq!(obs.iter().map(|o| o.level).collect::<Vec<_>>(), [1, 3]);
     }
 
     fn op(id: u64, key: &str, t_ms: f64) -> OpRow {
