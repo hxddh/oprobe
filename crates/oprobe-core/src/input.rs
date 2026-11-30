@@ -746,13 +746,13 @@ pub fn key_value(what: &str, raw: &str) -> Result<(String, String), OprobeError>
     }
 }
 
-/// A RUNREF's syntax: an id, an id prefix, `last`, `last~N`, a label or a path. Only the
+/// A RUNREF's syntax: an id, an id prefix, `last`, `last~N` or a path. Only the
 /// `last~N` form can be malformed; resolution (`store::resolve_run`) decides whether it exists.
 pub fn run_ref(raw: &str) -> Result<String, OprobeError> {
     let s = raw.trim();
     if s.is_empty() {
         return Err(invalid("empty run reference")
-            .with_hint("pass a run id, `last`, `last~N`, a label or a .oprobe path"));
+            .with_hint("pass a run id, `last`, `last~N` or a .oprobe path"));
     }
     if let Some(n) = s.strip_prefix("last~")
         && n.parse::<usize>().is_err()
