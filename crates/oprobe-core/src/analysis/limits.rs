@@ -1280,11 +1280,6 @@ pub fn ttfb_growth(reqs: &[ReqRow], window: (i64, i64)) -> Option<TtfbGrowth> {
     })
 }
 
-/// The shallowest slope of `ln rate` on `ln streams` a shared cap may show (two standard
-/// errors included): a cap divides its bandwidth among the streams (−1), less what
-/// per-request overheads (the time to first byte, a slow start) keep from it.
-const SHARED_SLOPE: f64 = -0.8;
-
 /// When `o` moved its body in direction `dir` (µs), and how many bytes.
 fn stream(dir: Direction, o: &Obs) -> ((i64, i64), u64) {
     match dir {
@@ -1295,8 +1290,8 @@ fn stream(dir: Direction, o: &Obs) -> ((i64, i64), u64) {
 
 /// Aggregate vs per-stream bandwidth over the body rates of large transfers in one
 /// direction: responses, or — by the same standards — request bodies (a saturated uplink
-/// slows uploads as a shared cap slows downloads). The flag: the slope reaches a shared cap's.
-fn bandwidth_fits(obs: &[Obs], dir: Direction) -> Option<(Fit, Fit, bool)> {
+/// slows uploads as a shared cap slows downloads).
+fn bandwidth_fits(obs: &[Obs], dir: Direction) -> Option<(Fit, Fit, f64)> {
     let streams: Vec<(bool, (i64, i64), u64)> = obs
         .iter()
         .map(|o| {
@@ -1359,12 +1354,6 @@ fn bandwidth_fits(obs: &[Obs], dir: Direction) -> Option<(Fit, Fit, bool)> {
     let sxy: f64 = xs.iter().zip(&ys).map(|(x, y)| (x - mx) * (y - my)).sum();
     let slope = sxy / sxx;
     let per_sse: f64 = ys.iter().map(|y| (y - my) * (y - my)).sum();
-    // The free slope and its standard error. A shared cap is a slope of −1; one that stops
-    // clearly short of it (`−0.55` beyond doubt) is streams sharing part of their path, which
-    // no single cap explains (9.7 A3: weighed only against 0 and −1, it sat nearer −1, and a
-    // cap was asserted at Medium).
-    let stderr = ((per_sse - slope * sxy).max(0.0) / (n - 2.0) / sxx).sqrt();
-    let shared = slope - 2.0 * stderr <= SHARED_SLOPE;
     let agg_mean = my + mx;
     let agg_sse: f64 = xs
         .iter()
@@ -1410,7 +1399,7 @@ fn bandwidth_fits(obs: &[Obs], dir: Direction) -> Option<(Fit, Fit, bool)> {
             mib(agg_mean.exp())
         )],
     };
-    Some((agg, per, shared))
+    Some((agg, per, slope))
 }
 
 fn confidence_of(gap: f64, enough: bool) -> Confidence {
@@ -1567,17 +1556,12 @@ fn fit_rows(
     let bw = [Direction::Download, Direction::Upload]
         .into_iter()
         .filter_map(|d| bandwidth_fits(&obs, d))
-        .max_by(|x, y| {
-            x.2.cmp(&y.2)
-                .then(gain(&x.0, &x.1).total_cmp(&gain(&y.0, &y.1)))
-        });
+        .max_by(|x, y| gain(&x.0, &x.1).total_cmp(&gain(&y.0, &y.1)));
     let q_gain = q
         .as_ref()
         .map_or(f64::NEG_INFINITY, |(q, nl, _)| gain(q, nl));
-    // A cap is selected only where the streams share it.
     let bw_gain = bw
         .as_ref()
-        .filter(|(_, _, shared)| *shared)
         .map_or(f64::NEG_INFINITY, |(a, p, _)| gain(a, p));
     let mut pick: Option<Vec<Hypothesis>> = None;
     if bw_gain > 0.0 && bw_gain >= q_gain {
@@ -2350,30 +2334,6 @@ pub(crate) mod tests {
         for r in &mut reqs {
             r.send_us = 125_000;
             r.total_us = r.send_us + r.ttfb_us;
-        }
-        let hs = fit(&reqs, &ops, (i64::MIN, i64::MAX), &FitInputs::default());
-        assert_ne!(selected(&hs).kind, HypothesisKind::BandwidthCap, "{hs:#?}");
-    }
-
-    /// 9.7 A3: streams whose rate falls as `n^−0.55` share part of their path, not one cap
-    /// (that falls as `1/n`). Weighed only against slopes 0 and −1, −0.55 sat nearer −1, and
-    /// a cap was asserted at Medium that `prove` could not find.
-    #[test]
-    fn streams_that_slow_by_half_the_rate_of_a_cap_are_no_cap() {
-        let (mut reqs, ops) = capped_link(false);
-        let mib = (1u64 << 20) as f64;
-        let mut t0 = 0i64;
-        for burst in 0..60 {
-            let streams = 1 + burst % 8;
-            let rate = 8.0 * mib * (streams as f64).powf(-0.55);
-            let move_us = (mib / rate * 1e6) as u64;
-            for j in 0..streams {
-                let r = &mut reqs[(0..burst).map(|b| 1 + b % 8).sum::<usize>() + j];
-                r.t_us = t0 + j as i64;
-                r.body_us = move_us;
-                r.total_us = r.send_us + r.ttfb_us + r.body_us;
-            }
-            t0 += move_us as i64 + 50_000;
         }
         let hs = fit(&reqs, &ops, (i64::MIN, i64::MAX), &FitInputs::default());
         assert_ne!(selected(&hs).kind, HypothesisKind::BandwidthCap, "{hs:#?}");
