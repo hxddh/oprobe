@@ -249,7 +249,23 @@ impl FindingView {
             remedy_path: f.remedy.path.clone(),
             remedy_with: f.remedy.with.clone(),
             remedy_opendal: f.remedy.opendal.clone(),
-            remedy: f.remedy.text.clone(),
+            // The trade-off note has its own line (`trade_off_text`).
+            remedy: match f
+                .remedy
+                .path
+                .as_deref()
+                .and_then(crate::analysis::findings::trade_off)
+            {
+                Some((_, note)) => {
+                    let suffix = crate::analysis::findings::with_trade_off("", note);
+                    f.remedy
+                        .text
+                        .strip_suffix(&suffix)
+                        .unwrap_or(&f.remedy.text)
+                        .to_owned()
+                }
+                None => f.remedy.text.clone(),
+            },
             sized: f.remedy.sized,
             next: f.remedy.next.clone(),
             op_ids: f.evidence.op_ids.clone(),
@@ -261,29 +277,12 @@ impl FindingView {
     /// the app's `tradeoff.*` catalog entries). `prove` measures the cost: requests per
     /// operation and bytes moved per byte read.
     pub fn trade_off(&self) -> Option<&'static str> {
-        let p = self.remedy_path.as_deref()?;
-        if p.starts_with("layers.cache") {
-            Some("cache")
-        } else if p.starts_with("layers.tail_cut") {
-            Some("tail_cut")
-        } else if p == "read.concurrent" {
-            Some("concurrent_chunks")
-        } else {
-            None
-        }
+        crate::analysis::findings::trade_off(self.remedy_path.as_deref()?).map(|t| t.0)
     }
 
     /// [`FindingView::trade_off`] in words.
     pub fn trade_off_text(&self) -> Option<&'static str> {
-        Some(match self.trade_off()? {
-            "cache" => {
-                "FoyerLayer caches whole objects: a small range read fetches its whole object once, and a change written by another process is seen only after the entry is evicted"
-            }
-            "tail_cut" => {
-                "each cut request is sent again: more requests per operation, and more bytes when the cut one had started its body"
-            }
-            _ => "each read becomes several range requests: more requests per operation",
-        })
+        crate::analysis::findings::trade_off(self.remedy_path.as_deref()?).map(|t| t.1)
     }
 
     /// `layers.concurrent_limit.http + layers.retry.jitter`, or the remedy in words.
@@ -3493,6 +3492,27 @@ mod tests {
         let coarse = HeatmapView::of(&sampled.report, Some(&sampled));
         assert!(!coarse.fine);
         assert_eq!(coarse.counts, run.report.heatmap.counts);
+    }
+
+    /// 9.7: a remedy's trade-off reaches the JSON in `remedy.text` (only the text views had
+    /// it), and the views, which give it its own line, do not say it twice.
+    #[test]
+    fn a_trade_off_is_in_the_remedy_text_and_said_once() {
+        let f = crate::model::Finding {
+            code: "tail_stragglers".into(),
+            remedy: crate::analysis::findings::remedy("tail_stragglers", None),
+            ..Default::default()
+        };
+        assert!(
+            f.remedy
+                .text
+                .contains("; trade-off: each cut request is sent again"),
+            "{}",
+            f.remedy.text
+        );
+        let v = FindingView::of(&f);
+        assert!(!v.remedy.contains("trade-off"), "{}", v.remedy);
+        assert!(v.trade_off_text().is_some());
     }
 
     #[test]
