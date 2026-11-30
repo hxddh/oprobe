@@ -966,6 +966,15 @@ impl Service for OpService {
 
 /// A multi-call operation's end: `error` is the last call's failure, if it was not followed
 /// by a success.
+/// A call on a writer, deleter or copier after its `close` or `abort`: OpenDAL's own error for it
+/// (`CompleteLayer`), not a panic (9.7: the layer turned the application's error into a crash).
+fn ended(what: &str) -> Error {
+    Error::new(
+        ErrorKind::Unexpected,
+        format!("{what} has been closed or aborted"),
+    )
+}
+
 fn end_multi(obs: &Observer, st: &mut Option<OpState>, error: Option<String>) {
     if let Some(st) = st.take() {
         // A retry notification can no longer be this operation's.
@@ -1218,7 +1227,7 @@ impl OpWriter {
 impl oio::Write for OpWriter {
     async fn write(&mut self, bs: Buffer) -> Result<()> {
         let n = bs.len() as u64;
-        let inner = self.inner.as_mut().expect("writer open");
+        let inner = self.inner.as_mut().ok_or_else(|| ended("writer"))?;
         let r = in_scope(&self.st, inner.write(bs)).await;
         if let (Ok(()), Some(st)) = (&r, self.st.as_mut()) {
             st.written += n;
@@ -1229,7 +1238,7 @@ impl oio::Write for OpWriter {
 
     async fn copy_from(&mut self, path: &str, args: OpRead, range: BytesRange) -> Result<()> {
         let n = range.size().unwrap_or(0);
-        let inner = self.inner.as_mut().expect("writer open");
+        let inner = self.inner.as_mut().ok_or_else(|| ended("writer"))?;
         let r = in_scope(&self.st, inner.copy_from(path, args, range)).await;
         if let (Ok(()), Some(st)) = (&r, self.st.as_mut()) {
             st.written += n;
@@ -1239,7 +1248,7 @@ impl oio::Write for OpWriter {
     }
 
     async fn close(&mut self) -> Result<Metadata> {
-        let inner = self.inner.as_mut().expect("writer open");
+        let inner = self.inner.as_mut().ok_or_else(|| ended("writer"))?;
         let r = in_scope(&self.st, inner.close()).await;
         self.note(&r);
         if r.is_ok() {
@@ -1251,7 +1260,7 @@ impl oio::Write for OpWriter {
     }
 
     async fn abort(&mut self) -> Result<()> {
-        let inner = self.inner.as_mut().expect("writer open");
+        let inner = self.inner.as_mut().ok_or_else(|| ended("writer"))?;
         let r = in_scope(&self.st, inner.abort()).await;
         self.closed = true;
         drop(self.inner.take());
@@ -1348,14 +1357,14 @@ impl oio::Delete for OpDeleter {
                 self.st = self.obs.start("delete", path);
             }
         }
-        let inner = self.inner.as_mut().expect("deleter open");
+        let inner = self.inner.as_mut().ok_or_else(|| ended("deleter"))?;
         let r = in_scope(&self.st, inner.delete(path, args)).await;
         self.note(&r);
         r
     }
 
     async fn close(&mut self) -> Result<()> {
-        let inner = self.inner.as_mut().expect("deleter open");
+        let inner = self.inner.as_mut().ok_or_else(|| ended("deleter"))?;
         let r = in_scope(&self.st, inner.close()).await;
         self.note(&r);
         if r.is_ok() {
@@ -1400,7 +1409,7 @@ impl OpCopier {
 
 impl oio::Copy for OpCopier {
     async fn next(&mut self) -> Result<Option<usize>> {
-        let inner = self.inner.as_mut().expect("copier open");
+        let inner = self.inner.as_mut().ok_or_else(|| ended("copier"))?;
         let r = in_scope(&self.st, inner.next()).await;
         if let (Ok(Some(n)), Some(st)) = (&r, self.st.as_mut()) {
             st.written += *n as u64;
@@ -1410,7 +1419,7 @@ impl oio::Copy for OpCopier {
     }
 
     async fn close(&mut self) -> Result<Metadata> {
-        let inner = self.inner.as_mut().expect("copier open");
+        let inner = self.inner.as_mut().ok_or_else(|| ended("copier"))?;
         let r = in_scope(&self.st, inner.close()).await;
         self.note(&r);
         if r.is_ok() {
@@ -1421,7 +1430,7 @@ impl oio::Copy for OpCopier {
     }
 
     async fn abort(&mut self) -> Result<()> {
-        let inner = self.inner.as_mut().expect("copier open");
+        let inner = self.inner.as_mut().ok_or_else(|| ended("copier"))?;
         let r = in_scope(&self.st, inner.abort()).await;
         drop(self.inner.take());
         let error = self.error.take().or_else(|| Some("aborted".into()));
@@ -1590,6 +1599,53 @@ mod tests {
             assert_eq!(s.resilience.retries, 1);
             assert_eq!(s.resilience.error_classes.get("cancelled"), None);
         }
+    }
+
+    /// 9.7: a second `close` (or a call after `abort`) returns OpenDAL's error; it panicked.
+    #[tokio::test]
+    async fn a_call_after_close_is_an_error_not_a_panic() {
+        struct Sink;
+        impl oio::Write for Sink {
+            async fn write(&mut self, _: Buffer) -> Result<()> {
+                Ok(())
+            }
+            async fn close(&mut self) -> Result<Metadata> {
+                Ok(MetadataBuilder::file(0).build())
+            }
+            async fn abort(&mut self) -> Result<()> {
+                Ok(())
+            }
+        }
+        let (_, obs, _) = linked();
+        let mut w = OpWriter {
+            inner: Some(Box::new(Sink)),
+            obs: obs.clone(),
+            st: obs.start("write", "a/b"),
+            error: None,
+            closed: false,
+        };
+        assert!(oio::Write::close(&mut w).await.is_ok());
+        let e = oio::Write::close(&mut w).await.unwrap_err();
+        assert!(e.to_string().contains("writer has been closed or aborted"), "{e}");
+        assert!(oio::Write::write(&mut w, Buffer::new()).await.is_err());
+        struct Queue;
+        impl oio::Delete for Queue {
+            async fn delete(&mut self, _: &str, _: OpDelete) -> Result<()> {
+                Ok(())
+            }
+            async fn close(&mut self) -> Result<()> {
+                Ok(())
+            }
+        }
+        let mut d = OpDeleter {
+            inner: Some(Box::new(Queue)),
+            obs: obs.clone(),
+            st: None,
+            started: false,
+            error: None,
+        };
+        assert!(oio::Delete::close(&mut d).await.is_ok());
+        assert!(oio::Delete::close(&mut d).await.is_err());
     }
 
     /// 9.6: a call whose retry never comes (the caller dropped the operation during the
