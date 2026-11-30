@@ -615,11 +615,17 @@ pub const SECTIONS: &[(&str, &[Field])] = &[
                 Count,
                 "with_http_concurrent_limit",
             ),
+            f(
+                "layers.concurrent_limit.operations",
+                Count,
+                "ConcurrentLimitLayer::new",
+            ),
             f("layers.retry", Layer, "RetryLayer"),
             f("layers.retry.max_times", Count, "with_max_times"),
             f("layers.retry.jitter", Switch, "with_jitter"),
             f("layers.retry.min_delay", Duration, "with_min_delay"),
             f("layers.retry.max_delay", Duration, "with_max_delay"),
+            f("layers.retry.factor", Number, "with_factor"),
             f("layers.timeout", Layer, "TimeoutLayer"),
             f("layers.timeout.op", Duration, "with_timeout"),
             f("layers.timeout.io", Duration, "with_io_timeout"),
@@ -687,11 +693,17 @@ pub fn value_of(s: &OperatorSpec, path: &str) -> String {
             .as_ref()
             .and_then(|c| c.http)
             .map(|n| n.to_string())),
+        "layers.concurrent_limit.operations" => opt(l
+            .concurrent_limit
+            .as_ref()
+            .and_then(|c| c.operations)
+            .map(|n| n.to_string())),
         "layers.retry" => on(l.retry.is_some()),
         "layers.retry.max_times" => opt(l.retry.as_ref().map(|r| r.max_times.to_string())),
         "layers.retry.jitter" => on(l.retry.as_ref().is_some_and(|r| r.jitter)),
         "layers.retry.min_delay" => opt(l.retry.as_ref().map(|r| r.min_delay.to_string())),
         "layers.retry.max_delay" => opt(l.retry.as_ref().map(|r| r.max_delay.to_string())),
+        "layers.retry.factor" => opt(l.retry.as_ref().map(|r| r.factor.to_string())),
         "layers.timeout" => on(l.timeout.is_some()),
         "layers.timeout.op" => opt(l.timeout.as_ref().map(|t| t.op.to_string())),
         "layers.timeout.io" => opt(l.timeout.as_ref().map(|t| t.io.to_string())),
@@ -949,6 +961,26 @@ pub fn plan_view(p: &crate::app::RunPlan) -> PlanView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 9.7: the Operator view shows every operator path core accepts, so an op.toml keeps
+    /// what it sets there (9.6 had lost `layers.concurrent_limit.operations` and
+    /// `layers.retry.factor`). The connection settings are not remedies and stay in the file.
+    #[test]
+    fn the_operator_view_shows_every_path_core_accepts() {
+        let shown: Vec<&str> = SECTIONS
+            .iter()
+            .flat_map(|(_, fs)| fs.iter().map(|f| f.path))
+            .collect();
+        for p in oprobe_core::operator::SET_PATHS {
+            if matches!(
+                *p,
+                "url" | "options.KEY" | "http.proxy" | "http.ca_cert" | "http.insecure"
+            ) {
+                continue;
+            }
+            assert!(shown.contains(p), "{p} is not in the Operator view");
+        }
+    }
 
     /// A5: the app offers the core's remedy and nothing else. 9.3.3 fell back to a table of
     /// its own when the core gave none, and offered `layers.throttle.bandwidth` for a read
