@@ -200,7 +200,13 @@ impl Aborts {
             // the gate is stopping, or waits above the transport (a throttle, a backoff)
             // with its writer between two calls: that upload is aborted here, and its task
             // is no longer waited for (it fails without sending anything when it wakes).
-            let aborted = self.0.shields.abort_idle(ABORT_TIMEOUT).await;
+            // One deadline for both (9.7 E4: the idle aborts' 30 s came on top of the grace,
+            // and the stop waited up to 75 s against the 45 s it promises).
+            let deadline = tokio::time::Instant::now() + SETTLE_GRACE;
+            let aborted =
+                tokio::time::timeout_at(deadline, self.0.shields.abort_idle(ABORT_TIMEOUT))
+                    .await
+                    .unwrap_or_default();
             if !aborted.is_empty() {
                 let mut running = self.running();
                 running.retain(|_, path| !aborted.contains(path));
@@ -208,7 +214,7 @@ impl Aborts {
                     self.0.idle.notify_waiters();
                 }
             }
-            tokio::time::sleep(SETTLE_GRACE).await;
+            tokio::time::sleep_until(deadline).await;
         };
         tokio::select! {
             biased;
