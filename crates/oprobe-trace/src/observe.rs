@@ -151,11 +151,13 @@ impl ReadGroup {
             && self.last_end.is_none_or(|t| t.elapsed() <= STALE_RETRY)
     }
 
-    /// Complete the group's operation, as cancelled when one of its reads was dropped.
+    /// Complete the group's operation: as its failure when one of its reads failed (9.7: a
+    /// sibling dropped after it made the read `cancelled`), else as cancelled when one of its
+    /// reads was dropped.
     fn finish(self, obs: &Observer) {
         obs.linker.forget_scope(&self.st.scope);
         let end = self.last_end.unwrap_or_else(Instant::now);
-        if self.cancelled {
+        if self.cancelled && self.error.is_none() {
             complete(&obs.recorder, self.st, end, Some("cancelled".into()));
         } else {
             obs.finish_at(self.st, end, self.error.as_ref(), self.calls == 1);
@@ -1047,7 +1049,7 @@ impl oio::Read for OpReader {
             r.push(Arc::downgrade(&s));
             s
         });
-        let (flushed, scope) = {
+        let (flushed, scope, retry) = {
             let mut g = slot.group.lock().unwrap_or_else(|e| e.into_inner());
             let mut flushed = None;
             // The retry layer's next attempt of a failed read: the same call, not another one.
@@ -1074,7 +1076,7 @@ impl oio::Read for OpReader {
                         x.st.verb = "read.range";
                     }
                 }
-                (flushed, Some(x.st.scope.clone()))
+                (flushed, Some(x.st.scope.clone()), retry)
             } else if let Some(st) = self.obs.start(verb, &self.path) {
                 let sc = st.scope.clone();
                 *g = Some(ReadGroup {
@@ -1086,9 +1088,9 @@ impl oio::Read for OpReader {
                     cancelled: false,
                     retry_mark: None,
                 });
-                (flushed, Some(sc))
+                (flushed, Some(sc), false)
             } else {
-                (flushed, None)
+                (flushed, None, false)
             }
         };
         if let Some(prev) = flushed {
@@ -1114,7 +1116,11 @@ impl oio::Read for OpReader {
                 match &r {
                     Ok((_, b)) => {
                         x.st.read += b.len() as u64;
-                        x.error = None;
+                        // Only the retry of the failed call makes the read a success; another
+                        // chunk that succeeds leaves the failure (9.7 T5).
+                        if retry {
+                            x.error = None;
+                        }
                     }
                     Err(e) => {
                         // Whatever the call count: 9.3.4 linked only the failures of a group's
@@ -1667,6 +1673,62 @@ mod tests {
         obs.linker.flush(&rec);
         let s = rec.snapshot();
         assert_eq!((s.summary.ops, s.summary.failed_ops), (1, 1));
+    }
+
+    /// 9.7 T5: a coalesced read whose chunk failed keeps that failure: a sibling dropped
+    /// afterwards (OpenDAL drops the rest of a `concurrent(n)` read) does not make it
+    /// `cancelled`, and a sibling's success does not make it a success (only a retry of the
+    /// failed call does).
+    #[tokio::test]
+    async fn a_coalesced_read_keeps_its_chunks_failure() {
+        struct Mixed;
+        impl oio::Read for Mixed {
+            async fn open(&self, _: BytesRange) -> Result<(RpRead, Box<dyn oio::ReadStreamDyn>)> {
+                Err(Error::new(ErrorKind::Unsupported, "no streams"))
+            }
+            async fn read(&self, range: BytesRange) -> Result<(RpRead, Buffer)> {
+                match range.offset() {
+                    0 => Err(Error::new(ErrorKind::PermissionDenied, "denied")),
+                    10 => futures::future::pending().await,
+                    _ => Ok((RpRead::default(), Buffer::from(vec![0u8; 10]))),
+                }
+            }
+        }
+        for sibling in [10u64, 20] {
+            let (rec, obs, _) = linked();
+            let reader = OpReader {
+                inner: Box::new(Mixed),
+                obs: obs.clone(),
+                path: "a/b".into(),
+                slot: std::sync::OnceLock::new(),
+            };
+            let mut other = Box::pin(oio::Read::read(&reader, BytesRange::new(sibling, Some(10))));
+            // Started (in flight) before the failure, as OpenDAL's concurrent chunks are.
+            let first = futures::poll!(other.as_mut());
+            let failed = oio::Read::read(&reader, BytesRange::new(0, Some(10)));
+            assert!(failed.await.is_err());
+            // The hanging sibling is dropped; the succeeding one has returned.
+            if first.is_pending() {
+                let _ =
+                    tokio::time::timeout(std::time::Duration::from_millis(5), &mut other).await;
+            }
+            drop(other);
+            drop(reader);
+            obs.linker.flush(&rec);
+            let s = rec.snapshot();
+            assert_eq!(
+                (s.summary.ops, s.summary.failed_ops),
+                (1, 1),
+                "sibling at {sibling}: {:?}",
+                s.summary
+            );
+            assert_eq!(
+                s.resilience.error_classes.get("permission_denied"),
+                Some(&1),
+                "sibling at {sibling}: {:?}",
+                s.resilience.error_classes
+            );
+        }
     }
 
     /// 9.6: a stream dropped inside a `read` was cut; dropped between reads, the application
