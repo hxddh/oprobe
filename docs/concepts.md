@@ -170,7 +170,8 @@ large a limit should be or how much it would help; claiming so would be a guess.
    is followed by a short cool-down, so the next trial (often the other side) does not start
    against a limit the last one drained.
 4. **Decide**: `improved`, `worse` (exit 3) or `inconclusive` on the objective: **goodput**
-   (successful operations per second; the default) or **p99**. The verdict is whether the
+   (successful operations per second) or **p99**. By default it is the finding's: p99 for
+   `throttling` and `rate_limit`, goodput for the others. The verdict is whether the
    objective's interval excludes no change, and nothing else:
    - The estimate is the mean of the paired log ratios (B over A, pair by pair), taken as the
      mean of the `AB` pairs' mean and the `BA` pairs' mean. An effect of the order itself (the
@@ -220,7 +221,7 @@ The terms a profile and a proof print, in one line each.
 | **operation** | one OpenDAL call (`read`, `write`, `stat`, `list`, …); it may send several requests |
 | **request** | one HTTP request to the service; retries and range parts are requests of one operation |
 | **throughput** | operations (or MiB) per second, failed ones included |
-| **goodput** | *successful* operations per second: the work that got done; `prove`'s default objective |
+| **goodput** | *successful* operations per second: the work that got done; `prove`'s objective for most findings |
 | **p50 / p99** | the latency half / 99 % of operations stay under; p99 is the slowest 1 % |
 | **TTFB** | time to first byte: from the request sent to the first byte of the answer (the server's time, plus one network round trip) |
 | **queue · connect · send · body · stall** | the stages of a request: waiting for a connection or a permit, opening one (DNS, TCP, TLS), sending, receiving the body, and the body waiting for your code |

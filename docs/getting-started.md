@@ -76,8 +76,9 @@ prove tail_stragglers · goodput · run 20261123-135409-4b57 · prove 20261123-1
 · B #3 : 2343.0 ops/s · p99 82.1ms · 0.00 % throttled
 ```
 
-The verdict is `improved`, `worse` (exit 3) or `inconclusive`, on goodput unless you pass
-`--objective p99`, and the result ends with the diff:
+The verdict is `improved`, `worse` (exit 3) or `inconclusive`, on the finding's objective (p99
+for `throttling` and `rate_limit`, goodput otherwise; `--objective` overrides it). Only an
+`improved` result ends with the diff:
 
 ```text
 improved on goodput: +33.3 %, 95 % interval [+26.9, +40.1] (3 pairs of trials, noise ±2.0 %) · lab://demo (local lab)
