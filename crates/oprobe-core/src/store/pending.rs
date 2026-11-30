@@ -109,7 +109,8 @@ pub fn note_open_uploads(paths: &[String]) {
 #[derive(Debug)]
 pub struct Pending {
     path: PathBuf,
-    file: File,
+    /// Held for its lock, until the run ends.
+    _file: File,
 }
 
 impl Pending {
@@ -128,7 +129,7 @@ impl Pending {
         LIVE.lock()
             .unwrap_or_else(|e| e.into_inner())
             .push((path.clone(), marker.clone(), shared));
-        Ok(Self { path, file })
+        Ok(Self { path, _file: file })
     }
 
     /// The run's data is gone (or kept on purpose): remove the marker.
@@ -202,7 +203,7 @@ pub fn stale(dir: &Path, target: &str, own: &str) -> Vec<Stale> {
         }
         out.push(Stale {
             marker,
-            pending: Pending { path, file },
+            pending: Pending { path, _file: file },
         });
     }
     out
@@ -230,7 +231,7 @@ mod tests {
         let mut text = String::new();
         {
             use std::io::{Read, Seek};
-            let mut f = &p.file;
+            let mut f = &p._file;
             f.rewind().unwrap();
             f.read_to_string(&mut text).unwrap();
         }
