@@ -1341,6 +1341,11 @@ impl Recorder {
         self.op_started_at(op_id, Instant::now());
     }
 
+    /// Operations started and not yet completed.
+    pub(crate) fn ops_in_flight(&self) -> u64 {
+        self.inflight_ops.load(Ordering::Relaxed)
+    }
+
     /// An operation started at `at` (its intended start in open-loop runs).
     pub fn op_started_at(&self, op_id: u64, at: Instant) {
         self.inflight_ops.fetch_add(1, Ordering::Relaxed);

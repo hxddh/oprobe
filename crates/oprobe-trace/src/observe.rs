@@ -47,6 +47,12 @@ const STALE_RETRY: std::time::Duration = std::time::Duration::from_secs(600);
 /// so an exporter (OpenTelemetry) saw failed operations late, or not until a snapshot.
 const NOT_RETRIED: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// How long past its backoff a retry may wait for a concurrency permit while other operations
+/// are in flight (an operation `ConcurrentLimitLayer` beneath `RetryLayer` holds the retry
+/// before the trace layer sees it). With nothing else in flight nothing holds a permit, and
+/// [`NOT_RETRIED`] applies.
+const PERMIT_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// How often the parked calls of every task are swept for [`NOT_RETRIED`] ones, at most.
 const SWEEP_EVERY_MS: u64 = 100;
 
@@ -260,8 +266,13 @@ impl Parked {
     /// (the caller dropped the operation while it backed off), or stale. 9.5 waited
     /// [`STALE_RETRY`] (10 minutes) in every case, and the operation stayed in flight and out of
     /// every snapshot meanwhile.
-    fn retry_overdue(&self) -> bool {
-        self.due.is_some_and(|d| d.elapsed() > NOT_RETRIED) || self.ended.elapsed() > STALE_RETRY
+    ///
+    /// While `others` (operations other than the parked ones) are in flight, the retry may be
+    /// waiting for a permit they hold, and gets [`PERMIT_WAIT`] (9.7 T3: under a saturated
+    /// `ConcurrentLimitLayer` it was split, as a failure and a second operation).
+    fn retry_overdue(&self, others: bool) -> bool {
+        let slack = if others { PERMIT_WAIT } else { NOT_RETRIED };
+        self.due.is_some_and(|d| d.elapsed() > slack) || self.ended.elapsed() > STALE_RETRY
     }
 }
 
@@ -377,11 +388,10 @@ impl Linker {
         }
         let done: Vec<Parked> = {
             let mut p = self.parked();
+            let others = others_in_flight(rec, &p);
             let mut done = Vec::new();
             for calls in p.values_mut() {
-                done.extend(take_where(calls, |x| {
-                    !x.retrying || x.retry_overdue()
-                }));
+                done.extend(take_where(calls, |x| !x.retrying || x.retry_overdue(others)));
             }
             p.retain(|_, calls| !calls.is_empty());
             done
@@ -409,11 +419,12 @@ impl Linker {
             if p.is_empty() {
                 return;
             }
+            let others = others_in_flight(rec, &p);
             let mut done = Vec::new();
             for calls in p.values_mut() {
                 done.extend(take_where(calls, |x| {
                     let age = x.ended.elapsed();
-                    (!x.retrying && age > NOT_RETRIED) || x.retry_overdue()
+                    (!x.retrying && age > NOT_RETRIED) || x.retry_overdue(others)
                 }));
             }
             p.retain(|_, calls| !calls.is_empty());
@@ -437,6 +448,12 @@ impl Linker {
         }
         done
     }
+}
+
+/// Operations other than the parked calls are in flight (each parked call is an operation
+/// started and not completed).
+fn others_in_flight(rec: &Recorder, parked: &HashMap<Key, Vec<Parked>>) -> bool {
+    rec.ops_in_flight() > parked.values().map(Vec::len).sum::<usize>() as u64
 }
 
 /// The origin of [`Linker::last_sweep_ms`].
@@ -1702,6 +1719,33 @@ mod tests {
         obs.linker.flush(&rec);
         let s = rec.snapshot();
         assert_eq!((s.summary.ops, s.summary.failed_ops), (1, 1));
+    }
+
+    /// 9.7 T3: a retry that waits past its backoff for a permit (`ConcurrentLimitLayer` beneath
+    /// `RetryLayer`, above the trace layer) while other operations hold the permits is still
+    /// the same operation (it was completed as failed at `due + 1 s`, and the retry was a
+    /// second operation). With nothing else in flight, nothing holds a permit, and an
+    /// abandoned retry completes as before.
+    #[test]
+    fn a_retry_waiting_for_a_permit_others_hold_is_the_same_operation() {
+        let (rec, obs, notify) = linked();
+        let holder = obs.start("read.full", "c/d").unwrap();
+        let st = obs.start("stat", "a/b").unwrap();
+        obs.finish(st, Some(&slow_down()));
+        notify.retrying(&slow_down(), std::time::Duration::from_millis(10));
+        for calls in obs.linker.parked().values_mut() {
+            for p in calls {
+                p.due = p.due.map(|d| d - NOT_RETRIED - std::time::Duration::from_millis(100));
+            }
+        }
+        obs.linker.flush(&rec);
+        assert_eq!(rec.snapshot().summary.ops, 0, "its retry waits for a permit");
+        let st = obs.start("stat", "a/b").unwrap();
+        obs.finish(st, None);
+        obs.finish(holder, None);
+        let s = rec.snapshot();
+        assert_eq!((s.summary.ops, s.summary.failed_ops), (2, 0), "{:?}", s.summary);
+        assert_eq!(s.resilience.retries, 1);
     }
 
     /// 9.7 T5: a coalesced read whose chunk failed keeps that failure: a sibling dropped
