@@ -179,9 +179,8 @@ async fn remove_partial(admin: &Operator, paths: Vec<String>, manifest: &str, pe
     if persisted {
         // Only a manifest known missing: a stat the failing service failed is not "no
         // manifest" (9.8 E2: a 503 here deleted a dataset another process had completed).
-        match admin.stat(manifest).await {
-            Err(e) if e.kind() == opendal::ErrorKind::NotFound => {}
-            _ => return,
+        if !known_missing(&admin.stat(manifest).await) {
+            return;
         }
         paths.push(manifest.to_owned());
     }
@@ -196,6 +195,12 @@ async fn remove_partial(admin: &Operator, paths: Vec<String>, manifest: &str, pe
         }
     })
     .await;
+}
+
+/// A `stat` says the object does not exist: only `NotFound`. A stat the service failed says
+/// nothing (9.8 E2: it read as "no manifest").
+fn known_missing<T>(stat: &opendal::Result<T>) -> bool {
+    matches!(stat, Err(e) if e.kind() == opendal::ErrorKind::NotFound)
 }
 
 /// What the read of a persisted dataset's manifest says: `Some` a complete dataset to reuse,
@@ -613,6 +618,22 @@ mod tests {
     }
 
     /// 9.8 E2: a manifest that cannot be read is not a missing one: nothing is removed.
+    #[test]
+    fn only_not_found_is_a_missing_manifest() {
+        let err = |kind| Err::<(), _>(opendal::Error::new(kind, "x"));
+        assert!(known_missing(&err(opendal::ErrorKind::NotFound)));
+        assert!(!known_missing(&Ok(())));
+        for kind in [
+            opendal::ErrorKind::Unexpected,
+            opendal::ErrorKind::RateLimited,
+            opendal::ErrorKind::PermissionDenied,
+        ] {
+            assert!(!known_missing(&err(kind)), "{kind}");
+        }
+    }
+
+    /// End to end on a filesystem (Unix: Windows answers `NotFound` beneath a file).
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_stopped_upload_removes_nothing_when_the_manifest_cannot_be_read() {
         let dir = tempfile::tempdir().unwrap();
