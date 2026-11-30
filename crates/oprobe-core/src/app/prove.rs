@@ -129,7 +129,11 @@ pub struct ProveRequest {
     pub finding: Option<String>,
     /// The change to prove instead of the finding's remedy: `PATH=VALUE` pairs
     pub with: Vec<String>,
-    pub objective: ProveObjective,
+    /// What the change is judged on (unset: the finding's own, [`ProveObjective::of_finding`]:
+    /// p99 for `throttling` and `rate_limit`, whose remedies pace and cannot raise goodput).
+    /// 9.7: the CLI defaulted to goodput while `next` and the app said p99, so the docs'
+    /// `oprobe prove last throttling --save op.toml` ended inconclusive and saved nothing.
+    pub objective: Option<ProveObjective>,
     /// Share of throttled requests a sized value may cause (default 0.001)
     pub max_throttle_ratio: Option<f64>,
     /// Wall-time budget of the whole proof, e.g. 5m (`safety.max_duration` when unset): no
@@ -151,7 +155,7 @@ impl Default for ProveRequest {
             run: "last".into(),
             finding: None,
             with: Vec::new(),
-            objective: ProveObjective::Goodput,
+            objective: None,
             max_throttle_ratio: None,
             budget: None,
             pairs: crate::config::prove_defaults::MAX_PAIRS,
@@ -169,7 +173,7 @@ impl ProveRequest {
         let code = code.into();
         Self {
             run: run.into(),
-            objective: ProveObjective::of_finding(&code),
+            objective: Some(ProveObjective::of_finding(&code)),
             finding: Some(code),
             ..Self::default()
         }
@@ -486,6 +490,12 @@ impl ProveOutput {
             o += &dim(&format!("change not tested: {}\n", self.change.join(" ")));
             return o;
         }
+        if self.verdict != ProveVerdict::Improved {
+            // Measured, and not shown better: printed as code to paste it read as a proven
+            // diff (9.7). The JSON keeps the diff.
+            o += &dim(&format!("change not proven: {}\n", self.change.join(" ")));
+            return o;
+        }
         o += &self.diff.rust;
         if !self.diff.rust.ends_with('\n') {
             o.push('\n');
@@ -525,6 +535,11 @@ impl CommandOutput for ProveOutput {
                 vec![NextStep::new("its trials", "oprobe show --list --all")]
             };
         }
+        // A change that was not proven better has no operator worth a profile (9.7: after
+        // `worse`, `next` said to profile the worse operator): its trials are what is left.
+        if self.verdict != ProveVerdict::Improved {
+            return vec![NextStep::new("its trials", "oprobe show --list --all")];
+        }
         // The run's own workload (preset, `-c`, `-d`, `--existing`, …) on the proven operator;
         // a result stored without it falls back to the operator and the change alone.
         let command = self.run_command.clone().unwrap_or_else(|| {
@@ -538,7 +553,14 @@ impl CommandOutput for ProveOutput {
             )
         });
         vec![
-            NextStep::new("profile the changed operator", command),
+            NextStep::new(
+                if self.saved_to.is_some() {
+                    "profile the saved operator"
+                } else {
+                    "profile the changed operator"
+                },
+                command,
+            ),
             NextStep::new("its trials", "oprobe show --list --all"),
         ]
     }
@@ -2345,8 +2367,8 @@ fn prove_command(req: &ProveRequest, run: &Run) -> String {
         };
         c += &format!(" --with {}", shell_edit(&shown));
     }
-    if req.objective != ProveObjective::Goodput {
-        c += &format!(" --objective {}", req.objective.label());
+    if let Some(o) = req.objective {
+        c += &format!(" --objective {}", o.label());
     }
     if let Some(b) = req.budget.as_deref().or(req.safety.max_duration.as_deref()) {
         c += &format!(" --max-duration {}", q(b));
@@ -2666,7 +2688,7 @@ async fn prove_run(
         target_name,
         breach: None,
     };
-    let obj = req.objective;
+    let obj = objective_of(&req, change.finding.as_deref());
     ctx.out.info(format!(
         "{} {} · {} · run {} · prove {}",
         bold("prove"),
@@ -2997,7 +3019,18 @@ async fn prove_run(
             .app()
             .save_operator(dest, base_spec, &run.report.spec.operator_ref, &raw_edits)
         {
-            Ok(saved) => out.saved_to = Some(saved.to),
+            Ok(saved) => {
+                // The next run is of the saved operator itself, not of the change as `--set`
+                // pairs (9.7: `next` still said `--set`).
+                if let Some(op) = saved.operator_ref {
+                    let mut spec = r.spec.clone();
+                    spec.operator_ref = op;
+                    // The change last: the run's own `--set` pairs would otherwise override the
+                    // saved values with the baseline's.
+                    out.run_command = Some(profile_command(&spec, &sets));
+                }
+                out.saved_to = Some(saved.to);
+            }
             Err(e) => {
                 ctx.out.warn(format!("--save `{dest}` failed: {e:#}"));
                 out.add_note(format!("--save `{dest}` failed: {e:#}; the proof is kept"));
@@ -3013,6 +3046,12 @@ async fn prove_run(
 
 /// `oprobe run` of the run's workload (its preset, `-c`, `-d`, `--existing`, …) on the operator
 /// with `sets` applied: the command that profiles the proven operator as the run did.
+/// What a proof is judged on: the request's, else the finding's own (9.7 P1).
+fn objective_of(req: &ProveRequest, finding: Option<&str>) -> ProveObjective {
+    req.objective
+        .unwrap_or_else(|| ProveObjective::of_finding(finding.unwrap_or("")))
+}
+
 fn profile_command(spec: &crate::model::RunSpec, sets: &[(String, String)]) -> String {
     // The run's own command, then the change as `--set` pairs (the last value of a path wins;
     // a secret value given as an environment variable of its name, as `next` always did).
@@ -3381,6 +3420,59 @@ mod tests {
             throttle_gate(ProveVerdict::Inconclusive, &a, &[], 0.001),
             (ProveVerdict::Inconclusive, None)
         );
+    }
+
+    /// 9.7 P1: without `--objective`, a proof is judged on its finding's own objective, as its
+    /// `next` command and the app judge it.
+    #[test]
+    fn a_proof_is_judged_on_its_findings_objective_unless_told() {
+        let req = ProveRequest::default();
+        assert_eq!(objective_of(&req, Some("throttling")), ProveObjective::P99);
+        assert_eq!(objective_of(&req, Some("rate_limit")), ProveObjective::P99);
+        assert_eq!(
+            objective_of(&req, Some("tail_stragglers")),
+            ProveObjective::Goodput
+        );
+        assert_eq!(objective_of(&req, None), ProveObjective::Goodput);
+        let told = ProveRequest {
+            objective: Some(ProveObjective::Goodput),
+            ..ProveRequest::default()
+        };
+        assert_eq!(
+            objective_of(&told, Some("throttling")),
+            ProveObjective::Goodput
+        );
+    }
+
+    /// 9.7 P2, P3: only an improved change prints its diff and is profiled next; a worse or
+    /// inconclusive one says it was not proven, and its trials are what is left. A saved one
+    /// is profiled as saved.
+    #[test]
+    fn only_a_proven_change_prints_its_diff_and_is_profiled_next() {
+        crate::report::style::set(false);
+        for verdict in [ProveVerdict::Worse, ProveVerdict::Inconclusive] {
+            let o = output(4, verdict);
+            let text = o.text();
+            assert!(!text.contains("ConcurrentLimitLayer"), "{text}");
+            assert!(!text.contains("op.toml"), "{text}");
+            assert!(
+                text.contains("change not proven: layers.concurrent_limit.http=24"),
+                "{text}"
+            );
+            let next = o.next();
+            assert_eq!(next.len(), 1, "{next:?}");
+            assert_eq!(next[0].title, "its trials");
+        }
+        let mut o = output(4, ProveVerdict::Improved);
+        assert!(
+            o.next()[0]
+                .title
+                .starts_with("profile the changed operator")
+        );
+        o.saved_to = Some("op.toml".into());
+        o.run_command = Some("oprobe run op.toml".into());
+        assert_eq!(o.next()[0].title, "profile the saved operator");
+        assert_eq!(o.next()[0].cli, "oprobe run op.toml");
     }
 
     #[test]

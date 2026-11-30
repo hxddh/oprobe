@@ -1302,7 +1302,7 @@ impl Store {
             run: run_id.clone(),
             finding,
             with,
-            objective: self.objective.get_untracked(),
+            objective: Some(self.objective.get_untracked()),
             budget,
             pairs: self.prove_pairs.get_untracked(),
             ..Default::default()
