@@ -16,7 +16,7 @@
 
 1. **Profile（剖析）。** 让一个工作负载流经某个 operator（`oprobe run s3://bucket/prefix`），或者打开 [`oprobe-trace`](docs/embedding.md) 在生产环境写下的 `.oprobe` 文件。
 2. **Explain（解释）。** 每条发现都给出原因、作为证据的请求本身，以及**唯一一个** OpenDAL 补救措施。它不给数字：单次运行没有改变负载，无法为改动定量。
-3. **Prove（证明）。** `oprobe prove` 交错运行当前 operator 与加上补救措施后的 operator（A B A B …），在补救措施有大小时扫描这一个维度，并按你的目标（默认 goodput，或 p99）做出判断。结果是一份可以直接复制的**已证明的 layer diff**。
+3. **Prove（证明）。** `oprobe prove` 交错运行当前 operator 与加上补救措施后的 operator（A B A B …），在补救措施有大小时扫描这一个维度，并按该发现的目标（限流类用 p99，其余用 goodput；也可自行指定）做出判断。改动更好时，结果是一份可以直接复制的**已证明的 layer diff**；否则会说明改动未被证明。
 
 ## 60 秒上手
 
@@ -113,19 +113,19 @@ handle.save("prod.oprobe")?;          // 之后：oprobe show prod.oprobe
 
 ## 应用
 
-不带参数运行 `oprobe`：有显示器时是原生窗口，否则在终端中打开同一个应用（SSH 下也可用）。四个视图：**运行记录**、**Profile**（结论、时间去向、最慢操作的请求瀑布图、时间线、热力图）、**Operator**（你的 layer 栈与每条补救措施并列：切换一个 layer，点 *Prove*，看 A/B 对实时流入，复制 diff）以及**对比**。界面支持简体中文和英文，跟随系统语言，也可在应用内切换。[更多 →](docs/app.md)
+不带参数运行 `oprobe`：有显示器时是原生窗口，否则在终端中打开同一个应用（SSH 下也可用）。Linux 上原生窗口需要 `oprobe-desktop` 版本（依赖 GTK 4）；`install.sh` 安装的是终端应用。四个视图：**运行记录**、**Profile**（结论、时间去向、最慢操作的请求瀑布图、时间线、热力图）、**Operator**（你的 layer 栈与每条补救措施并列：切换一个 layer，点 *Prove*，看 A/B 对实时流入，复制 diff）以及**对比**。界面支持简体中文和英文，跟随系统语言，也可在应用内切换。[更多 →](docs/app.md)
 
 ## 脚本与智能体
 
 每个命令都可以用 `-o json` 输出一个 JSON 文档（stdout 只有结果，进度写到 stderr）；错误带有稳定的错误码和退出码（0 成功 · 1 运行时 · 2 用法 · 3 prove 结果为 worse · 4 预算 · 5 安全 · 130 中断）；JSON Schema 在 [`schemas/`](schemas)。命令行与 JSON 输出只有英文。智能体请看 [`skills/oprobe/SKILL.md`](skills/oprobe/SKILL.md) 和 [llms.txt](llms.txt)。
 
-CI 中支持两种用法：
+退出码是给脚本用的约定。oprobe 是性能分析工具，不是 CI 门禁：共享存储上的 profile 每次运行都会波动，用它做门禁要谨慎。两种用法：
 
 ```sh
-# Profile 为 critical 时让任务失败。
+# Profile 为 critical 时停止。
 oprobe run s3://bucket/bench --existing data/ --max-requests 20000 -o json \
   | jq -e '.runs[0].report.verdict.level != "critical"'
-# 改动让 operator 变差时让任务失败：prove 以 3 退出。
+# 改动让 operator 变差时停止：prove 以 3 退出。
 oprobe prove last --with layers.retry.max_times=5 --max-duration 5m -o json > prove.json
 ```
 

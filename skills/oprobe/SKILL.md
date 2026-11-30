@@ -40,7 +40,7 @@ oprobe run s3://bucket/prefix --existing data/ -c 16 -d 15s \
   --max-requests 20000 --max-duration 1m -o json            # profile (saves the run)
 oprobe show last --by stage -o json                   # where the time went, per stage
 oprobe show last --since 3s --until 8s -o json        # one time range (`range`), from the rows
-oprobe prove last throttling --objective p99 --max-duration 5m -o json   # the finding's `next`
+oprobe prove last throttling --objective p99 --max-duration 5m -o json   # findings[].remedy.next
 oprobe prove last --with layers.tail_cut=on --objective p99 -o json   # a change of your own
 oprobe show --list -o json                            # history (prove trials hidden)
 oprobe show prod.oprobe -o json                       # a profile written by oprobe-trace
@@ -58,7 +58,9 @@ race on the same workload. Workload: `--preset small-files|large-objects|range-r
 
 - `run` / `show` (`oprobe.report/7`): `verdict.level` (`ok`, `review`, `attention`,
   `critical`) and `verdict.headline`; `findings[]` with `code`, `severity`, `cause`, `evidence`
-  (numbers, operation ids, time windows) and the remedy, an `op.toml` path.
+  (numbers, operation ids, time windows) and `remedy`: `remedy.path` (the `op.toml` path it
+  changes; absent when it is not a layer), `remedy.with` (paths changed with it), `remedy.text`
+  and `remedy.next` (the command to run next, usually the `prove` that tests it).
 - Finding codes and their remedy: `throttling` → `layers.concurrent_limit.http` (+
   `layers.retry.jitter`; advice only, with no `prove`, when the service queues without a
   429/503), `rate_limit` → `layers.concurrent_limit.http`, `key_limit` → key layout
@@ -72,19 +74,23 @@ race on the same workload. Workload: `--preset small-files|large-objects|range-r
   than it, else none) and `invalid_run`.
 - `prove` (`oprobe.prove/9`): `verdict` (`improved`, `worse`, `inconclusive`), `objective`,
   `objective_delta` (estimate with interval), `pairs_count`, `secondary[]` (shown, never
-  decisive) and `diff` with the change as `rust` and `toml`. Hand the user the diff.
+  decisive) and `diff` with the change as `rust` and `toml`. Hand the user the diff only when
+  `verdict` is `improved`: otherwise the change is not proven (the text says so, and the JSON
+  keeps the diff for reference). `--objective` defaults to the finding's own (p99 for
+  `throttling` and `rate_limit`, goodput otherwise).
 
 Exit codes: 0 ok · 1 runtime · 2 usage · 3 prove: the change is worse on the objective · 4 budget ·
 5 safety refusal · 130 interrupted. Errors: `{"type":"error","error":{"code","message","hint",
 "retryable","docs"}}` (`detail`, when present, is the storage library's own report).
 
-In CI, two patterns are supported:
+The exit code is a contract for scripts. oprobe is a profiler, not a CI gate: a profile on
+shared storage varies from run to run, so gate on it only with care. Two patterns:
 
 ```sh
-# Fail when the profile is critical.
+# Stop when the profile is critical.
 oprobe run s3://bucket/bench --existing data/ --max-requests 20000 -o json \
   | jq -e '.runs[0].report.verdict.level != "critical"'
-# Fail when the change is worse: prove exits 3 (inconclusive and improved exit 0).
+# Stop when the change is worse: prove exits 3 (inconclusive and improved exit 0).
 oprobe prove last --with layers.retry.max_times=5 --max-duration 5m -o json > prove.json
 ```
 

@@ -31,7 +31,8 @@
 //! - [`Exporter`] receives every request, operation and cache lookup as it completes; with the
 //!   `otel` feature, [`otel::OtelExporter`] records every HTTP request once into the
 //!   OpenTelemetry histogram `http.client.request.duration` and its stages into
-//!   `oprobe.http.client.request.stage.duration`.
+//!   `oprobe.http.client.request.stage.duration`, with the body sizes, the requests in flight
+//!   and the retries (seven instruments; see [`otel`]).
 //! - [`Config`] sets the row budget, the HTTP client settings and the exporter.
 //!
 //! # How it works

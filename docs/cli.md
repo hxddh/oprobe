@@ -6,7 +6,7 @@ oprobe has four commands and an alias. Without a command it opens [the app](app.
 oprobe                     # the app (a native window, or the terminal without a display)
 oprobe run   OPERATOR…     # profile; several operators = side by side
 oprobe demo                # = oprobe run lab://demo
-oprobe prove RUN [FINDING] # A/B test → the proven layer diff
+oprobe prove RUN [FINDING] # A/B test → the verdict, and the layer diff once proven
 oprobe show  [RUN|FILE]…   # the profile (several = side by side); --list for history
 oprobe lab   [SCENARIO]    # a local S3 with faults
 ```
@@ -85,8 +85,10 @@ the top finding's remedy in about a minute.
 A/B-test a change of a run's operator. The change is the remedy of `FINDING` (default: the top
 finding), or `--with`. When the remedy has a size, short trials pick it first. Then the current
 operator and the changed one run interleaved until a sequential test decides on the objective, or
-the budget ends. Prints the proven layer diff (Rust and TOML) with its evidence; `-o json` prints
-the prove result (`schemas/prove.json`). Exit 3 when the change is worse on the objective.
+the budget ends. Prints the verdict with its evidence and, when it is `improved`, the proven layer
+diff (Rust and TOML); otherwise it prints `change not proven: …` and no code to paste (the JSON
+keeps the diff). `-o json` prints the prove result (`schemas/prove.json`). Exit 3 when the change
+is worse on the objective.
 
 The proof is made of **trials**: short runs of the current operator (A) and the changed one (B),
 plus the sizing trials. It starts by printing how many trials it may take and the ETA of the
@@ -167,8 +169,9 @@ part-way, it still prints and saves the partial result (`budget_exceeded: true`,
 has no workload to replay: `prove` refuses it and prints the `oprobe run` command for the service
 it recorded. `FINDING` is a finding code (`throttling`, `tail_stragglers`, …); a finding whose
 remedy is not a layer (`key_limit`, `client_bound`, a bandwidth cap on reads) has nothing to prove,
-and `prove` refuses it with where to look instead. A finding's `next` command names the objective
-its remedy is proved on: `--objective p99` for `throttling` and `rate_limit` (a cap takes the
+and `prove` refuses it with where to look instead. Without `--objective`, a finding is proved on
+its own objective, the one its `next` command names: `p99` for `throttling` and `rate_limit` (a
+cap takes the
 throttled operations' backoffs out of the tail; it cannot raise goodput while spare workers keep
 the service at its limit). The objective's change prints with its 95 % interval
 ([glossary](concepts.md#glossary)).
@@ -176,7 +179,7 @@ the service at its limit). The objective's change prints with its 95 % interval
 | Flag | Meaning |
 |---|---|
 | `--with PATH=VALUE` | the change to prove instead of the finding's remedy, repeatable |
-| `--objective goodput\|p99` | what the change is judged on: successful operations (or bytes) per second (default), or the worst per-operation p99 latency |
+| `--objective goodput\|p99` | what the change is judged on: successful operations (or bytes) per second, or the worst per-operation p99 latency. Default: the finding's objective (`p99` for `throttling` and `rate_limit`), else goodput |
 | `--max-throttle RATIO` | share of throttled requests a change may cause, e.g. `0.1%` or `0.001` |
 | `--trial DURATION` | measurement window of one trial (default `2s`, at most the run's own window) |
 | `--pairs N` | A/B pairs at most, 3 to 12 (default 6); a value outside that range is a usage error (exit 2) |

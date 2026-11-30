@@ -23,8 +23,9 @@ and proves that change with an interleaved A/B test on the objective you care ab
 2. **Explain.** Each finding names a cause, shows the requests that are its evidence, and names the
    one OpenDAL remedy. It gives no numbers: a single run varies no load and cannot size a change.
 3. **Prove.** `oprobe prove` runs the current operator and the one with the remedy interleaved
-   (A B A B …), sizes the remedy where it has a size, and decides on your objective (goodput by
-   default, or p99). The result is a **proven layer diff** you can copy.
+   (A B A B …), sizes the remedy where it has a size, and decides on the finding's objective (p99
+   for throttling, goodput otherwise; or yours). When the change is better, the result is a
+   **proven layer diff** you can copy; otherwise it says the change is not proven.
 
 ## Start in 60 seconds
 
@@ -153,7 +154,8 @@ observed). Memory stays bounded, the overhead is benchmarked (budget ≤ 2 µs p
 ## The app
 
 Run `oprobe` with no arguments: a native window when there is a display, the same app in your
-terminal otherwise (also over SSH). Four views: **Runs**, **Profile** (verdict, where the time
+terminal otherwise (also over SSH). On Linux the native window comes with the
+`oprobe-desktop` build (it needs GTK 4); `install.sh` installs the terminal app. Four views: **Runs**, **Profile** (verdict, where the time
 went, the request waterfall of the slowest operations, timeline, heatmap), **Operator** (your layer
 stack beside each remedy: toggle a layer, press *Prove*, watch the trials stream in, copy the
 diff) and **Compare**. It speaks 简体中文 and English. [More →](docs/app.md)
@@ -165,13 +167,14 @@ goes to stderr), errors carry stable codes and exit codes (0 ok · 1 runtime · 
 · 4 budget · 5 safety · 130 interrupted), and the JSON Schemas are in [`schemas/`](schemas).
 Agents: [`skills/oprobe/SKILL.md`](skills/oprobe/SKILL.md) and [llms.txt](llms.txt).
 
-Two patterns cover CI:
+The exit codes are a contract for scripts. oprobe is a profiler, not a CI gate: a profile of
+shared storage varies from run to run, so gate on one with care. Two patterns:
 
 ```sh
-# Fail the job when a profile is critical.
+# Stop when a profile is critical.
 oprobe run s3://bucket/bench --existing data/ --max-requests 20000 -o json \
   | jq -e '.runs[0].report.verdict.level != "critical"'
-# Fail the job when a change makes the operator worse: prove exits 3.
+# Stop when a change makes the operator worse: prove exits 3.
 oprobe prove last --with layers.retry.max_times=5 --max-duration 5m -o json > prove.json
 ```
 
