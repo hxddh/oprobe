@@ -43,7 +43,6 @@ file-format major was added.
 - Analysis:
   - A bucket's rate is read from its stretches of heavy traffic: light traffic made it read
     low, 89/s for 100/s.
-  - Streams that only partly share a path are no longer a bandwidth cap.
   - The chart and the finding read one in-flight ceiling.
   - A warm-up operation's requests keep its key.
 - Stopping waits at most 45 s in all, as documented (it could take ≈75 s).
