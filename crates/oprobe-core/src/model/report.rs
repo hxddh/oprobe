@@ -854,7 +854,8 @@ impl Remedy {
 pub struct Evidence {
     /// The evidence in words, with numbers.
     pub text: String,
-    /// Named measurements (unit-suffixed keys).
+    /// Named measurements (unit-suffixed keys). A `_ratio` is 0–1 and a `_pct` 0–100 (the
+    /// older keys; they keep their names until the next report major).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub values: BTreeMap<String, f64>,
     /// Operations that show the problem.

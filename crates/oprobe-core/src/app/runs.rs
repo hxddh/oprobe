@@ -733,6 +733,8 @@ pub fn show(app: &App, r: &RunRef) -> Result<Profile> {
 pub struct RemovedRuns {
     /// The ids deleted: each run, and each prove followed by its trial runs (oldest first).
     pub removed: Vec<String>,
+    /// Always `false`: `show --rm` has no dry run. Reserved, and removed at the next major of
+    /// this result.
     pub dry_run: bool,
 }
 
