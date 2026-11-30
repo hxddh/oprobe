@@ -49,9 +49,7 @@ pub struct VerdictView {
     /// SLA breaches (reported, never an exit code).
     pub sla_breaches: Vec<String>,
     pub warnings: Vec<String>,
-    /// A clean run's one next step (9.4): the same run at four times the concurrency (twice
-    /// the rate of an open loop), to look for the ceiling. `None` when the run found
-    /// something, stopped early, or is a trace.
+    /// A clean run's one next step ([`Report::ceiling_spec`]), as a command.
     pub ceiling_command: Option<String>,
 }
 
@@ -82,21 +80,7 @@ impl VerdictView {
 
 /// [`VerdictView::ceiling_command`].
 fn ceiling_command(r: &Report) -> Option<String> {
-    if !r.findings.is_empty()
-        || r.run.partial.is_some()
-        || r.is_trace()
-        || r.spec.operator_ref.is_empty()
-        || r.summary.ops == 0
-    {
-        return None;
-    }
-    let mut spec = r.spec.clone();
-    let w = &mut spec.profile.workload;
-    match w.rate {
-        Some(rate) => w.rate = Some(rate * 2.0),
-        None => w.concurrency = (w.concurrency.saturating_mul(4)).clamp(2, 1024),
-    }
-    Some(spec.command())
+    r.ceiling_spec().map(|s| s.command())
 }
 
 /// Whether a finding's evidence value says something the others do not (9.4): the share of

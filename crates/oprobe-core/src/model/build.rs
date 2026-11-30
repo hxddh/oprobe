@@ -169,9 +169,15 @@ fn what_happened(r: &Report) -> String {
         && !r.is_trace()
         && (kind == Some(HypothesisKind::Queueing) || service_bound)
     {
-        format!(
-            "{found} The load was not varied, so this run cannot show a limit: vary it with {VARY_THE_LOAD}."
-        )
+        // One next step (9.8 U1: the headline said a ramp, and `next` four times the load).
+        match r.ceiling_spec() {
+            Some(_) => format!(
+                "{found} The load was not varied, so this run cannot show a limit: the next step runs it at a higher load."
+            ),
+            None => format!(
+                "{found} The load was not varied, so this run cannot show a limit: vary it with {VARY_THE_LOAD}."
+            ),
+        }
     } else {
         found
     }
@@ -631,6 +637,7 @@ mod tests {
     #[test]
     fn a_healthy_run_says_how_to_vary_the_load_and_never_points_at_prove() {
         let mut r = report();
+        r.spec.operator_ref = "s3://b".into();
         let no_model = headline(&r);
         r.capacity.hypotheses = vec![Hypothesis {
             kind: HypothesisKind::Queueing,
@@ -638,11 +645,28 @@ mod tests {
             ..Default::default()
         }];
         r.stages.bottleneck = Bottleneck::Client;
-        for h in [no_model, headline(&r)] {
+        // 9.8 U1: one next step. With one (`next`, at a higher load) the headline points at
+        // it; without, it names the ramp.
+        r.spec.operator_ref = "s3://b".into();
+        let with_next = r.ceiling_spec().is_some();
+        assert!(with_next);
+        let mut no_next = r.clone();
+        no_next.target.scheme = "memory".into();
+        assert!(no_next.ceiling_spec().is_none());
+        for (h, next) in [
+            (no_model, with_next),
+            (headline(&r), with_next),
+            (headline(&no_next), false),
+        ] {
             assert!(h.starts_with("No finding: "), "{h}");
             assert!(h.contains("(p50 8.00ms · p99 21.0ms)"), "{h}");
             assert!(h.contains("The load was not varied"), "{h}");
-            assert!(h.contains("`--set shape=ramp:FROM..TO/D`"), "{h}");
+            assert_eq!(h.contains("`--set shape=ramp:FROM..TO/D`"), !next, "{h}");
+            assert_eq!(
+                h.contains("the next step runs it at a higher load"),
+                next,
+                "{h}"
+            );
             assert!(!h.contains("prove") && !h.contains("Inconclusive"), "{h}");
         }
         // What the headline names exists: `--set` takes the key and the shape parses.

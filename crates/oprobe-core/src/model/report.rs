@@ -162,6 +162,29 @@ impl Report {
         }
     }
 
+    /// A clean run's one next step (9.4): the same run at four times the concurrency (twice
+    /// the rate of an open loop), to look for the ceiling. `None` when the run found
+    /// something, stopped early, is a trace, or ran in process (`memory://` has no ceiling to
+    /// find, 9.8 U1).
+    pub fn ceiling_spec(&self) -> Option<super::spec::RunSpec> {
+        if !self.findings.is_empty()
+            || self.run.partial.is_some()
+            || self.is_trace()
+            || self.spec.operator_ref.is_empty()
+            || self.summary.ops == 0
+            || self.target.scheme == "memory"
+        {
+            return None;
+        }
+        let mut spec = self.spec.clone();
+        let w = &mut spec.profile.workload;
+        match w.rate {
+            Some(rate) => w.rate = Some(rate * 2.0),
+            None => w.concurrency = (w.concurrency.saturating_mul(4)).clamp(2, 1024),
+        }
+        Some(spec)
+    }
+
     /// A production trace (`run.source = trace`), not a run oprobe drove.
     pub fn is_trace(&self) -> bool {
         self.run.source == RunSource::Trace
