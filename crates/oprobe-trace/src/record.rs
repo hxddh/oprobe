@@ -305,6 +305,33 @@ impl RequestRecord {
         }
     }
 
+    /// Replace `key` (as given, and as a URL quotes it) in the error text with its hashed form.
+    /// A key shorter than 4 bytes is left: it would match inside ordinary words.
+    pub(crate) fn hide_key(&mut self, key: &str) {
+        let key = key.trim_start_matches('/');
+        let Some(err) = self.error.as_mut() else {
+            return;
+        };
+        if key.len() < 4 {
+            return;
+        }
+        let hashed = crate::observe::private_key(key);
+        let quoted: String = key
+            .bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                    (b as char).to_string()
+                }
+                _ => format!("%{b:02X}"),
+            })
+            .collect();
+        for form in [key, quoted.as_str()] {
+            if err.contains(form) {
+                *err = err.replace(form, &hashed);
+            }
+        }
+    }
+
     pub fn is_throttle(&self) -> bool {
         crate::rows::FailureCode::is_throttle_response(
             self.status,

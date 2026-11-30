@@ -1056,10 +1056,16 @@ impl Finisher {
     }
 
     pub(super) fn emit(
-        record: RequestRecord,
+        mut record: RequestRecord,
         scope: &Option<Arc<OpScope>>,
         rec: &Option<Arc<Recorder>>,
     ) {
+        // Cleaned before any exporter sees it (9.7: `on_request_end` got the raw error text,
+        // credentials and key included); the scope and the recorder clean it again, harmlessly.
+        match scope {
+            Some(s) => s.clean(&mut record),
+            None => record.redact(),
+        }
         if let Some(r) = rec {
             r.export_request_end(&record);
         }
@@ -1800,11 +1806,14 @@ mod tests {
         assert_eq!(strip_tls(&ours), strip_tls(&opendal));
     }
 
-    struct Errors(Mutex<Vec<String>>);
+    struct Errors(Mutex<Vec<String>>, Mutex<Vec<String>>);
 
     impl crate::Exporter for Errors {
         fn on_request(&self, r: &RequestRecord) {
             self.0.lock().unwrap().extend(r.error.clone());
+        }
+        fn on_request_end(&self, r: &RequestRecord) {
+            self.1.lock().unwrap().extend(r.error.clone());
         }
     }
 
@@ -1815,7 +1824,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_request_never_leaks_its_presigned_url() {
         let recorder = Recorder::always_on(64);
-        let errors = Arc::new(Errors(Mutex::new(Vec::new())));
+        let errors = Arc::new(Errors(Mutex::new(Vec::new()), Mutex::new(Vec::new())));
         recorder.set_exporter(errors.clone());
         let cfg = TransportConfig {
             proxy: Some(None),
@@ -1840,6 +1849,9 @@ mod tests {
             "{err}"
         );
         // What the exporter saw, and the rows.
+        // 9.7: `on_request_end` gets the request cleaned too (it got the raw error text).
+        let ended = errors.1.lock().unwrap().clone();
+        assert_eq!(ended.len(), 1, "{ended:?}");
         let errors = errors.0.lock().unwrap().clone();
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(errors[0].starts_with("send http request"), "{errors:?}");
@@ -1855,7 +1867,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(file.contains("send http request"), "{file}");
         let rows = format!("{rows:?}");
-        for text in shown.iter().chain(&errors).chain([&rows, &file]) {
+        for text in shown.iter().chain(&errors).chain(&ended).chain([&rows, &file]) {
             for secret in secrets {
                 assert!(!text.contains(secret), "{secret} in {text}");
             }

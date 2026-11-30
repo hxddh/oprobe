@@ -591,6 +591,7 @@ impl Observer {
         }
         let started = Instant::now();
         let scope = OpScope::new_at(true, started, Some(self.recorder.clone()));
+        scope.set_key(path);
         self.recorder.op_started_at(scope.id, started);
         Some(OpState {
             scope,

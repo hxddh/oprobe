@@ -77,6 +77,9 @@ pub struct OpScope {
     /// Where requests that finish after the operation completed go (OpenDAL background tasks
     /// still running, response bodies dropped late), so they are counted, not lost.
     late: Option<Arc<Recorder>>,
+    /// The operation's path, never recorded: an error text that names it gets the path's
+    /// hashed form instead ([`RequestRecord::hide_key`]).
+    key: std::sync::OnceLock<String>,
 }
 
 /// Await-tree key of a sub-task spawned on behalf of operation `.0`.
@@ -99,7 +102,23 @@ impl OpScope {
             tree: Mutex::new(None),
             subtasks: AtomicU64::new(0),
             late,
+            key: std::sync::OnceLock::new(),
         })
+    }
+
+    /// The operation's path, for [`OpScope::clean`] (set once).
+    pub(crate) fn set_key(&self, path: &str) {
+        let _ = self.key.set(path.to_owned());
+    }
+
+    /// `rec` as it may be recorded or exported: without the credentials of any URL in its
+    /// error text, and without this operation's key in it (9.7: OpenDAL's `path` and `url`
+    /// contexts put the whole key in the file, which "never holds a key").
+    pub(crate) fn clean(&self, rec: &mut RequestRecord) {
+        rec.redact();
+        if let Some(k) = self.key.get() {
+            rec.hide_key(k);
+        }
     }
 
     /// Run `fut` with this scope installed as the current task-local scope.
@@ -127,7 +146,7 @@ impl OpScope {
 
     pub fn push_request(&self, mut rec: RequestRecord) {
         note_backend_request();
-        rec.redact();
+        self.clean(&mut rec);
         let late = self.with(|d| {
             if d.closed {
                 return Some(rec);
