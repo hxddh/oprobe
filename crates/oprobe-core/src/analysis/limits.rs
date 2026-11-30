@@ -474,52 +474,45 @@ fn stretch_rate(obs: &[Obs]) -> Option<f64> {
     }
     let span_s = span_us as f64 / 1e6;
     let pooled = (span_s >= 0.5 && served >= 10).then(|| served as f64 / span_s)?;
-    Some(
-        runs.iter()
-            .filter_map(|r| run_bound(r))
-            .fold(pooled, f64::max),
-    )
+    let mut bounds: Vec<f64> = runs.iter().flat_map(|r| stretch_bounds(r)).collect();
+    if bounds.is_empty() {
+        return Some(pooled);
+    }
+    bounds.sort_by(f64::total_cmp);
+    let q = bounds[((bounds.len() - 1) as f64 * STRETCH_QUANTILE).round() as usize];
+    Some(pooled.max(q))
 }
 
-/// The best lower bound on a bucket's rate over contiguous stretches of `gaps` (served, µs)
-/// between throttled responses: the bucket holds under one token at both ends of a stretch,
-/// so serving `N` requests in `T` takes a rate above `(N − 1)/T`, whatever it wasted on the
-/// way (a full bucket only serves fewer). 9.7 A2: pooling every gap read low once light (not
-/// idle) traffic let the bucket fill (≈89/s for 100/s); the stretches of heavy traffic hold
-/// the bound tight. A stretch counts from 0.2 s and 20 served: the `− 1` then keeps it 5% or
-/// more below what was served, more than a few milliseconds of clock noise on either end.
-fn run_bound(gaps: &[(u64, i64)]) -> Option<f64> {
-    // Prefix sums of served and seconds.
-    let mut n = vec![0.0f64; gaps.len() + 1];
-    let mut t = vec![0.0f64; gaps.len() + 1];
-    for (i, (s, us)) in gaps.iter().enumerate() {
-        n[i + 1] = n[i] + *s as f64;
-        t[i + 1] = t[i] + *us as f64 / 1e6;
-    }
-    // Some stretch serves `N − λT ≥ 1` (so its bound exceeds λ), at least 0.2 s and 20 long.
-    let beats = |lambda: f64| {
-        let v = |k: usize| n[k] - lambda * t[k];
-        let (mut i, mut lowest) = (0usize, f64::INFINITY);
-        for j in 1..n.len() {
-            while i < j && t[j] - t[i] >= 0.2 && n[j] - n[i] >= 20.0 {
-                lowest = lowest.min(v(i));
-                i += 1;
-            }
-            if v(j) - lowest >= 1.0 {
-                return true;
-            }
+/// The shortest stretch [`stretch_bounds`] reads (s), and the fewest requests served in it.
+const STRETCH_MIN_S: f64 = 0.25;
+const STRETCH_MIN_SERVED: f64 = 20.0;
+/// Which of the stretches' bounds is the rate: the upper quartile.
+const STRETCH_QUANTILE: f64 = 0.75;
+
+/// Lower bounds on a bucket's rate, one per stretch of `gaps` (served, µs) between throttled
+/// responses, the stretches cut one after the other, none shorter than [`STRETCH_MIN_S`]: the
+/// bucket holds under one token at both ends of a stretch, so serving `N` requests in `T`
+/// takes a rate above `(N − 1)/T`, whatever it wasted on the way (a full bucket only serves
+/// fewer). 9.7 A2: pooling every gap read low once light (not idle) traffic let the bucket
+/// fill (≈89/s for 100/s); the stretches of heavy traffic hold the bound tight.
+///
+/// The stretches do not overlap, and the rate is their upper quartile, not their best: the
+/// best of every stretch (9.7) is the one whose ends' timestamp noise shrank it most, and read
+/// a 100/s bucket at 106/s with 3 ms of noise (113/s at 1 000 arrivals/s, up to 136/s), above
+/// the service's limit, where `prove` sizes from it (9.8 A1). Simulated over 40 seeds, the
+/// quartile reads 100.2/s and 101.1/s there (at most 104/s), and 96–99.6/s for the 9.7 case.
+fn stretch_bounds(gaps: &[(u64, i64)]) -> Vec<f64> {
+    let mut out = Vec::new();
+    let (mut n, mut t) = (0.0f64, 0.0f64);
+    for (served, us) in gaps {
+        n += *served as f64;
+        t += *us as f64 / 1e6;
+        if t >= STRETCH_MIN_S && n >= STRETCH_MIN_SERVED {
+            out.push((n - 1.0) / t);
+            (n, t) = (0.0, 0.0);
         }
-        false
-    };
-    if !beats(0.0) {
-        return None;
     }
-    let (mut lo, mut hi) = (0.0f64, n[gaps.len()] / 0.2 + 1.0);
-    for _ in 0..40 {
-        let mid = (lo + hi) / 2.0;
-        if beats(mid) { lo = mid } else { hi = mid }
-    }
-    Some(lo)
+    out
 }
 
 /// The best token bucket over `obs`: `(rate, burst, split)`.
@@ -1843,6 +1836,60 @@ pub(crate) mod tests {
         assert_eq!(s.kind, HypothesisKind::RateLimit, "{hs:#?}");
         let rps = s.params.requests_per_s.unwrap();
         assert!((rps - 100.0).abs() < 8.0, "{rps}");
+    }
+
+    /// 9.8 A1: a bucket's rate is not read above it when the arrival times carry a few
+    /// milliseconds of noise (a loaded client, a remote one). The best of every stretch read
+    /// 100/s at 113/s on average here, the most 136/s.
+    #[test]
+    fn a_bucket_is_not_read_above_its_rate_through_timestamp_noise() {
+        // A deterministic generator: Poisson arrivals at 1 000/s, Gaussian noise of 3 ms.
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut u = move || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((state >> 11) as f64) / ((1u64 << 53) as f64)
+        };
+        let mut reads = Vec::new();
+        for _ in 0..20 {
+            let (mut tokens, mut last, mut t) = (30.0f64, 0.0f64, 0.0f64);
+            let mut obs = Vec::new();
+            while t < 2.0 {
+                tokens = (tokens + (t - last) * 100.0).min(30.0);
+                last = t;
+                let thr = tokens < 1.0;
+                if !thr {
+                    tokens -= 1.0;
+                }
+                let noise = (-2.0 * (1.0 - u()).ln()).sqrt() * (std::f64::consts::TAU * u()).cos();
+                let at = (t * 1e6 + noise * 3_000.0) as i64;
+                obs.push(Obs {
+                    t: at,
+                    level: 1,
+                    thr,
+                    ok: !thr,
+                    ttfb_us: 0,
+                    key: 0,
+                    prefix: 0,
+                    api: 0,
+                    body: (at, at),
+                    bytes_down: 0,
+                    upload: (at, at),
+                    bytes_up: 0,
+                    svc_us: 1_000,
+                });
+                t += -(1.0 - u()).ln() / 1_000.0;
+            }
+            obs.sort_by_key(|o| o.t);
+            reads.push(stretch_rate(&obs).unwrap());
+        }
+        let mean = reads.iter().sum::<f64>() / reads.len() as f64;
+        let most = reads.iter().copied().fold(0.0, f64::max);
+        assert!(
+            mean < 103.0 && most < 108.0,
+            "mean {mean:.1}, most {most:.1}: {reads:.1?}"
+        );
     }
 
     #[test]
