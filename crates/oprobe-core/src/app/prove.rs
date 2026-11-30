@@ -2378,11 +2378,16 @@ fn prove_command(req: &ProveRequest, run: &Run) -> String {
 
 /// The one wall-time budget of a proof: `budget`, else `safety.max_duration` (the CLI's
 /// `--max-duration`).
-fn proof_budget(req: &ProveRequest) -> Result<Option<Duration>> {
+/// The wall-time budget of the whole proof: `--max-duration` (`budget`), else the config
+/// file's `[defaults.budgets] max_duration`. 9.7 E2: the guard took the config's value while
+/// the pacing and `--dry-run` did not, so a trial was cut part-way and the proof exited 4,
+/// although no trial starts that would not end within the budget.
+fn proof_budget(req: &ProveRequest, config_default: Option<&str>) -> Result<Option<Duration>> {
     Ok(req
         .budget
         .as_deref()
         .or(req.safety.max_duration.as_deref())
+        .or(config_default)
         .map(crate::input::duration)
         .transpose()?)
 }
@@ -2583,7 +2588,8 @@ async fn prove_run(
     );
     let mut changed = base.operator.clone();
     changed.apply_edits(&probe_sets)?;
-    let budget = proof_budget(&req)?;
+    let config = ctx.config()?;
+    let budget = proof_budget(&req, config.defaults.budgets.max_duration.as_deref())?;
     let short_warmup = baseline_warmup(&base, &change);
     let (estimate, times) = {
         let rails = super::run::rails(ctx, &base, &req.safety)?;
@@ -3419,6 +3425,25 @@ mod tests {
         assert_eq!(
             throttle_gate(ProveVerdict::Inconclusive, &a, &[], 0.001),
             (ProveVerdict::Inconclusive, None)
+        );
+    }
+
+    /// 9.7 E2: the config file's budget is the proof's budget, as `--max-duration` is.
+    #[test]
+    fn the_config_budget_paces_the_proof() {
+        let req = ProveRequest::default();
+        assert_eq!(proof_budget(&req, None).unwrap(), None);
+        assert_eq!(
+            proof_budget(&req, Some("60s")).unwrap(),
+            Some(Duration::from_secs(60))
+        );
+        let told = ProveRequest {
+            budget: Some("2m".into()),
+            ..ProveRequest::default()
+        };
+        assert_eq!(
+            proof_budget(&told, Some("60s")).unwrap(),
+            Some(Duration::from_secs(120))
         );
     }
 
