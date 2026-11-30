@@ -165,9 +165,18 @@ fn fingerprint(spec: &DatasetSpec, seed: u64) -> String {
 /// Best-effort removal of a failed/cancelled upload (bounded: the service may be unreachable,
 /// which is often why the upload failed in the first place). `admin` is the cleanup operator:
 /// outside the gate that stopped the upload.
+///
+/// A persisted dataset is shared: its keys and bytes follow from its fingerprint, so another
+/// process uploading the same one writes the very objects this one did. When its manifest
+/// exists by now, that process completed it, and nothing is removed (9.7: a run stopped
+/// part-way deleted every key it had started, and the manifest, under a run that was reading
+/// them).
 async fn remove_partial(admin: &Operator, paths: Vec<String>, manifest: &str, persisted: bool) {
     let mut paths = paths;
     if persisted {
+        if admin.stat(manifest).await.is_ok() {
+            return;
+        }
         paths.push(manifest.to_owned());
     }
     if paths.is_empty() {
@@ -569,6 +578,32 @@ mod tests {
             aborts: &aborts,
         };
         Dataset::prepare(via, &spec(), 7, "oprobe-run-x/", true, cancel, &|_| {}).await
+    }
+
+    /// 9.7 E3: a stopped upload of a persisted dataset leaves it alone once another process
+    /// completed it (its manifest exists); without a manifest its partial keys go.
+    #[tokio::test]
+    async fn a_stopped_upload_leaves_a_dataset_another_run_completed() {
+        let dir = tempfile::tempdir().unwrap();
+        let op = Operator::new(opendal::services::Fs::default().root(dir.path().to_str().unwrap()))
+            .unwrap();
+        let keys: Vec<String> = (0..3)
+            .map(|i| format!("oprobe-dataset/f/{i}.bin"))
+            .collect();
+        for k in &keys {
+            op.write(k, vec![1u8; 8]).await.unwrap();
+        }
+        let manifest = "oprobe-dataset/f/_manifest.json";
+        op.write(manifest, "{}").await.unwrap();
+        remove_partial(&op, keys.clone(), manifest, true).await;
+        for k in keys.iter().map(String::as_str).chain([manifest]) {
+            assert!(op.exists(k).await.unwrap(), "{k} was removed");
+        }
+        op.delete(manifest).await.unwrap();
+        remove_partial(&op, keys.clone(), manifest, true).await;
+        for k in &keys {
+            assert!(!op.exists(k).await.unwrap(), "{k} was left");
+        }
     }
 
     /// Only a manifest that does not exist sends a persisted dataset back to upload; a read
