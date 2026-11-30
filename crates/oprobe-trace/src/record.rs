@@ -305,30 +305,22 @@ impl RequestRecord {
         }
     }
 
-    /// Replace `key` (as given, and as a URL quotes it) in the error text with its hashed form.
-    /// A key shorter than 4 bytes is left: it would match inside ordinary words.
-    pub(crate) fn hide_key(&mut self, key: &str) {
-        let key = key.trim_start_matches('/');
-        let Some(err) = self.error.as_mut() else {
-            return;
-        };
-        if key.len() < 4 {
-            return;
-        }
-        let hashed = crate::observe::private_key(key);
-        let quoted: String = key
-            .bytes()
-            .map(|b| match b {
-                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
-                    (b as char).to_string()
-                }
-                _ => format!("%{b:02X}"),
-            })
-            .collect();
-        for form in [key, quoted.as_str()] {
-            if err.contains(form) {
-                *err = err.replace(form, &hashed);
-            }
+    /// Hide the operation's keys in the error text: each of `keys` (the paths its operation
+    /// named: `rename`'s and `copy`'s two, every path of a batch delete) is replaced by its
+    /// hashed form ([`crate::observe::private_key`]):
+    /// - as given;
+    /// - inside any URL, whatever its encoding (OpenDAL's, GCS's `%2F`, a host transport's):
+    ///   a URL naming a key is decoded first;
+    /// - and every `path`, `from`, `to` or `source` of OpenDAL's error context is hashed,
+    ///   known or not (9.8: only one path per operation was hidden, so `rename`'s `from`, a
+    ///   copy's source and a batch delete's other paths reached the file, and a URL key quoted
+    ///   unlike `hide_key`'s quoting was kept).
+    ///
+    /// A key shorter than 4 bytes is not searched for in free text, where it would match
+    /// inside ordinary words; in a context value it is hashed all the same.
+    pub(crate) fn hide_keys(&mut self, keys: &[String]) {
+        if let Some(err) = self.error.as_mut() {
+            *err = without_keys(err, keys);
         }
     }
 
@@ -487,10 +479,163 @@ pub fn classify_http(method: &http::Method, path: &str, query: Option<&str>) -> 
     }
 }
 
+/// `text` as [`RequestRecord::hide_keys`] leaves it.
+fn without_keys(text: &str, keys: &[String]) -> String {
+    let keys: Vec<&str> = keys
+        .iter()
+        .map(|k| k.trim_start_matches('/'))
+        .filter(|k| k.len() >= 4)
+        .collect();
+    let mut out = text.to_owned();
+    for key in &keys {
+        if out.contains(key) {
+            out = out.replace(key, &crate::observe::private_key(key));
+        }
+    }
+    if !keys.is_empty() {
+        out = hide_in_urls(&out, &keys);
+    }
+    hide_context_paths(&out)
+}
+
+/// `text` with every URL that names one of `keys` (once percent-decoded) written decoded, the
+/// key replaced by its hashed form.
+fn hide_in_urls(text: &str, keys: &[&str]) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let next_url = |s: &str| match (s.find("http://"), s.find("https://")) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    while let Some(i) = next_url(rest) {
+        out.push_str(&rest[..i]);
+        let url = &rest[i..];
+        let end = url
+            .find(|c: char| c.is_whitespace() || matches!(c, ',' | '}' | '"' | '\''))
+            .unwrap_or(url.len());
+        let (token, tail) = url.split_at(end);
+        match crate::util::percent_decoded(token) {
+            Some(decoded) if keys.iter().any(|k| decoded.contains(k)) => {
+                let mut d = decoded;
+                for k in keys {
+                    if d.contains(k) {
+                        d = d.replace(k, &crate::observe::private_key(k));
+                    }
+                }
+                out.push_str(&d);
+            }
+            _ => out.push_str(token),
+        }
+        rest = tail;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The context entries that hold an object path in an OpenDAL error.
+const PATH_CONTEXT: [&str; 4] = ["path", "from", "to", "source"];
+
+/// `text` with the value of every path entry of each OpenDAL error context
+/// (`context: { service: fs, from: a/b, to: c/d }`) hashed, unless it already is.
+fn hide_context_paths(text: &str) -> String {
+    const OPEN: &str = "context: { ";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find(OPEN) {
+        out.push_str(&rest[..i + OPEN.len()]);
+        let body = &rest[i + OPEN.len()..];
+        let Some(close) = body.find(" }") else {
+            rest = body;
+            break;
+        };
+        // Entries are `name: value`, joined by `, `; a value holding `, ` stays whole.
+        let mut entries: Vec<String> = Vec::new();
+        for part in body[..close].split(", ") {
+            let named = part
+                .split_once(": ")
+                .is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
+            match entries.last_mut() {
+                Some(last) if !named => {
+                    last.push_str(", ");
+                    last.push_str(part);
+                }
+                _ => entries.push(part.to_owned()),
+            }
+        }
+        let entries: Vec<String> = entries
+            .into_iter()
+            .map(|e| match e.split_once(": ") {
+                Some((name, value))
+                    if PATH_CONTEXT.contains(&name) && !value.is_empty() && !is_hashed(value) =>
+                {
+                    format!("{name}: {}", crate::observe::private_key(value))
+                }
+                _ => e,
+            })
+            .collect();
+        out.push_str(&entries.join(", "));
+        rest = &body[close..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Whether `value` is a key's hashed form already (`dir/#0123456789ab`).
+fn is_hashed(value: &str) -> bool {
+    let name = value.rsplit('/').next().unwrap_or(value);
+    name.len() == 13
+        && name.starts_with('#')
+        && name[1..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use http::Method;
+
+    fn hidden(text: &str, keys: &[&str]) -> String {
+        without_keys(text, &keys.iter().map(|k| (*k).to_owned()).collect::<Vec<_>>())
+    }
+
+    /// 9.8 T1: every path of OpenDAL's error context is hashed, the operation's own or not.
+    #[test]
+    fn every_path_of_an_error_context_is_hidden() {
+        let e = hidden(
+            "NotFound (permanent) at rename, context: { service: fs, from: tenant-acme/salary-src.csv, to: dst/rename-target.csv } => entity not found",
+            &["dst/rename-target.csv"],
+        );
+        assert!(!e.contains("salary-src") && !e.contains("rename-target"), "{e}");
+        assert!(e.contains("service: fs, from: tenant-acme/#"), "{e}");
+        assert!(e.contains(" } => entity not found"), "{e}");
+        // A value holding `, ` stays whole; one already hashed is kept as it is.
+        let e = hidden(
+            "at write, context: { path: a/b, c.csv, written: 3, source: dst/#0123456789ab }",
+            &[],
+        );
+        assert!(!e.contains("b, c.csv"), "{e}");
+        assert!(e.contains("written: 3, source: dst/#0123456789ab }"), "{e}");
+    }
+
+    /// 9.8 T2: a key in a URL is found whatever the encoding: OpenDAL's (which leaves `()`),
+    /// GCS's (`/` as `%2F`), or none.
+    #[test]
+    fn a_key_in_a_url_is_hidden_whatever_its_encoding() {
+        let key = "reports/payroll (final).csv";
+        for url in [
+            "http://127.0.0.1:9/reports/payroll%20(final).csv",
+            "https://storage.googleapis.com/storage/v1/b/bk/o/reports%2Fpayroll%20%28final%29.csv?alt=json",
+        ] {
+            let e = hidden(
+                &format!("send http request: Unexpected at reqwest::send, context: {{ url: {url} }} => send"),
+                &[key],
+            );
+            assert!(!e.contains("payroll") && !e.contains("final"), "{e}");
+            assert!(e.contains("reports/#"), "{e}");
+        }
+        // A URL that names no key is left as written.
+        let e = hidden("context: { url: http://h/other%20thing }", &[key]);
+        assert!(e.contains("http://h/other%20thing"), "{e}");
+    }
 
     /// The abort of an upload is told from its chunks whatever the parameter's spelling: a
     /// GCS resumable session (`upload_id`, cancelled by a DELETE) and S3's `uploadId`.

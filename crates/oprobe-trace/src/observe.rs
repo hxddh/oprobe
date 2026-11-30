@@ -610,7 +610,7 @@ impl Observer {
         }
         let started = Instant::now();
         let scope = OpScope::new_at(true, started, Some(self.recorder.clone()));
-        scope.set_key(path);
+        scope.add_key(path);
         self.recorder.op_started_at(scope.id, started);
         Some(OpState {
             scope,
@@ -925,6 +925,9 @@ impl Service for OpService {
         } else {
             self.obs.start("copy", to)
         };
+        if let Some(st) = &st {
+            st.scope.add_key(from);
+        }
         let inner = match in_sync_scope(&st, || self.inner.copy(ctx, from, to, args)) {
             Ok(i) => i,
             Err(e) => return Err(self.obs.failed_start(st, e)),
@@ -948,8 +951,16 @@ impl Service for OpService {
         to: &str,
         args: OpRename,
     ) -> Result<RpRename> {
-        self.one("rename", to, self.inner.rename(ctx, from, to, args))
-            .await
+        if OpScope::current().is_some() {
+            return self.inner.rename(ctx, from, to, args).await;
+        }
+        let g = OpGuard::new(&self.obs, "rename", to);
+        if let Some(st) = &g.st {
+            st.scope.add_key(from);
+        }
+        let r = in_scope(&g.st, self.inner.rename(ctx, from, to, args)).await;
+        g.finish(r.as_ref().err());
+        r
     }
 
     async fn restore(
@@ -1291,6 +1302,9 @@ impl oio::Write for OpWriter {
 
     async fn copy_from(&mut self, path: &str, args: OpRead, range: BytesRange) -> Result<()> {
         let n = range.size().unwrap_or(0);
+        if let Some(st) = &self.st {
+            st.scope.add_key(path);
+        }
         let inner = self.inner.as_mut().ok_or_else(|| ended("writer"))?;
         let r = call_in(&self.obs, &self.st, inner.copy_from(path, args, range)).await;
         if let (Ok(()), Some(st)) = (&r, self.st.as_mut()) {
@@ -1409,6 +1423,9 @@ impl oio::Delete for OpDeleter {
             if OpScope::current().is_none() {
                 self.st = self.obs.start("delete", path);
             }
+        }
+        if let Some(st) = &self.st {
+            st.scope.add_key(path);
         }
         let inner = self.inner.as_mut().ok_or_else(|| ended("deleter"))?;
         let r = call_in(&self.obs, &self.st, inner.delete(path, args)).await;

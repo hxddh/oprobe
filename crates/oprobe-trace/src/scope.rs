@@ -63,6 +63,9 @@ pub struct OpScopeData {
     pub exported_requests: usize,
 }
 
+/// The most paths one operation remembers to hide (a batch delete names many).
+const MAX_KEYS: usize = 64;
+
 /// Collects everything that happened underneath one logical operation.
 #[derive(Debug)]
 pub struct OpScope {
@@ -77,9 +80,10 @@ pub struct OpScope {
     /// Where requests that finish after the operation completed go (OpenDAL background tasks
     /// still running, response bodies dropped late), so they are counted, not lost.
     late: Option<Arc<Recorder>>,
-    /// The operation's path, never recorded: an error text that names it gets the path's
-    /// hashed form instead ([`RequestRecord::hide_key`]).
-    key: std::sync::OnceLock<String>,
+    /// The paths the operation names, never recorded: an error text that names one gets its
+    /// hashed form instead ([`RequestRecord::hide_keys`]). At most [`MAX_KEYS`]; past that, a
+    /// path in OpenDAL's error context is still hashed.
+    keys: Mutex<Vec<String>>,
 }
 
 /// Await-tree key of a sub-task spawned on behalf of operation `.0`.
@@ -102,22 +106,26 @@ impl OpScope {
             tree: Mutex::new(None),
             subtasks: AtomicU64::new(0),
             late,
-            key: std::sync::OnceLock::new(),
+            keys: Mutex::new(Vec::new()),
         })
     }
 
-    /// The operation's path, for [`OpScope::clean`] (set once).
-    pub(crate) fn set_key(&self, path: &str) {
-        let _ = self.key.set(path.to_owned());
+    /// A path the operation names, for [`OpScope::clean`]: its own, `rename`'s and `copy`'s
+    /// source, each path of a batch delete.
+    pub(crate) fn add_key(&self, path: &str) {
+        let mut keys = self.keys.lock().unwrap_or_else(|e| e.into_inner());
+        if keys.len() < MAX_KEYS && !keys.iter().any(|k| k == path) {
+            keys.push(path.to_owned());
+        }
     }
 
     /// `rec` as it may be recorded or exported: without the credentials of any URL in its
-    /// error text, and without this operation's key in it (9.7: OpenDAL's `path` and `url`
+    /// error text, and without this operation's keys in it (9.7: OpenDAL's `path` and `url`
     /// contexts put the whole key in the file, which "never holds a key").
     pub(crate) fn clean(&self, rec: &mut RequestRecord) {
         rec.redact();
-        if let Some(k) = self.key.get() {
-            rec.hide_key(k);
+        if rec.error.is_some() {
+            rec.hide_keys(&self.keys.lock().unwrap_or_else(|e| e.into_inner()));
         }
     }
 
