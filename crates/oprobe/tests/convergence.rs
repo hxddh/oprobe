@@ -644,7 +644,11 @@ fn a_steady_run_of_a_queueing_service_says_how_to_vary_the_load() {
     assert!(!h.contains("prove") && !h.contains("Inconclusive"), "{h}");
     if r["findings"].as_array().unwrap().is_empty() {
         assert!(h.contains("The load was not varied"), "{h}");
-        assert!(h.contains("--set shape=ramp:"), "{h}");
+        // One next step (9.8 U1): the run's own at a higher load, or a ramp when it has none.
+        assert!(
+            h.contains("the next step runs it at a higher load") || h.contains("--set shape=ramp:"),
+            "{h}"
+        );
     }
 }
 
