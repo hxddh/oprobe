@@ -122,10 +122,11 @@ pub fn atomic_replace(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Create (or truncate) `path` for writing, readable by its owner only (`0600` on unix).
+/// Create (or truncate) `path` for writing (and reading back), readable by its owner only (`0600`
+/// on unix).
 pub fn private_file(path: &Path) -> std::io::Result<std::fs::File> {
     let mut o = std::fs::OpenOptions::new();
-    o.write(true).create(true).truncate(true);
+    o.read(true).write(true).create(true).truncate(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;

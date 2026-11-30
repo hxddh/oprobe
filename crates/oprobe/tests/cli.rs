@@ -1511,7 +1511,10 @@ fn show_compares_multiple_runs_and_prove_saves_when_improved() {
     // saved file, with the change last so the run's own `--set` cannot undo it).
     let next = pv["run_command"].as_str().unwrap();
     assert!(
-        next.starts_with(&format!("oprobe run {}", save_path.display())),
+        next.starts_with(&format!(
+            "oprobe run {}",
+            oprobe_core::model::spec::shell_quote(&save_path.display().to_string())
+        )),
         "{next}"
     );
     assert!(
