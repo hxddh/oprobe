@@ -1060,14 +1060,11 @@ impl Finisher {
         scope: &Option<Arc<OpScope>>,
         rec: &Option<Arc<Recorder>>,
     ) {
-        // Cleaned before any exporter sees it (9.7: `on_request_end` got the raw error text,
+        // Cleaned before any exporter sees it (9.7: an exporter could get the raw error text,
         // credentials and key included); the scope and the recorder clean it again, harmlessly.
         match scope {
             Some(s) => s.clean(&mut record),
             None => record.redact(),
-        }
-        if let Some(r) = rec {
-            r.export_request_end(&record);
         }
         match scope {
             Some(s) => s.push_request(record),
@@ -1304,9 +1301,6 @@ impl Entered {
             tcp: None,
             detail: None,
         };
-        if let Some(r) = recorder {
-            r.export_request_start(&record);
-        }
         let cancel = CancelGuard {
             record: Some(record.clone()),
             t_start,
@@ -1435,7 +1429,7 @@ impl HttpTransport for FidelityTransport {
             ),
             None => None,
         };
-        let inflight = InflightGuard::start(recorder.clone());
+        let inflight = InflightGuard::start(recorder.clone(), &record);
         let t_ready = Instant::now();
         cancel_guard.set_ready(t_ready);
         record.timing.queue_us = t_ready.saturating_duration_since(t_start).as_micros() as u64;
@@ -1849,9 +1843,10 @@ mod tests {
             "{err}"
         );
         // What the exporter saw, and the rows.
-        // 9.7: `on_request_end` gets the request cleaned too (it got the raw error text).
+        // 9.7: `on_request_end` gets the request as it was announced in flight, before any
+        // error text (it got the raw one, credentials included).
         let ended = errors.1.lock().unwrap().clone();
-        assert_eq!(ended.len(), 1, "{ended:?}");
+        assert!(ended.is_empty(), "{ended:?}");
         let errors = errors.0.lock().unwrap().clone();
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(errors[0].starts_with("send http request"), "{errors:?}");
