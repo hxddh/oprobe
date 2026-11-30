@@ -473,6 +473,39 @@ mod tests {
         hold.notify_one();
         assert_eq!(read.await.unwrap().unwrap(), b"hello");
         assert_eq!(meters.gauge(ACTIVE_REQUESTS).1, 0);
+        // 9.7 T6: with `max_inflight(1)`, requests queued for the permit are not in flight.
+        let meters2 = Meters::new();
+        let cfg = config(&meters2.meter())
+            .https(false)
+            .proxy(None)
+            .max_inflight(1);
+        let (layer2, _h2) = crate::layer(cfg);
+        let op2 = opendal_core::Operator::new(
+            opendal_service_http::Http::default().endpoint(&format!("http://{}", server.addr)),
+        )
+        .unwrap()
+        .layer(layer2);
+        let reads: Vec<_> = (0..3)
+            .map(|_| {
+                let op2 = op2.clone();
+                tokio::spawn(async move { op2.read("k").await.map(|b| b.to_vec()) })
+            })
+            .collect();
+        arrived.notified().await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(
+            meters2.gauge(ACTIVE_REQUESTS).1,
+            1,
+            "queued requests counted"
+        );
+        for _ in 0..3 {
+            hold.notify_one();
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        for r in reads {
+            assert_eq!(r.await.unwrap().unwrap(), b"hello");
+        }
+        assert_eq!(meters2.gauge(ACTIVE_REQUESTS).1, 0);
         // A request whose future is dropped while it waits ends too.
         let cut = tokio::time::timeout(std::time::Duration::from_millis(50), op.read("k")).await;
         assert!(cut.is_err());

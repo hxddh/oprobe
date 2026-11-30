@@ -89,7 +89,7 @@ impl HttpTransport for WrappedTransport {
             ),
             None => None,
         };
-        let inflight = InflightGuard::start(recorder.clone());
+        let inflight = InflightGuard::start(recorder.clone(), &record);
         let t_ready = Instant::now();
         cancel.set_ready(t_ready);
         record.timing.queue_us = t_ready.saturating_duration_since(t_start).as_micros() as u64;

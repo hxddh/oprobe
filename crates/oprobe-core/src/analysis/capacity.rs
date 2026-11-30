@@ -387,8 +387,8 @@ pub fn estimate_pooled(trials: &[PooledTrial<'_>], inputs: &FitInputs) -> Capaci
     c
 }
 
-fn estimate_ceiling(reqs: &[ReqRow], ops: &[OpRow], window: Window) -> Capacity {
-    let reqs: Vec<&ReqRow> = reqs.iter().filter(|q| window.contains(q.t_us)).collect();
+fn estimate_ceiling(all: &[ReqRow], ops: &[OpRow], window: Window) -> Capacity {
+    let reqs: Vec<&ReqRow> = all.iter().filter(|q| window.contains(q.t_us)).collect();
     let ops: Vec<&OpRow> = ops.iter().filter(|o| window.contains(o.t_us)).collect();
     let mut cap = Capacity {
         per_op: op_shape(&reqs, &ops),
@@ -398,17 +398,30 @@ fn estimate_ceiling(reqs: &[ReqRow], ops: &[OpRow], window: Window) -> Capacity 
         cap.confidence_reason = "no request rows in the window".into();
         return cap;
     }
-    // Arrival levels: requests in flight when each request arrived (itself included).
+    // Arrival levels: requests in flight when each request arrived (itself included), those
+    // that started before the window and still ran in it included (9.7 A1: they were cut
+    // with the rows, so a window that starts mid-run read levels 1, 2, 3… at its start, and
+    // a cap's throttles there read as throttles far below it). They are in flight; they are
+    // not arrivals of the window.
     let iv: Vec<(i64, i64)> = reqs.iter().map(|q| interval(q)).collect();
     let mut ev: Vec<(i64, i32, usize)> = Vec::with_capacity(iv.len() * 2);
     for (i, (s, e)) in iv.iter().enumerate() {
         ev.push((*s, 1, i));
         ev.push((*e, -1, i));
     }
+    let from = iv.iter().map(|x| x.0).min().unwrap_or(0);
+    let mut carried = 0i64;
+    for q in all.iter().filter(|q| q.t_us < window.from_us) {
+        let (s, e) = interval(q);
+        if s < from && e > from {
+            carried += 1;
+            ev.push((e, -1, usize::MAX));
+        }
+    }
     // At the same instant, ends (-1) come before starts (+1).
     ev.sort_unstable_by_key(|e| (e.0, e.1));
     let mut levels: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
-    let (mut cur, mut peak) = (0i64, 0i64);
+    let (mut cur, mut peak) = (carried, carried);
     let (mut area, mut last) = (0f64, ev[0].0);
     let first = ev[0].0;
     let mut end_t = first;
@@ -418,7 +431,7 @@ fn estimate_ceiling(reqs: &[ReqRow], ops: &[OpRow], window: Window) -> Capacity 
         end_t = *t;
         cur += i64::from(*d);
         peak = peak.max(cur);
-        if *d > 0 {
+        if *d > 0 && *i != usize::MAX {
             let e = levels.entry(cur.max(1) as u64).or_default();
             e.0 += 1;
             if reqs[*i].is_throttle() {
@@ -734,9 +747,22 @@ impl Capacity {
         match sel.kind {
             HypothesisKind::InflightLimit => {
                 self.rate_ceiling_requests_per_s = None;
-                if self.inflight_ceiling.is_none()
-                    && let Some(c) = sel.params.ceiling_inflight_count
-                {
+                // One ceiling: the hypothesis's, which moves past the levels above the likeliest
+                // split that were served cleanly. The chart read the split itself, so the
+                // finding (and `prove`'s start) could say k + 1 while the chart said k (9.7 A4);
+                // the confidence is the lower of the two.
+                if let (Some(ceil), Some(c)) = (
+                    self.inflight_ceiling.as_mut(),
+                    sel.params.ceiling_inflight_count,
+                ) {
+                    ceil.requests = c as f64;
+                    ceil.lo = ceil.lo.min(c as f64);
+                    ceil.hi = ceil.hi.max(c as f64 + 1.0);
+                    if sel.confidence < self.confidence {
+                        self.confidence = sel.confidence;
+                        self.confidence_reason = sel.evidence.join("; ");
+                    }
+                } else if let Some(c) = sel.params.ceiling_inflight_count {
                     self.inflight_ceiling = Some(Ceiling {
                         requests: c as f64,
                         lo: c as f64,
@@ -783,6 +809,37 @@ impl Capacity {
 mod tests {
     use super::*;
     use crate::analysis::outliers::test_req;
+
+    /// 9.7 A4: the chart's ceiling is the finding's. The selected hypothesis moved past a
+    /// level served cleanly (25) while the estimate kept the split (24), and its confidence
+    /// was the estimate's own.
+    #[test]
+    fn the_chart_and_the_finding_read_one_ceiling() {
+        use crate::analysis::hypothesis::HypothesisParams;
+        let mut c = Capacity {
+            inflight_ceiling: Some(Ceiling {
+                requests: 24.0,
+                lo: 23.0,
+                hi: 26.0,
+            }),
+            confidence: Confidence::High,
+            hypotheses: vec![Hypothesis {
+                kind: HypothesisKind::InflightLimit,
+                params: HypothesisParams {
+                    ceiling_inflight_count: Some(25),
+                    ..Default::default()
+                },
+                confidence: Confidence::Medium,
+                selected: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        c.reconcile();
+        let ceil = c.inflight_ceiling.unwrap();
+        assert_eq!((ceil.requests, ceil.lo, ceil.hi), (25.0, 23.0, 26.0));
+        assert_eq!(c.confidence, Confidence::Medium);
+    }
 
     /// A closed-loop run against a server that throttles above `limit` in flight: `workers`
     /// workers, each op issuing `shape` (sequential groups of parallel requests) of `ms` each;
@@ -868,6 +925,31 @@ mod tests {
         }
         reqs.sort_by_key(|q| q.t_us);
         (reqs, ops)
+    }
+
+    /// 9.7 A1: a window that starts while requests are in flight counts them. Rows were cut
+    /// to the window before the in-flight sweep, so its first arrivals read levels 1, 2, 3…,
+    /// and the cap's throttles there landed "below the ceiling".
+    #[test]
+    fn a_window_that_starts_mid_run_counts_what_is_already_in_flight() {
+        let (reqs, ops) = synthetic(30, 24, &[1], 5, 60);
+        let mid = reqs[reqs.len() / 2].t_us;
+        let c = estimate(
+            &reqs,
+            &ops,
+            Window {
+                from_us: mid,
+                to_us: i64::MAX,
+            },
+        );
+        assert!(c.observed.throttled_requests_count > 0);
+        let lowest = c.observed.min_throttled_inflight_count.unwrap();
+        assert!(
+            lowest > 24,
+            "a throttle at {lowest} in flight, the cap is 24"
+        );
+        let ce = c.inflight_ceiling.expect("ceiling");
+        assert!(ce.lo <= 24.0 && 24.0 < ce.hi, "{ce:?}");
     }
 
     #[test]

@@ -66,15 +66,49 @@ const VALID_ON_BROKEN_RUNS: &[&str] = &[
 /// The share of the effect a limit model must explain for `high` confidence (T8).
 pub const HIGH_EXPLAINS_RATIO: f64 = 0.7;
 
+/// What the remedy at `path` costs besides what it fixes, when it costs something (9.4): its
+/// key (`cache`, `tail_cut` or `concurrent_chunks`, the app's `tradeoff.*` catalog entries)
+/// and the note in words. `prove` measures the cost: requests per operation and bytes moved
+/// per byte read.
+pub fn trade_off(path: &str) -> Option<(&'static str, &'static str)> {
+    if path.starts_with("layers.cache") {
+        Some((
+            "cache",
+            "FoyerLayer caches whole objects: a small range read fetches its whole object once, and a change written by another process is seen only after the entry is evicted",
+        ))
+    } else if path.starts_with("layers.tail_cut") {
+        Some((
+            "tail_cut",
+            "each cut request is sent again: more requests per operation, and more bytes when the cut one had started its body",
+        ))
+    } else if path == "read.concurrent" {
+        Some((
+            "concurrent_chunks",
+            "each read becomes several range requests: more requests per operation",
+        ))
+    } else {
+        None
+    }
+}
+
+/// How [`remedy`] appends a trade-off note to the remedy's sentence.
+pub fn with_trade_off(text: &str, note: &str) -> String {
+    format!("{text}; trade-off: {note}")
+}
+
 /// The remedy of `code` (`variant` picks between the two paths of `small_ranges` and
-/// `cold_connections`): the path, the OpenDAL API, whether prove sizes it, and the sentence.
+/// `cold_connections`): the path, the OpenDAL API, whether prove sizes it, and the sentence,
+/// with the remedy's trade-off when it has one (9.7: the JSON did not carry it).
 pub fn remedy(code: &str, variant: Option<&str>) -> Remedy {
     let r = |path: Option<&str>, with: &[&str], opendal: &str, sized: bool, text: &str| Remedy {
         path: path.map(str::to_owned),
         with: with.iter().map(|s| (*s).to_owned()).collect(),
         opendal: opendal.to_owned(),
         sized,
-        text: text.to_owned(),
+        text: match path.and_then(trade_off) {
+            Some((_, note)) => with_trade_off(text, note),
+            None => text.to_owned(),
+        },
         next: None,
     };
     match (code, variant) {

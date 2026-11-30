@@ -16,7 +16,7 @@
 
 1. **Profile（剖析）。** 让一个工作负载流经某个 operator（`oprobe run s3://bucket/prefix`），或者打开 [`oprobe-trace`](docs/embedding.md) 在生产环境写下的 `.oprobe` 文件。
 2. **Explain（解释）。** 每条发现都给出原因、作为证据的请求本身，以及**唯一一个** OpenDAL 补救措施。它不给数字：单次运行没有改变负载，无法为改动定量。
-3. **Prove（证明）。** `oprobe prove` 交错运行当前 operator 与加上补救措施后的 operator（A B A B …），在补救措施有大小时扫描这一个维度，并按你的目标（默认 goodput，或 p99）做出判断。结果是一份可以直接复制的**已证明的 layer diff**。
+3. **Prove（证明）。** `oprobe prove` 交错运行当前 operator 与加上补救措施后的 operator（A B A B …），在补救措施有大小时扫描这一个维度，并按该发现的目标（限流类用 p99，其余用 goodput；也可自行指定）做出判断。改动更好时，结果是一份可以直接复制的**已证明的 layer diff**；否则会说明改动未被证明。
 
 ## 60 秒上手
 
@@ -29,13 +29,13 @@ oprobe prove last                # 对首要发现的补救措施做 A/B 测试�
 oprobe                           # 应用：运行记录、Profile、Operator、对比
 ```
 
-`oprobe demo` 即 `oprobe run lab://demo`：一个本地 S3，让每第 40 个请求变成等待 250 ms 的拖尾（并在超过 40 个并发请求时限流）。简报最多列出三条发现，每条附上以 `op.toml` 路径表示的补救措施和下一条命令。`prove last` 交替运行当前 operator（A）与补救后的 operator（B）的试验，最后给出 diff（这次用时 54 秒）：
+`oprobe demo` 即 `oprobe run lab://demo`：一个本地 S3，让每第 40 个请求变成等待 250 ms 的拖尾（并在超过 40 个并发请求时限流）。简报最多列出三条发现，每条附上以 `op.toml` 路径表示的补救措施和下一条命令。`prove last` 交替运行当前 operator（A）与补救后的 operator（B）的试验，最后给出 diff（这次用时 31 秒）：
 
 ```text
-improved on goodput: +33.3 %, 95 % interval [+26.9, +40.1] (3 pairs of trials, noise ±2.0 %) · lab://demo (local lab)
-secondary (not decisive; 95 % intervals): p99 -68.5 % [-70.0, -66.9] · throttled 0.00 % → 0.00 % · errors 0.00 % → 0.00 %
+improved on goodput: +35.0 %, 95 % interval [+22.2, +49.2] (3 pairs of trials, noise ±2.0 %) · lab://demo (local lab)
+secondary (not decisive; 95 % intervals): p99 -68.4 % [-70.0, -66.8] · requests/op +2.6 % [-2.4, +7.8] · bytes moved/byte +0.8 % [-4.1, +6.0] · throttled 0.00 % → 0.00 % · errors 0.00 % → 0.00 %
 note: TailCutLayer re-issues through RetryLayer: its first backoff is shortened so a cut request is retried at once; trials warm up 11.5 s because the layer ignores its first 10 s
-+ TailCutLayer::builder().safety_factor(1.5).min_samples(32).min_deadline(Duration::from_millis(50)).max_deadline(Duration::from_secs(60)).build()
++ TailCutLayer::builder().safety_factor(1.5).min_samples(32).min_deadline(Duration::from_millis(50)).max_deadline(Duration::from_secs(10)).build()
 ~ RetryLayer::new().with_min_delay(Duration::from_millis(20))
 op.toml:
 [layers]
@@ -100,7 +100,7 @@ version = "auto"                # auto | h1 | h2
 
 ```toml
 [dependencies]
-oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v9.6.0" }   # 尚未发布到 crates.io
+oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v9.7.0" }   # 尚未发布到 crates.io
 ```
 
 ```rust
@@ -113,19 +113,19 @@ handle.save("prod.oprobe")?;          // 之后：oprobe show prod.oprobe
 
 ## 应用
 
-不带参数运行 `oprobe`：有显示器时是原生窗口，否则在终端中打开同一个应用（SSH 下也可用）。四个视图：**运行记录**、**Profile**（结论、时间去向、最慢操作的请求瀑布图、时间线、热力图）、**Operator**（你的 layer 栈与每条补救措施并列：切换一个 layer，点 *Prove*，看 A/B 对实时流入，复制 diff）以及**对比**。界面支持简体中文和英文，跟随系统语言，也可在应用内切换。[更多 →](docs/app.md)
+不带参数运行 `oprobe`：有显示器时是原生窗口，否则在终端中打开同一个应用（SSH 下也可用）。Linux 上原生窗口需要 `oprobe-desktop` 版本（依赖 GTK 4）；`install.sh` 安装的是终端应用。四个视图：**运行记录**、**Profile**（结论、时间去向、最慢操作的请求瀑布图、时间线、热力图）、**Operator**（你的 layer 栈与每条补救措施并列：切换一个 layer，点 *Prove*，看 A/B 对实时流入，复制 diff）以及**对比**。界面支持简体中文和英文，跟随系统语言，也可在应用内切换。[更多 →](docs/app.md)
 
 ## 脚本与智能体
 
 每个命令都可以用 `-o json` 输出一个 JSON 文档（stdout 只有结果，进度写到 stderr）；错误带有稳定的错误码和退出码（0 成功 · 1 运行时 · 2 用法 · 3 prove 结果为 worse · 4 预算 · 5 安全 · 130 中断）；JSON Schema 在 [`schemas/`](schemas)。命令行与 JSON 输出只有英文。智能体请看 [`skills/oprobe/SKILL.md`](skills/oprobe/SKILL.md) 和 [llms.txt](llms.txt)。
 
-CI 中支持两种用法：
+退出码是给脚本用的约定。oprobe 是性能分析工具，不是 CI 门禁：共享存储上的 profile 每次运行都会波动，用它做门禁要谨慎。两种用法：
 
 ```sh
-# Profile 为 critical 时让任务失败。
+# Profile 为 critical 时停止。
 oprobe run s3://bucket/bench --existing data/ --max-requests 20000 -o json \
   | jq -e '.runs[0].report.verdict.level != "critical"'
-# 改动让 operator 变差时让任务失败：prove 以 3 退出。
+# 改动让 operator 变差时停止：prove 以 3 退出。
 oprobe prove last --with layers.retry.max_times=5 --max-duration 5m -o json > prove.json
 ```
 
@@ -136,7 +136,7 @@ oprobe prove last --with layers.retry.max_times=5 --max-duration 5m -o json > pr
 | macOS / Linux | `curl -fsSL https://github.com/hxddh/oprobe/releases/latest/download/install.sh \| sh`（`-s -- --cli` 只装命令行，不含应用） |
 | Windows | `irm https://github.com/hxddh/oprobe/releases/latest/download/install.ps1 \| iex` 或 `.msi` |
 | Debian / Ubuntu、Fedora / RHEL | 发布页上的 `.deb` / `.rpm` |
-| Rust（从源码） | `cargo install --locked --git https://github.com/hxddh/oprobe --tag v9.6.0 oprobe`（`--no-default-features --features cli` 只装命令行；Linux 上 `--features gui` 启用原生窗口） |
+| Rust（从源码） | `cargo install --locked --git https://github.com/hxddh/oprobe --tag v9.7.0 oprobe`（`--no-default-features --features cli` 只装命令行；Linux 上 `--features gui` 启用原生窗口） |
 
 macOS 和 Windows 安装包**没有代码签名**：首次打开需要确认一次（[方法](docs/install.md#first-open-of-unsigned-packages)）。每个文件在 `SHA256SUMS` 中都有 SHA-256，并带有 SLSA 构建来源证明；安装脚本会校验 SHA-256，并在 GitHub CLI 已登录时校验来源证明（[校验方法](docs/install.md#verifying-a-download)）。
 

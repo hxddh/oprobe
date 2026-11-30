@@ -18,7 +18,7 @@ global, and oprobe-trace moves with OpenDAL (9.4.0 took 0.33, and 9.6 went back 
 
 ```toml
 [dependencies]
-oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v9.6.0" }
+oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v9.7.0" }
 ```
 
 `oprobe-trace` is not on crates.io yet: the git dependency above is the one that resolves today
@@ -169,7 +169,9 @@ let cfg = oprobe_trace::Config::default().exporter(std::sync::Arc::new(Slow));
 ```
 
 - **OpenTelemetry** (feature `otel`, `opentelemetry` 0.32): `oprobe_trace::otel::config(&meter)`
-  records two histograms, in seconds:
+  records seven instruments (durations in seconds, sizes in bytes). The set is fixed (9.7): it
+  covers the HTTP requests beneath OpenDAL, and the rest of monitoring is OpenDAL's own metrics
+  layers'.
   - `http.client.request.duration`, the standard metric of the HTTP semantic conventions:
     **exactly once per HTTP request**, with standard attributes only (`http.request.method`,
     `server.address`, `server.port`, and `http.response.status_code`,
@@ -193,9 +195,10 @@ let cfg = oprobe_trace::Config::default().exporter(std::sync::Arc::new(Slow));
     `network` or `other`. Your own `Exporter` hears them in `on_retry`.
   - `http.client.active_requests` (an up-down counter, 9.5): the HTTP requests in flight now,
     by `http.request.method`, `server.address` and `server.port`: the live count behind the
-    in-flight ceiling oprobe fits. Your own `Exporter` hears each request's start and end in
-    `on_request_start` and `on_request_end` (exactly one end per start, however the request
-    ends).
+    in-flight ceiling oprobe fits. A request waiting for its `max_inflight` permit is not in
+    flight yet (9.7: it was counted while it queued). Your own `Exporter` hears each request's
+    start and end in `on_request_start` and `on_request_end` (exactly one end per start, however
+    the request ends), with a record already redacted, as every hook's is (9.7).
 
   Backend calls of `memory` and `fs` are not HTTP requests and are in neither. Operation
   durations and cache metrics are not repeated: use OpenDAL's own metrics layers for them.
@@ -320,7 +323,7 @@ oprobe binary and has no semver promise; do not enable it.
 `oprobe.trace/9` is one JSON document, readable without oprobe:
 
 ```text
-{ "format": "oprobe.trace/9", "oprobe_trace_version": "9.3.2", "created_at": "…",
+{ "format": "oprobe.trace/9", "oprobe_trace_version": "9.7.0", "created_at": "…",
   "service": { "scheme": "s3", "name": "my-bucket", "root": "/data/", "http_version": "auto", "keep_alive": true },
   "snapshot": { … }, "rows": { "ops": [ … ], "reqs": [ … ], "info": { … }, "sampling": { … } } }
 ```

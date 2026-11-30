@@ -238,9 +238,9 @@ pub struct ProveArgs {
     /// The change to prove instead of the finding's remedy, repeatable: PATH=VALUE
     #[arg(long = "with", value_name = "PATH=VALUE", value_parser = parse::key_value)]
     pub with: Vec<String>,
-    /// What the change is judged on
-    #[arg(long, value_enum, default_value_t = ObjectiveArg::Goodput)]
-    pub objective: ObjectiveArg,
+    /// What the change is judged on (default: the finding's own, p99 for throttling and rate_limit, else goodput)
+    #[arg(long, value_enum)]
+    pub objective: Option<ObjectiveArg>,
     /// Share of throttled requests a sized value may cause, e.g. 0.1% or 0.001 (default 0.1%)
     #[arg(long, value_name = "RATIO", value_parser = parse::share, allow_hyphen_values = true)]
     pub max_throttle: Option<String>,

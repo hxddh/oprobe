@@ -1056,12 +1056,15 @@ impl Finisher {
     }
 
     pub(super) fn emit(
-        record: RequestRecord,
+        mut record: RequestRecord,
         scope: &Option<Arc<OpScope>>,
         rec: &Option<Arc<Recorder>>,
     ) {
-        if let Some(r) = rec {
-            r.export_request_end(&record);
+        // Cleaned before any exporter sees it (9.7: an exporter could get the raw error text,
+        // credentials and key included); the scope and the recorder clean it again, harmlessly.
+        match scope {
+            Some(s) => s.clean(&mut record),
+            None => record.redact(),
         }
         match scope {
             Some(s) => s.push_request(record),
@@ -1298,9 +1301,6 @@ impl Entered {
             tcp: None,
             detail: None,
         };
-        if let Some(r) = recorder {
-            r.export_request_start(&record);
-        }
         let cancel = CancelGuard {
             record: Some(record.clone()),
             t_start,
@@ -1429,7 +1429,7 @@ impl HttpTransport for FidelityTransport {
             ),
             None => None,
         };
-        let inflight = InflightGuard::start(recorder.clone());
+        let inflight = InflightGuard::start(recorder.clone(), &record);
         let t_ready = Instant::now();
         cancel_guard.set_ready(t_ready);
         record.timing.queue_us = t_ready.saturating_duration_since(t_start).as_micros() as u64;
@@ -1800,11 +1800,14 @@ mod tests {
         assert_eq!(strip_tls(&ours), strip_tls(&opendal));
     }
 
-    struct Errors(Mutex<Vec<String>>);
+    struct Errors(Mutex<Vec<String>>, Mutex<Vec<String>>);
 
     impl crate::Exporter for Errors {
         fn on_request(&self, r: &RequestRecord) {
             self.0.lock().unwrap().extend(r.error.clone());
+        }
+        fn on_request_end(&self, r: &RequestRecord) {
+            self.1.lock().unwrap().extend(r.error.clone());
         }
     }
 
@@ -1815,7 +1818,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_request_never_leaks_its_presigned_url() {
         let recorder = Recorder::always_on(64);
-        let errors = Arc::new(Errors(Mutex::new(Vec::new())));
+        let errors = Arc::new(Errors(Mutex::new(Vec::new()), Mutex::new(Vec::new())));
         recorder.set_exporter(errors.clone());
         let cfg = TransportConfig {
             proxy: Some(None),
@@ -1840,6 +1843,10 @@ mod tests {
             "{err}"
         );
         // What the exporter saw, and the rows.
+        // 9.7: `on_request_end` gets the request as it was announced in flight, before any
+        // error text (it got the raw one, credentials included).
+        let ended = errors.1.lock().unwrap().clone();
+        assert!(ended.is_empty(), "{ended:?}");
         let errors = errors.0.lock().unwrap().clone();
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(errors[0].starts_with("send http request"), "{errors:?}");
@@ -1855,7 +1862,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(file.contains("send http request"), "{file}");
         let rows = format!("{rows:?}");
-        for text in shown.iter().chain(&errors).chain([&rows, &file]) {
+        for text in shown.iter().chain(&errors).chain(&ended).chain([&rows, &file]) {
             for secret in secrets {
                 assert!(!text.contains(secret), "{secret} in {text}");
             }

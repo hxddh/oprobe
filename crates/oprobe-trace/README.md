@@ -21,11 +21,13 @@ handle.save("prod.oprobe")?; // then: oprobe show prod.oprobe
   (`FoyerLayer`, `MokaLayer`) and `Handle::queue_layer()` measures semaphore wait in outer
   concurrency layers.
 - **Your own sink:** implement `Exporter` and pass it with `Config::exporter`. With the `otel`
-  feature (opentelemetry 0.32), `otel::OtelExporter` records every HTTP request once into the
-  standard `http.client.request.duration` (standard attributes only) and its stages into
-  `oprobe.http.client.request.stage.duration` (`oprobe.stage`, with OpenDAL's `scheme`,
-  `namespace`, `root` and `operation` labels, those of the operator that issued the request:
-  one layer may be cloned onto several operators).
+  feature (opentelemetry 0.32), `otel::OtelExporter` records seven instruments: every HTTP
+  request once into the standard `http.client.request.duration` (standard attributes only), its
+  stages into `oprobe.http.client.request.stage.duration` (`oprobe.stage`, with OpenDAL's
+  `scheme`, `namespace`, `root` and `operation` labels, those of the operator that issued the
+  request: one layer may be cloned onto several operators), the standard request and response
+  body sizes, `http.client.active_requests`, and the retries with their backoff. Operation
+  metrics are OpenDAL's own metrics layers'.
 - **Faithful:** for HTTP services the layer installs an instrumented `HttpTransport` built like
   OpenDAL's default reqwest client (rustls with aws-lc-rs, the same pool defaults); the HTTP
   version, keep-alive, extra CA, proxy and in-flight cap are `Config` settings.

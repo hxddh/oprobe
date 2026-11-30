@@ -4,6 +4,61 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## v9.7.0 — 2026-11-30
+
+`docs/design/v9.7-plan.md`: a deep review of 9.6.0. Each fix was reproduced by a test first, and
+§7 records the outcomes and the lab numbers. No command, flag, finding, preset, config key or
+file-format major was added.
+
+### Fixed
+
+- **A second `close` or `abort` on a traced writer, deleter or copier no longer panics.** It
+  returns OpenDAL's own error, as without the layer.
+- **Object keys stay out of the `.oprobe` file and away from exporters.** An error text no longer
+  carries the key: it is replaced by its hashed form, as for `key`. A custom `Exporter` now gets
+  each record already redacted.
+- **A hard stop no longer leaves billed multipart uploads unreported.** On a second Ctrl-C or a
+  CI cancel, the run's marker records the uploads still open. The next run on the target names
+  them, with the lifecycle rule that reclaims them (`AbortIncompleteMultipartUpload`), and the
+  stop message says so. OpenDAL cannot list uploads in progress, so they cannot be aborted later.
+- **A stopped dataset upload no longer deletes another process's complete dataset.**
+- **In-flight levels no longer read low at the window's start.** The requests still in flight
+  from the warm-up count.
+- **`prove` judges a finding on its own objective** (p99 for `throttling` and `rate_limit`). Until
+  now it judged on goodput unless told, so the docs' own examples ended `inconclusive`.
+- **`prove` prints its diff only for `improved`.** Otherwise it prints `change not proven: …`;
+  the JSON keeps the diff. Its next step follows the verdict, and after `--save` it profiles the
+  saved file.
+- `[defaults.budgets] max_duration` paces the proof, as `--max-duration` does. Until now it only
+  cut a trial part-way (exit 4).
+- The brief says the headline once.
+- oprobe-trace, linking retries:
+  - A retry held for a `ConcurrentLimitLayer` permit while other operations run is still the
+    same operation.
+  - A stream read cut by a timeout beneath `RetryLayer` is one operation.
+  - The retry of a cut lister, writer, deleter or copier call is attributed to its operation.
+  - A coalesced read keeps its chunk's failure.
+- oprobe-trace: `http.client.active_requests` no longer counts requests waiting for their
+  `max_inflight` permit.
+- Analysis:
+  - A bucket's rate is read from its stretches of heavy traffic: light traffic made it read
+    low, 89/s for 100/s.
+  - The chart and the finding read one in-flight ceiling.
+  - A warm-up operation's requests keep its key.
+- Stopping waits at most 45 s in all, as documented (it could take ≈75 s).
+- The app's Operator view shows `layers.concurrent_limit.operations` and `layers.retry.factor`.
+
+### Changed
+
+- `remedy.text` ends with the remedy's trade-off, so the JSON carries it too.
+- The error codes `usage.unknown_baseline`, `run.sla_failed` and `run.regression` are removed:
+  nothing raised them.
+- The docs:
+  - SKILL.md names the fields `findings[].remedy.{path,with,text,next}`.
+  - The exit codes are presented as a contract for scripts, not a CI gate.
+  - The seven OpenTelemetry instruments are listed, and the set is fixed.
+  - The README says that on Linux the native window comes with the desktop build.
+
 ## v9.6.0 — 2026-11-29
 
 `docs/design/v9.6-review.md`: twelve claims checked, each reproduced before it was fixed, and

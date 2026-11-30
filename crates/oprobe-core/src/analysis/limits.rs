@@ -99,7 +99,13 @@ fn prefix_of(key: &str) -> &str {
 }
 
 /// The rows as observations, in arrival order, with their in-flight levels.
-fn observations(reqs: &[&ReqRow], ops: &[&OpRow]) -> (Vec<Obs>, Vec<String>, Vec<String>) {
+/// `carried`: the ends of requests that started before the rows and still ran then; they are
+/// in flight at the rows' first arrivals, not arrivals themselves (9.7 A1).
+fn observations(
+    reqs: &[&ReqRow],
+    ops: &[&OpRow],
+    carried: &[i64],
+) -> (Vec<Obs>, Vec<String>, Vec<String>) {
     let key_of: HashMap<u64, &str> = ops.iter().map(|o| (o.op_id, o.key.as_str())).collect();
     let mut keys: Vec<String> = Vec::new();
     let mut prefixes: Vec<String> = Vec::new();
@@ -112,9 +118,12 @@ fn observations(reqs: &[&ReqRow], ops: &[&OpRow]) -> (Vec<Obs>, Vec<String>, Vec
         ev.push((*s, 1, i));
         ev.push((*e, -1, i));
     }
+    for e in carried {
+        ev.push((*e, -1, usize::MAX));
+    }
     ev.sort_unstable_by_key(|e| (e.0, e.1));
     let mut level = vec![1u32; reqs.len()];
-    let mut cur = 0i64;
+    let mut cur = carried.len() as i64;
     for (_, d, i) in &ev {
         cur += i64::from(*d);
         if *d > 0 {
@@ -436,6 +445,9 @@ fn stretch_rate(obs: &[Obs]) -> Option<f64> {
     let median = *gaps.select_nth_unstable(mid).1;
     let idle = (20 * median).max(50_000);
     let (mut span_us, mut served) = (0i64, 0u64);
+    // Runs of consecutive gaps between throttled responses with no idle stretch in them:
+    // (served, µs) per gap.
+    let mut runs: Vec<Vec<(u64, i64)>> = vec![Vec::new()];
     // Since the last throttled response: served arrivals, the longest wait between arrivals.
     let (mut since, mut longest, mut prev, mut last_t) = (0u64, 0i64, None::<i64>, None::<i64>);
     for o in obs {
@@ -447,18 +459,67 @@ fn stretch_rate(obs: &[Obs]) -> Option<f64> {
             since += 1;
             continue;
         }
-        if let Some(p) = prev
-            && longest < idle
-        {
-            span_us += o.t - p;
-            served += since;
+        if let Some(p) = prev {
+            if longest < idle {
+                span_us += o.t - p;
+                served += since;
+                runs.last_mut().expect("one run").push((since, o.t - p));
+            } else if runs.last().is_some_and(|r| !r.is_empty()) {
+                runs.push(Vec::new());
+            }
         }
         prev = Some(o.t);
         since = 0;
         longest = 0;
     }
     let span_s = span_us as f64 / 1e6;
-    (span_s >= 0.5 && served >= 10).then(|| served as f64 / span_s)
+    let pooled = (span_s >= 0.5 && served >= 10).then(|| served as f64 / span_s)?;
+    Some(
+        runs.iter()
+            .filter_map(|r| run_bound(r))
+            .fold(pooled, f64::max),
+    )
+}
+
+/// The best lower bound on a bucket's rate over contiguous stretches of `gaps` (served, µs)
+/// between throttled responses: the bucket holds under one token at both ends of a stretch,
+/// so serving `N` requests in `T` takes a rate above `(N − 1)/T`, whatever it wasted on the
+/// way (a full bucket only serves fewer). 9.7 A2: pooling every gap read low once light (not
+/// idle) traffic let the bucket fill (≈89/s for 100/s); the stretches of heavy traffic hold
+/// the bound tight. A stretch counts from 0.2 s and 20 served: the `− 1` then keeps it 5% or
+/// more below what was served, more than a few milliseconds of clock noise on either end.
+fn run_bound(gaps: &[(u64, i64)]) -> Option<f64> {
+    // Prefix sums of served and seconds.
+    let mut n = vec![0.0f64; gaps.len() + 1];
+    let mut t = vec![0.0f64; gaps.len() + 1];
+    for (i, (s, us)) in gaps.iter().enumerate() {
+        n[i + 1] = n[i] + *s as f64;
+        t[i + 1] = t[i] + *us as f64 / 1e6;
+    }
+    // Some stretch serves `N − λT ≥ 1` (so its bound exceeds λ), at least 0.2 s and 20 long.
+    let beats = |lambda: f64| {
+        let v = |k: usize| n[k] - lambda * t[k];
+        let (mut i, mut lowest) = (0usize, f64::INFINITY);
+        for j in 1..n.len() {
+            while i < j && t[j] - t[i] >= 0.2 && n[j] - n[i] >= 20.0 {
+                lowest = lowest.min(v(i));
+                i += 1;
+            }
+            if v(j) - lowest >= 1.0 {
+                return true;
+            }
+        }
+        false
+    };
+    if !beats(0.0) {
+        return None;
+    }
+    let (mut lo, mut hi) = (0.0f64, n[gaps.len()] / 0.2 + 1.0);
+    for _ in 0..40 {
+        let mid = (lo + hi) / 2.0;
+        if beats(mid) { lo = mid } else { hi = mid }
+    }
+    Some(lo)
 }
 
 /// The best token bucket over `obs`: `(rate, burst, split)`.
@@ -1101,7 +1162,7 @@ pub fn queue_wait(reqs: &[ReqRow], window: (i64, i64), servers: u64) -> Option<Q
         .iter()
         .filter(|q| q.t_us >= window.0 && q.t_us < window.1)
         .collect();
-    let (obs, _, _) = observations(&rows, &[]);
+    let (obs, _, _) = observations(&rows, &[], &[]);
     let answered = || obs.iter().filter(|o| o.ok && !o.thr && o.ttfb_us > 0);
     let wait = |o: &Obs| o.ttfb_us as f64 * (1.0 - 1.0 / queue_factor(o.level, servers));
     let mut per_level: HashMap<u32, (f64, f64)> = HashMap::new();
@@ -1159,7 +1220,7 @@ pub fn ttfb_growth(reqs: &[ReqRow], window: (i64, i64)) -> Option<TtfbGrowth> {
         .iter()
         .filter(|q| q.t_us >= window.0 && q.t_us < window.1)
         .collect();
-    let (obs, _, _) = observations(&rows, &[]);
+    let (obs, _, _) = observations(&rows, &[], &[]);
     // (API, level, ln level, ln ttfb ms)
     let pts: Vec<(u32, u32, f64, f64)> = obs
         .iter()
@@ -1403,9 +1464,23 @@ pub fn fit(
     inputs: &FitInputs,
 ) -> Vec<Hypothesis> {
     let inw = |t: i64| t >= window.0 && t < window.1;
-    let reqs: Vec<&ReqRow> = reqs.iter().filter(|q| inw(q.t_us)).collect();
-    let ops: Vec<&OpRow> = ops.iter().filter(|o| inw(o.t_us)).collect();
-    fit_rows(&reqs, &ops, inputs)
+    let all = reqs;
+    let reqs: Vec<&ReqRow> = all.iter().filter(|q| inw(q.t_us)).collect();
+    // The operations of the window's requests, whenever they started (9.7 A5: one that started
+    // in the warm-up lost its key, and its requests pooled into a pseudo-key `""` that could
+    // fit a limit per key on a single-object workload).
+    let ids: std::collections::HashSet<u64> = reqs.iter().map(|q| q.op_id).collect();
+    let ops: Vec<&OpRow> = ops.iter().filter(|o| ids.contains(&o.op_id)).collect();
+    // Requests still in flight at the window's first arrival (9.7 A1).
+    let from = reqs.iter().map(|q| server_interval(q).0).min().unwrap_or(0);
+    let carried: Vec<i64> = all
+        .iter()
+        .filter(|q| q.t_us < window.0)
+        .map(server_interval)
+        .filter(|(s, e)| *s < from && *e > from)
+        .map(|(_, e)| e)
+        .collect();
+    fit_rows(&reqs, &ops, inputs, &carried)
 }
 
 fn none_hypothesis(evidence: String, confidence: Confidence) -> Hypothesis {
@@ -1418,14 +1493,19 @@ fn none_hypothesis(evidence: String, confidence: Confidence) -> Hypothesis {
     }
 }
 
-fn fit_rows(reqs: &[&ReqRow], ops: &[&OpRow], inputs: &FitInputs) -> Vec<Hypothesis> {
+fn fit_rows(
+    reqs: &[&ReqRow],
+    ops: &[&OpRow],
+    inputs: &FitInputs,
+    carried: &[i64],
+) -> Vec<Hypothesis> {
     if reqs.is_empty() {
         return vec![none_hypothesis(
             "no request rows in the window".into(),
             Confidence::Low,
         )];
     }
-    let (obs, keys, prefixes) = observations(reqs, ops);
+    let (obs, keys, prefixes) = observations(reqs, ops, carried);
     let n = obs.len() as f64;
     let thr = obs.iter().filter(|o| o.thr).count() as u64;
     let thr_ratio = thr as f64 / n;
@@ -1620,6 +1700,40 @@ pub(crate) mod tests {
         hs.iter().find(|h| h.selected).expect("one selected")
     }
 
+    /// 9.7 A5: the window's requests of an operation that started in the warm-up keep its key.
+    /// They pooled into a pseudo-key `""`, which could take a limit per key of its own.
+    #[test]
+    fn requests_of_an_operation_started_in_the_warm_up_keep_its_key() {
+        let mut tokens = 10.0f64;
+        let mut last = 0.0;
+        let (reqs, mut ops) = synth(
+            1.0,
+            4000.0,
+            |_| 5.0,
+            1,
+            |t, _, _| {
+                tokens = (tokens + (t - last) / 1000.0 * 300.0).min(10.0);
+                last = t;
+                if tokens >= 1.0 {
+                    tokens -= 1.0;
+                    false
+                } else {
+                    true
+                }
+            },
+        );
+        // Every other operation started before the window.
+        for o in ops.iter_mut().step_by(2) {
+            o.t_us = -1_000;
+        }
+        let hs = fit(&reqs, &ops, (0, i64::MAX), &FitInputs::default());
+        assert!(
+            hs.iter().all(|h| h.params.key.as_deref() != Some("")),
+            "{hs:#?}"
+        );
+        assert_eq!(selected(&hs).kind, HypothesisKind::RateLimit, "{hs:#?}");
+    }
+
     #[test]
     fn a_token_bucket_is_a_rate_limit() {
         // 1000 arrivals/s against a bucket of 300/s.
@@ -1687,6 +1801,48 @@ pub(crate) mod tests {
         assert_eq!(s.kind, HypothesisKind::RateLimit, "{hs:#?}");
         let rps = s.params.requests_per_s.unwrap();
         assert!((rps - 300.0).abs() < 45.0, "{rps}");
+    }
+
+    /// 9.7 A2: a bucket met by heavy traffic alternating with light (not idle) traffic reads at
+    /// its rate. In the light half the bucket fills and wastes tokens with arrivals still
+    /// coming, so no gap is left out as idle, and the requests served over the whole span
+    /// read low (≈85/s for 100/s).
+    #[test]
+    fn a_bucket_under_light_traffic_between_heavy_reads_at_its_rate() {
+        let mut tokens = 10.0f64;
+        let mut last = 0.0;
+        let (mut reqs, mut ops) = (Vec::new(), Vec::new());
+        let mut i = 0u64;
+        let mut t = 0.0f64;
+        while t < 8000.0 {
+            tokens = (tokens + (t - last) / 1000.0 * 100.0).min(10.0);
+            last = t;
+            let thr = if tokens >= 1.0 {
+                tokens -= 1.0;
+                false
+            } else {
+                true
+            };
+            i += 1;
+            reqs.push(req(
+                t,
+                if thr { 0.2 } else { 5.0 },
+                if thr { 503 } else { 200 },
+                i,
+            ));
+            ops.push(op(i, "k0", t));
+            // 1 000 arrivals/s for half a second, then 60/s for half a second.
+            t += if t % 1000.0 < 500.0 {
+                1.0
+            } else {
+                1000.0 / 60.0
+            };
+        }
+        let hs = fit(&reqs, &ops, (i64::MIN, i64::MAX), &FitInputs::default());
+        let s = selected(&hs);
+        assert_eq!(s.kind, HypothesisKind::RateLimit, "{hs:#?}");
+        let rps = s.params.requests_per_s.unwrap();
+        assert!((rps - 100.0).abs() < 8.0, "{rps}");
     }
 
     #[test]
@@ -1811,7 +1967,7 @@ pub(crate) mod tests {
     fn a_bucket_slower_than_an_unsaturated_cap_restates_it() {
         let (reqs, ops) = closed_loop(48, 10.0, 1.0, 1000.0, 2300.0, |_, n| n < 24);
         let (r, o): (Vec<&ReqRow>, Vec<&OpRow>) = (reqs.iter().collect(), ops.iter().collect());
-        let (obs, _, _) = observations(&r, &o);
+        let (obs, _, _) = observations(&r, &o, &[]);
         let bucket = |segs: Vec<f64>, burst: u64| Fit {
             kind: HypothesisKind::TimeVarying,
             params: HypothesisParams {
@@ -1928,7 +2084,7 @@ pub(crate) mod tests {
         let peak = |reqs: &[ReqRow], ops: &[OpRow], c: f64| {
             let r: Vec<&ReqRow> = reqs.iter().collect();
             let o: Vec<&OpRow> = ops.iter().collect();
-            let (obs, _, _) = observations(&r, &o);
+            let (obs, _, _) = observations(&r, &o, &[]);
             peak_served_ratio(&obs, c, served_service_s(&obs)).0
         };
         for (c, late) in [(24usize, 3.0), (24, 0.3), (8, 1.0), (2, 0.3)] {

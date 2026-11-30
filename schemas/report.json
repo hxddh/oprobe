@@ -3897,7 +3897,7 @@
           "$ref": "#/$defs/Bottleneck"
         },
         "exit_code": {
-          "description": "What `oprobe run` exits with for this result (0, 3 SLA breach, 130 interrupted; 4/5 when\na safety rail stopped it).",
+          "description": "What `oprobe run` exits with for this result (0; 130 interrupted; 4/5 when a safety rail\nstopped it). A breached SLA is reported, not an exit code: 3 is `prove`'s `worse`.",
           "format": "uint8",
           "maximum": 255,
           "minimum": 0,

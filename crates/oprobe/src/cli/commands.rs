@@ -130,10 +130,10 @@ pub async fn prove(a: ProveArgs, ctx: &Ctx) -> Result<u8> {
         run: a.run,
         finding: a.finding,
         with: a.with,
-        objective: match a.objective {
+        objective: a.objective.map(|o| match o {
             ObjectiveArg::Goodput => ProveObjective::Goodput,
             ObjectiveArg::P99 => ProveObjective::P99,
-        },
+        }),
         max_throttle_ratio: a
             .max_throttle
             .as_deref()

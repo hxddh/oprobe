@@ -737,3 +737,24 @@ async fn a_trace_says_whether_its_retries_were_linked() {
         oprobe_trace::RetryLinking::Linked
     );
 }
+
+/// 9.7 T2: an error's text names the key (OpenDAL's `path` context); the file never holds a key.
+#[tokio::test]
+async fn an_error_never_puts_its_key_in_the_file() {
+    let (layer, handle) = oprobe_trace::layer(oprobe_trace::Config::default());
+    let op = Operator::new(Memory::default()).unwrap().layer(layer);
+    assert!(op.stat("tenant-acme/private/salaries.csv").await.is_err());
+    assert!(op.read("tenant-acme/private/payroll.csv").await.is_err());
+    let path = temp_file("error-key");
+    handle.save(&path).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    for key in [
+        "private/salaries.csv",
+        "private/payroll.csv",
+        "salaries",
+        "payroll",
+    ] {
+        assert!(!text.contains(key), "`{key}` is in the file");
+    }
+}

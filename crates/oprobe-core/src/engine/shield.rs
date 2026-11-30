@@ -47,6 +47,25 @@ impl Shields {
         slots.push(Arc::downgrade(slot));
     }
 
+    /// The paths of the writers not yet closed or aborted: what a process killed now leaves
+    /// (a writer inside a call counts too).
+    pub(super) fn open_paths(&self) -> Vec<String> {
+        let live: Vec<Arc<Slot>> = self
+            .slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
+        live.iter()
+            .filter(|slot| match slot.state.try_lock() {
+                Ok(state) => !matches!(*state, State::Closed | State::Aborted),
+                Err(_) => true,
+            })
+            .map(|slot| slot.path.clone())
+            .collect()
+    }
+
     /// Abort every upload whose writer is between two calls now; the paths whose abort went
     /// through (or had nothing to abort). A writer inside a call is left to it: the gate
     /// stops the call, and the upload's task aborts.

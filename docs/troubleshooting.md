@@ -60,12 +60,6 @@ in the config file, or no operator was given. The hint lists the configured name
 No stored run matches the reference. `oprobe show --list`; use more characters of the id,
 `last`, `last~N`, or a path to a `.oprobe` file.
 
-<a id="usage-unknown_baseline"></a>
-### `usage.unknown_baseline` (exit 2)
-
-A 5.x baseline name was given. oprobe 6 has no baselines: compare runs in the app, or prove a
-change with `oprobe prove`.
-
 <a id="config-invalid"></a>
 ### `config.invalid` (exit 2)
 
@@ -184,18 +178,6 @@ existing objects with `--existing PREFIX`.
 
 A safety rail refused the command, for example deleting a run that is still being written, or a
 lab limit.
-
-<a id="run-sla_failed"></a>
-### `run.sla_failed` (exit 3)
-
-A 5.x SLA check failed. oprobe 6 has no SLA: it reports failures as findings, and `--set sla…`
-is refused. Exit 3 now means that `prove` found the change worse on the objective.
-
-<a id="run-regression"></a>
-### `run.regression` (exit 3)
-
-The change made things worse on the objective: `prove`'s verdict is `worse`. Read the evidence
-(the trials and the secondary metrics); try another value with `--with`.
 
 <a id="run-interrupted"></a>
 ### `run.interrupted` (exit 130, retryable)

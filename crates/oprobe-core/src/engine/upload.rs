@@ -78,9 +78,32 @@ impl Drop for Running {
     }
 }
 
+/// The uploads of every session of this process, for [`open_uploads`].
+static LIVE: Mutex<Vec<std::sync::Weak<State>>> = Mutex::new(Vec::new());
+
+/// The paths of the writers every session of this process still has open: the uploads a hard
+/// stop (a second Ctrl-C, SIGTERM after SIGINT) leaves behind. OpenDAL cannot list multipart
+/// uploads in progress, so these are what can be named (9.7 E1: a hard stop left them billed,
+/// and nothing said so).
+pub fn open_uploads() -> Vec<String> {
+    let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut paths: Vec<String> = live
+        .iter()
+        .filter_map(std::sync::Weak::upgrade)
+        .flat_map(|s| s.shields.open_paths())
+        .collect();
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
 impl Aborts {
     pub fn new() -> Self {
-        Self::default()
+        let a = Self::default();
+        let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        live.retain(|w| w.strong_count() > 0);
+        live.push(Arc::downgrade(&a.0));
+        a
     }
 
     /// The layer to put beneath the measured layers of every operator whose writers these
@@ -177,7 +200,13 @@ impl Aborts {
             // the gate is stopping, or waits above the transport (a throttle, a backoff)
             // with its writer between two calls: that upload is aborted here, and its task
             // is no longer waited for (it fails without sending anything when it wakes).
-            let aborted = self.0.shields.abort_idle(ABORT_TIMEOUT).await;
+            // One deadline for both (9.7 E4: the idle aborts' 30 s came on top of the grace,
+            // and the stop waited up to 75 s against the 45 s it promises).
+            let deadline = tokio::time::Instant::now() + SETTLE_GRACE;
+            let aborted =
+                tokio::time::timeout_at(deadline, self.0.shields.abort_idle(ABORT_TIMEOUT))
+                    .await
+                    .unwrap_or_default();
             if !aborted.is_empty() {
                 let mut running = self.running();
                 running.retain(|_, path| !aborted.contains(path));
@@ -185,7 +214,7 @@ impl Aborts {
                     self.0.idle.notify_waiters();
                 }
             }
-            tokio::time::sleep(SETTLE_GRACE).await;
+            tokio::time::sleep_until(deadline).await;
         };
         tokio::select! {
             biased;
@@ -485,6 +514,39 @@ mod tests {
         let c = lab.multipart_counts();
         assert_eq!((c.created, c.aborted), (1, 1), "{c:?}");
         assert_eq!(lab.open_uploads(), 0);
+    }
+
+    /// 9.7 E1: an open writer is named by `open_uploads` (what a hard stop leaves), a closed
+    /// one is not.
+    #[tokio::test]
+    async fn open_writers_are_named_until_they_close() {
+        let lab = LabServer::spawn("127.0.0.1:0", LabConfig::default())
+            .await
+            .unwrap();
+        let target = lab.profile("b").operator.target().unwrap();
+        let aborts = Aborts::new();
+        let op = base_operator(&target)
+            .unwrap()
+            .layer(trace_layer(&target, &Default::default(), None, None).unwrap())
+            .layer(aborts.shield_layer());
+        let path = "open-writer-e1/k";
+        let w = op.writer_with(path).chunk(PART).await.unwrap();
+        let mut upload = Upload::new(&op, w, path, &aborts);
+        upload
+            .write_in_pieces(bytes::Bytes::from(vec![7u8; 2 * PART + 1]), PART)
+            .await
+            .unwrap();
+        assert!(
+            open_uploads().iter().any(|p| p.ends_with(path)),
+            "{:?}",
+            open_uploads()
+        );
+        upload.close().await.unwrap();
+        assert!(
+            !open_uploads().iter().any(|p| p.ends_with(path)),
+            "{:?}",
+            open_uploads()
+        );
     }
 
     /// An upload whose next write waits in `ThrottleLayer` (or a retry's backoff) when the

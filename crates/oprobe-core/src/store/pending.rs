@@ -28,6 +28,10 @@ pub struct Marker {
     pub target: String,
     /// The prefix the run writes under, relative to the target's root.
     pub run_prefix: String,
+    /// Writes a hard stop left open ([`note_open_uploads`]): multipart uploads among them stay
+    /// billed, and no sweep can list or abort them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_uploads: Vec<String>,
 }
 
 impl Marker {
@@ -41,6 +45,7 @@ impl Marker {
         Some(Self {
             target: id.to_string(),
             run_prefix: run_prefix.to_owned(),
+            open_uploads: Vec::new(),
         })
     }
 
@@ -60,11 +65,52 @@ pub fn dir(data_dir: &Path) -> PathBuf {
     data_dir.join("pending")
 }
 
+/// The markers of this process's live runs, for [`note_open_uploads`]: each with a handle that
+/// shares its lock. On Windows a lock belongs to the handle, and a write through any other
+/// handle is refused (9.7: the open writes of a hard stop were never recorded there).
+static LIVE: std::sync::Mutex<Vec<(PathBuf, Marker, File)>> = std::sync::Mutex::new(Vec::new());
+
+/// Replace the contents of `file` with `text`.
+fn rewrite(mut file: &File, text: &str) -> std::io::Result<()> {
+    use std::io::Seek;
+    file.set_len(0)?;
+    file.rewind()?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()
+}
+
+/// Record `paths`, the writes a hard stop leaves open, in this process's live markers: the
+/// next run against the target names them once (9.7 E1).
+pub fn note_open_uploads(paths: &[String]) {
+    if paths.is_empty() {
+        return;
+    }
+    let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    for (_, marker, file) in live.iter() {
+        let own: Vec<String> = paths
+            .iter()
+            .filter(|p| p.starts_with(&marker.run_prefix))
+            .cloned()
+            .collect();
+        if own.is_empty() {
+            continue;
+        }
+        let m = Marker {
+            open_uploads: own,
+            ..marker.clone()
+        };
+        if let Ok(json) = serde_json::to_string(&m) {
+            let _ = rewrite(file, &json);
+        }
+    }
+}
+
 /// The marker of a live run, locked until [`Pending::finish`] (or the process ends).
 #[derive(Debug)]
 pub struct Pending {
     path: PathBuf,
-    file: File,
+    /// Held for its lock, until the run ends.
+    _file: File,
 }
 
 impl Pending {
@@ -79,14 +125,28 @@ impl Pending {
             .with_context(|| format!("cannot lock `{}`", path.display()))?;
         file.write_all(serde_json::to_string(marker)?.as_bytes())?;
         file.sync_all()?;
-        Ok(Self { path, file })
+        let shared = file.try_clone()?;
+        LIVE.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((path.clone(), marker.clone(), shared));
+        Ok(Self { path, _file: file })
     }
 
     /// The run's data is gone (or kept on purpose): remove the marker.
     pub fn finish(self) {
-        let Self { path, file } = self;
-        drop(file);
+        let path = self.path.clone();
+        // Both handles closed first: Windows does not remove a file still open.
+        drop(self);
         let _ = std::fs::remove_file(path);
+    }
+}
+
+impl Drop for Pending {
+    /// The lock is released with the run's handles, its own and the one [`LIVE`] keeps.
+    fn drop(&mut self) {
+        LIVE.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(p, _, _)| *p != self.path);
     }
 }
 
@@ -143,7 +203,7 @@ pub fn stale(dir: &Path, target: &str, own: &str) -> Vec<Stale> {
         }
         out.push(Stale {
             marker,
-            pending: Pending { path, file },
+            pending: Pending { path, _file: file },
         });
     }
     out
@@ -153,10 +213,38 @@ pub fn stale(dir: &Path, target: &str, own: &str) -> Vec<Stale> {
 mod tests {
     use super::*;
 
+    /// 9.7 E1: a hard stop records the writes it leaves open in the run's own marker.
+    #[test]
+    fn a_hard_stop_records_its_open_writes_in_its_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Pending::create(
+            dir.path(),
+            "20200101-000000-0e1a",
+            &marker("oprobe-run-e1a/"),
+        )
+        .unwrap();
+        note_open_uploads(&[
+            "oprobe-run-e1a/w.bin".into(),
+            "oprobe-run-other/x.bin".into(),
+        ]);
+        // Read through the run's own handle: on Windows its lock refuses any other.
+        let mut text = String::new();
+        {
+            use std::io::{Read, Seek};
+            let mut f = &p._file;
+            f.rewind().unwrap();
+            f.read_to_string(&mut text).unwrap();
+        }
+        let m: Marker = serde_json::from_str(&text).unwrap();
+        assert_eq!(m.open_uploads, ["oprobe-run-e1a/w.bin"]);
+        p.finish();
+    }
+
     fn marker(prefix: &str) -> Marker {
         Marker {
             target: "fs:///tmp/x".into(),
             run_prefix: prefix.into(),
+            open_uploads: Vec::new(),
         }
     }
 

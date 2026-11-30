@@ -83,6 +83,11 @@ never answered or that was still in flight after that wait is named in the clean
 the target for it (`aws s3api list-multipart-uploads`, or a lifecycle rule that aborts
 incomplete uploads).
 
+A second signal ends the stop at once, and nothing can abort then. The run's marker records the
+uploads still open, and the next run on that target names them, with the bucket lifecycle rule
+that reclaims them (`AbortIncompleteMultipartUpload`); OpenDAL cannot list uploads in progress,
+so oprobe cannot abort them later (9.7: the next run called the prefix clean).
+
 **A closed stderr stops the run like a signal.** Progress goes to stderr. When its reader is
 gone (the terminal or SSH session closed, `oprobe run … 2>&1 | head`), the first line that cannot
 be written stops the command as Ctrl-C does: it cleans up, saves the partial run and exits 130.

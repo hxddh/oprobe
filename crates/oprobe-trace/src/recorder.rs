@@ -667,20 +667,31 @@ pub struct DialRecord {
 
 /// Marks one HTTP request in flight for its whole life: dropping it (normal completion, error,
 /// or the request future being cancelled by a timeout / tail-cut) releases the slot exactly once.
-pub struct InflightGuard(Option<Arc<Recorder>>);
+pub struct InflightGuard(Option<Arc<Recorder>>, Option<Box<RequestRecord>>);
 
 impl InflightGuard {
-    pub fn start(rec: Option<Arc<Recorder>>) -> Self {
+    /// `record` is in flight from now (its permit taken, when `Config::max_inflight` caps
+    /// them) until this guard drops: the exporter hears both ends of exactly that span (9.7:
+    /// `http.client.active_requests` counted requests still queued for their permit).
+    pub fn start(rec: Option<Arc<Recorder>>, record: &RequestRecord) -> Self {
+        let mut announced = None;
         if let Some(r) = &rec {
             r.request_started();
+            if r.exporter().is_some() {
+                r.export_request_start(record);
+                announced = Some(Box::new(record.clone()));
+            }
         }
-        Self(rec)
+        Self(rec, announced)
     }
 }
 
 impl Drop for InflightGuard {
     fn drop(&mut self) {
         if let Some(r) = &self.0 {
+            if let Some(a) = &self.1 {
+                r.export_request_end(a);
+            }
             r.request_finished();
         }
     }
@@ -697,10 +708,10 @@ pub trait Budget: Send + Sync {
 /// runs on the request path.
 pub trait Exporter: Send + Sync {
     fn on_request(&self, r: &RequestRecord);
-    /// An HTTP request entered the transport (9.5). Every one ends in exactly one
-    /// [`Exporter::on_request_end`] with the same method and server, however it ends (a
-    /// response, an error, its future dropped). `on_request` may come later, with its
-    /// operation.
+    /// An HTTP request is in flight (9.5): it entered the transport and, when
+    /// `Config::max_inflight` caps them, took its permit (9.7). Every one ends in exactly one
+    /// [`Exporter::on_request_end`] with the same record, however it ends (a response, an
+    /// error, its future dropped). `on_request` comes later, with its outcome.
     fn on_request_start(&self, r: &RequestRecord) {
         let _ = r;
     }
@@ -1328,6 +1339,11 @@ impl Recorder {
 
     pub fn op_started(&self, op_id: u64) {
         self.op_started_at(op_id, Instant::now());
+    }
+
+    /// Operations started and not yet completed.
+    pub(crate) fn ops_in_flight(&self) -> u64 {
+        self.inflight_ops.load(Ordering::Relaxed)
     }
 
     /// An operation started at `at` (its intended start in open-loop runs).

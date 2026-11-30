@@ -569,8 +569,8 @@ pub struct Verdict {
     pub level: VerdictLevel,
     /// One sentence: where the time went.
     pub headline: String,
-    /// What `oprobe run` exits with for this result (0, 3 SLA breach, 130 interrupted; 4/5 when
-    /// a safety rail stopped it).
+    /// What `oprobe run` exits with for this result (0; 130 interrupted; 4/5 when a safety rail
+    /// stopped it). A breached SLA is reported, not an exit code: 3 is `prove`'s `worse`.
     pub exit_code: u8,
     pub bottleneck: Bottleneck,
     pub sla: SlaVerdict,

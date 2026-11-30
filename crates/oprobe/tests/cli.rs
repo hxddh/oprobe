@@ -984,7 +984,9 @@ fn prove_never_prints_or_stores_secrets() {
             .any(|c| c == "options.secret_access_key=<redacted>"),
         "{v}"
     );
-    let next = v["next"].to_string();
+    // 9.7: an unproven change has no profile step in `next`; its run command keeps the
+    // secret as an environment variable all the same.
+    let next = v["run_command"].to_string();
     assert!(next.contains("${SECRET_ACCESS_KEY}"), "{next}");
     for o in &outputs {
         for secret in ["SEKRIT1", "SEKRIT2"] {
@@ -1505,10 +1507,25 @@ fn show_compares_multiple_runs_and_prove_saves_when_improved() {
     let saved = std::fs::read_to_string(&save_path).unwrap();
     assert!(saved.contains("operations = 64"), "{saved}");
     assert_eq!(pv["saved_to"].as_str(), save_path.to_str());
-    // W7: the next profile replays the run's workload on the proven operator.
+    // W7: the next profile replays the run's workload on the proven operator, saved (9.7: the
+    // saved file, with the change last so the run's own `--set` cannot undo it).
     let next = pv["run_command"].as_str().unwrap();
     assert!(
-        next.starts_with("oprobe run lab://lossy")
+        next.starts_with(&format!(
+            "oprobe run {}",
+            oprobe_core::model::spec::shell_quote(&save_path.display().to_string())
+        )),
+        "{next}"
+    );
+    assert!(
+        next.rsplit("--set")
+            .next()
+            .unwrap()
+            .contains("layers.concurrent_limit.operations=64"),
+        "{next}"
+    );
+    assert!(
+        next.starts_with("oprobe run ")
             && next.contains("-c 16")
             && next.contains("-d 800ms")
             && next.contains("layers.concurrent_limit.operations=64"),

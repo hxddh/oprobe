@@ -68,7 +68,6 @@ codes! {
     UsageInvalidArgument => "usage.invalid_argument", exit::USAGE, false;
     UsageUnknownTarget => "usage.unknown_target", exit::USAGE, false;
     UsageUnknownRun => "usage.unknown_run", exit::USAGE, false;
-    UsageUnknownBaseline => "usage.unknown_baseline", exit::USAGE, false;
     ConfigInvalid => "config.invalid", exit::USAGE, false;
     ConfigUnknownOption => "config.unknown_option", exit::USAGE, false;
     AuthNoCredentials => "auth.no_credentials", exit::RUNTIME, false;
@@ -85,8 +84,6 @@ codes! {
     SafetyBudgetExceeded => "safety.budget_exceeded", exit::BUDGET, false;
     SafetyReadOnly => "safety.read_only", exit::SAFETY, false;
     SafetyRefused => "safety.refused", exit::SAFETY, false;
-    RunSlaFailed => "run.sla_failed", exit::GATE, false;
-    RunRegression => "run.regression", exit::GATE, false;
     RunInterrupted => "run.interrupted", exit::INTERRUPTED, true;
     Internal => "internal", exit::RUNTIME, false;
 }
@@ -599,13 +596,12 @@ mod tests {
                 "auth" | "net" | "storage" | "internal" => 1,
                 "safety" if *c == ErrorCode::SafetyBudgetExceeded => 4,
                 "safety" => 5,
-                "run" if *c == ErrorCode::RunInterrupted => 130,
-                "run" => 3,
+                "run" => 130,
                 _ => unreachable!(),
             };
             assert_eq!(c.exit_code(), want, "{c}");
         }
-        assert_eq!(ErrorCode::ALL.len(), 24);
+        assert_eq!(ErrorCode::ALL.len(), 21);
     }
 
     #[test]

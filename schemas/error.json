@@ -45,7 +45,6 @@
         "usage.invalid_argument",
         "usage.unknown_target",
         "usage.unknown_run",
-        "usage.unknown_baseline",
         "config.invalid",
         "config.unknown_option",
         "auth.no_credentials",
@@ -62,8 +61,6 @@
         "safety.budget_exceeded",
         "safety.read_only",
         "safety.refused",
-        "run.sla_failed",
-        "run.regression",
         "run.interrupted",
         "internal"
       ],
