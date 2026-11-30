@@ -747,9 +747,22 @@ impl Capacity {
         match sel.kind {
             HypothesisKind::InflightLimit => {
                 self.rate_ceiling_requests_per_s = None;
-                if self.inflight_ceiling.is_none()
-                    && let Some(c) = sel.params.ceiling_inflight_count
-                {
+                // One ceiling: the hypothesis's, which moves past the levels above the likeliest
+                // split that were served cleanly. The chart read the split itself, so the
+                // finding (and `prove`'s start) could say k + 1 while the chart said k (9.7 A4);
+                // the confidence is the lower of the two.
+                if let (Some(ceil), Some(c)) = (
+                    self.inflight_ceiling.as_mut(),
+                    sel.params.ceiling_inflight_count,
+                ) {
+                    ceil.requests = c as f64;
+                    ceil.lo = ceil.lo.min(c as f64);
+                    ceil.hi = ceil.hi.max(c as f64 + 1.0);
+                    if sel.confidence < self.confidence {
+                        self.confidence = sel.confidence;
+                        self.confidence_reason = sel.evidence.join("; ");
+                    }
+                } else if let Some(c) = sel.params.ceiling_inflight_count {
                     self.inflight_ceiling = Some(Ceiling {
                         requests: c as f64,
                         lo: c as f64,
@@ -796,6 +809,37 @@ impl Capacity {
 mod tests {
     use super::*;
     use crate::analysis::outliers::test_req;
+
+    /// 9.7 A4: the chart's ceiling is the finding's. The selected hypothesis moved past a
+    /// level served cleanly (25) while the estimate kept the split (24), and its confidence
+    /// was the estimate's own.
+    #[test]
+    fn the_chart_and_the_finding_read_one_ceiling() {
+        use crate::analysis::hypothesis::HypothesisParams;
+        let mut c = Capacity {
+            inflight_ceiling: Some(Ceiling {
+                requests: 24.0,
+                lo: 23.0,
+                hi: 26.0,
+            }),
+            confidence: Confidence::High,
+            hypotheses: vec![Hypothesis {
+                kind: HypothesisKind::InflightLimit,
+                params: HypothesisParams {
+                    ceiling_inflight_count: Some(25),
+                    ..Default::default()
+                },
+                confidence: Confidence::Medium,
+                selected: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        c.reconcile();
+        let ceil = c.inflight_ceiling.unwrap();
+        assert_eq!((ceil.requests, ceil.lo, ceil.hi), (25.0, 23.0, 26.0));
+        assert_eq!(c.confidence, Confidence::Medium);
+    }
 
     /// A closed-loop run against a server that throttles above `limit` in flight: `workers`
     /// workers, each op issuing `shape` (sequential groups of parallel requests) of `ms` each;
