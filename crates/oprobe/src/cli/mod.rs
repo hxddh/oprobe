@@ -320,13 +320,16 @@ fn install_ctrl_c(cancel: crate::engine::Cancel) {
     tokio::spawn(async move {
         if signals.next().await {
             stop();
+            // Until the aborts are done, the writes still open are recorded for the next run:
+            // a supervisor kills with no second signal (9.8 E1).
+            tokio::spawn(crate::engine::upload::keep_open_uploads_noted());
             stderr_line(format_args!(
                 "\n{} stopping… cleaning up test data (press Ctrl-C again to abort immediately)",
                 yellow("■")
             ));
             if signals.next().await {
                 // Nothing aborts what is still open now, and OpenDAL cannot list multipart
-                // uploads in progress for a later run to abort: name them, here and in the
+                // uploads in progress for a later run to abort: name them, here and beside the
                 // run's marker, which the next run against the target reports (9.7 E1).
                 let open = crate::engine::upload::open_uploads();
                 crate::store::pending::note_open_uploads(&open);

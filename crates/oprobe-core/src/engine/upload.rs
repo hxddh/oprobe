@@ -97,6 +97,17 @@ pub fn open_uploads() -> Vec<String> {
     paths
 }
 
+/// Record the writes still open for the next run, from the first stop signal until the process
+/// ends, each time they change ([`crate::store::pending::note_open_uploads`]). A supervisor
+/// kills with no second signal (`docker stop` after 10 s, Kubernetes after 30 s, both inside
+/// [`SETTLE_GRACE`]): 9.7 recorded them only on a second one (9.8 E1).
+pub async fn keep_open_uploads_noted() {
+    loop {
+        crate::store::pending::note_open_uploads(&open_uploads());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
 impl Aborts {
     pub fn new() -> Self {
         let a = Self::default();

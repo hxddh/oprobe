@@ -49,16 +49,16 @@ pub fn suggest<'a>(input: &str, candidates: impl IntoIterator<Item = &'a str>) -
     }
     candidates
         .into_iter()
-        .map(|k| {
+        .filter_map(|k| {
             let kl = k.to_ascii_lowercase();
-            let d = if kl.contains(key.as_str()) || key.contains(kl.as_str()) {
-                kl.len().abs_diff(key.len()).min(2)
-            } else {
-                distance(&key, &kl)
-            };
-            (d, k)
+            if kl.contains(key.as_str()) || key.contains(kl.as_str()) {
+                return Some((kl.len().abs_diff(key.len()).min(2), k));
+            }
+            // Edits: a third of the candidate, at least one (9.8: two edits of a three-letter
+            // scheme took `foo` for `cos`).
+            let d = distance(&key, &kl);
+            (d <= (k.len() / 3).max(1)).then_some((d, k))
         })
-        .filter(|(d, k)| *d <= (k.len() / 3).max(2))
         .min()
         .map(|(_, k)| k)
 }
@@ -1100,6 +1100,10 @@ mod tests {
         );
         assert_eq!(suggest("zzzzzz", ["concurrency", "warmup"]), None);
         assert_eq!(suggest("", ["a"]), None);
+        assert_eq!(suggest("foo", ["cos", "gcs", "s3"]), None);
+        assert_eq!(suggest("s4", ["cos", "gcs", "s3"]), Some("s3"));
+        assert_eq!(suggest("gsc", ["cos", "gcs", "s3"]), None);
+        assert_eq!(suggest("azbob", ["azblob", "s3"]), Some("azblob"));
     }
 
     #[test]

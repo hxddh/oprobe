@@ -758,3 +758,44 @@ async fn an_error_never_puts_its_key_in_the_file() {
         assert!(!text.contains(key), "`{key}` is in the file");
     }
 }
+
+/// 9.8 T1/T2: no key reaches the saved file: not `rename`'s source (OpenDAL's error context
+/// names both paths), and not a key a host transport's error quotes in a URL its own way.
+#[tokio::test]
+async fn no_path_an_operation_names_reaches_the_file() {
+    let dir = std::env::temp_dir().join(format!("oprobe-trace-keys-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (layer, handle) = oprobe_trace::layer(oprobe_trace::Config::default());
+    let op = Operator::new(opendal_service_fs::Fs::default().root(dir.to_str().unwrap()))
+        .unwrap()
+        .layer(layer);
+    assert!(
+        op.rename("tenant-acme/salary-src.csv", "dst/rename-target.csv")
+            .await
+            .is_err()
+    );
+    let path = temp_file("rename-keys");
+    handle.save(&path).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(text.contains("at rename"), "the error text is kept");
+    for key in ["salary-src", "rename-target"] {
+        assert!(!text.contains(key), "{key} in the file");
+    }
+
+    opendal_http_transport_reqwest::install_default();
+    let (layer, handle) =
+        oprobe_trace::layer(oprobe_trace::Config::default().keep_http_transport(true));
+    let op = Operator::new(opendal_service_http::Http::default().endpoint("http://127.0.0.1:9"))
+        .unwrap()
+        .layer(layer);
+    assert!(op.stat("reports/payroll (final).csv").await.is_err());
+    let path = temp_file("url-keys");
+    handle.save(&path).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    assert!(text.contains("send http request"), "the error text is kept");
+    assert!(!text.contains("payroll"), "the key in the file");
+}

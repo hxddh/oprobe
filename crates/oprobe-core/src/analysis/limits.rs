@@ -99,12 +99,12 @@ fn prefix_of(key: &str) -> &str {
 }
 
 /// The rows as observations, in arrival order, with their in-flight levels.
-/// `carried`: the ends of requests that started before the rows and still ran then; they are
-/// in flight at the rows' first arrivals, not arrivals themselves (9.7 A1).
+/// `carried`: the server intervals of requests issued before the rows that ran while they
+/// arrived; they are in flight then, not arrivals themselves (9.7 A1).
 fn observations(
     reqs: &[&ReqRow],
     ops: &[&OpRow],
-    carried: &[i64],
+    carried: &[(i64, i64)],
 ) -> (Vec<Obs>, Vec<String>, Vec<String>) {
     let key_of: HashMap<u64, &str> = ops.iter().map(|o| (o.op_id, o.key.as_str())).collect();
     let mut keys: Vec<String> = Vec::new();
@@ -118,15 +118,17 @@ fn observations(
         ev.push((*s, 1, i));
         ev.push((*e, -1, i));
     }
-    for e in carried {
+    for (s, e) in carried {
+        ev.push((*s, 1, usize::MAX));
         ev.push((*e, -1, usize::MAX));
     }
-    ev.sort_unstable_by_key(|e| (e.0, e.1));
+    // At one instant: ends first, then what was carried, then the rows' own arrivals.
+    ev.sort_unstable_by_key(|e| (e.0, e.1, e.2 != usize::MAX));
     let mut level = vec![1u32; reqs.len()];
-    let mut cur = carried.len() as i64;
+    let mut cur = 0i64;
     for (_, d, i) in &ev {
         cur += i64::from(*d);
-        if *d > 0 {
+        if *d > 0 && *i != usize::MAX {
             level[*i] = cur.max(1) as u32;
         }
     }
@@ -474,52 +476,45 @@ fn stretch_rate(obs: &[Obs]) -> Option<f64> {
     }
     let span_s = span_us as f64 / 1e6;
     let pooled = (span_s >= 0.5 && served >= 10).then(|| served as f64 / span_s)?;
-    Some(
-        runs.iter()
-            .filter_map(|r| run_bound(r))
-            .fold(pooled, f64::max),
-    )
+    let mut bounds: Vec<f64> = runs.iter().flat_map(|r| stretch_bounds(r)).collect();
+    if bounds.is_empty() {
+        return Some(pooled);
+    }
+    bounds.sort_by(f64::total_cmp);
+    let q = bounds[((bounds.len() - 1) as f64 * STRETCH_QUANTILE).round() as usize];
+    Some(pooled.max(q))
 }
 
-/// The best lower bound on a bucket's rate over contiguous stretches of `gaps` (served, µs)
-/// between throttled responses: the bucket holds under one token at both ends of a stretch,
-/// so serving `N` requests in `T` takes a rate above `(N − 1)/T`, whatever it wasted on the
-/// way (a full bucket only serves fewer). 9.7 A2: pooling every gap read low once light (not
-/// idle) traffic let the bucket fill (≈89/s for 100/s); the stretches of heavy traffic hold
-/// the bound tight. A stretch counts from 0.2 s and 20 served: the `− 1` then keeps it 5% or
-/// more below what was served, more than a few milliseconds of clock noise on either end.
-fn run_bound(gaps: &[(u64, i64)]) -> Option<f64> {
-    // Prefix sums of served and seconds.
-    let mut n = vec![0.0f64; gaps.len() + 1];
-    let mut t = vec![0.0f64; gaps.len() + 1];
-    for (i, (s, us)) in gaps.iter().enumerate() {
-        n[i + 1] = n[i] + *s as f64;
-        t[i + 1] = t[i] + *us as f64 / 1e6;
-    }
-    // Some stretch serves `N − λT ≥ 1` (so its bound exceeds λ), at least 0.2 s and 20 long.
-    let beats = |lambda: f64| {
-        let v = |k: usize| n[k] - lambda * t[k];
-        let (mut i, mut lowest) = (0usize, f64::INFINITY);
-        for j in 1..n.len() {
-            while i < j && t[j] - t[i] >= 0.2 && n[j] - n[i] >= 20.0 {
-                lowest = lowest.min(v(i));
-                i += 1;
-            }
-            if v(j) - lowest >= 1.0 {
-                return true;
-            }
+/// The shortest stretch [`stretch_bounds`] reads (s), and the fewest requests served in it.
+const STRETCH_MIN_S: f64 = 0.25;
+const STRETCH_MIN_SERVED: f64 = 20.0;
+/// Which of the stretches' bounds is the rate: the upper quartile.
+const STRETCH_QUANTILE: f64 = 0.75;
+
+/// Lower bounds on a bucket's rate, one per stretch of `gaps` (served, µs) between throttled
+/// responses, the stretches cut one after the other, none shorter than [`STRETCH_MIN_S`]: the
+/// bucket holds under one token at both ends of a stretch, so serving `N` requests in `T`
+/// takes a rate above `(N − 1)/T`, whatever it wasted on the way (a full bucket only serves
+/// fewer). 9.7 A2: pooling every gap read low once light (not idle) traffic let the bucket
+/// fill (≈89/s for 100/s); the stretches of heavy traffic hold the bound tight.
+///
+/// The stretches do not overlap, and the rate is their upper quartile, not their best: the
+/// best of every stretch (9.7) is the one whose ends' timestamp noise shrank it most, and read
+/// a 100/s bucket at 106/s with 3 ms of noise (113/s at 1 000 arrivals/s, up to 136/s), above
+/// the service's limit, where `prove` sizes from it (9.8 A1). Simulated over 40 seeds, the
+/// quartile reads 100.2/s and 101.1/s there (at most 104/s), and 96–99.6/s for the 9.7 case.
+fn stretch_bounds(gaps: &[(u64, i64)]) -> Vec<f64> {
+    let mut out = Vec::new();
+    let (mut n, mut t) = (0.0f64, 0.0f64);
+    for (served, us) in gaps {
+        n += *served as f64;
+        t += *us as f64 / 1e6;
+        if t >= STRETCH_MIN_S && n >= STRETCH_MIN_SERVED {
+            out.push((n - 1.0) / t);
+            (n, t) = (0.0, 0.0);
         }
-        false
-    };
-    if !beats(0.0) {
-        return None;
     }
-    let (mut lo, mut hi) = (0.0f64, n[gaps.len()] / 0.2 + 1.0);
-    for _ in 0..40 {
-        let mid = (lo + hi) / 2.0;
-        if beats(mid) { lo = mid } else { hi = mid }
-    }
-    Some(lo)
+    out
 }
 
 /// The best token bucket over `obs`: `(rate, burst, split)`.
@@ -1471,16 +1466,29 @@ pub fn fit(
     // fit a limit per key on a single-object workload).
     let ids: std::collections::HashSet<u64> = reqs.iter().map(|q| q.op_id).collect();
     let ops: Vec<&OpRow> = ops.iter().filter(|o| ids.contains(&o.op_id)).collect();
-    // Requests still in flight at the window's first arrival (9.7 A1).
-    let from = reqs.iter().map(|q| server_interval(q).0).min().unwrap_or(0);
-    let carried: Vec<i64> = all
-        .iter()
-        .filter(|q| q.t_us < window.0)
-        .map(server_interval)
-        .filter(|(s, e)| *s < from && *e > from)
-        .map(|(_, e)| e)
-        .collect();
+    let carried = carried_intervals(all, &reqs, inw);
     fit_rows(&reqs, &ops, inputs, &carried)
+}
+
+/// The server intervals of the requests outside the window (`inw`: whether a row's issue
+/// time is in it) that ran while the window's requests arrived: in flight then, not arrivals
+/// of the window (9.7 A1). Rows are chosen by issue time and the levels counted on the
+/// server's, so one issued just before the window can reach the server after its first
+/// arrival (a cold connect, a queue wait): it counts from then (9.8 A3: it was dropped).
+pub(crate) fn carried_intervals(
+    all: &[ReqRow],
+    window: &[&ReqRow],
+    inw: impl Fn(i64) -> bool,
+) -> Vec<(i64, i64)> {
+    let iv = window.iter().map(|q| server_interval(q).0);
+    let (Some(from), Some(to)) = (iv.clone().min(), iv.max()) else {
+        return Vec::new();
+    };
+    all.iter()
+        .filter(|q| !inw(q.t_us))
+        .map(server_interval)
+        .filter(|(s, e)| *e > from && *s < to)
+        .collect()
 }
 
 fn none_hypothesis(evidence: String, confidence: Confidence) -> Hypothesis {
@@ -1497,7 +1505,7 @@ fn fit_rows(
     reqs: &[&ReqRow],
     ops: &[&OpRow],
     inputs: &FitInputs,
-    carried: &[i64],
+    carried: &[(i64, i64)],
 ) -> Vec<Hypothesis> {
     if reqs.is_empty() {
         return vec![none_hypothesis(
@@ -1654,6 +1662,24 @@ pub(crate) mod tests {
         r.op_id = op_id;
         r.status = status;
         r
+    }
+
+    /// 9.8 A3: a request issued before the window that reached the server after the window's
+    /// first arrival (it queued) is in flight from then on: the arrivals after it count it.
+    #[test]
+    fn a_request_issued_before_the_window_counts_from_its_server_start() {
+        let mut early = req(0.9, 50.0, 200, 1);
+        early.queue_us = 300; // at the server from 1.2 ms, after the window opens at 1.0 ms
+        let first = req(1.0, 50.0, 200, 2);
+        let later = req(2.0, 1.0, 200, 3);
+        let all = vec![early, first, later];
+        let inw = |t: i64| t >= 1_000;
+        let window: Vec<&ReqRow> = all.iter().filter(|q| inw(q.t_us)).collect();
+        let carried = carried_intervals(&all, &window, inw);
+        let ops: Vec<OpRow> = (1..=3).map(|i| op(i, "k", 0.0)).collect();
+        let ops: Vec<&OpRow> = ops.iter().collect();
+        let (obs, ..) = observations(&window, &ops, &carried);
+        assert_eq!(obs.iter().map(|o| o.level).collect::<Vec<_>>(), [1, 3]);
     }
 
     fn op(id: u64, key: &str, t_ms: f64) -> OpRow {
@@ -1843,6 +1869,60 @@ pub(crate) mod tests {
         assert_eq!(s.kind, HypothesisKind::RateLimit, "{hs:#?}");
         let rps = s.params.requests_per_s.unwrap();
         assert!((rps - 100.0).abs() < 8.0, "{rps}");
+    }
+
+    /// 9.8 A1: a bucket's rate is not read above it when the arrival times carry a few
+    /// milliseconds of noise (a loaded client, a remote one). The best of every stretch read
+    /// 100/s at 113/s on average here, the most 136/s.
+    #[test]
+    fn a_bucket_is_not_read_above_its_rate_through_timestamp_noise() {
+        // A deterministic generator: Poisson arrivals at 1 000/s, Gaussian noise of 3 ms.
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut u = move || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((state >> 11) as f64) / ((1u64 << 53) as f64)
+        };
+        let mut reads = Vec::new();
+        for _ in 0..20 {
+            let (mut tokens, mut last, mut t) = (30.0f64, 0.0f64, 0.0f64);
+            let mut obs = Vec::new();
+            while t < 2.0 {
+                tokens = (tokens + (t - last) * 100.0).min(30.0);
+                last = t;
+                let thr = tokens < 1.0;
+                if !thr {
+                    tokens -= 1.0;
+                }
+                let noise = (-2.0 * (1.0 - u()).ln()).sqrt() * (std::f64::consts::TAU * u()).cos();
+                let at = (t * 1e6 + noise * 3_000.0) as i64;
+                obs.push(Obs {
+                    t: at,
+                    level: 1,
+                    thr,
+                    ok: !thr,
+                    ttfb_us: 0,
+                    key: 0,
+                    prefix: 0,
+                    api: 0,
+                    body: (at, at),
+                    bytes_down: 0,
+                    upload: (at, at),
+                    bytes_up: 0,
+                    svc_us: 1_000,
+                });
+                t += -(1.0 - u()).ln() / 1_000.0;
+            }
+            obs.sort_by_key(|o| o.t);
+            reads.push(stretch_rate(&obs).unwrap());
+        }
+        let mean = reads.iter().sum::<f64>() / reads.len() as f64;
+        let most = reads.iter().copied().fold(0.0, f64::max);
+        assert!(
+            mean < 103.0 && most < 108.0,
+            "mean {mean:.1}, most {most:.1}: {reads:.1?}"
+        );
     }
 
     #[test]

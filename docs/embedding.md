@@ -18,7 +18,7 @@ global, and oprobe-trace moves with OpenDAL (9.4.0 took 0.33, and 9.6 went back 
 
 ```toml
 [dependencies]
-oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v9.7.0" }
+oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v9.8.0" }
 ```
 
 `oprobe-trace` is not on crates.io yet: the git dependency above is the one that resolves today
@@ -323,7 +323,7 @@ oprobe binary and has no semver promise; do not enable it.
 `oprobe.trace/9` is one JSON document, readable without oprobe:
 
 ```text
-{ "format": "oprobe.trace/9", "oprobe_trace_version": "9.7.0", "created_at": "…",
+{ "format": "oprobe.trace/9", "oprobe_trace_version": "9.8.0", "created_at": "…",
   "service": { "scheme": "s3", "name": "my-bucket", "root": "/data/", "http_version": "auto", "keep_alive": true },
   "snapshot": { … }, "rows": { "ops": [ … ], "reqs": [ … ], "info": { … }, "sampling": { … } } }
 ```
@@ -341,7 +341,8 @@ byte range it asked for (`detail.range_bytes`) and, when it failed, its class
 **Keys are hashed.** An operation's `key` is its first path segment (at most 32 bytes) and a
 48-bit hash of the whole key: `logs/2026/11/a.parquet` is recorded as `logs/#3f2a…`. Prefixes and
 hot keys still slice the traffic, and repeated reads are still told apart, but the file never
-holds a key. Request IDs and remote addresses can be in it; credentials never are: an error
+holds a key: an error text has every path it names hashed the same way (OpenDAL's `path`,
+`from`, `to` and `source`, and a key in a URL, however the service encoded it). Request IDs and remote addresses can be in it; credentials never are: an error
 text loses the credentials of every URL in it (`user:password@`, the signature of a presigned
 URL, an SAS `sig`, STS and access tokens) when it is recorded, before any exporter, snapshot or
 file sees it, and the errors the instrumented client returns to your code quote URLs the same

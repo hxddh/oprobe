@@ -21,6 +21,7 @@ oprobe lab   [SCENARIO]    # a local S3 with faults
 | `--color auto\|always\|never` | colors (default: `[defaults] color` in the config file, else `auto`; `NO_COLOR` is honoured) |
 | `-q, --quiet` | no progress or informational messages on stderr |
 | `--non-interactive` | never prompt or redraw (implied when stdin or stdout is not a terminal) |
+| `--config PATH` | (hidden from `--help`) the config file (default: `OPROBE_CONFIG`, else `<config dir>/oprobe/config.toml`) |
 | `-h, --help` | help (`-h` for a summary) |
 | `-V, --version` | the version |
 
@@ -257,8 +258,9 @@ Scenarios (the same six as the app's): `demo`, `throttle`, `stragglers`, `bandwi
 
 ## Run references
 
-`last` (the newest run), `last~N` (N runs before it), a full id (`20261122-091512-ab12`) or an
-unambiguous id prefix. `show` also takes a path to a file.
+`last` (the newest run), `last~N` (N runs before it), a full id (`20261122-091512-ab12`), an
+unambiguous id prefix, or a label (`--set label=NAME`; the newest run with it). `show` also takes
+a path to a file.
 
 ## Exit codes
 

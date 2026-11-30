@@ -4,6 +4,55 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## v9.8.0 — 2026-11-30
+
+`docs/design/v9.8-plan.md`: a deep review of 9.7.0. Each fix was reproduced by a test first, and
+§7 records the outcomes and the lab numbers. No command, flag, finding, preset, config key or
+file-format major was added.
+
+### Fixed
+
+- **No object key reaches the `.oprobe` file or an exporter through an error text.** 9.7 hid
+  only the operation's own path. `rename`'s and `copy`'s source, a writer's `copy_from` source and
+  every path of a batch delete are hidden too, and so is every path of OpenDAL's error context. A
+  key in a URL is found however the service encoded it: with `keep_http_transport`, OpenDAL's
+  encoding and GCS's `%2F` were kept.
+- **A supervisor's kill no longer loses the record of open multipart uploads.** `docker stop` and
+  Kubernetes send SIGTERM, then SIGKILL, with no second signal; the uploads still open are now
+  recorded from the first signal on. They are recorded beside the run's marker, which is never
+  rewritten (a kill mid-rewrite left a marker no run could read), and a persisted dataset's
+  uploads are recorded too.
+- **The note about uploads a stopped run left open is saved in the next run's report**, so the
+  app and `show` see it. Until now it went to stderr once, and nowhere when that run failed.
+- **A stopped dataset upload no longer deletes a complete dataset when the service fails.** A 503
+  on the manifest's `stat` read as "no manifest".
+- **A bucket's rate is no longer read above it.** With a few milliseconds of timestamp noise, the
+  best of every stretch read a 100/s bucket at 113/s on average (up to 152/s), and `prove` sized
+  its remedy from that. The rate is now the upper quartile of disjoint stretches.
+- oprobe-trace: a chunk that starts while a failed chunk of the same read backs off is no longer
+  taken for its retry. Its success made the failed read a success.
+- Analysis:
+  - The finding's confidence is the chart's when the chart's is lower (9.7 reconciled the
+    chart's only).
+  - A request issued before the window that reached the server after it opened counts in the
+    in-flight levels.
+- A clean run gives one next step. The headline named a ramp while `next` said four times the
+  concurrency; on `memory://` there is no ceiling to look for, and no such step.
+- After `prove --save`, the next run is the saved file, without the change again as `--set`.
+- A bad `[defaults.budgets] max_duration` is a `config.invalid` error that names the key, in
+  `prove` as in `run`.
+- `oprobe run foo://bar` no longer suggests `cos`.
+
+### Changed
+
+- The release workflow runs the aarch64 Windows archives on an ARM64 runner before publishing.
+- The docs:
+  - `prove`'s default objective is the finding's (the tutorial and the glossary said goodput).
+  - getting-started's samples and the Chinese README are current.
+  - cli.md documents `--config` and run labels; v6.md and AGENTS.md list the twelve schemas.
+  - The report schema no longer mentions exit 3, the tuner or knobs; the run's checks are
+    documented.
+
 ## v9.7.0 — 2026-11-30
 
 `docs/design/v9.7-plan.md`: a deep review of 9.6.0. Each fix was reproduced by a test first, and

@@ -161,7 +161,7 @@ pub enum CapacitySource {
     /// Estimated from this run's rows.
     #[default]
     ThisRun,
-    /// From a tuner search.
+    /// From a tuner search (oprobe 5 and earlier).
     Tune,
     /// Loaded from `<data>/capacity.toml` (an earlier run of the same target and workload).
     History,
@@ -331,62 +331,6 @@ pub fn estimate_with(
     c
 }
 
-/// Time between pooled trials (µs): far longer than any trial, so their in-flight levels and
-/// token buckets never interact.
-const POOL_GAP_US: i64 = 10_000_000_000;
-
-/// One trial of a pooled estimate: its rows (µs from its own window start) and the length of
-/// its measurement window.
-pub struct PooledTrial<'a> {
-    pub reqs: &'a [ReqRow],
-    pub ops: &'a [OpRow],
-    pub window_s: f64,
-}
-
-/// The capacity over several trials (tune, `probe limits`), each read over its own
-/// measurement window (fixes A11: never `Window::all()` across trials). Observed rates are per
-/// second of measurement (`window_s` is the sum of the trials' windows).
-pub fn estimate_pooled(trials: &[PooledTrial<'_>], inputs: &FitInputs) -> Capacity {
-    let mut reqs = Vec::new();
-    let mut ops = Vec::new();
-    let mut total_s = 0.0;
-    for (i, t) in trials.iter().enumerate() {
-        let w = Window::measured(t.window_s);
-        let off = i as i64 * POOL_GAP_US;
-        reqs.extend(t.reqs.iter().filter(|q| w.contains(q.t_us)).map(|q| {
-            let mut q = q.clone();
-            q.t_us += off;
-            q
-        }));
-        ops.extend(t.ops.iter().filter(|o| w.contains(o.t_us)).map(|o| {
-            let mut o = o.clone();
-            o.t_us += off;
-            o
-        }));
-        total_s += t.window_s.max(0.0);
-    }
-    let mut c = estimate_with(&reqs, &ops, Window::all(), inputs);
-    if total_s > 0.0 {
-        let o = &mut c.observed;
-        let span = o.window_s;
-        let ok = ops.iter().filter(|o| o.ok).count() as f64;
-        let busy: f64 = ops.iter().map(|o| o.latency_us as f64).sum();
-        let service: f64 = ops
-            .iter()
-            .map(|o| o.latency_us.saturating_sub(o.breakdown.retry_us) as f64)
-            .sum();
-        o.window_s = total_s;
-        o.ops_per_s = ok / total_s;
-        o.ops_inflight_mean = busy / (total_s * 1e6);
-        o.ops_service_inflight_mean = service / (total_s * 1e6);
-        if span > 0.0 {
-            // The time-weighted in-flight mean over the gaps is meaningless: rescale.
-            o.inflight_mean *= span / total_s;
-        }
-    }
-    c
-}
-
 fn estimate_ceiling(all: &[ReqRow], ops: &[OpRow], window: Window) -> Capacity {
     let reqs: Vec<&ReqRow> = all.iter().filter(|q| window.contains(q.t_us)).collect();
     let ops: Vec<&OpRow> = ops.iter().filter(|o| window.contains(o.t_us)).collect();
@@ -410,18 +354,17 @@ fn estimate_ceiling(all: &[ReqRow], ops: &[OpRow], window: Window) -> Capacity {
         ev.push((*e, -1, i));
     }
     let from = iv.iter().map(|x| x.0).min().unwrap_or(0);
-    let mut carried = 0i64;
-    for q in all.iter().filter(|q| q.t_us < window.from_us) {
-        let (s, e) = interval(q);
-        if s < from && e > from {
-            carried += 1;
-            ev.push((e, -1, usize::MAX));
-        }
+    // Counted from the window's first arrival (9.8 A3: issued before the window, reaching the
+    // server after it opened, a request was dropped).
+    for (s, e) in super::limits::carried_intervals(all, &reqs, |t| window.contains(t)) {
+        ev.push((s.max(from), 1, usize::MAX));
+        ev.push((e, -1, usize::MAX));
     }
-    // At the same instant, ends (-1) come before starts (+1).
-    ev.sort_unstable_by_key(|e| (e.0, e.1));
+    // At the same instant, ends (-1) come before starts (+1), and what was carried before the
+    // window's own arrivals.
+    ev.sort_unstable_by_key(|e| (e.0, e.1, e.2 != usize::MAX));
     let mut levels: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
-    let (mut cur, mut peak) = (carried, carried);
+    let (mut cur, mut peak) = (0i64, 0i64);
     let (mut area, mut last) = (0f64, ev[0].0);
     let first = ev[0].0;
     let mut end_t = first;
@@ -761,6 +704,13 @@ impl Capacity {
                     if sel.confidence < self.confidence {
                         self.confidence = sel.confidence;
                         self.confidence_reason = sel.evidence.join("; ");
+                    } else if self.confidence < sel.confidence {
+                        // And the finding's: it reads the hypothesis (9.8 A2: a High finding
+                        // sat beside a Low chart).
+                        let low = self.confidence;
+                        if let Some(h) = self.hypotheses.iter_mut().find(|h| h.selected) {
+                            h.confidence = low;
+                        }
                     }
                 } else if let Some(c) = sel.params.ceiling_inflight_count {
                     self.inflight_ceiling = Some(Ceiling {
@@ -839,6 +789,10 @@ mod tests {
         let ceil = c.inflight_ceiling.unwrap();
         assert_eq!((ceil.requests, ceil.lo, ceil.hi), (25.0, 23.0, 26.0));
         assert_eq!(c.confidence, Confidence::Medium);
+        // 9.8 A2: and the other way, the finding (which reads the hypothesis) as well.
+        c.confidence = Confidence::Low;
+        c.reconcile();
+        assert_eq!(c.selected().unwrap().confidence, Confidence::Low);
     }
 
     /// A closed-loop run against a server that throttles above `limit` in flight: `workers`

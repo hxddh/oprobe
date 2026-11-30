@@ -274,7 +274,7 @@ pub enum OpKind {
     },
     /// Single PUT of `size` bytes.
     Write { size: ByteSize },
-    /// Streaming multipart write of `size` bytes (chunked by `knobs.chunk_size`).
+    /// Streaming multipart write of `size` bytes (chunked by the operator's `write.chunk`).
     MultipartWrite { size: ByteSize },
     /// HEAD a dataset object.
     Stat,
@@ -461,7 +461,7 @@ pub struct WorkloadSpec {
     /// Stop after this many measured operations (deterministic CI runs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_ops: Option<u64>,
-    /// Open-loop arrival rate in ops/s. Unset = closed loop (`knobs.concurrency` workers).
+    /// Open-loop arrival rate in ops/s. Unset = closed loop (`concurrency` workers).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate: Option<f64>,
     /// Open-loop arrival process: `constant` (evenly spaced) or `poisson` (design v5 §3).
@@ -758,21 +758,21 @@ impl Knobs {
     }
 }
 
-/// Service level objectives. `oprobe run` / `oprobe tune` exit with code 3 when the measured
-/// result breaches them (unless `enforce = false` / `--sla none`); the tuner rejects trials that
-/// breach them and the diagnosis grades findings against them.
+/// Service level objectives the run is checked against (`verdict.sla`). A breach is reported,
+/// never an exit code (oprobe is not a CI gate, design v6 §1), and the diagnosis grades
+/// findings against them.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Sla {
-    /// Turn a breach into exit code 3. Corrupted data (CRC mismatch) is always a breach.
+    /// A breach makes the verdict critical (otherwise it calls for attention). Corrupted data
+    /// (CRC mismatch) is always a breach.
     #[serde(default = "default_true")]
     pub enforce: bool,
     /// Max fraction of failed operations (default 0.01 = 1%).
     #[serde(default = "default_error_rate")]
     pub max_error_rate: f64,
     /// Max fraction of operations that hit a 429/503 throttle. Unset: throttling that retries
-    /// absorb does not breach the SLA of a run (it is still a finding), and the tuner treats
-    /// any throttling as infeasible.
+    /// absorb does not breach the SLA of a run (it is still a finding).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_throttle_rate: Option<f64>,
 }
@@ -801,11 +801,6 @@ impl Default for Sla {
 }
 
 impl Sla {
-    /// Throttle-rate limit the tuner applies (any throttling when unset).
-    pub fn tune_throttle_limit(&self) -> f64 {
-        self.max_throttle_rate.unwrap_or(0.0)
-    }
-
     pub fn validate(&self) -> Result<()> {
         if !(0.0..=1.0).contains(&self.max_error_rate) {
             return Err(invalid(

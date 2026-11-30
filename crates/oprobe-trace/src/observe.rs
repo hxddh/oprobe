@@ -146,15 +146,43 @@ struct ReadGroup {
     /// count then. A notification raises it, and the retry layer's next attempt (after a
     /// backoff far longer than [`READ_COALESCE_IDLE`]) resumes this group.
     retry_mark: Option<u64>,
+    /// The range of that read: the retry layer retries the same range, and a read of another
+    /// one is another chunk (9.8 T4: a chunk started during the backoff was taken for the
+    /// retry, and its success made the failed read one).
+    retry_range: Option<RangeKey>,
+}
+
+/// A read's range, as [`ReadGroup::retry_range`] compares it.
+type RangeKey = (u64, Option<u64>);
+
+fn range_key(r: &BytesRange) -> RangeKey {
+    (r.offset(), r.size())
 }
 
 impl ReadGroup {
     /// A retry notification followed the group's failed read, and its retry has not come yet
     /// (nor gone stale).
-    fn awaiting_retry(&self) -> bool {
-        self.active == 0
-            && self.retry_mark.is_some_and(|m| self.st.scope.with(|d| d.retries) > m)
+    fn retry_pending(&self) -> bool {
+        self.retry_mark
+            .is_some_and(|m| self.st.scope.with(|d| d.retries) > m)
             && self.last_end.is_none_or(|t| t.elapsed() <= STALE_RETRY)
+    }
+
+    /// [`ReadGroup::retry_pending`], with no read of the group in flight.
+    fn awaiting_retry(&self) -> bool {
+        self.active == 0 && self.retry_pending()
+    }
+
+    /// The failed read's retry is pending, and `range` is its range.
+    fn is_retry(&self, range: RangeKey) -> bool {
+        self.retry_pending() && self.retry_range == Some(range)
+    }
+
+    /// A read failed temporarily (or was cut) with a [`RetryNotify`] installed: its retry may
+    /// follow.
+    fn mark_retry(&mut self, range: RangeKey) {
+        self.retry_mark = Some(self.st.scope.with(|d| d.retries));
+        self.retry_range = Some(range);
     }
 
     /// Complete the group's operation: as its failure when one of its reads failed (9.7: a
@@ -176,6 +204,7 @@ impl ReadGroup {
 /// the operation never completed: it stayed live and in flight, and held its intervals open.)
 struct ActiveRead<'a> {
     slot: &'a ReadSlot,
+    range: RangeKey,
     returned: bool,
 }
 
@@ -196,7 +225,7 @@ impl Drop for ActiveRead<'_> {
             if self.slot.obs.linker.enabled() {
                 let cut = Error::new(ErrorKind::Unexpected, "cancelled").set_temporary();
                 self.slot.obs.failed_call(&x.st, &cut);
-                x.retry_mark = Some(x.st.scope.with(|d| d.retries));
+                x.mark_retry(self.range);
             }
         }
     }
@@ -610,7 +639,7 @@ impl Observer {
         }
         let started = Instant::now();
         let scope = OpScope::new_at(true, started, Some(self.recorder.clone()));
-        scope.set_key(path);
+        scope.add_key(path);
         self.recorder.op_started_at(scope.id, started);
         Some(OpState {
             scope,
@@ -925,6 +954,9 @@ impl Service for OpService {
         } else {
             self.obs.start("copy", to)
         };
+        if let Some(st) = &st {
+            st.scope.add_key(from);
+        }
         let inner = match in_sync_scope(&st, || self.inner.copy(ctx, from, to, args)) {
             Ok(i) => i,
             Err(e) => return Err(self.obs.failed_start(st, e)),
@@ -948,8 +980,16 @@ impl Service for OpService {
         to: &str,
         args: OpRename,
     ) -> Result<RpRename> {
-        self.one("rename", to, self.inner.rename(ctx, from, to, args))
-            .await
+        if OpScope::current().is_some() {
+            return self.inner.rename(ctx, from, to, args).await;
+        }
+        let g = OpGuard::new(&self.obs, "rename", to);
+        if let Some(st) = &g.st {
+            st.scope.add_key(from);
+        }
+        let r = in_scope(&g.st, self.inner.rename(ctx, from, to, args)).await;
+        g.finish(r.as_ref().err());
+        r
     }
 
     async fn restore(
@@ -1092,8 +1132,9 @@ impl oio::Read for OpReader {
             let mut g = slot.group.lock().unwrap_or_else(|e| e.into_inner());
             let mut flushed = None;
             // The retry layer's next attempt of a failed read: the same call, not another one.
-            let retry = g.as_ref().is_some_and(ReadGroup::awaiting_retry);
-            let reuse = retry
+            // While it is pending, another chunk is still the same read.
+            let retry = g.as_ref().is_some_and(|x| x.is_retry(range_key(&range)));
+            let reuse = g.as_ref().is_some_and(ReadGroup::retry_pending)
                 || g.as_ref().is_some_and(|x| {
                     x.active > 0
                         || x.last_end
@@ -1104,8 +1145,9 @@ impl oio::Read for OpReader {
             }
             if let Some(x) = g.as_mut() {
                 x.active += 1;
-                x.retry_mark = None;
                 if retry {
+                    x.retry_mark = None;
+                    x.retry_range = None;
                     // The retry of a dropped attempt: the group goes on.
                     x.cancelled = false;
                 }
@@ -1126,6 +1168,7 @@ impl oio::Read for OpReader {
                     error: None,
                     cancelled: false,
                     retry_mark: None,
+                    retry_range: None,
                 });
                 (flushed, Some(sc), false)
             } else {
@@ -1135,8 +1178,10 @@ impl oio::Read for OpReader {
         if let Some(prev) = flushed {
             prev.finish(&self.obs);
         }
+        let rkey = range_key(&range);
         let mut active = scope.as_ref().map(|_| ActiveRead {
             slot,
+            range: rkey,
             returned: false,
         });
         let r = match &scope {
@@ -1167,7 +1212,7 @@ impl oio::Read for OpReader {
                         // backoff became two operations, one of them failed.
                         self.obs.failed_call(&x.st, e);
                         if e.is_temporary() && self.obs.linker.enabled() {
-                            x.retry_mark = Some(x.st.scope.with(|d| d.retries));
+                            x.mark_retry(rkey);
                         }
                         x.error = Some(Error::new(e.kind(), e.message().to_owned()));
                         if e.is_temporary()
@@ -1291,6 +1336,9 @@ impl oio::Write for OpWriter {
 
     async fn copy_from(&mut self, path: &str, args: OpRead, range: BytesRange) -> Result<()> {
         let n = range.size().unwrap_or(0);
+        if let Some(st) = &self.st {
+            st.scope.add_key(path);
+        }
         let inner = self.inner.as_mut().ok_or_else(|| ended("writer"))?;
         let r = call_in(&self.obs, &self.st, inner.copy_from(path, args, range)).await;
         if let (Ok(()), Some(st)) = (&r, self.st.as_mut()) {
@@ -1409,6 +1457,9 @@ impl oio::Delete for OpDeleter {
             if OpScope::current().is_none() {
                 self.st = self.obs.start("delete", path);
             }
+        }
+        if let Some(st) = &self.st {
+            st.scope.add_key(path);
         }
         let inner = self.inner.as_mut().ok_or_else(|| ended("deleter"))?;
         let r = call_in(&self.obs, &self.st, inner.delete(path, args)).await;
@@ -1802,6 +1853,50 @@ mod tests {
                 s.resilience.error_classes
             );
         }
+    }
+
+    /// 9.8 T4: a chunk that starts while a failed chunk backs off is not that chunk's retry
+    /// (the retry layer retries the same range): its success does not make the read one.
+    #[tokio::test]
+    async fn a_new_chunk_during_a_retry_backoff_is_not_the_retry() {
+        struct Flaky;
+        impl oio::Read for Flaky {
+            async fn open(&self, _: BytesRange) -> Result<(RpRead, Box<dyn oio::ReadStreamDyn>)> {
+                Err(Error::new(ErrorKind::Unsupported, "no streams"))
+            }
+            async fn read(&self, range: BytesRange) -> Result<(RpRead, Buffer)> {
+                match range.offset() {
+                    0 => Err(slow_down()),
+                    _ => Ok((RpRead::default(), Buffer::from(vec![0u8; 10]))),
+                }
+            }
+        }
+        let (rec, obs, notify) = linked();
+        let reader = OpReader {
+            inner: Box::new(Flaky),
+            obs: obs.clone(),
+            path: "a/b".into(),
+            slot: std::sync::OnceLock::new(),
+        };
+        assert!(
+            oio::Read::read(&reader, BytesRange::new(0, Some(10)))
+                .await
+                .is_err()
+        );
+        notify.retrying(&slow_down(), std::time::Duration::from_millis(50));
+        tokio::time::sleep(READ_COALESCE_IDLE * 2).await;
+        // Another chunk, during the backoff; the caller then gives up on the failed one.
+        assert!(
+            oio::Read::read(&reader, BytesRange::new(20, Some(10)))
+                .await
+                .is_ok()
+        );
+        drop(reader);
+        obs.linker.flush(&rec);
+        let s = rec.snapshot();
+        assert_eq!((s.summary.ops, s.summary.failed_ops), (1, 1), "{:?}", s.summary);
+        let verbs: Vec<&str> = s.verbs.iter().map(|v| v.verb.as_str()).collect();
+        assert_eq!(verbs, ["read.range"], "two calls of a chunked read");
     }
 
     /// 9.7 T4: a stream read that a timeout beneath `RetryLayer` cuts, then reopened by the

@@ -320,7 +320,7 @@ fn strip_authorization(s: &str) -> Option<String> {
 }
 
 /// `s` with its `%XX` escapes decoded; `None` when it has none.
-fn percent_decoded(s: &str) -> Option<String> {
+pub(crate) fn percent_decoded(s: &str) -> Option<String> {
     let b = s.as_bytes();
     let hex = |i: usize| b.get(i).and_then(|c| char::from(*c).to_digit(16));
     let mut out = Vec::with_capacity(b.len());

@@ -1,5 +1,5 @@
 //! Remote test-data cleanup: per-run teardown with verification, and a sweeper for
-//! leftovers of interrupted runs (`oprobe cleanup`).
+//! leftovers of interrupted runs (the next run's sweep).
 
 use std::time::{Duration, Instant, SystemTime};
 

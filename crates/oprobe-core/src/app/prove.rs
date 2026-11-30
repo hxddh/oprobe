@@ -2382,14 +2382,20 @@ fn prove_command(req: &ProveRequest, run: &Run) -> String {
 /// file's `[defaults.budgets] max_duration`. 9.7 E2: the guard took the config's value while
 /// the pacing and `--dry-run` did not, so a trial was cut part-way and the proof exited 4,
 /// although no trial starts that would not end within the budget.
+///
+/// A bad config value is the config file's error, naming its key, as for `run` (9.8: it was a
+/// usage error about a flag the command line did not have).
 fn proof_budget(req: &ProveRequest, config_default: Option<&str>) -> Result<Option<Duration>> {
-    Ok(req
-        .budget
-        .as_deref()
-        .or(req.safety.max_duration.as_deref())
-        .or(config_default)
-        .map(crate::input::duration)
-        .transpose()?)
+    if let Some(v) = req.budget.as_deref().or(req.safety.max_duration.as_deref()) {
+        return Ok(Some(crate::input::duration(v)?));
+    }
+    let defaults = crate::store::config::BudgetDefaults {
+        max_duration: config_default.map(str::to_owned),
+        ..Default::default()
+    };
+    let mut b = crate::guard::Budgets::default();
+    defaults.apply(&mut b)?;
+    Ok(b.max_duration_s.map(Duration::from_secs_f64))
 }
 
 /// The hint of a refusal to prove a production trace: the run to make instead, on the service
@@ -3031,9 +3037,12 @@ async fn prove_run(
                 if let Some(op) = saved.operator_ref {
                     let mut spec = r.spec.clone();
                     spec.operator_ref = op;
-                    // The change last: the run's own `--set` pairs would otherwise override the
-                    // saved values with the baseline's.
-                    out.run_command = Some(profile_command(&spec, &sets));
+                    // The saved operator is what runs: only what it does not say is repeated
+                    // (9.8: the change came again as `--set` pairs after the file holding it).
+                    spec.profile.operator = saved.operator.clone();
+                    out.run_command = Some(crate::model::spec::command_line(
+                        &spec.args_on(&saved.operator),
+                    ));
                 }
                 out.saved_to = Some(saved.to);
             }
@@ -3444,6 +3453,16 @@ mod tests {
         assert_eq!(
             proof_budget(&told, Some("60s")).unwrap(),
             Some(Duration::from_secs(120))
+        );
+
+        // 9.8: a bad config value is the config file's error, and names its key.
+        let e = proof_budget(&req, Some("soon")).unwrap_err();
+        let e = e.downcast_ref::<crate::errors::OprobeError>().unwrap();
+        assert_eq!(e.code, crate::errors::ErrorCode::ConfigInvalid);
+        assert!(
+            e.message.contains("[defaults.budgets] max_duration"),
+            "{}",
+            e.message
         );
     }
 
