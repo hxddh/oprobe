@@ -90,13 +90,17 @@ pub fn render_width(r: &Report, width: usize) -> String {
         let icon = super::terminal::severity_icon(f.severity);
         prose(
             &mut lines,
-            &format!(
-                "{} {} ({}) — {}",
-                i + 1,
-                f.code,
-                confidence(f.confidence),
-                f.cause
-            ),
+            &match f.card(&v.headline).cause {
+                // The headline already says it (9.7 U1: printed twice, as the app never did).
+                None => format!("{} {} ({})", i + 1, f.code, confidence(f.confidence)),
+                Some(cause) => format!(
+                    "{} {} ({}) — {}",
+                    i + 1,
+                    f.code,
+                    confidence(f.confidence),
+                    cause
+                ),
+            },
             &format!("  {icon} "),
             "      ",
             |s| s.to_owned(),
@@ -210,6 +214,23 @@ mod tests {
         // A finding: its own next step, no ceiling line.
         r.findings.push(Finding::default());
         assert!(!render_width(&r, 100).contains("no layer to add"));
+    }
+
+    /// 9.7 U1: the first finding's cause is not printed again under the headline that says it.
+    #[test]
+    fn the_brief_says_the_headline_once() {
+        set(false);
+        let mut r = crate::report::fixture::report();
+        let cause = "3.2% of GetObject requests wait far longer for the server's first byte";
+        r.findings = vec![Finding {
+            code: "tail_stragglers".into(),
+            cause: cause.into(),
+            ..Default::default()
+        }];
+        r.verdict.headline = format!("{cause}.");
+        let out = render_width(&r, 200);
+        assert_eq!(out.matches("wait far longer").count(), 1, "{out}");
+        assert!(out.contains("1 tail_stragglers ("), "{out}");
     }
 
     /// 9.6: a remedy with a cost says it where the user decides whether to prove it.
