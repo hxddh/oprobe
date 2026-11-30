@@ -3,6 +3,9 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+/// Where persisted datasets live, relative to the target's root.
+pub const DATASET_ROOT: &str = "oprobe-dataset/";
+
 use anyhow::{Context, Result, bail};
 use bytes::{Bytes, BytesMut};
 use futures::{StreamExt, TryStreamExt};
@@ -174,8 +177,11 @@ fn fingerprint(spec: &DatasetSpec, seed: u64) -> String {
 async fn remove_partial(admin: &Operator, paths: Vec<String>, manifest: &str, persisted: bool) {
     let mut paths = paths;
     if persisted {
-        if admin.stat(manifest).await.is_ok() {
-            return;
+        // Only a manifest known missing: a stat the failing service failed is not "no
+        // manifest" (9.8 E2: a 503 here deleted a dataset another process had completed).
+        match admin.stat(manifest).await {
+            Err(e) if e.kind() == opendal::ErrorKind::NotFound => {}
+            _ => return,
         }
         paths.push(manifest.to_owned());
     }
@@ -264,7 +270,7 @@ impl Dataset {
             });
         }
         let (base, persisted) = if spec.persist {
-            (format!("oprobe-dataset/{}/", fingerprint(spec, seed)), true)
+            (format!("{DATASET_ROOT}{}/", fingerprint(spec, seed)), true)
         } else {
             (format!("{run_prefix}data/"), false)
         };
@@ -603,6 +609,29 @@ mod tests {
         remove_partial(&op, keys.clone(), manifest, true).await;
         for k in &keys {
             assert!(!op.exists(k).await.unwrap(), "{k} was left");
+        }
+    }
+
+    /// 9.8 E2: a manifest that cannot be read is not a missing one: nothing is removed.
+    #[tokio::test]
+    async fn a_stopped_upload_removes_nothing_when_the_manifest_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let op = Operator::new(opendal::services::Fs::default().root(dir.path().to_str().unwrap()))
+            .unwrap();
+        let keys: Vec<String> = (0..3)
+            .map(|i| format!("oprobe-dataset/f/{i}.bin"))
+            .collect();
+        for k in &keys {
+            op.write(k, vec![1u8; 8]).await.unwrap();
+        }
+        // A stat that fails, and not with "not found": a parent of the manifest is a file.
+        op.write("oprobe-dataset/g", vec![0u8]).await.unwrap();
+        let manifest = "oprobe-dataset/g/_manifest.json";
+        let e = op.stat(manifest).await.unwrap_err();
+        assert_ne!(e.kind(), opendal::ErrorKind::NotFound, "{e}");
+        remove_partial(&op, keys.clone(), manifest, true).await;
+        for k in &keys {
+            assert!(op.exists(k).await.unwrap(), "{k} was removed");
         }
     }
 
