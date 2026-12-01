@@ -424,6 +424,33 @@ fn concentration_ll(hot: u64, k: u64, share: f64) -> f64 {
     term(h, q, share) + term(k - h, 1.0 - q, 1.0 - share)
 }
 
+/// The rate of the token bucket the likelihood fit chose at `fitted` requests/s: what the
+/// service served while its bucket was empty ([`stretch_rate`]), else the fit's own rate
+/// capped at what refilled between throttled responses, however little ([`stretch_rate_over`]: an
+/// empty bucket at both ends, so it cannot read a wasted token as rate), or, when no two were
+/// met without an idle stretch between them, at the rate served over the run
+/// ([`sustained_rate`]), which a bucket bounds by its rate plus its burst over the run. 9.9 A1: the
+/// uncapped fit read high on runs too short or bursty for a stretch (5/s as 5.6/s, 100/s as
+/// 121–155/s).
+fn bucket_rate(obs: &[Obs], fitted: f64) -> f64 {
+    stretch_rate(obs).unwrap_or_else(|| {
+        let cap = stretch_rate_over(obs, 0.0, 1).unwrap_or_else(|| sustained_rate(obs));
+        if cap > 0.0 { fitted.min(cap) } else { fitted }
+    })
+}
+
+/// Served requests per second from the first arrival to the last.
+fn sustained_rate(obs: &[Obs]) -> f64 {
+    let (Some(a), Some(b)) = (obs.first(), obs.last()) else {
+        return 0.0;
+    };
+    let span_s = (b.t - a.t) as f64 / 1e6;
+    if span_s <= 0.0 {
+        return 0.0;
+    }
+    obs.iter().filter(|o| !o.thr).count() as f64 / span_s
+}
+
 /// Requests per second the service served while its bucket was empty: between two throttled
 /// responses the bucket is empty at both ends, so what it served in between is exactly what
 /// refilled, `rate × gap`, unless it sat full on the way and wasted tokens. It sits full only
@@ -439,6 +466,11 @@ fn concentration_ll(hot: u64, k: u64, share: f64) -> f64 {
 /// response to the last: traffic in bursts with idle lulls between them read low (9.6: 77/s for
 /// a bucket of 300/s met in 200 ms bursts once a second).
 fn stretch_rate(obs: &[Obs]) -> Option<f64> {
+    stretch_rate_over(obs, 0.5, 10)
+}
+
+/// [`stretch_rate`] with its minimum span (s) and served requests.
+fn stretch_rate_over(obs: &[Obs], min_span_s: f64, min_served: u64) -> Option<f64> {
     let mut gaps: Vec<i64> = obs.windows(2).map(|w| w[1].t - w[0].t).collect();
     if gaps.is_empty() {
         return None;
@@ -475,7 +507,8 @@ fn stretch_rate(obs: &[Obs]) -> Option<f64> {
         longest = 0;
     }
     let span_s = span_us as f64 / 1e6;
-    let pooled = (span_s >= 0.5 && served >= 10).then(|| served as f64 / span_s)?;
+    let pooled = (span_s > 0.0 && span_s >= min_span_s && served >= min_served.max(1))
+        .then(|| served as f64 / span_s)?;
     let mut bounds: Vec<f64> = runs.iter().flat_map(|r| stretch_bounds(r)).collect();
     if bounds.is_empty() {
         return Some(pooled);
@@ -771,7 +804,7 @@ fn throttle_family(
     // Rate: a sliding-window limiter over all requests. The likelihood picks the model and
     // the burst; the rate it reports is what the service served while its bucket was empty
     // (A3, 9.6), the fit's own rate when that is too short to tell.
-    let global = best_rate(obs, None, 0).map(|(r, b, s)| (stretch_rate(obs).unwrap_or(r), b, s));
+    let global = best_rate(obs, None, 0).map(|(r, b, s)| (bucket_rate(obs, r), b, s));
     if let Some((r, b, s)) = &global {
         fits.push(Fit {
             kind: HypothesisKind::RateLimit,
@@ -1923,6 +1956,75 @@ pub(crate) mod tests {
             mean < 103.0 && most < 108.0,
             "mean {mean:.1}, most {most:.1}: {reads:.1?}"
         );
+    }
+
+    /// A token bucket of `rate`/s and `burst`, met by arrivals at `arrive(t)` per second (0:
+    /// none) for `secs`: the observations as the server saw them.
+    fn bucket_obs(rate: f64, burst: f64, secs: f64, arrive: impl Fn(f64) -> f64) -> Vec<Obs> {
+        let (mut tokens, mut last, mut t) = (burst, 0.0f64, 0.0f64);
+        let mut obs = Vec::new();
+        while t < secs {
+            let per_s = arrive(t);
+            if per_s <= 0.0 {
+                t += 0.001;
+                continue;
+            }
+            tokens = (tokens + (t - last) * rate).min(burst);
+            last = t;
+            let thr = tokens < 1.0;
+            if !thr {
+                tokens -= 1.0;
+            }
+            let at = (t * 1e6) as i64;
+            obs.push(Obs {
+                t: at,
+                level: 1,
+                thr,
+                ok: !thr,
+                ttfb_us: 0,
+                key: 0,
+                prefix: 0,
+                api: 0,
+                body: (at, at),
+                bytes_down: 0,
+                upload: (at, at),
+                bytes_up: 0,
+                svc_us: 1_000,
+            });
+            t += 1.0 / per_s;
+        }
+        obs
+    }
+
+    /// 9.9 A1: a run too short or too bursty for a stretch of 20 served requests fell back to
+    /// the likelihood grid's rate, which reads high (5/s read 5.6/s; 100/s read 121–155/s),
+    /// and `prove` sized the pace from it. The fallback is now capped at what was served while
+    /// the bucket throttled.
+    #[test]
+    fn a_short_or_bursty_run_does_not_read_a_bucket_above_its_rate() {
+        let cases: Vec<(&str, f64, Vec<Obs>)> = vec![
+            ("5/s for 1.5 s", 5.0, bucket_obs(5.0, 5.0, 1.5, |_| 50.0)),
+            (
+                "100/s in a 0.4 s burst",
+                100.0,
+                bucket_obs(100.0, 30.0, 0.4, |_| 1000.0),
+            ),
+            (
+                "100/s in 0.15 s bursts",
+                100.0,
+                bucket_obs(
+                    100.0,
+                    30.0,
+                    4.0,
+                    |t| if t.fract() < 0.15 { 300.0 } else { 0.0 },
+                ),
+            ),
+        ];
+        for (name, truth, obs) in cases {
+            let (fitted, _, _) = best_rate(&obs, None, 0).expect(name);
+            let r = bucket_rate(&obs, fitted);
+            assert!(r <= truth * 1.05, "{name}: read {r:.1}/s (fit {fitted:.1})");
+        }
     }
 
     #[test]

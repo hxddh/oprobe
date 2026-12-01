@@ -411,20 +411,10 @@ impl TimeView {
             s("retry", "retry backoff", sh.retry_pct),
             s("client", "client", sh.client_pct),
         ];
-        let tail = run
-            .map(crate::analysis::findings::tail_split)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(k, x)| StageShare {
-                key: k.to_owned(),
-                title: match k {
-                    "ttfb" => "server (TTFB)".to_owned(),
-                    "backoff" => "retry backoff".to_owned(),
-                    other => other.to_owned(),
-                },
-                ratio: x,
-            })
-            .collect();
+        let tail = tail_shares(
+            run.map(crate::analysis::findings::tail_split)
+                .unwrap_or_default(),
+        );
         Self { stages, tail }
     }
 
@@ -432,6 +422,22 @@ impl TimeView {
     pub fn max_ratio(&self) -> f64 {
         self.stages.iter().map(|s| s.ratio).fold(0.0, f64::max)
     }
+}
+
+/// A tail split ([`crate::analysis::findings::tail_split`]) as stage shares.
+pub fn tail_shares(split: Vec<(&'static str, f64)>) -> Vec<StageShare> {
+    split
+        .into_iter()
+        .map(|(k, x)| StageShare {
+            key: k.to_owned(),
+            title: match k {
+                "ttfb" => "server (TTFB)".to_owned(),
+                "backoff" => "retry backoff".to_owned(),
+                other => other.to_owned(),
+            },
+            ratio: x,
+        })
+        .collect()
 }
 
 /// One request of a slowest operation, its stages in µs from the operation's start.
@@ -452,6 +458,9 @@ pub struct WaterfallRow {
     pub stall_us: u64,
     pub total_us: u64,
     pub reused: bool,
+    /// The connection the request went on, when one was observed (not in-process, not the
+    /// operator's own client): with `reused`, `conn#N warm|cold` (9.9 O2).
+    pub conn_id: Option<u64>,
     pub bytes_down: u64,
     pub throttled: bool,
     pub error: Option<String>,
@@ -664,6 +673,9 @@ pub fn waterfall(run: &Run, op_id: u64) -> Option<WaterfallOp> {
                 stall_us: q.stall_us,
                 total_us: q.total_us,
                 reused: q.reused,
+                conn_id: (q.protocol != crate::model::WireProtocol::Inproc
+                    && !q.connection_unobserved())
+                .then_some(q.conn_id),
                 bytes_down: q.bytes_down,
                 throttled: q.is_throttle(),
                 error: q.error.clone(),
@@ -2215,6 +2227,42 @@ impl LatencyCdf {
         Self::default()
     }
 
+    /// The distribution of the operations of several runs together, from their histograms
+    /// (fixed log bins: equal bounds are the same bin): a prove's A or B trials pooled (9.9
+    /// O5). Empty when none recorded any.
+    pub fn pooled(hists: &[&crate::trace::LatencyHistogram]) -> Self {
+        let mut bins: std::collections::BTreeMap<u64, (f64, u64)> = Default::default();
+        let mut max_ms = 0.0f64;
+        for h in hists {
+            for ((lower, upper), c) in h.lower_ms.iter().zip(&h.upper_ms).zip(&h.counts) {
+                bins.entry(lower.to_bits()).or_insert((*upper, 0)).1 += c;
+            }
+            max_ms = max_ms.max(h.max_ms);
+        }
+        let total: u64 = bins.values().map(|b| b.1).sum();
+        if total == 0 {
+            return Self::default();
+        }
+        let mut acc = 0u64;
+        let mut pts: Vec<(f64, f64)> = bins
+            .values()
+            .map(|(upper, c)| {
+                acc += c;
+                (upper.min(max_ms.max(0.0)), acc as f64 / total as f64)
+            })
+            .collect();
+        if let Some(last) = pts.last_mut() {
+            last.1 = 1.0;
+        }
+        pts.dedup_by(|b, a| {
+            b.0 <= a.0 && {
+                a.1 = a.1.max(b.1);
+                true
+            }
+        });
+        Self { pts, exact: false }
+    }
+
     /// The tail of the distribution: `(latency ms, share of operations at or slower than
     /// it)`, from 1 at the fastest down to the slowest few — on log axes this is where every
     /// finding about the tail shows, which a linear CDF flattens above p90.
@@ -2462,6 +2510,10 @@ pub struct LevelPoint {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ConcurrencyView {
     pub levels: Vec<LevelPoint>,
+    /// Requests served per second (answered, not throttled) while `n` requests were in flight,
+    /// `(n, per_s)`, over the levels the run spent at least 50 ms at (9.9 O3): flat past the
+    /// ceiling, where more in flight only queued or was turned away. Empty without rows.
+    pub served_per_s: Vec<(u64, f64)>,
     /// `(estimate, lo, hi)` in-flight requests, when a ceiling was fitted.
     pub ceiling: Option<(f64, f64, f64)>,
     pub confidence: Confidence,
@@ -2469,7 +2521,7 @@ pub struct ConcurrencyView {
 
 impl ConcurrencyView {
     /// `None` when the run recorded no in-flight levels or nothing was throttled.
-    pub fn of(r: &Report) -> Option<Self> {
+    pub fn of(r: &Report, run: Option<&Run>) -> Option<Self> {
         let o = &r.capacity.observed;
         if o.levels.is_empty() || o.throttled_requests_count == 0 {
             return None;
@@ -2485,6 +2537,7 @@ impl ConcurrencyView {
                     throttled_ratio: l.throttled_count as f64 / l.requests_count as f64,
                 })
                 .collect(),
+            served_per_s: run.map(served_by_inflight).unwrap_or_default(),
             ceiling: r
                 .capacity
                 .inflight_ceiling
@@ -2492,6 +2545,50 @@ impl ConcurrencyView {
             confidence: r.capacity.confidence,
         })
     }
+}
+
+/// Requests served per second at each number of requests in flight, from the request rows: the
+/// time the run spent at each level, and the requests answered (not throttled, not failed)
+/// while it was there. Levels held under 50 ms are left out.
+fn served_by_inflight(run: &Run) -> Vec<(u64, f64)> {
+    // (time, +1 start / −1 end, served at the end)
+    let mut events: Vec<(i64, i8, bool)> = Vec::with_capacity(run.reqs.len() * 2);
+    for q in run.reqs.iter().filter(|q| q.t_us >= 0) {
+        let served = q.status > 0 && q.status < 400 && !q.is_throttle();
+        events.push((q.t_us, 1, false));
+        events.push((q.t_us + q.total_us as i64, -1, served));
+    }
+    // Ends before starts at one instant: a request that ends as another starts frees its slot.
+    events.sort_by_key(|e| (e.0, e.1));
+    let mut time: std::collections::BTreeMap<u64, f64> = Default::default();
+    let mut served: std::collections::BTreeMap<u64, u64> = Default::default();
+    let (mut level, mut last) = (0u64, None::<i64>);
+    // The level held just before the instant: what a request ending then was served at
+    // (several ending at once all were).
+    let mut held = 0u64;
+    for (t, delta, ok) in events {
+        if last != Some(t) {
+            if let Some(prev) = last
+                && level > 0
+            {
+                *time.entry(level).or_default() += (t - prev) as f64 / 1e6;
+            }
+            held = level;
+            last = Some(t);
+        }
+        if delta < 0 {
+            if ok {
+                *served.entry(held.max(1)).or_default() += 1;
+            }
+            level = level.saturating_sub(1);
+        } else {
+            level += 1;
+        }
+    }
+    time.into_iter()
+        .filter(|(_, s)| *s >= 0.05)
+        .map(|(n, s)| (n, served.get(&n).copied().unwrap_or(0) as f64 / s))
+        .collect()
 }
 
 /// The chart that shows a finding's evidence (the renderer draws it beside the finding).
@@ -3000,6 +3097,25 @@ pub struct SpreadView {
 impl SpreadView {
     pub const TOP: usize = 8;
 
+    /// The hottest keys (at most [`Self::TOP`]) as slices: the run's, or a range's
+    /// ([`super::range::RangeView::hot_keys`]).
+    pub fn hot_key_slices(keys: &[crate::model::HotKey]) -> Vec<Slice> {
+        keys.iter()
+            .take(Self::TOP)
+            .map(|k| Slice {
+                key: k.key.clone(),
+                label: k.key.clone(),
+                requests_count: k.requests_count,
+                share_ratio: k.share_ratio,
+                throttled_ratio: None,
+                throttle_share_ratio: Some(k.throttle_share_ratio),
+                error_ratio: None,
+                p50_ms: None,
+                p99_ms: None,
+            })
+            .collect()
+    }
+
     pub fn of(r: &Report) -> Self {
         let d = &r.dimensions;
         let slice = |x: &crate::model::DimensionSlice| Slice {
@@ -3015,22 +3131,7 @@ impl SpreadView {
         };
         let total: u64 = r.network.remotes.iter().map(|x| x.requests_count).sum();
         Self {
-            hot_keys: d
-                .hot_keys
-                .iter()
-                .take(Self::TOP)
-                .map(|k| Slice {
-                    key: k.key.clone(),
-                    label: k.key.clone(),
-                    requests_count: k.requests_count,
-                    share_ratio: k.share_ratio,
-                    throttled_ratio: None,
-                    throttle_share_ratio: Some(k.throttle_share_ratio),
-                    error_ratio: None,
-                    p50_ms: None,
-                    p99_ms: None,
-                })
-                .collect(),
+            hot_keys: Self::hot_key_slices(&d.hot_keys),
             sizes: d.size_buckets.iter().take(Self::TOP).map(slice).collect(),
             prefixes: d.prefixes.iter().take(Self::TOP).map(slice).collect(),
             cold_warm: d.cold_warm.iter().take(Self::TOP).map(slice).collect(),
@@ -3555,6 +3656,53 @@ mod tests {
         assert_eq!(EvidenceChart::of("cold_connections"), None);
     }
 
+    /// 9.9 O5: a prove's trials pooled: equal bins add up, the share reaches 1 at the slowest.
+    #[test]
+    fn histograms_pool_bin_by_bin() {
+        let h = |bins: &[(f64, f64, u64)], max_ms: f64| crate::trace::LatencyHistogram {
+            bins_per_decade: 20,
+            lower_ms: bins.iter().map(|b| b.0).collect(),
+            upper_ms: bins.iter().map(|b| b.1).collect(),
+            counts: bins.iter().map(|b| b.2).collect(),
+            max_ms,
+        };
+        let a = h(&[(1.0, 1.122, 3), (10.0, 11.22, 1)], 10.5);
+        let b = h(&[(1.0, 1.122, 1), (100.0, 112.2, 1)], 105.0);
+        let c = LatencyCdf::pooled(&[&a, &b]);
+        assert_eq!(c.pts.len(), 3);
+        assert_eq!(c.pts[0], (1.122, 4.0 / 6.0));
+        assert_eq!(c.pts[2], (105.0, 1.0));
+        assert!(LatencyCdf::pooled(&[]).pts.is_empty());
+    }
+
+    /// 9.9 O3: what was served at each number of requests in flight, per second of the time
+    /// spent there: one at a time serves 1/latency; two at once twice that.
+    #[test]
+    fn served_per_second_is_read_per_inflight_level() {
+        let mut run = crate::report::fixture::run();
+        run.reqs.clear();
+        // 20 requests of 34.15 ms one after another, then 20 more two at a time.
+        for i in 0..20 {
+            run.reqs.push(crate::report::fixture::req(
+                i + 1,
+                i as i64 * 34_150,
+                200,
+                true,
+            ));
+        }
+        let t0 = 20 * 34_150;
+        for i in 0..20 {
+            let t = t0 + (i / 2) as i64 * 34_150;
+            run.reqs
+                .push(crate::report::fixture::req(100 + i, t, 200, true));
+        }
+        let v = served_by_inflight(&run);
+        let at = |n: u64| v.iter().find(|p| p.0 == n).map(|p| p.1).unwrap();
+        let one = 1.0 / 0.034_15;
+        assert!((at(1) - one).abs() < 0.5, "{v:?}");
+        assert!((at(2) - 2.0 * one).abs() < 1.0, "{v:?}");
+    }
+
     #[test]
     fn a_waterfall_gives_the_stall_its_own_segment_and_lists_the_request_signals() {
         let mut run = crate::report::fixture::run();
@@ -3573,6 +3721,8 @@ mod tests {
         run.ops[1].await_tree = Some("read\n  http".into());
         let w = waterfall(&run, 2).unwrap();
         let r = &w.rows[1];
+        // 9.9 O2: the connection it went on, for `conn#N warm|cold`.
+        assert_eq!(r.conn_id, Some(3));
         // The stall is not in the body any more.
         assert_eq!((r.body_us, r.stall_us), (4_000, 1_500));
         let keys: Vec<&str> = r.signals.iter().map(|s| s.key).collect();

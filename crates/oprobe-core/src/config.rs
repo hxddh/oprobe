@@ -1015,7 +1015,15 @@ impl TargetSpec {
                 options.insert("access_key_id".into(), "oprobe-lab".into());
                 options.insert("secret_access_key".into(), "oprobe-lab-secret".into());
                 options.insert("disable_config_load".into(), "true".into());
-                options.insert("root".into(), root.unwrap_or_else(|| "/".into()));
+                // `?root=` is kept: 9.8 overwrote it with `/` (9.9 U2).
+                match root {
+                    Some(r) => {
+                        options.insert("root".into(), r);
+                    }
+                    None => {
+                        options.entry("root".into()).or_insert_with(|| "/".into());
+                    }
+                }
                 return Ok(Self {
                     url: Some(raw.to_owned()),
                     scheme: "s3".into(),
@@ -1367,7 +1375,10 @@ fn uri_options(scheme: &str, raw: &str) -> Result<Option<BTreeMap<String, String
                     })?
                 ) + &u.port().map(|p| format!(":{p}")).unwrap_or_default(),
             );
-            let path = u.path().trim_end_matches('/');
+            // Decoded: the http service encodes the root again (9.9 U1: `my%20dir` was
+            // requested as `my%2520dir`).
+            let path = decode_path(u.path());
+            let path = path.trim_end_matches('/');
             if !path.is_empty() {
                 o.insert("root".into(), path.to_owned());
             }
@@ -1518,6 +1529,25 @@ impl Profile {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    /// 9.9 U2: `lab://NAME?root=…` keeps its root (it was overwritten with `/`).
+    #[test]
+    fn a_lab_url_keeps_its_query_root() {
+        let t = TargetSpec::from_url("lab://demo?root=sub/dir").unwrap();
+        assert_eq!(t.options.get("root").map(String::as_str), Some("sub/dir"));
+        let t = TargetSpec::from_url("lab://demo").unwrap();
+        assert_eq!(t.options.get("root").map(String::as_str), Some("/"));
+    }
+
+    /// 9.9 U1: an `https://` root is decoded once; the http service encodes it again.
+    #[cfg(feature = "services-http")]
+    #[test]
+    fn an_http_root_is_not_encoded_twice() {
+        let t = TargetSpec::from_url("https://files.example.com/my%20dir/").unwrap();
+        assert_eq!(t.options.get("root").map(String::as_str), Some("/my dir"));
+    }
+
     /// S2/S3: an open-loop rate the arrival clock cannot represent is refused when the run is
     /// planned, before any dataset is uploaded (9.3.3: `1e9` spun past every stop signal,
     /// `1e-20` panicked after the upload and left the dataset behind).
@@ -1550,8 +1580,6 @@ mod tests {
             "a shape peaking past MAX_RATE was accepted"
         );
     }
-
-    use super::*;
 
     #[test]
     fn url_targets() {

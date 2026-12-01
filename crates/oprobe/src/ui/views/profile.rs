@@ -105,12 +105,20 @@ fn content(s: Store, m: Rc<ProfileModel>) -> View {
     v.child(timeline(&m, cx))
         .child(distribution(&m, cx))
         .child(heat_section(&m, cx))
-        .child(conns(&m, cx))
+        .child(if quiet_conns(&m) {
+            // A clean run with no failed dial: Connections waits behind a disclosure (9.9 O6).
+            let m4 = m.clone();
+            kit::disclosure(tr("profile.connections"), "connections-quiet", move || {
+                conns(&m4, cx)
+            })
+        } else {
+            conns(&m, cx)
+        })
         .child(traffic(&m, cx))
         .child(kit::disclosure(
             tr("profile.details"),
             "details",
-            move || details(&m2),
+            move || details(&m2, cx),
         ))
         .child(kit::disclosure(tr("profile.setup"), "setup", move || {
             setup(&m3)
@@ -895,8 +903,8 @@ fn traffic(m: &ProfileModel, cx: Ctx) -> Option<View> {
     )
 }
 
-/// Bytes, and where the traffic went.
-fn details(m: &ProfileModel) -> View {
+/// Bytes, and where the traffic went (the hot keys of the range when one is selected).
+fn details(m: &ProfileModel, cx: Ctx) -> View {
     let b = &m.bytes;
     let mut v = view().test_id("details-body").child(
         view()
@@ -1060,8 +1068,20 @@ fn details(m: &ProfileModel) -> View {
             .child(kit::table_bars(&cols, rows, bars))
     };
     let sp = &m.spread;
+    // 9.9 O1: a range's own hot keys (the run's were shown under it).
+    let run_hot = sp.hot_keys.clone();
+    v = v.child(dynamic(move || {
+        let ranged = cx
+            .range
+            .get()
+            .map(|r| crate::report::view::SpreadView::hot_key_slices(&r.view.hot_keys));
+        let run_hot = run_hot.clone();
+        untracked(move || {
+            let xs = ranged.unwrap_or(run_hot);
+            (!xs.is_empty()).then(|| slices("details.hot_keys", "hot-keys", &xs))
+        })
+    }));
     for (title, id, xs) in [
-        ("details.hot_keys", "hot-keys", &sp.hot_keys),
         ("details.sizes", "sizes", &sp.sizes),
         ("details.prefixes", "prefixes", &sp.prefixes),
         ("details.cold_warm", "cold-warm", &sp.cold_warm),
@@ -1236,8 +1256,8 @@ fn stage_rows(stages: &[crate::ui::data::StageBar]) -> Vec<View> {
         .collect()
 }
 
-/// Where the time went: every operation's stages (of the range when one is selected), and
-/// the slowest 1 %'s real split as a second bar (the whole run's).
+/// Where the time went: every operation's stages, and the slowest 1 %'s real split as a
+/// second bar, of the range when one is selected (9.9 O1: the tail stayed the whole run's).
 fn time_went(m: &ProfileModel, cx: Ctx) -> View {
     let all = m.stages.clone();
     let tail = m.tail_stages.clone();
@@ -1255,8 +1275,18 @@ fn time_went(m: &ProfileModel, cx: Ctx) -> View {
                 .collect(),
             _ => all.clone(),
         };
-        let ranged = r.is_some();
-        let tail = tail.clone();
+        let tail: Vec<crate::ui::data::StageBar> = match &r {
+            Some(r) => r
+                .view
+                .tail
+                .iter()
+                .map(|s| crate::ui::data::StageBar {
+                    key: s.key.clone(),
+                    ratio: s.ratio,
+                })
+                .collect(),
+            None => tail.clone(),
+        };
         untracked(move || {
             section(tr("profile.time"))
                 .child(stage_bar(&stages))
@@ -1266,11 +1296,7 @@ fn time_went(m: &ProfileModel, cx: Ctx) -> View {
                         .gap_1()
                         .pt_2()
                         .test_id("time-tail")
-                        .child(caption(if ranged {
-                            tr("profile.time_tail_whole").to_owned()
-                        } else {
-                            tr("profile.time_tail").to_owned()
-                        }))
+                        .child(caption(tr("profile.time_tail")))
                         .child(stage_bar(&tail))
                         .children(stage_rows(&tail))
                 }))
@@ -1361,11 +1387,10 @@ fn evidence(m: &ProfileModel, f: &FindingRow) -> Option<View> {
     use crate::report::view::EvidenceChart;
     match f.chart? {
         EvidenceChart::HotKeys if !plots::hot_key_bars(m).1.is_empty() => {
-            // Each hot key as a horizontal bar of its share of all throttling (of all requests
-            // when nothing was throttled).
+            // Each hot key's share of all requests, and beside it of all throttling when any
+            // was throttled (9.9 O4).
             let (throttle, bars) = plots::hot_key_bars(m);
             let label_w = if kit::in_terminal() { 168.0 } else { 190.0 };
-            let tok = if throttle { "warn" } else { "series-a" };
             return Some(
                 view()
                     .gap_1()
@@ -1376,16 +1401,28 @@ fn evidence(m: &ProfileModel, f: &FindingRow) -> Option<View> {
                     } else {
                         tr("plot.hot_keys_requests")
                     }))
-                    .children(bars.into_iter().enumerate().map(move |(i, (key, share))| {
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .test_id(&format!("hot-key-bar-{i}"))
-                            .child(mono(key).w(px(label_w)).number_of_lines(1))
-                            .child(meter(share, tok))
-                            .child(small(fmt::ratio(share)).w(px(64.0)).tabular_nums())
-                    })),
+                    .children(
+                        bars.into_iter()
+                            .enumerate()
+                            .map(move |(i, (key, share, thr))| {
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .test_id(&format!("hot-key-bar-{i}"))
+                                    .child(mono(key).w(px(label_w)).number_of_lines(1))
+                                    .child(meter(share, "series-a"))
+                                    .child(small(fmt::ratio(share)).w(px(64.0)).tabular_nums())
+                                    .child(thr.map(|t| {
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(meter(t, "warn"))
+                                            .child(small(fmt::ratio(t)).w(px(64.0)).tabular_nums())
+                                    }))
+                            }),
+                    ),
             );
         }
         EvidenceChart::Amplification => {
@@ -2197,6 +2234,11 @@ fn await_tree(tree: String) -> View {
 /// The connections (core's [`crate::report::view::ConnectionView`]): reuse, dials and their
 /// phases (proxy CONNECT included), and whether the network or the server is the limit — the
 /// kernel's round trip, retransmits and window limits, the TLS handshakes, the cold start.
+/// A run with no finding and no failed dial: nothing in Connections explains anything.
+fn quiet_conns(m: &ProfileModel) -> bool {
+    m.findings.is_empty() && m.conns.dial_failures_count == 0
+}
+
 fn conns(m: &ProfileModel, cx: Ctx) -> View {
     let c = &m.conns;
     let p50_p99 = |a: f64, b: f64| format!("p50 {} · p99 {}", fmt::dur_ms(a), fmt::dur_ms(b));

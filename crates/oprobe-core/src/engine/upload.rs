@@ -59,6 +59,8 @@ struct State {
     next_task: AtomicU64,
     idle: Notify,
     failed: Mutex<Vec<String>>,
+    /// The paths of the uploads in `failed`.
+    unaborted: Mutex<Vec<String>>,
     /// The writers of the session's uploads, where a cancelled run aborts those waiting
     /// between two calls ([`super::shield`]).
     shields: Arc<super::shield::Shields>,
@@ -125,6 +127,11 @@ impl Aborts {
 
     /// Keep what is wrong with the upload of `path`: it could not be aborted.
     pub(super) fn note_failure(&self, path: &str, failure: impl std::fmt::Display) {
+        self.0
+            .unaborted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(path.to_owned());
         self.0
             .failed
             .lock()
@@ -246,6 +253,15 @@ impl Aborts {
 
     fn running(&self) -> std::sync::MutexGuard<'_, BTreeMap<u64, String>> {
         self.0.running.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The paths of the uploads that could not be aborted so far.
+    pub fn unaborted(&self) -> Vec<String> {
+        self.0
+            .unaborted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// What is wrong with the uploads that could not be aborted so far (`None`: every abort
@@ -666,5 +682,37 @@ mod tests {
             failure.contains("`kept`: it was dropped after the runtime had stopped"),
             "{failure}"
         );
+    }
+
+    /// 9.9 S1: a write that a timer above cut, and that went through beneath it, is not
+    /// written again by the retry above: OpenDAL's multipart writer had already taken the
+    /// chunk, and a second write of it stored it twice (2 chunks in, 3 on the target).
+    #[tokio::test]
+    async fn a_cut_write_that_went_through_is_not_written_again() {
+        let faults = LabConfig {
+            create_delay: Duration::from_millis(800),
+            ..Default::default()
+        };
+        let lab = LabServer::spawn("127.0.0.1:0", faults).await.unwrap();
+        let target = lab.profile("b").operator.target().unwrap();
+        let aborts = Aborts::new();
+        let op = base_operator(&target)
+            .unwrap()
+            .layer(trace_layer(&target, &Default::default(), None, None).unwrap())
+            .layer(aborts.shield_layer())
+            .layer(TimeoutLayer::new().with_io_timeout(Duration::from_millis(300)))
+            .layer(
+                RetryLayer::new()
+                    .with_max_times(3)
+                    .with_min_delay(Duration::from_millis(1)),
+            );
+        let w = op.writer_with("k").chunk(PART).await.unwrap();
+        let mut upload = Upload::new(&op, w, "k", &aborts);
+        let data = bytes::Bytes::from(vec![7u8; 2 * PART]);
+        upload.write_in_pieces(data, PART).await.unwrap();
+        upload.close().await.unwrap();
+        aborts.settle(&Cancel::new()).await;
+        let len = op.stat("k").await.unwrap().content_length();
+        assert_eq!(len, 2 * PART as u64, "{:?}", lab.multipart_counts());
     }
 }

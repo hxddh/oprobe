@@ -35,25 +35,44 @@ pub fn operator_file_path(arg: &str) -> Option<PathBuf> {
 }
 
 /// Whether `given`, what a run's operator reference resolves to now, is `used`, the operator
-/// the run used (as its spec stores it): the same service URL and the same endpoint, both
-/// ways, with `${NAME}` references expanded on either side. A replay takes the redacted
-/// secrets back from `given` only when it is, so a reference that now names another operator
-/// (an operator file edited since, or a relative path resolved from another directory) never
-/// sends that operator's keys to the run's endpoint.
+/// the run used (as its spec stores it): the same operator but for its secrets. The service
+/// URL, every option that is not a secret (the endpoint, the account, the region…), the
+/// egress proxy and the TLS check, both ways, with `${NAME}` references expanded and URL
+/// credentials ignored on either side. A replay takes the redacted secrets back from `given`
+/// only when it is, so a reference that now names another operator (an operator file edited
+/// since, or a relative path resolved from another directory) never sends that operator's
+/// keys to the run's endpoint.
 ///
 /// An endpoint the run had and `given` has not is another operator too: 9.3.4 accepted it
 /// (`given` names no endpoint), so the keys of an AWS `op.toml` went to whatever endpoint the
 /// stored run named. A run that set the endpoint on the command line is replayed by putting
-/// the endpoint in the operator file.
+/// the endpoint in the operator file. 9.9 R1: only the endpoint was compared, so an `r2://`
+/// or `azblob://` operator of another account (whose endpoint follows from `account_id` or
+/// `account_name`), or one behind another proxy, took the stored keys too.
 pub fn same_operator(given: &OperatorSpec, used: &OperatorSpec) -> bool {
-    let endpoint = |o: &OperatorSpec| {
-        o.options.get("endpoint").map(|e| {
-            let e = crate::config::expand_env(e).unwrap_or_else(|_| e.clone());
-            e.trim().trim_end_matches('/').to_ascii_lowercase()
-        })
+    identity(given) == identity(used)
+}
+
+/// What [`same_operator`] compares: everything but the secrets, normalized.
+fn identity(o: &OperatorSpec) -> (String, Vec<(String, String)>, Option<String>, bool) {
+    let norm = |v: &str| {
+        let v = crate::config::expand_env(v).unwrap_or_else(|_| v.to_owned());
+        crate::util::redact_url(v.trim())
+            .trim_end_matches('/')
+            .to_ascii_lowercase()
     };
-    crate::util::redact_url(&given.url) == crate::util::redact_url(&used.url)
-        && endpoint(given) == endpoint(used)
+    let options = o
+        .options
+        .iter()
+        .filter(|(k, _)| !crate::util::is_secret_key(k) && k.as_str() != "ca_cert_pem")
+        .map(|(k, v)| (k.to_ascii_lowercase(), norm(v)))
+        .collect();
+    (
+        crate::util::redact_url(&o.url),
+        options,
+        o.http.proxy.as_deref().map(norm),
+        o.http.insecure,
+    )
 }
 
 /// The reference a run stores for `arg`: an operator file by its absolute path (a relative
@@ -84,7 +103,7 @@ pub fn replayed_operator(
     let endpoint = |o: &OperatorSpec| {
         o.options
             .get("endpoint")
-            .map(|e| format!(" at {e}"))
+            .map(|e| format!(" at {}", crate::util::redact_url(e)))
             .unwrap_or_default()
     };
     Err(OprobeError::new(
@@ -266,6 +285,55 @@ mod tests {
         assert_eq!(e.code, ErrorCode::UsageUnknownTarget);
         assert!(e.hint.unwrap().contains("prod"));
         assert!(resolve("missing.toml", &cfg).is_err());
+    }
+
+    /// 9.9 R1: another account, another proxy or TLS check off is another operator: the
+    /// stored secrets were filled in from it, and sent to the run's account through it. And an
+    /// endpoint's password is never printed.
+    #[test]
+    fn another_account_or_egress_is_another_operator() {
+        let stored = |o: &OperatorSpec| crate::model::spec::redact_operator(o);
+        let with = |url: &str, kv: &[(&str, &str)]| {
+            let mut o = OperatorSpec::from_url(url);
+            for (k, v) in kv {
+                o.options.insert((*k).into(), (*v).into());
+            }
+            o
+        };
+        let r2 = with("r2://bkt/p", &[("account_id", "acct-a")]);
+        assert!(same_operator(&r2, &stored(&r2)));
+        assert!(!same_operator(
+            &with("r2://bkt/p", &[("account_id", "acct-b")]),
+            &stored(&r2)
+        ));
+        let az = with("azblob://c/p", &[("account_name", "a")]);
+        assert!(!same_operator(
+            &with("azblob://c/p", &[("account_name", "b")]),
+            &stored(&az)
+        ));
+        let s3 = with("s3://bkt/p", &[("endpoint", "https://minio.local:9000")]);
+        let mut proxied = s3.clone();
+        proxied.http.proxy = Some("http://elsewhere:3128".into());
+        assert!(!same_operator(&proxied, &stored(&s3)));
+        let mut insecure = s3.clone();
+        insecure.http.insecure = true;
+        assert!(!same_operator(&insecure, &stored(&s3)));
+        // The secrets themselves differ by design (stored redacted).
+        let keyed = with("s3://bkt/p", &[("secret_access_key", "shh")]);
+        assert!(same_operator(&keyed, &stored(&keyed)));
+        // Credentials in the endpoint are not part of who it is, and never printed.
+        let pw = with(
+            "s3://bkt/p",
+            &[("endpoint", "https://user:hunter2@minio.local:9000")],
+        );
+        assert!(same_operator(&pw, &stored(&pw)));
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("op.toml");
+        std::fs::write(&f, pw.to_toml()).unwrap();
+        let other = with("s3://bkt/p", &[("endpoint", "https://other:9000")]);
+        let e = replayed_operator(f.to_str().unwrap(), &stored(&other), &ConfigFile::default())
+            .unwrap_err();
+        assert!(!e.message.contains("hunter2"), "{}", e.message);
     }
 
     #[test]

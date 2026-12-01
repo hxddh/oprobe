@@ -64,7 +64,7 @@ each with its remedy as an `op.toml` path, and the next command:
         one had started its body
       next: oprobe prove 20261130-102347-bb72 tail_stragglers
   1001.7 ops/s · 56.4 MiB/s · p50 9.71ms · p99 261ms · errors 0.00%
-  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v9.8.0/docs/concepts.md#glossary
+  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v9.9.0/docs/concepts.md#glossary
 ```
 
 `prove last` runs trials of the current operator (A) and of the remedy (B), interleaved, and ends
@@ -145,7 +145,7 @@ Add one layer to your own operator and save a profile the workbench opens like a
 
 ```toml
 [dependencies]
-oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v9.8.0" }   # not on crates.io yet
+oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v9.9.0" }   # not on crates.io yet
 ```
 
 ```rust
@@ -193,7 +193,7 @@ oprobe prove last --with layers.retry.max_times=5 --max-duration 5m -o json > pr
 | macOS / Linux | `curl -fsSL https://github.com/hxddh/oprobe/releases/latest/download/install.sh \| sh` (`-s -- --cli` for the CLI without the app) |
 | Windows | `irm https://github.com/hxddh/oprobe/releases/latest/download/install.ps1 \| iex` or the `.msi` |
 | Debian / Ubuntu, Fedora / RHEL | `.deb` / `.rpm` from the release page |
-| Rust (from source) | `cargo install --locked --git https://github.com/hxddh/oprobe --tag v9.8.0 oprobe` (`--no-default-features --features cli` for the CLI only, `--features gui` for native windows on Linux) |
+| Rust (from source) | `cargo install --locked --git https://github.com/hxddh/oprobe --tag v9.9.0 oprobe` (`--no-default-features --features cli` for the CLI only, `--features gui` for native windows on Linux) |
 
 The macOS and Windows packages are **not code-signed**: the first open needs one confirmation
 ([how](docs/install.md#first-open-of-unsigned-packages)). Every asset has a SHA-256 in `SHA256SUMS`
@@ -247,7 +247,7 @@ with 16 workers for 8 seconds:
         one had started its body
       next: oprobe prove 20261130-102347-bb72 tail_stragglers
   1001.7 ops/s · 56.4 MiB/s · p50 9.71ms · p99 261ms · errors 0.00%
-  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v9.8.0/docs/concepts.md#glossary
+  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v9.9.0/docs/concepts.md#glossary
 ```
 
 The brief that `run` prints has three parts:
@@ -1186,7 +1186,7 @@ The app's Profile view shows the same sections with charts ([app](app.md)).
         peers, after a short retry backoff (TailCutLayer + RetryLayer::with_min_delay)
       next: oprobe prove 20261123-135409-4b57 tail_stragglers
   1733.6 ops/s · 97.6 MiB/s · p50 9.65ms · p99 261ms · errors 0.00%
-  full profile: oprobe show 20261123-135409-4b57 --detail · terms: https://github.com/hxddh/oprobe/blob/v9.8.0/docs/concepts.md#glossary
+  full profile: oprobe show 20261123-135409-4b57 --detail · terms: https://github.com/hxddh/oprobe/blob/v9.9.0/docs/concepts.md#glossary
 ```
 
 (`oprobe demo`; your numbers differ from run to run.)
@@ -1379,7 +1379,7 @@ global, and oprobe-trace moves with OpenDAL (9.4.0 took 0.33, and 9.6 went back 
 
 ```toml
 [dependencies]
-oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v9.8.0" }
+oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v9.9.0" }
 ```
 
 `oprobe-trace` is not on crates.io yet: the git dependency above is the one that resolves today
@@ -1640,7 +1640,10 @@ of a workload. Its findings are `errors`, `throttling` (and `rate_limit`, `key_l
 `small_ranges`, `slow_multipart` (when the operations issued their requests one after another)
 and `repeated_reads`. The ones that need a load oprobe varied or its own client are not:
 `bandwidth_cap` and `client_bound`. A trace has no workload to replay, so `oprobe prove` refuses
-it. Reproduce the traffic with `oprobe run OPERATOR` and prove that run.
+it. Reproduce the traffic instead and prove that run: the trace's findings name the command
+(`oprobe run URL -c N --object-size S --set mix=… --set access=hotset:F/P`), a workload like the
+trace's (its operation mix, range and write sizes, its hot keys when it found one, its
+concurrency), and the app's **Reproduce This Workload** opens it in New Run.
 
 ## Overhead
 
@@ -1684,7 +1687,7 @@ oprobe binary and has no semver promise; do not enable it.
 `oprobe.trace/9` is one JSON document, readable without oprobe:
 
 ```text
-{ "format": "oprobe.trace/9", "oprobe_trace_version": "9.8.0", "created_at": "…",
+{ "format": "oprobe.trace/9", "oprobe_trace_version": "9.9.0", "created_at": "…",
   "service": { "scheme": "s3", "name": "my-bucket", "root": "/data/", "http_version": "auto", "keep_alive": true },
   "snapshot": { … }, "rows": { "ops": [ … ], "reqs": [ … ], "info": { … }, "sampling": { … } } }
 ```
@@ -1791,7 +1794,7 @@ The window works like other professional tools on your platform (design:
   layers: the run still goes where it went), while the rate, the dataset and the seed of the
   old workload go. Choose another operator and it is a new run, with nothing carried over.
   Secrets are never stored in a run: they come from the operator's file, the config file or
-  the environment, as for any run.
+  the environment, as for any run. On a production trace, Run Again is **Reproduce** (below).
 - **Opening a file** (`.oprobe`, a trace, a report): a file is read as untrusted input. A run
   file may hold blocks of at most 256 MiB, decompress to at most 4 GiB and its rows may take
   at most 4 GiB of memory (about nine times the default cap of a million rows); a file beyond
@@ -1821,7 +1824,10 @@ The window works like other professional tools on your platform (design:
   while a file is dragged over it), or double-click a `.oprobe` / `.json` file: `oprobe.app` (macOS), the `.msi`
   (Windows) and the Linux desktop archive's `.desktop` entry and MIME type
   (`application/x-oprobe-run`) register `.oprobe` files, and run `oprobe FILE`, which opens the
-  file in the app. The archives and the `.deb` / `.rpm` register nothing.
+  file in the app. The archives and the `.deb` / `.rpm` register nothing. A run file opened from
+  outside the store is listed in the sidebar beside the stored runs for the session, so it
+  selects and compares like them: ⌘-click a production trace taken before a rollout and one
+  taken after, or a trace and the run that reproduced it, for **Compare**.
 - **Progress**: a running job shows its progress on the Dock or taskbar icon. When it ends while
   the window is in the background, a notification says so and the Dock icon or taskbar button
   asks for attention.
@@ -1848,8 +1854,9 @@ The window works like other professional tools on your platform (design:
   waterfall.
 - **Retries and failures**: retries, time spent waiting between attempts, 429 / 503 responses,
   the longest `Retry-After`, other errors and failure classes.
-- **The slowest operations** as a request waterfall. Each request is on a shared time axis and
-  coloured by stage, the body's wait for the consumer (stall) its own segment; the wait before a
+- **The slowest operations** as a request waterfall. Each request is on a shared time axis,
+  labelled with its connection (`conn#3 warm`, `conn#4 cold`: dialled for it) when one was
+  observed, and coloured by stage, the body's wait for the consumer (stall) its own segment; the wait before a
   retry is drawn as a line in the retry colour. Hovering or focusing a request reads out its stages and,
   when recorded, the provider's error code (`SlowDown`), `Retry-After`, tail-cut / incomplete body status, the connection's rtt,
   min rtt and retransmits, `Server-Timing`, HTTP/2 active
@@ -1885,7 +1892,8 @@ The window works like other professional tools on your platform (design:
 - **Heatmap**: operations by start time and latency, in fine rows (1-1.5-2-3-5-7 per decade, the
   slowest row closed at the next step) when every row was kept, with a colour key from the fewest to the most operations in a cell. Click a cell to list its slowest
   operations (verb, key, latency, status, attempts), and one of those to see its waterfall.
-- **Connections**: the connections dialed, each count with its window (`28 during warm-up · 1
+- **Connections** (behind a disclosure on a run with no finding and no failed dial): the
+  connections dialed, each count with its window (`28 during warm-up · 1
   in the window`), failed dials, reuse, the protocols used, TLS, the proxy, peak requests in
   flight, each dial phase's p50 / p99 (DNS, TCP, proxy CONNECT, TLS), and whether the network or
   the server is the limit: the kernel's minimum round trip (the network's) and its smoothed
@@ -1908,8 +1916,8 @@ The window works like other professional tools on your platform (design:
 
 **A time range.** The timeline charts and the heatmap share one time cursor: hovering one shows
 the time on all. Drag across any of them to select a range, shaded on every time chart. The key
-numbers, the requests by API, the verbs, the distribution and the slowest operations then show
-that range, recomputed from the trace rows (an operation counts in the range it started in, a
+numbers, the requests by API, the verbs, the distribution, the slowest operations, where the
+time went with its slowest 1 %, and the hottest keys under Details then show that range, recomputed from the trace rows (an operation counts in the range it started in, a
 request in the range it was sent in); when the run kept only a share of its rows, the range says
 so and weights each row by the operations it stands for. Escape, a double-click on a chart or
 **Clear** drops the range. `oprobe show RUN --since 3s --until 8s` prints the same range.
@@ -1920,8 +1928,8 @@ Each finding carries the evidence it rests on:
 
 | Finding | Evidence |
 |---|---|
-| `throttling` | the share throttled at each number of requests in flight, with the fitted limit's interval shaded |
-| `key_limit`, `repeated_reads` | the hottest keys as horizontal bars of their share of all throttling (of all requests when nothing was throttled) |
+| `throttling` | the share throttled at each number of requests in flight, with the fitted limit's interval shaded, and the requests served per second at each (as a share of the most): it stops rising at the limit |
+| `key_limit`, `repeated_reads` | the hottest keys, each with its share of all requests and, beside it, of all throttling (a key limit: a key with a fifth of the requests and most of the throttling) |
 | `small_ranges` | bytes asked for against bytes downloaded, and requests per operation |
 | `rate_limit` | throttled responses per second |
 | `bandwidth_cap` | bandwidth (MiB/s) over the run |
@@ -1935,9 +1943,17 @@ it. Toggle a layer or change a value (a limit, a chunk size) yourself and **Prov
 change with the values you set. The trials stream in live and their A/B pairs are drawn as they
 converge: each pair's change as a dot, the running estimate with its 95 % interval narrowing,
 and the noise floor around no change, until the sequential test decides: **improved**,
-**worse** or **inconclusive**. **Copy** puts the winning diff (Rust or TOML) on the clipboard; when
+**worse** or **inconclusive**. Below, A's and B's latency tails, each pooled over all its
+trials, on one chart. **Copy** puts the winning diff (Rust or TOML) on the clipboard; when
 the run came from an `op.toml` file, **Save to op.toml** writes the proven change back to it in
 place (preserving credentials and `${ENV}` references).
+
+On a **production trace** there is no workload to prove a change on, and **Reproduce This
+Workload** takes Prove's place. It opens New Run on a run like the trace's against the same
+service: its operation mix, the sizes it read in ranges and wrote, its hot keys (as
+`hotset:F/P`, when the trace showed a hot key), its concurrency and object size, the command
+the trace's finding names (`oprobe show FILE`). A real target is planned first, as any run of
+one. Prove a change on the run it makes, and compare that run with the trace.
 
 **Compare.** Two runs, or the operators of one multi-operator run, side by side: goodput,
 bandwidth, requests per second, latency p50 / p99 / p99.9, failed operations, retries, throttled
@@ -1994,7 +2010,7 @@ JSON.
 | macOS, Linux (CLI only) | `curl -fsSL https://github.com/hxddh/oprobe/releases/latest/download/install.sh \| sh -s -- --cli` |
 | Windows | `irm https://github.com/hxddh/oprobe/releases/latest/download/install.ps1 \| iex`, or the `.msi` |
 | Debian, Ubuntu, Fedora, RHEL | the `.deb` / `.rpm` from the release page |
-| Rust ≥ 1.97 (from source) | `cargo install --locked --git https://github.com/hxddh/oprobe --tag v9.8.0 oprobe` |
+| Rust ≥ 1.97 (from source) | `cargo install --locked --git https://github.com/hxddh/oprobe --tag v9.9.0 oprobe` |
 
 Then try it with no account: `oprobe demo` ([getting started](getting-started.md)).
 
@@ -2083,9 +2099,9 @@ sudo dnf install ./oprobe-<ver>-1.x86_64.rpm
 ## From source
 
 ```bash
-cargo install --locked --git https://github.com/hxddh/oprobe --tag v9.8.0 oprobe                                         # the app in the terminal
-cargo install --locked --git https://github.com/hxddh/oprobe --tag v9.8.0 oprobe --features gui                          # plus native windows (Linux: libgtk-4-dev)
-cargo install --locked --git https://github.com/hxddh/oprobe --tag v9.8.0 oprobe --no-default-features --features cli    # the CLI only
+cargo install --locked --git https://github.com/hxddh/oprobe --tag v9.9.0 oprobe                                         # the app in the terminal
+cargo install --locked --git https://github.com/hxddh/oprobe --tag v9.9.0 oprobe --features gui                          # plus native windows (Linux: libgtk-4-dev)
+cargo install --locked --git https://github.com/hxddh/oprobe --tag v9.9.0 oprobe --no-default-features --features cli    # the CLI only
 ```
 
 oprobe is not on crates.io. To embed oprobe's instrumentation in your own program use
@@ -2103,7 +2119,7 @@ as the archive, so it proves the download is intact, not who built it.
 ```bash
 sha256sum --ignore-missing -c SHA256SUMS                    # Linux
 shasum -a 256 --ignore-missing -c SHA256SUMS                # macOS
-Get-FileHash oprobe-9.8.0-x64.msi -Algorithm SHA256          # Windows
+Get-FileHash oprobe-9.9.0-x64.msi -Algorithm SHA256          # Windows
 ```
 
 **Build provenance.** Every asset has a [SLSA build provenance](https://slsa.dev/) attestation
@@ -2111,7 +2127,7 @@ signed by GitHub Actions, which proves it was built by this repository's release
 given commit:
 
 ```bash
-gh attestation verify oprobe-9.8.0-x86_64-unknown-linux-musl.tar.gz --repo hxddh/oprobe \
+gh attestation verify oprobe-9.9.0-x86_64-unknown-linux-musl.tar.gz --repo hxddh/oprobe \
   --signer-workflow hxddh/oprobe/.github/workflows/release.yml
 ```
 
@@ -2423,7 +2439,8 @@ operations and their requests, with their API, method, status, timing, bytes, co
 request ID. Object keys are never stored: an operation's key is its first path segment (at most
 32 bytes) and a hash of the whole key (`logs/#3f2a…`), so a top-level directory name can be in
 the file, but not a key; an error text has every path it names hashed the same way (OpenDAL's
-`path`, `from`, `to` and `source`, and a key in a URL, however it is encoded). Request IDs and remote addresses are. Credentials never are: the
+`path`, `from`, `to` and `source`, a key in a URL however it is encoded, and the path of every
+URL, and its query values that name a key (`prefix`, `name`, `marker`, …), known key or not). Request IDs and remote addresses are. Credentials never are: the
 text of a failed request or operation loses the credentials it carries
 ([what is removed](#what-is-removed-from-a-text): the signature and token of a presigned or SAS
 URL included, with or without a URL around them) when it is recorded, so neither an

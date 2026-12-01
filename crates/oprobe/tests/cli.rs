@@ -1557,8 +1557,10 @@ fn show_compares_multiple_runs_and_prove_saves_when_improved() {
         "layers.concurrent_limit.operations=1",
         "--trial",
         "400ms",
+        // Up to 8 (9.9 R2): the sequential test stops once it decides, and 3 pairs of a lossy
+        // service left macOS CI undecided (−96 %..+39 %).
         "--pairs",
-        "3",
+        "8",
         "--save",
         not_saved.to_str().unwrap(),
         "-q",

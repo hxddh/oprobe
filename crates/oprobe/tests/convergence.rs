@@ -363,7 +363,9 @@ fn stragglers_are_cut() {
 #[test]
 fn a_shared_bandwidth_cap_on_reads_is_not_a_layer() {
     let env = Env::new();
-    let r = env.run_finding(&["lab://bandwidth", "-d", "2s"], "bandwidth_cap");
+    // 4 s (9.9 R2): at the cap a 512 KiB read takes ≈250 ms, so 2 s held about 60 reads, and
+    // a slow runner (macOS CI) sometimes saw too few for any limit (1 in about 60 runs here).
+    let r = env.run_finding(&["lab://bandwidth", "-d", "4s"], "bandwidth_cap");
     let f = finding(&r, "bandwidth_cap").unwrap();
     assert!(f["remedy"]["path"].is_null(), "{f:#}");
     let text = f["remedy"]["text"].as_str().unwrap();

@@ -377,25 +377,45 @@ fn prove(
                     }),
                 ))
         });
+    // A trace has nothing to prove a change on: Reproduce takes Prove's controls' place (9.9
+    // L2); a prove result opened with it still shows below.
+    let reproduce = is_trace.then(|| {
+        view().flex_row().child(view().flex_1()).child(
+            btn(
+                tr("operator.reproduce"),
+                || Kind::Primary,
+                move || s.reproduce(),
+            )
+            .disabled(move || s.running())
+            .test_id("reproduce"),
+        )
+    });
     section(tr("operator.prove"))
         .test_id("prove")
-        .child(small(tr("operator.prove_hint")))
+        .child(small(tr(if is_trace {
+            "operator.reproduce_hint"
+        } else {
+            "operator.prove_hint"
+        })))
         .child(history)
-        .child(dynamic(move || {
-            let edited = s.edits.with(|e| !e.is_empty());
-            let finding = s.prove_finding.get();
-            untracked(|| {
-                let what = if edited {
-                    tr("operator.proves_edits").to_owned()
-                } else if let Some(code) = finding {
-                    fill("operator.proves_finding", &[&finding_title(&code)])
-                } else {
-                    tr("operator.proves_top").to_owned()
-                };
-                body(what).test_id("prove-target")
+        .child(reproduce)
+        .child((!is_trace).then(|| {
+            dynamic(move || {
+                let edited = s.edits.with(|e| !e.is_empty());
+                let finding = s.prove_finding.get();
+                untracked(|| {
+                    let what = if edited {
+                        tr("operator.proves_edits").to_owned()
+                    } else if let Some(code) = finding {
+                        fill("operator.proves_finding", &[&finding_title(&code)])
+                    } else {
+                        tr("operator.proves_top").to_owned()
+                    };
+                    body(what).test_id("prove-target")
+                })
             })
         }))
-        .child(
+        .child((!is_trace).then(|| {
             view()
                 .flex_row()
                 .flex_wrap()
@@ -459,8 +479,8 @@ fn prove(
                         }))
                     })
                     .test_id("prove-start"),
-                ),
-        )
+                )
+        }))
         .child(dynamic(move || {
             let st = s.prove_state.get();
             let live_p99 = s.objective.get() == ProveObjective::P99;
@@ -566,6 +586,21 @@ fn prove_state(s: Store, st: crate::ui::jobs::State, p99: bool, has_file: bool) 
                         .child(small(fill("operator.pairs_count", &[&p.pairs]))),
                 )
                 .child(small(crate::ui::jobs::secondary_line(&p.secondary)))
+                // 9.9 O5: the whole tail of A and of B, pooled over their trials.
+                .child(
+                    p.tails
+                        .as_ref()
+                        .and_then(|(a, b)| {
+                            plots::tail(&[("A".to_owned(), a), ("B".to_owned(), b)], None)
+                        })
+                        .map(|plot| {
+                            view().test_id("prove-tail").child(chart(
+                                tr("plot.prove_tail"),
+                                140.0,
+                                move || Some(plot.clone()),
+                            ))
+                        }),
+                )
                 .child(plots::sizing(&p.sizing, p99).map(|plot| {
                     let heading = match &p.sized_path {
                         Some(path) => fill("plot.sizing_of", &[path]),

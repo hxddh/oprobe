@@ -310,7 +310,8 @@ impl RequestRecord {
     /// hashed form ([`crate::observe::private_key`]):
     /// - as given;
     /// - inside any URL, whatever its encoding (OpenDAL's, GCS's `%2F`, a host transport's):
-    ///   a URL naming a key is decoded first;
+    ///   a URL naming a key is decoded first; and the path of every URL, and its query values
+    ///   that name keys, are hashed whether a key is known or not (9.9 K1: a scope knows 64);
     /// - and every `path`, `from`, `to` or `source` of OpenDAL's error context is hashed,
     ///   known or not (9.8: only one path per operation was hidden, so `rename`'s `from`, a
     ///   copy's source and a batch delete's other paths reached the file, and a URL key quoted
@@ -492,14 +493,14 @@ fn without_keys(text: &str, keys: &[String]) -> String {
             out = out.replace(key, &crate::observe::private_key(key));
         }
     }
-    if !keys.is_empty() {
-        out = hide_in_urls(&out, &keys);
-    }
+    out = hide_in_urls(&out, &keys);
     hide_context_paths(&out)
 }
 
-/// `text` with every URL that names one of `keys` (once percent-decoded) written decoded, the
-/// key replaced by its hashed form.
+/// `text` with the path and query values of every URL hashed: a known key in place (the
+/// prefix before it kept), anything else whole. A URL that names a key is written decoded,
+/// whatever its encoding. 9.9 K1: only URLs naming a known key were hidden, and a scope knows
+/// at most 64, so a batch delete's 65th path reached the file in its request's URL.
 fn hide_in_urls(text: &str, keys: &[&str]) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -514,21 +515,63 @@ fn hide_in_urls(text: &str, keys: &[&str]) -> String {
             .find(|c: char| c.is_whitespace() || matches!(c, ',' | '}' | '"' | '\''))
             .unwrap_or(url.len());
         let (token, tail) = url.split_at(end);
-        match crate::util::percent_decoded(token) {
-            Some(decoded) if keys.iter().any(|k| decoded.contains(k)) => {
-                let mut d = decoded;
-                for k in keys {
-                    if d.contains(k) {
-                        d = d.replace(k, &crate::observe::private_key(k));
-                    }
-                }
-                out.push_str(&d);
+        let mut d = crate::util::percent_decoded(token).unwrap_or_else(|| token.to_owned());
+        for k in keys {
+            if d.contains(k) {
+                d = d.replace(k, &crate::observe::private_key(k));
             }
-            _ => out.push_str(token),
         }
+        out.push_str(&hashed_url(&d));
         rest = tail;
     }
     out.push_str(rest);
+    out
+}
+
+/// The query parameters that carry a key or a prefix (S3, GCS, Azure listings and uploads).
+const KEY_PARAMS: [&str; 9] = [
+    "prefix",
+    "name",
+    "start-after",
+    "marker",
+    "key",
+    "path",
+    "startOffset",
+    "endOffset",
+    "object",
+];
+
+/// `url` with its path, and each query value that names a key, hashed unless they already are.
+fn hashed_url(url: &str) -> String {
+    let after_scheme = url.find("://").map_or(0, |i| i + 3);
+    let Some(slash) = url[after_scheme..].find('/').map(|i| i + after_scheme) else {
+        return url.to_owned();
+    };
+    let (origin, rest) = url.split_at(slash);
+    let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let mut out = origin.to_owned();
+    let path = path.trim_start_matches('/');
+    if !path.is_empty() {
+        out.push('/');
+        if is_hashed(path) {
+            out.push_str(path);
+        } else {
+            out.push_str(&crate::observe::private_key(path));
+        }
+    }
+    if !query.is_empty() {
+        let pairs: Vec<String> = query
+            .split('&')
+            .map(|p| match p.split_once('=') {
+                Some((k, v)) if KEY_PARAMS.contains(&k) && !v.is_empty() && !is_hashed(v) => {
+                    format!("{k}={}", crate::observe::private_key(v))
+                }
+                _ => p.to_owned(),
+            })
+            .collect();
+        out.push('?');
+        out.push_str(&pairs.join("&"));
+    }
     out
 }
 
@@ -632,9 +675,17 @@ mod tests {
             assert!(!e.contains("payroll") && !e.contains("final"), "{e}");
             assert!(e.contains("reports/#"), "{e}");
         }
-        // A URL that names no key is left as written.
-        let e = hidden("context: { url: http://h/other%20thing }", &[key]);
-        assert!(e.contains("http://h/other%20thing"), "{e}");
+        // 9.9 K1: a URL naming a key the scope does not know (past its 64) is hidden too;
+        // its origin stays.
+        let e = hidden(
+            "context: { url: https://s3.example.com/bkt/tenant/secret-file-069.csv?x-id=DeleteObject }",
+            &[key],
+        );
+        assert!(!e.contains("secret-file"), "{e}");
+        assert!(e.contains("https://s3.example.com/bkt/#"), "{e}");
+        // An endpoint without a path is left as written.
+        let e = hidden("dns error for http://h:9000 => send", &[key]);
+        assert!(e.contains("http://h:9000 "), "{e}");
     }
 
     /// The abort of an upload is told from its chunks whatever the parameter's spelling: a

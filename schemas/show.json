@@ -2537,6 +2537,13 @@
           "format": "double",
           "type": "number"
         },
+        "hot_keys": {
+          "description": "The keys of the range's requests, busiest first (at most 20), with their share of the\nthrottled responses (9.9 O1).",
+          "items": {
+            "$ref": "#/$defs/HotKey"
+          },
+          "type": "array"
+        },
         "kept_ratio": {
           "description": "Kept / seen operation rows of the run (1: none sampled away).",
           "format": "double",
@@ -2625,6 +2632,13 @@
         },
         "stages": {
           "description": "Where the operations' time went: `queue`, `cache`, `server`, `retry`, `client`.",
+          "items": {
+            "$ref": "#/$defs/StageShare"
+          },
+          "type": "array"
+        },
+        "tail": {
+          "description": "Where the slowest 1 % of the range's operations (at least 5) spent their time, retry\nbackoff included, largest share first (9.9 O1: the whole run's under a range).",
           "items": {
             "$ref": "#/$defs/StageShare"
           },

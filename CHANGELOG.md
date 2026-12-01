@@ -4,6 +4,57 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## v9.9.0 — 2026-12-01
+
+`docs/design/v9.9-plan.md`: a review of 9.8.0 against three proposed workstreams. Each defect was
+reproduced by a failing test first; four claims were rejected with evidence, and most of the
+proposed observability already existed. No command, flag, finding, preset, config key or
+file-format major was added.
+
+### Fixed
+
+- **A write that a timer cut is no longer stored twice.** When `layers.timeout.io` or a tail cut
+  cut a write that went through beneath it, `RetryLayer` wrote the chunk again, and OpenDAL's
+  multipart writer stored it twice: 10 MiB went in, 15 MiB were stored, and no operation failed.
+- **Replay never sends one account's secret to another.** A stored run's secrets were filled in
+  when only the URL and the endpoint matched, so an `r2://` or `azblob://` operator of another
+  account, or one behind another proxy or with TLS checks off, took them. Every option that is
+  not a secret is compared now, and an endpoint's password is no longer printed in the error.
+- **An object key no longer reaches a trace file through a URL.** A scope knew at most 64 keys,
+  so a batch delete's 65th path was kept in its request's URL. The path of every URL in an error,
+  and its key-naming query values, are hashed now.
+- **An abort cut while a cut write still ran now aborts.** The upload was dropped with its
+  writer, unaborted.
+- **An `--idempotency-key` retry still names the writes its stopped run left open.**
+- **A short or bursty run no longer reads a token bucket above its rate** (5/s read as 5.7/s,
+  100/s as 121/s and 137/s), which `prove` sized from.
+- **An empty write is a request** for `--max-requests` and the stop.
+- **A writer with nothing to abort no longer holds a stop for 45 s**, nor is it named as an
+  upload left open.
+- **An errored run names the uploads it could not abort**, in its error and for the next run.
+- **An `https://` target's path is decoded once** (`my%20dir` was requested as `my%2520dir`), and
+  **`lab://NAME?root=…` keeps its root.**
+- Two lab tests that macOS CI could not decide get enough evidence: a longer bandwidth run, and
+  up to 8 pairs for the worse-prove case. Nothing is retried or skipped.
+
+### Added
+
+- **A trace reproduces its own workload.** The run a trace names keeps its operation mix (a range
+  read at the size it read, a write at the size it wrote) and, when it found a hot key, its key
+  popularity (`--set mix=…`, `--set access=hotset:F/P`). It uses existing workload keys and is a
+  workload like the trace's, not a replay.
+- **App: Reproduce This Workload (复现此负载)** takes Prove's place on a production trace. It opens
+  New Run on that workload, planned first.
+- **App: files opened from outside the store join the sidebar**, so a trace compares with a run,
+  or a trace taken before a rollout with one taken after.
+- **A time range has its own slowest 1 % and hot keys** (`show --since` JSON: `range.tail`,
+  `range.hot_keys`).
+- **Evidence:** the requests served per second at each in-flight level beside the throttled
+  share; each hot key's share of requests beside its share of throttling; a prove's A and B
+  latency tails, pooled over their trials; the waterfall names each request's connection
+  (`conn#3 warm`).
+- **App:** Connections waits behind a disclosure on a run with no finding and no failed dial.
+
 ## v9.8.0 — 2026-11-30
 
 `docs/design/v9.8-plan.md`: a deep review of 9.7.0. Each fix was reproduced by a test first, and

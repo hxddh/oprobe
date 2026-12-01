@@ -901,10 +901,10 @@ mod tests {
         texts.extend(scoped.iter().filter_map(|r| r.error.clone()));
         assert_eq!(texts.len(), 3, "{texts:?}");
         for text in &texts {
-            assert!(
-                text.contains("GET https://b.example/k?X-Amz-Expires=60 failed"),
-                "{text}"
-            );
+            // In an operation's scope the key is hashed like any URL path (9.9 K1); the
+            // query's expiry stays either way.
+            assert!(text.contains("GET https://b.example/"), "{text}");
+            assert!(text.contains("?X-Amz-Expires=60 failed"), "{text}");
             assert!(!text.contains("SIGNATURE") && !text.contains("PASSWORD"), "{text}");
         }
     }
