@@ -159,6 +159,26 @@ impl Pending {
         Ok(Self { path, _file: file })
     }
 
+    /// Record `paths`, writes this run could not abort, beside its marker (with any open writes
+    /// already recorded): the next run against the target names them once unless this one is
+    /// saved saying so (9.9 E2).
+    pub fn note_unaborted(&self, paths: &[String]) {
+        let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = live.iter_mut().find(|(p, _, _)| *p == self.path) else {
+            return;
+        };
+        let mut all = entry.2.clone();
+        all.extend(paths.iter().cloned());
+        all.sort();
+        all.dedup();
+        let written = serde_json::to_string(&all)
+            .map_err(std::io::Error::other)
+            .and_then(|json| replace(&uploads_path(&self.path), &json));
+        if written.is_ok() {
+            entry.2 = all;
+        }
+    }
+
     /// The run's data is gone (or kept on purpose): remove the marker.
     pub fn finish(self) {
         let path = self.path.clone();
@@ -257,6 +277,19 @@ pub fn stale(dir: &Path, target: &str, own: &str) -> Vec<Stale> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 9.9 E2: the writes a run could not abort are recorded beside its marker, kept when the
+    /// run ends without being saved, and named by the next run.
+    #[test]
+    fn the_writes_a_run_could_not_abort_outlive_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = marker("oprobe-run-e2a/");
+        let p = Pending::create(dir.path(), "20200101-000000-0e2a", &m).unwrap();
+        p.note_unaborted(&["oprobe-dataset/fp/obj-1".into()]);
+        drop(p);
+        let s = stale(dir.path(), &m.target, "x");
+        assert_eq!(s[0].marker.open_uploads, ["oprobe-dataset/fp/obj-1"]);
+    }
 
     /// 9.7 E1, 9.8 E5/E6: the open writes are recorded beside the run's marker, which is never
     /// rewritten; a dataset's are every live run's; a later sweep reads them; an empty set

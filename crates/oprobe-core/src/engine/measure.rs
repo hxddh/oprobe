@@ -218,6 +218,29 @@ async fn sweep_pending(
     out
 }
 
+/// The marker once the session has closed. Nothing is left behind (or the user keeps it on
+/// purpose): it goes, unless writes could not be aborted, which a listing cannot see: they are
+/// recorded beside it, and it is returned, to be removed once the run is saved saying so (9.9
+/// E2). Otherwise it stays, and the next run against this target deletes the prefix.
+fn settle_marker(
+    pending: Option<crate::store::pending::Pending>,
+    cleanup: &super::cleanup::CleanupSummary,
+    unaborted: &[String],
+) -> Option<crate::store::pending::Pending> {
+    let p = pending?;
+    if !unaborted.is_empty() {
+        p.note_unaborted(unaborted);
+    }
+    if !(cleanup.verified || !cleanup.enabled) {
+        return None;
+    }
+    if unaborted.is_empty() {
+        p.finish();
+        return None;
+    }
+    Some(p)
+}
+
 /// What [`sweep_pending`] found.
 #[derive(Default)]
 struct Swept {
@@ -423,11 +446,12 @@ pub async fn measure(req: Request) -> Result<Measured> {
                 stage(Stage::Measured);
                 stage(Stage::CleaningUp);
                 let cleanup = session.close().await;
-                if let Some(p) = pending
-                    && (cleanup.verified || !cleanup.enabled)
-                {
-                    p.finish();
-                }
+                // Not saved: a marker naming unaborted writes stays for the next run.
+                drop(settle_marker(
+                    pending,
+                    &cleanup,
+                    &session.unaborted_uploads(),
+                ));
                 let e = e.context(CANNOT_SAVE);
                 return Err(match cleanup.error {
                     Some(left) => e.context(format!(
@@ -459,14 +483,18 @@ pub async fn measure(req: Request) -> Result<Measured> {
     };
     stage(Stage::CleaningUp);
     let cleanup = session.close().await;
-    // Nothing is left behind (or the user keeps it on purpose): the marker goes. Otherwise it
-    // stays, and the next run against this target deletes the prefix.
-    if let Some(p) = pending
-        && (cleanup.verified || !cleanup.enabled)
-    {
-        p.finish();
-    }
-    let mut snap = res?;
+    let kept = settle_marker(pending, &cleanup, &session.unaborted_uploads());
+    // The run's error says what it left too (9.9 E2: an unaborted upload was named only in
+    // the cleanup of a report that an error kept from being built).
+    let mut snap = match res {
+        Ok(snap) => snap,
+        Err(e) => {
+            return Err(match &cleanup.error {
+                Some(left) => e.context(format!("and {left}")),
+                None => e,
+            });
+        }
+    };
     snap.integrity.verified += ok;
     snap.integrity.corrupted += bad;
     // A budget spent exactly by the work the run had to do stops nothing: the run is whole.
@@ -520,6 +548,9 @@ pub async fn measure(req: Request) -> Result<Measured> {
     };
     for s in swept.keep {
         s.finish();
+    }
+    if let Some(p) = kept {
+        p.finish();
     }
     Ok(Measured {
         run,

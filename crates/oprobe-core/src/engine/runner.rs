@@ -959,6 +959,11 @@ impl Session {
     /// progress is never test data to keep. The wait is bounded once the run is cancelled
     /// ([`super::upload::SETTLE_GRACE`]); the uploads that could not be aborted, or could not
     /// be waited for, are named in the summary's error.
+    /// The paths of the uploads that could not be aborted (named in [`Self::close`]'s error).
+    pub fn unaborted_uploads(&self) -> Vec<String> {
+        self.aborts.unaborted()
+    }
+
     pub async fn close(&self) -> CleanupSummary {
         self.aborts.settle(&self.cancel).await;
         let mut s = self.delete_test_data().await;

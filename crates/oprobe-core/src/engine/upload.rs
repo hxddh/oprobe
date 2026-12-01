@@ -59,6 +59,8 @@ struct State {
     next_task: AtomicU64,
     idle: Notify,
     failed: Mutex<Vec<String>>,
+    /// The paths of the uploads in `failed`.
+    unaborted: Mutex<Vec<String>>,
     /// The writers of the session's uploads, where a cancelled run aborts those waiting
     /// between two calls ([`super::shield`]).
     shields: Arc<super::shield::Shields>,
@@ -125,6 +127,11 @@ impl Aborts {
 
     /// Keep what is wrong with the upload of `path`: it could not be aborted.
     pub(super) fn note_failure(&self, path: &str, failure: impl std::fmt::Display) {
+        self.0
+            .unaborted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(path.to_owned());
         self.0
             .failed
             .lock()
@@ -246,6 +253,15 @@ impl Aborts {
 
     fn running(&self) -> std::sync::MutexGuard<'_, BTreeMap<u64, String>> {
         self.0.running.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The paths of the uploads that could not be aborted so far.
+    pub fn unaborted(&self) -> Vec<String> {
+        self.0
+            .unaborted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// What is wrong with the uploads that could not be aborted so far (`None`: every abort
