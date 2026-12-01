@@ -344,26 +344,9 @@ fn prove(
     edited_spec: Edited,
     stored_proves: Vec<crate::ui::jobs::Proved>,
 ) -> View {
-    // A trace has nothing to prove a change on: Reproduce takes Prove's place (9.9 L2).
-    if is_trace {
-        return section(tr("operator.prove"))
-            .test_id("prove")
-            .child(small(tr("operator.reproduce_hint")))
-            .child(
-                view().flex_row().child(view().flex_1()).child(
-                    btn(
-                        tr("operator.reproduce"),
-                        || Kind::Primary,
-                        move || s.reproduce(),
-                    )
-                    .disabled(move || s.running())
-                    .test_id("reproduce"),
-                ),
-            )
-            .into();
-    }
     let can_prove = move || {
-        edited_spec.with(|(_, bad)| bad.is_none())
+        !is_trace
+            && edited_spec.with(|(_, bad)| bad.is_none())
             && (has_remedies || s.edits.with(|e| !e.is_empty()))
     };
     let history =
@@ -394,25 +377,45 @@ fn prove(
                     }),
                 ))
         });
+    // A trace has nothing to prove a change on: Reproduce takes Prove's controls' place (9.9
+    // L2); a prove result opened with it still shows below.
+    let reproduce = is_trace.then(|| {
+        view().flex_row().child(view().flex_1()).child(
+            btn(
+                tr("operator.reproduce"),
+                || Kind::Primary,
+                move || s.reproduce(),
+            )
+            .disabled(move || s.running())
+            .test_id("reproduce"),
+        )
+    });
     section(tr("operator.prove"))
         .test_id("prove")
-        .child(small(tr("operator.prove_hint")))
+        .child(small(tr(if is_trace {
+            "operator.reproduce_hint"
+        } else {
+            "operator.prove_hint"
+        })))
         .child(history)
-        .child(dynamic(move || {
-            let edited = s.edits.with(|e| !e.is_empty());
-            let finding = s.prove_finding.get();
-            untracked(|| {
-                let what = if edited {
-                    tr("operator.proves_edits").to_owned()
-                } else if let Some(code) = finding {
-                    fill("operator.proves_finding", &[&finding_title(&code)])
-                } else {
-                    tr("operator.proves_top").to_owned()
-                };
-                body(what).test_id("prove-target")
+        .child(reproduce)
+        .child((!is_trace).then(|| {
+            dynamic(move || {
+                let edited = s.edits.with(|e| !e.is_empty());
+                let finding = s.prove_finding.get();
+                untracked(|| {
+                    let what = if edited {
+                        tr("operator.proves_edits").to_owned()
+                    } else if let Some(code) = finding {
+                        fill("operator.proves_finding", &[&finding_title(&code)])
+                    } else {
+                        tr("operator.proves_top").to_owned()
+                    };
+                    body(what).test_id("prove-target")
+                })
             })
         }))
-        .child(
+        .child((!is_trace).then(|| {
             view()
                 .flex_row()
                 .flex_wrap()
@@ -476,8 +479,8 @@ fn prove(
                         }))
                     })
                     .test_id("prove-start"),
-                ),
-        )
+                )
+        }))
         .child(dynamic(move || {
             let st = s.prove_state.get();
             let live_p99 = s.objective.get() == ProveObjective::P99;

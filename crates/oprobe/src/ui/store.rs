@@ -174,6 +174,9 @@ pub struct Store {
     /// The language chosen in the app (`None`: the system's).
     pub lang_choice: Signal<Option<Lang>>,
     pub runs: Signal<Vec<RunRow>>,
+    /// The run files opened this session from outside the store: listed with the stored runs,
+    /// so a selection compares them (9.9 L3: a trace opened alone could not be).
+    pub opened: Signal<Vec<RunRow>>,
     pub current: Signal<Option<Rc<ProfileModel>>>,
     pub loading: Signal<bool>,
     pub form: Form,
@@ -276,6 +279,7 @@ impl Store {
             lang: signal(choice.unwrap_or_else(i18n::system)),
             lang_choice: signal(choice),
             runs: signal(Vec::new()),
+            opened: signal(Vec::new()),
             current: signal(None),
             loading: signal(false),
             form: Form {
@@ -432,7 +436,10 @@ impl Store {
     /// Reload the run history.
     pub fn refresh(&self) {
         match data::list(&self.app()) {
-            Ok(runs) => self.runs.set(runs),
+            Ok(mut runs) => {
+                runs.extend(self.opened.get_untracked());
+                self.runs.set(runs);
+            }
             Err(e) => self.say(format!("{e:#}"), Tone::Crit),
         }
     }
@@ -678,8 +685,30 @@ impl Store {
             }
             return;
         }
-        self.selection.set(Vec::new());
+        // Listed beside the stored runs and selected, so a ⌘-click compares it with them.
+        let listed = self.list_opened(path);
+        self.selection.set(if listed {
+            vec![path.to_owned()]
+        } else {
+            Vec::new()
+        });
         self.load_run(path);
+    }
+
+    /// List run file `path`, opened from outside the store, in the sidebar (9.9 L3); whether
+    /// it is listed under its path.
+    fn list_opened(&self, path: &str) -> bool {
+        let Some(row) = data::opened_row(&self.app(), path) else {
+            return false;
+        };
+        let known = self
+            .opened
+            .with_untracked(|o| o.iter().any(|r| r.id == row.id));
+        if !known {
+            self.opened.update(|o| o.push(row));
+            self.refresh();
+        }
+        true
     }
 
     /// Open one or more files: several `.oprobe` / report `.json` files open side by side in
@@ -701,6 +730,9 @@ impl Store {
             .map(|p| p.to_string_lossy().into_owned())
             .collect();
         if run_files.len() >= 2 {
+            for f in &run_files {
+                self.list_opened(f);
+            }
             self.show_selection(run_files);
         } else if let Some(first) = paths.first() {
             self.open_file(&first.to_string_lossy());

@@ -30,25 +30,46 @@ pub struct RunRow {
 
 /// The stored runs, newest first (`App::list`).
 pub fn list(app: &App) -> Result<Vec<RunRow>> {
-    Ok(app
-        .list()?
-        .runs
-        .into_iter()
-        .map(|r| RunRow {
-            operator: r
-                .target_name
-                .clone()
-                .unwrap_or_else(|| crate::util::display_url(&r.target_display)),
-            preset: r.preset.clone().unwrap_or_default(),
-            partial: r.partial.is_some(),
-            id: r.id,
-            started_at: r.started_at,
-            verdict: r.verdict_level,
-            headline: r.headline,
-            ops_per_s: r.ops_per_s,
-            p99_ms: r.p99_ms,
-        })
-        .collect())
+    Ok(app.list()?.runs.into_iter().map(row).collect())
+}
+
+/// The row of a run file opened from outside the store (9.9 L3): its path is its id, so it
+/// selects, opens and compares like a stored run. `None` for a stored run's own file (it is
+/// listed already) or a file that is not a run.
+pub fn opened_row(app: &App, path: &str) -> Option<RunRow> {
+    let summary = app.summary(&crate::app::RunRef::from(path)).ok()?;
+    let same = |a: &std::path::Path, b: &std::path::Path| {
+        std::fs::canonicalize(a)
+            .ok()
+            .zip(std::fs::canonicalize(b).ok())
+            .is_some_and(|(a, b)| a == b)
+    };
+    if same(
+        &app.store().run_path(&summary.id),
+        std::path::Path::new(path),
+    ) {
+        return None;
+    }
+    let mut r = row(summary);
+    r.id = path.to_owned();
+    Some(r)
+}
+
+fn row(r: crate::store::RunSummary) -> RunRow {
+    RunRow {
+        operator: r
+            .target_name
+            .clone()
+            .unwrap_or_else(|| crate::util::display_url(&r.target_display)),
+        preset: r.preset.clone().unwrap_or_default(),
+        partial: r.partial.is_some(),
+        id: r.id,
+        started_at: r.started_at,
+        verdict: r.verdict_level,
+        headline: r.headline,
+        ops_per_s: r.ops_per_s,
+        p99_ms: r.p99_ms,
+    }
 }
 
 /// One stage's share of operation time.

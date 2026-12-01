@@ -1540,4 +1540,15 @@ fn a_trace_reproduces_its_workload_from_operator() {
         (Some(80), Some(20)),
         "{mix:?}"
     );
+    // 9.9 L3: the trace opened from outside the store is listed beside the run, and the two
+    // compare from the sidebar like any two runs (before/after a rollout).
+    let id = App::new(cx.paths()).list().unwrap().runs[0].id.clone();
+    let trace_row = format!("id:run-{}", file.to_string_lossy());
+    wait_long(&mut app, &trace_row);
+    wait_long(&mut app, &format!("id:run-{id}"));
+    app.press(&format!("id:run-{id}")).unwrap();
+    app.right_click(&trace_row).unwrap();
+    app.choose_menu_item("Compare With Selected").unwrap();
+    wait_long(&mut app, "id:compare-table");
+    wait_long(&mut app, "text:2 runs compared");
 }

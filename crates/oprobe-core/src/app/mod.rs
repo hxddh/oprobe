@@ -631,6 +631,12 @@ impl App {
         runs::list(self, false)
     }
 
+    /// The summary of one run, stored or a file (what [`App::list`] lists of it): the app's
+    /// sidebar lists the files opened beside the stored runs (9.9 L3).
+    pub fn summary(&self, r: &RunRef) -> Result<crate::store::RunSummary> {
+        self.store().summary(&r.0)
+    }
+
     /// [`App::list`] with prove trial runs included (`show --list --all`).
     pub fn list_all(&self) -> Result<RunList> {
         runs::list(self, true)
