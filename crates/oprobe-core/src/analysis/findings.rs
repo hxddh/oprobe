@@ -340,10 +340,7 @@ pub fn tail_split(run: &Run) -> Vec<(&'static str, f64)> {
 }
 
 /// [`tail_split`] of `ops`, operations of `run` (a time range's, 9.9 O1).
-pub fn tail_split_of<'a>(
-    run: &Run,
-    mut ops: Vec<&'a crate::model::OpRow>,
-) -> Vec<(&'static str, f64)> {
+pub fn tail_split_of(run: &Run, mut ops: Vec<&crate::model::OpRow>) -> Vec<(&'static str, f64)> {
     if ops.is_empty() {
         return Vec::new();
     }

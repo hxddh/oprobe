@@ -1105,6 +1105,7 @@ mod tests {
     fn the_concurrency_evidence_shades_the_limit_interval() {
         use crate::report::view::LevelPoint;
         let c = ConcurrencyView {
+            served_per_s: Vec::new(),
             levels: (1..=40)
                 .map(|i| LevelPoint {
                     inflight_count: i,

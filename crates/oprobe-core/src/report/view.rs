@@ -3659,14 +3659,12 @@ mod tests {
     /// 9.9 O5: a prove's trials pooled: equal bins add up, the share reaches 1 at the slowest.
     #[test]
     fn histograms_pool_bin_by_bin() {
-        let h = |bins: &[(f64, f64, u64)], max_ms: f64| {
-            let mut x = crate::trace::LatencyHistogram::default();
-            x.bins_per_decade = 20;
-            x.lower_ms = bins.iter().map(|b| b.0).collect();
-            x.upper_ms = bins.iter().map(|b| b.1).collect();
-            x.counts = bins.iter().map(|b| b.2).collect();
-            x.max_ms = max_ms;
-            x
+        let h = |bins: &[(f64, f64, u64)], max_ms: f64| crate::trace::LatencyHistogram {
+            bins_per_decade: 20,
+            lower_ms: bins.iter().map(|b| b.0).collect(),
+            upper_ms: bins.iter().map(|b| b.1).collect(),
+            counts: bins.iter().map(|b| b.2).collect(),
+            max_ms,
         };
         let a = h(&[(1.0, 1.122, 3), (10.0, 11.22, 1)], 10.5);
         let b = h(&[(1.0, 1.122, 1), (100.0, 112.2, 1)], 105.0);
