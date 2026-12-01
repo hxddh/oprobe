@@ -350,6 +350,7 @@ impl opendal_core::raw::Layer for TraceLayer {
                 keep_alive: (!installed).then_some(self.keep_alive),
                 max_inflight_count: self.max_inflight_count,
                 http_transport: installed.then(|| file::HTTP_TRANSPORT_INSTALLED.to_owned()),
+                endpoint: None,
             };
             if let Some(e) = self.recorder.exporter() {
                 e.on_service(&s.scheme, &s.name, &s.root);
@@ -473,9 +474,17 @@ impl Handle {
     /// the disk itself can still fail the save.
     pub fn save(&self, path: impl AsRef<Path>) -> std::io::Result<()> {
         let pending = self.prepare_save(path.as_ref())?;
-        let snapshot = self.snapshot();
-        let rows = self.recorder.take_trace();
-        pending.finish(self.service.get(), &snapshot, Some(&rows))
+        self.linker.flush(&self.recorder);
+        let (snapshot, rows) = self.recorder.snapshot_with_rows();
+        pending.finish(self.service().as_ref(), &snapshot, Some(&rows))
+    }
+
+    /// The service the file records, with where its requests were addressed.
+    fn service(&self) -> Option<file::ServiceRecord> {
+        self.service.get().map(|s| file::ServiceRecord {
+            endpoint: self.recorder.endpoint(),
+            ..s.clone()
+        })
     }
 
     /// The file a save writes, with room reserved for what it will hold (an estimate from
@@ -506,7 +515,7 @@ impl Handle {
         self.linker.flush(&self.recorder);
         // The rows of the same window as the aggregates (one critical section).
         let (snapshot, rows) = self.recorder.snapshot_and_reset_with_rows();
-        pending.finish(self.service.get(), &snapshot, Some(&rows))
+        pending.finish(self.service().as_ref(), &snapshot, Some(&rows))
     }
 
     /// Why HTTP requests are not instrumented (the transport could not be built, for example

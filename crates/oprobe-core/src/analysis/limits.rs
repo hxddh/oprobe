@@ -931,6 +931,10 @@ fn throttle_family(
             }
         }
         if let Some((cut, r1, r2, s)) = best {
+            // Each side's rate as the global fit's is read (9.9 A1): what refilled between
+            // throttled answers, not the top of its likelihood grid, which a burst smaller than
+            // the service's buys rate for (9.10 A1: 150/s read up to 214/s).
+            let (r1, r2) = (bucket_rate(&obs[..cut], r1), bucket_rate(&obs[cut..], r2));
             let at_s = (obs[cut].t - obs[0].t) as f64 / 1e6;
             // A change smaller than 25 % is the same limit.
             if r1.max(r2) / r1.min(r2).max(1e-9) >= 1.25 {
@@ -2427,6 +2431,79 @@ pub(crate) mod tests {
         let at = s.params.change_points_s[0];
         assert!((at - 2.0).abs() < 0.3, "{at}");
         assert!((s.params.requests_per_s.unwrap() - 150.0).abs() < 30.0);
+    }
+
+    /// Each side of a change point reads its own rate, not the top of its likelihood grid:
+    /// with a burst of 20, 9.9 read the 150/s after the drop at up to 186/s (1.15 × the
+    /// served median), and `prove` gated and sized from it (9.10 A1).
+    #[test]
+    fn each_side_of_a_change_reads_its_own_rate() {
+        for burst in [10.0f64, 20.0] {
+            let mut tokens = burst;
+            let mut last = 0.0;
+            let (reqs, ops) = synth(
+                1.0,
+                4000.0,
+                |_| 5.0,
+                1,
+                |t, _, _| {
+                    let rate = if t < 2000.0 { 600.0 } else { 150.0 };
+                    tokens = (tokens + (t - last) / 1000.0 * rate).min(burst);
+                    last = t;
+                    if tokens >= 1.0 {
+                        tokens -= 1.0;
+                        false
+                    } else {
+                        true
+                    }
+                },
+            );
+            let hs = fit(&reqs, &ops, (i64::MIN, i64::MAX), &FitInputs::default());
+            let s = selected(&hs);
+            assert_eq!(s.kind, HypothesisKind::TimeVarying, "{hs:#?}");
+            let seg = &s.params.segment_requests_per_s;
+            assert!(
+                (seg[1] / 150.0 - 1.0).abs() < 0.05,
+                "burst {burst}: {seg:?}"
+            );
+            assert!(
+                (seg[0] / 600.0 - 1.0).abs() < 0.10,
+                "burst {burst}: {seg:?}"
+            );
+        }
+        // The lab's shape: 16 closed-loop workers of 5 ms requests, each waiting 1 s after a
+        // throttled answer (OpenDAL's backoff), against a burst of 20.
+        let (mut tokens, mut last) = (20.0f64, 0.0f64);
+        let mut next = [0.0f64; 16];
+        let (mut reqs, mut ops) = (Vec::new(), Vec::new());
+        let mut id = 0u64;
+        loop {
+            let (w, &t) = next
+                .iter()
+                .enumerate()
+                .min_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap();
+            if t >= 6000.0 {
+                break;
+            }
+            let rate = if t < 3000.0 { 600.0 } else { 150.0 };
+            tokens = (tokens + (t - last) / 1000.0 * rate).min(20.0);
+            last = t;
+            let thr = tokens < 1.0;
+            if !thr {
+                tokens -= 1.0;
+            }
+            id += 1;
+            let lat = if thr { 0.2 } else { 5.0 };
+            reqs.push(req(t, lat, if thr { 503 } else { 200 }, id));
+            ops.push(op(id, "k0", t));
+            next[w] = t + lat + if thr { 1000.0 } else { 0.0 };
+        }
+        let hs = fit(&reqs, &ops, (i64::MIN, i64::MAX), &FitInputs::default());
+        if let Some(s) = hs.iter().find(|h| h.kind == HypothesisKind::TimeVarying) {
+            let seg = &s.params.segment_requests_per_s;
+            assert!(seg[1] <= 150.0 * 1.05, "{seg:?}");
+        }
     }
 
     #[test]

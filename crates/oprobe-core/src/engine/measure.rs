@@ -65,6 +65,16 @@ impl Rails {
         })
     }
 
+    /// A new id, and the prefix that goes with it unless an idempotency key named the prefix:
+    /// the first was taken by another run (9.10 E2).
+    pub fn remint(&mut self) {
+        let own_prefix = self.run_prefix == self.run_id.run_prefix();
+        self.run_id = RunId::new();
+        if own_prefix {
+            self.run_prefix = self.run_id.run_prefix();
+        }
+    }
+
     /// The `--dry-run` plan of measuring `profile` under these rails.
     pub fn plan(&self, profile: &Profile) -> Plan {
         crate::guard::plan(profile, &self.run_prefix, self.read_only, &self.budgets)
@@ -375,20 +385,46 @@ pub async fn measure(req: Request) -> Result<Measured> {
             .and_then(|t| crate::store::pending::Marker::of(&t, &rails.run_prefix)),
         _ => None,
     };
-    let pending = match (&pending_dir, &marker) {
-        (Some(dir), Some(m)) => {
-            match crate::store::pending::Pending::create(dir, &rails.run_id.to_string(), m) {
-                Ok(p) => Some(p),
-                Err(e) => {
-                    progress(crate::engine::Progress::Message(format!(
-                        "no pending-cleanup marker ({e:#}): if this run is killed, its test data \
-                         stays under {}",
-                        rails.run_prefix
-                    )));
-                    None
-                }
+    let mut rails = rails;
+    let mut marker = marker;
+    // Another process minted the same id in the same millisecond (1 in 64): this run takes a
+    // new one before it writes anything (9.10 E2: both ran under one prefix).
+    let mut created = match (&pending_dir, &marker) {
+        (Some(dir), Some(m)) => Some(crate::store::pending::Pending::create(
+            dir,
+            &rails.run_id.to_string(),
+            m,
+        )),
+        _ => None,
+    };
+    for _ in 0..8 {
+        match (&created, &pending_dir) {
+            (Some(Err(e)), Some(dir)) if crate::store::pending::is_taken(e) => {
+                rails.remint();
+                marker = profile
+                    .operator
+                    .target()
+                    .ok()
+                    .and_then(|t| crate::store::pending::Marker::of(&t, &rails.run_prefix));
+                created = marker.as_ref().map(|m| {
+                    crate::store::pending::Pending::create(dir, &rails.run_id.to_string(), m)
+                });
             }
+            _ => break,
         }
+    }
+    let pending = match created {
+        Some(created) => match created {
+            Ok(p) => Some(p),
+            Err(e) => {
+                progress(crate::engine::Progress::Message(format!(
+                    "no pending-cleanup marker ({e:#}): if this run is killed, its test data \
+                         stays under {}",
+                    rails.run_prefix
+                )));
+                None
+            }
+        },
         _ => None,
     };
     let stage = |s: Stage| {

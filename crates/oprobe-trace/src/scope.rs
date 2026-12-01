@@ -123,6 +123,10 @@ static NEXT_OP_ID: AtomicU64 = AtomicU64::new(1);
 /// Maximum backend requests retained per logical operation (counts are always exact).
 pub const MAX_REQUESTS_PER_OP: usize = 512;
 
+/// Maximum network spans kept for the requests past [`MAX_REQUESTS_PER_OP`] (the nearest are
+/// merged beyond).
+pub const MAX_OVERFLOW_SPANS: usize = 256;
+
 /// Maximum retry backoff intervals retained per logical operation.
 pub const MAX_RETRY_WAITS_PER_OP: usize = 256;
 
@@ -130,6 +134,12 @@ pub const MAX_RETRY_WAITS_PER_OP: usize = 256;
 pub struct OpScopeData {
     pub requests: Vec<RequestRecord>,
     pub dropped_requests: u64,
+    /// Of `dropped_requests`, those the service throttled.
+    pub dropped_throttled: u64,
+    /// The time on the network of `dropped_requests` (offsets from the operation's start,
+    /// merged, at most [`MAX_OVERFLOW_SPANS`]): the operation's time breakdown counts it as
+    /// the backend's (9.10 T2: it was left as the client's).
+    pub overflow_net: Vec<(u64, u64)>,
     pub cache_lookups: u64,
     pub cache_hits: u64,
     pub cache_hit_bytes: u64,
@@ -241,7 +251,7 @@ impl OpScope {
         self.clean(&mut rec);
         let late = self.with(|d| {
             if d.closed {
-                return Some(rec);
+                return Some((rec, true));
             }
             // The exporter sees each request as it is captured, not when its operation
             // completes (a failed call may wait for a retry that never comes).
@@ -259,12 +269,21 @@ impl OpScope {
                 }
                 d.requests.push(rec);
             } else {
+                // No row: its bytes, API and status still count, and its time on the network
+                // (9.10 T2).
                 d.dropped_requests += 1;
+                if rec.is_throttle() {
+                    d.dropped_throttled += 1;
+                }
+                d.note_overflow_span(&rec);
+                return Some((rec, false));
             }
             None
         });
-        if let (Some(rec), Some(r), true) = (late, &self.late, self.measured) {
-            r.record_unscoped_request(&rec);
+        match (late, &self.late, self.measured) {
+            (Some((rec, true)), Some(r), true) => r.record_unscoped_request(&rec),
+            (Some((rec, false)), Some(r), measured) => r.record_overflow_request(&rec, measured),
+            _ => {}
         }
     }
 
@@ -340,6 +359,36 @@ impl OpScope {
             d.closed = true;
             out
         })
+    }
+}
+
+impl OpScopeData {
+    /// Add request `r`'s time on the network to `overflow_net`.
+    fn note_overflow_span(&mut self, r: &RequestRecord) {
+        let s = r.start_offset_us + r.timing.queue_us;
+        let e = (r.start_offset_us + r.timing.total_us)
+            .saturating_sub(r.timing.stall_us)
+            .max(s);
+        if e <= s {
+            return;
+        }
+        let v = &mut self.overflow_net;
+        if let Some(last) = v.last_mut()
+            && s <= last.1
+            && e >= last.0
+        {
+            *last = (last.0.min(s), last.1.max(e));
+            return;
+        }
+        if v.len() >= MAX_OVERFLOW_SPANS {
+            // Merge into the last span: the breakdown may count a gap as network time, never
+            // lose a request's.
+            if let Some(last) = v.last_mut() {
+                *last = (last.0.min(s), last.1.max(e));
+            }
+            return;
+        }
+        v.push((s, e));
     }
 }
 
