@@ -655,7 +655,8 @@ impl Store {
                 Ok(out) => {
                     let run_id = out.run_id.clone();
                     let standalone = data::of_standalone_prove(&out);
-                    let proved = jobs::Proved::from_output(out);
+                    let proved =
+                        jobs::Proved::from_output(out.clone()).with_tails(&self.app(), &out);
                     self.page.set(Page::Operator);
                     if !run_id.is_empty() && self.app().store().run_path(&run_id).is_file() {
                         batch(|| {

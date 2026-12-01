@@ -348,7 +348,7 @@ pub fn profile(app: &App, id: &str) -> Result<ProfileModel> {
     if let Ok(docs) = app.store().proves() {
         m.proves = view::proves_of_run(docs, &m.id)
             .into_iter()
-            .map(super::jobs::Proved::from_output)
+            .map(|p| super::jobs::Proved::from_output(p.clone()).with_tails(app, &p))
             .collect();
     }
     Ok(m)
@@ -443,7 +443,7 @@ fn of_rows(rows: Arc<Run>) -> ProfileModel {
         heat,
         cdf: view::LatencyCdf::of(r, Some(run)),
         verbs: view::verbs(r).into_iter().map(verb_row).collect(),
-        concurrency: view::ConcurrencyView::of(r),
+        concurrency: view::ConcurrencyView::of(r, Some(run)),
         setup: view::SetupView::of(r),
         trust: view::TrustView::of(r),
         apis: view::apis(r),

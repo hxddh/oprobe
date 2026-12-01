@@ -2227,6 +2227,42 @@ impl LatencyCdf {
         Self::default()
     }
 
+    /// The distribution of the operations of several runs together, from their histograms
+    /// (fixed log bins: equal bounds are the same bin): a prove's A or B trials pooled (9.9
+    /// O5). Empty when none recorded any.
+    pub fn pooled(hists: &[&crate::trace::LatencyHistogram]) -> Self {
+        let mut bins: std::collections::BTreeMap<u64, (f64, u64)> = Default::default();
+        let mut max_ms = 0.0f64;
+        for h in hists {
+            for ((lower, upper), c) in h.lower_ms.iter().zip(&h.upper_ms).zip(&h.counts) {
+                bins.entry(lower.to_bits()).or_insert((*upper, 0)).1 += c;
+            }
+            max_ms = max_ms.max(h.max_ms);
+        }
+        let total: u64 = bins.values().map(|b| b.1).sum();
+        if total == 0 {
+            return Self::default();
+        }
+        let mut acc = 0u64;
+        let mut pts: Vec<(f64, f64)> = bins
+            .values()
+            .map(|(upper, c)| {
+                acc += c;
+                (upper.min(max_ms.max(0.0)), acc as f64 / total as f64)
+            })
+            .collect();
+        if let Some(last) = pts.last_mut() {
+            last.1 = 1.0;
+        }
+        pts.dedup_by(|b, a| {
+            b.0 <= a.0 && {
+                a.1 = a.1.max(b.1);
+                true
+            }
+        });
+        Self { pts, exact: false }
+    }
+
     /// The tail of the distribution: `(latency ms, share of operations at or slower than
     /// it)`, from 1 at the fastest down to the slowest few — on log axes this is where every
     /// finding about the tail shows, which a linear CDF flattens above p90.
@@ -2474,6 +2510,10 @@ pub struct LevelPoint {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ConcurrencyView {
     pub levels: Vec<LevelPoint>,
+    /// Requests served per second (answered, not throttled) while `n` requests were in flight,
+    /// `(n, per_s)`, over the levels the run spent at least 50 ms at (9.9 O3): flat past the
+    /// ceiling, where more in flight only queued or was turned away. Empty without rows.
+    pub served_per_s: Vec<(u64, f64)>,
     /// `(estimate, lo, hi)` in-flight requests, when a ceiling was fitted.
     pub ceiling: Option<(f64, f64, f64)>,
     pub confidence: Confidence,
@@ -2481,7 +2521,7 @@ pub struct ConcurrencyView {
 
 impl ConcurrencyView {
     /// `None` when the run recorded no in-flight levels or nothing was throttled.
-    pub fn of(r: &Report) -> Option<Self> {
+    pub fn of(r: &Report, run: Option<&Run>) -> Option<Self> {
         let o = &r.capacity.observed;
         if o.levels.is_empty() || o.throttled_requests_count == 0 {
             return None;
@@ -2497,6 +2537,7 @@ impl ConcurrencyView {
                     throttled_ratio: l.throttled_count as f64 / l.requests_count as f64,
                 })
                 .collect(),
+            served_per_s: run.map(served_by_inflight).unwrap_or_default(),
             ceiling: r
                 .capacity
                 .inflight_ceiling
@@ -2504,6 +2545,50 @@ impl ConcurrencyView {
             confidence: r.capacity.confidence,
         })
     }
+}
+
+/// Requests served per second at each number of requests in flight, from the request rows: the
+/// time the run spent at each level, and the requests answered (not throttled, not failed)
+/// while it was there. Levels held under 50 ms are left out.
+fn served_by_inflight(run: &Run) -> Vec<(u64, f64)> {
+    // (time, +1 start / −1 end, served at the end)
+    let mut events: Vec<(i64, i8, bool)> = Vec::with_capacity(run.reqs.len() * 2);
+    for q in run.reqs.iter().filter(|q| q.t_us >= 0) {
+        let served = q.status > 0 && q.status < 400 && !q.is_throttle();
+        events.push((q.t_us, 1, false));
+        events.push((q.t_us + q.total_us as i64, -1, served));
+    }
+    // Ends before starts at one instant: a request that ends as another starts frees its slot.
+    events.sort_by_key(|e| (e.0, e.1));
+    let mut time: std::collections::BTreeMap<u64, f64> = Default::default();
+    let mut served: std::collections::BTreeMap<u64, u64> = Default::default();
+    let (mut level, mut last) = (0u64, None::<i64>);
+    // The level held just before the instant: what a request ending then was served at
+    // (several ending at once all were).
+    let mut held = 0u64;
+    for (t, delta, ok) in events {
+        if last != Some(t) {
+            if let Some(prev) = last
+                && level > 0
+            {
+                *time.entry(level).or_default() += (t - prev) as f64 / 1e6;
+            }
+            held = level;
+            last = Some(t);
+        }
+        if delta < 0 {
+            if ok {
+                *served.entry(held.max(1)).or_default() += 1;
+            }
+            level = level.saturating_sub(1);
+        } else {
+            level += 1;
+        }
+    }
+    time.into_iter()
+        .filter(|(_, s)| *s >= 0.05)
+        .map(|(n, s)| (n, served.get(&n).copied().unwrap_or(0) as f64 / s))
+        .collect()
 }
 
 /// The chart that shows a finding's evidence (the renderer draws it beside the finding).
@@ -3569,6 +3654,55 @@ mod tests {
             assert!(crate::analysis::catalog::get(code).is_some(), "{code}");
         }
         assert_eq!(EvidenceChart::of("cold_connections"), None);
+    }
+
+    /// 9.9 O5: a prove's trials pooled: equal bins add up, the share reaches 1 at the slowest.
+    #[test]
+    fn histograms_pool_bin_by_bin() {
+        let h = |bins: &[(f64, f64, u64)], max_ms: f64| {
+            let mut x = crate::trace::LatencyHistogram::default();
+            x.bins_per_decade = 20;
+            x.lower_ms = bins.iter().map(|b| b.0).collect();
+            x.upper_ms = bins.iter().map(|b| b.1).collect();
+            x.counts = bins.iter().map(|b| b.2).collect();
+            x.max_ms = max_ms;
+            x
+        };
+        let a = h(&[(1.0, 1.122, 3), (10.0, 11.22, 1)], 10.5);
+        let b = h(&[(1.0, 1.122, 1), (100.0, 112.2, 1)], 105.0);
+        let c = LatencyCdf::pooled(&[&a, &b]);
+        assert_eq!(c.pts.len(), 3);
+        assert_eq!(c.pts[0], (1.122, 4.0 / 6.0));
+        assert_eq!(c.pts[2], (105.0, 1.0));
+        assert!(LatencyCdf::pooled(&[]).pts.is_empty());
+    }
+
+    /// 9.9 O3: what was served at each number of requests in flight, per second of the time
+    /// spent there: one at a time serves 1/latency; two at once twice that.
+    #[test]
+    fn served_per_second_is_read_per_inflight_level() {
+        let mut run = crate::report::fixture::run();
+        run.reqs.clear();
+        // 20 requests of 34.15 ms one after another, then 20 more two at a time.
+        for i in 0..20 {
+            run.reqs.push(crate::report::fixture::req(
+                i + 1,
+                i as i64 * 34_150,
+                200,
+                true,
+            ));
+        }
+        let t0 = 20 * 34_150;
+        for i in 0..20 {
+            let t = t0 + (i / 2) as i64 * 34_150;
+            run.reqs
+                .push(crate::report::fixture::req(100 + i, t, 200, true));
+        }
+        let v = served_by_inflight(&run);
+        let at = |n: u64| v.iter().find(|p| p.0 == n).map(|p| p.1).unwrap();
+        let one = 1.0 / 0.034_15;
+        assert!((at(1) - one).abs() < 0.5, "{v:?}");
+        assert!((at(2) - 2.0 * one).abs() < 1.0, "{v:?}");
     }
 
     #[test]

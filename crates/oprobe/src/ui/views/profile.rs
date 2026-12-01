@@ -105,7 +105,15 @@ fn content(s: Store, m: Rc<ProfileModel>) -> View {
     v.child(timeline(&m, cx))
         .child(distribution(&m, cx))
         .child(heat_section(&m, cx))
-        .child(conns(&m, cx))
+        .child(if quiet_conns(&m) {
+            // A clean run with no failed dial: Connections waits behind a disclosure (9.9 O6).
+            let m4 = m.clone();
+            kit::disclosure(tr("profile.connections"), "connections-quiet", move || {
+                conns(&m4, cx)
+            })
+        } else {
+            conns(&m, cx)
+        })
         .child(traffic(&m, cx))
         .child(kit::disclosure(
             tr("profile.details"),
@@ -1379,11 +1387,10 @@ fn evidence(m: &ProfileModel, f: &FindingRow) -> Option<View> {
     use crate::report::view::EvidenceChart;
     match f.chart? {
         EvidenceChart::HotKeys if !plots::hot_key_bars(m).1.is_empty() => {
-            // Each hot key as a horizontal bar of its share of all throttling (of all requests
-            // when nothing was throttled).
+            // Each hot key's share of all requests, and beside it of all throttling when any
+            // was throttled (9.9 O4).
             let (throttle, bars) = plots::hot_key_bars(m);
             let label_w = if kit::in_terminal() { 168.0 } else { 190.0 };
-            let tok = if throttle { "warn" } else { "series-a" };
             return Some(
                 view()
                     .gap_1()
@@ -1394,16 +1401,28 @@ fn evidence(m: &ProfileModel, f: &FindingRow) -> Option<View> {
                     } else {
                         tr("plot.hot_keys_requests")
                     }))
-                    .children(bars.into_iter().enumerate().map(move |(i, (key, share))| {
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .test_id(&format!("hot-key-bar-{i}"))
-                            .child(mono(key).w(px(label_w)).number_of_lines(1))
-                            .child(meter(share, tok))
-                            .child(small(fmt::ratio(share)).w(px(64.0)).tabular_nums())
-                    })),
+                    .children(
+                        bars.into_iter()
+                            .enumerate()
+                            .map(move |(i, (key, share, thr))| {
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .test_id(&format!("hot-key-bar-{i}"))
+                                    .child(mono(key).w(px(label_w)).number_of_lines(1))
+                                    .child(meter(share, "series-a"))
+                                    .child(small(fmt::ratio(share)).w(px(64.0)).tabular_nums())
+                                    .child(thr.map(|t| {
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(meter(t, "warn"))
+                                            .child(small(fmt::ratio(t)).w(px(64.0)).tabular_nums())
+                                    }))
+                            }),
+                    ),
             );
         }
         EvidenceChart::Amplification => {
@@ -2215,6 +2234,11 @@ fn await_tree(tree: String) -> View {
 /// The connections (core's [`crate::report::view::ConnectionView`]): reuse, dials and their
 /// phases (proxy CONNECT included), and whether the network or the server is the limit — the
 /// kernel's round trip, retransmits and window limits, the TLS handshakes, the cold start.
+/// A run with no finding and no failed dial: nothing in Connections explains anything.
+fn quiet_conns(m: &ProfileModel) -> bool {
+    m.findings.is_empty() && m.conns.dial_failures_count == 0
+}
+
 fn conns(m: &ProfileModel, cx: Ctx) -> View {
     let c = &m.conns;
     let p50_p99 = |a: f64, b: f64| format!("p50 {} · p99 {}", fmt::dur_ms(a), fmt::dur_ms(b));

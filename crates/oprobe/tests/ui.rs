@@ -283,6 +283,8 @@ fn operator_toggles_a_layer_and_proves_it_against_the_lab() {
     app.press("id:prove-start").unwrap();
     wait_long(&mut app, "text:/trials finished/");
     wait_long(&mut app, "id:prove-result");
+    // 9.9 O5: A's and B's whole tails, pooled over their trials.
+    wait_long(&mut app, "id:prove-tail");
     assert!(
         ["improved", "worse", "inconclusive"]
             .iter()
@@ -1241,15 +1243,20 @@ fn the_profile_shows_capacity_the_tail_split_traffic_and_whole_run_labels() {
     wait_long(&mut app, "text:Reused connections");
     // The CPU is drawn only when the client was saturated.
     assert!(!has(&app, "id:chart-cpu"));
-    // A range: the time breakdown is the range's; retries, connections and traffic say they
-    // are the whole run's.
+    // A range: the time breakdown and its slowest 1 % are the range's; retries, connections
+    // and traffic say they are the whole run's.
     assert!(!has(&app, "id:whole-run"));
     app.drag("id:chart-goodput", right(160.0), DragOptions::default())
         .unwrap();
     wait_long(&mut app, "id:range-bar");
     wait_long(&mut app, "id:retries >> id:whole-run");
     wait_long(&mut app, "id:connections >> id:whole-run");
-    wait_long(&mut app, "id:time-tail >> text:/whole run$/");
+    // 9.9 O1: the slowest 1 % is the range's own, not the whole run's.
+    wait_long(
+        &mut app,
+        "id:time-tail >> text:The slowest 1 % of operations",
+    );
+    assert!(!has(&app, "id:time-tail >> text:/whole run$/"));
     // The verb filter applies to the heatmap too.
     app.press("id:range-clear").unwrap();
     app.press("id:verb-filter >> text:stat").unwrap();

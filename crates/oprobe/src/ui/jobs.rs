@@ -62,9 +62,21 @@ pub struct Proved {
     /// What the prove notes about its method, and where it ran.
     pub notes: Vec<String>,
     pub environment: String,
+    /// A's and B's latency distributions, each pooled over its trials (core's
+    /// `App::prove_tails`; `None` when the trials are not in the store) (9.9 O5).
+    pub tails: Option<(
+        crate::report::view::LatencyCdf,
+        crate::report::view::LatencyCdf,
+    )>,
 }
 
 impl Proved {
+    /// With A's and B's pooled tails from the store ([`crate::app::App::prove_tails`]).
+    pub fn with_tails(mut self, app: &crate::app::App, p: &crate::app::ProveOutput) -> Self {
+        self.tails = app.prove_tails(p);
+        self
+    }
+
     /// Convert a [`crate::app::ProveOutput`] (live or loaded from `<id>.prove.json`) into the
     /// UI's [`Proved`] summary.
     pub fn from_output(p: crate::app::ProveOutput) -> Self {
@@ -106,6 +118,7 @@ impl Proved {
             sized_path: v.sized_path,
             notes: v.notes,
             environment: v.environment,
+            tails: None,
         }
     }
 }
@@ -368,7 +381,12 @@ impl Job {
         let (state, cancel) = (job.state.clone(), job.cancel.clone());
         runtime().spawn(async move {
             let res = app.prove(req, sink, cancel.clone()).await.map(|o| match o {
-                ProveOutcome::Proved(p) => Outcome::Proved(Box::new(Proved::from_output(*p))),
+                ProveOutcome::Proved(p) => {
+                    let tails = app.prove_tails(&p);
+                    let mut proved = Proved::from_output(*p);
+                    proved.tails = tails;
+                    Outcome::Proved(Box::new(proved))
+                }
                 ProveOutcome::Plan(_) => Outcome::Stopped,
             });
             Self::finish(&state, &cancel, &scheme, res);

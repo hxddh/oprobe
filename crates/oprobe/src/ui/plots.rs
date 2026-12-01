@@ -326,27 +326,25 @@ pub fn throughput(t: &TimelineView) -> Option<Plot> {
     )
 }
 
-/// The hottest keys as horizontal bars, at most five, largest first: `(key, share)` of all
-/// throttling when any key drew some (`true`), else of all requests (`false`: a key read
-/// over and over).
-pub fn hot_key_bars(m: &ProfileModel) -> (bool, Vec<(String, f64)>) {
+/// The hottest keys as horizontal bars, at most five: `(key, share of all requests, share of
+/// all throttling)`, the throttling share present when any key drew some (`true`, largest
+/// throttling first), else largest request share first (`false`: a key read over and over).
+/// Side by side, the two shares show a key limit (a key with a fifth of the requests and four
+/// fifths of the throttling) at a glance (9.9 O4: the chart drew one or the other).
+pub fn hot_key_bars(m: &ProfileModel) -> (bool, Vec<(String, f64, Option<f64>)>) {
     let keys = &m.spread.hot_keys;
     let throttle = keys
         .iter()
         .any(|k| k.throttle_share_ratio.is_some_and(|r| r > 0.0));
-    let mut v: Vec<(String, f64)> = keys
+    let mut v: Vec<(String, f64, Option<f64>)> = keys
         .iter()
         .map(|k| {
-            let r = if throttle {
-                k.throttle_share_ratio.unwrap_or(0.0)
-            } else {
-                k.share_ratio
-            };
-            (k.key.clone(), r)
+            let thr = throttle.then(|| k.throttle_share_ratio.unwrap_or(0.0));
+            (k.key.clone(), k.share_ratio, thr)
         })
-        .filter(|(_, r)| *r > 0.0)
+        .filter(|(_, share, thr)| thr.unwrap_or(*share) > 0.0)
         .collect();
-    v.sort_by(|a, b| b.1.total_cmp(&a.1));
+    v.sort_by(|a, b| b.2.unwrap_or(b.1).total_cmp(&a.2.unwrap_or(a.1)));
     v.truncate(5);
     (throttle, v)
 }
@@ -512,6 +510,22 @@ pub fn concurrency(c: &ConcurrencyView) -> Option<Plot> {
         notes: Vec::new(),
         y2: None,
     };
+    // 9.9 O3: what was served at each level, as a share of the most: it stops rising at the
+    // ceiling, where more in flight only queued or was turned away.
+    let peak = c.served_per_s.iter().map(|p| p.1).fold(0.0, f64::max);
+    if peak > 0.0 {
+        plot.lines.push(Line::dots(
+            trf(
+                "plot.served_of_peak",
+                &[&format!("{}/s", crate::ui::fmt::sig3(peak))],
+            ),
+            "series-a",
+            c.served_per_s
+                .iter()
+                .map(|&(n, r)| (n as f64, r / peak))
+                .collect(),
+        ));
+    }
     if let Some((est, lo, hi)) = c.ceiling {
         plot.bands.push(Band {
             label: tr("plot.limit_interval").to_owned(),
@@ -900,12 +914,18 @@ mod tests {
         let m = crate::ui::data::of_run(&run);
         let (throttle, bars) = hot_key_bars(&m);
         assert!(throttle);
-        assert_eq!(bars, vec![("b".to_owned(), 0.8), ("a".to_owned(), 0.1)]);
+        assert_eq!(
+            bars,
+            vec![
+                ("b".to_owned(), 0.2, Some(0.8)),
+                ("a".to_owned(), 0.5, Some(0.1))
+            ]
+        );
         // Nothing throttled (repeated reads): the share of the requests instead.
         run.report.dimensions.hot_keys = vec![hk("a", 0.5, 0.0), hk("b", 0.2, 0.0)];
         let (throttle, bars) = hot_key_bars(&crate::ui::data::of_run(&run));
         assert!(!throttle);
-        assert_eq!(bars[0], ("a".to_owned(), 0.5));
+        assert_eq!(bars[0], ("a".to_owned(), 0.5, None));
     }
 
     #[test]

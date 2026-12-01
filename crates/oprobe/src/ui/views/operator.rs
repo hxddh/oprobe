@@ -586,6 +586,21 @@ fn prove_state(s: Store, st: crate::ui::jobs::State, p99: bool, has_file: bool) 
                         .child(small(fill("operator.pairs_count", &[&p.pairs]))),
                 )
                 .child(small(crate::ui::jobs::secondary_line(&p.secondary)))
+                // 9.9 O5: the whole tail of A and of B, pooled over their trials.
+                .child(
+                    p.tails
+                        .as_ref()
+                        .and_then(|(a, b)| {
+                            plots::tail(&[("A".to_owned(), a), ("B".to_owned(), b)], None)
+                        })
+                        .map(|plot| {
+                            view().test_id("prove-tail").child(chart(
+                                tr("plot.prove_tail"),
+                                140.0,
+                                move || Some(plot.clone()),
+                            ))
+                        }),
+                )
                 .child(plots::sizing(&p.sizing, p99).map(|plot| {
                     let heading = match &p.sized_path {
                         Some(path) => fill("plot.sizing_of", &[path]),

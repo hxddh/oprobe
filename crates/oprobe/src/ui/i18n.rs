@@ -539,7 +539,7 @@ static EN: &[(&str, &str)] = &[
     ("verb.throttled", "throttled {}"),
     (
         "plot.hot_keys_throttling",
-        "Hottest keys · share of all throttling",
+        "Hottest keys · share of all requests, and of all throttling",
     ),
     (
         "plot.hot_keys_requests",
@@ -599,6 +599,11 @@ static EN: &[(&str, &str)] = &[
     ("operator.prove_run", "Prove"),
     ("operator.reproduce", "Reproduce This Workload"),
     ("wf.warm", "warm"),
+    (
+        "plot.prove_tail",
+        "Latency tail · A (current) and B (changed), every trial",
+    ),
+    ("plot.served_of_peak", "served, of the most ({})"),
     ("wf.cold", "cold"),
     (
         "operator.reproduce_hint",
@@ -1332,7 +1337,10 @@ static ZH: &[(&str, &str)] = &[
     ("col.errors", "错误"),
     ("verb.rates", "{}/s · {} MiB/s · {} 请求/操作"),
     ("verb.throttled", "被限流 {}"),
-    ("plot.hot_keys_throttling", "最热的键 · 占全部限流"),
+    (
+        "plot.hot_keys_throttling",
+        "最热的键 · 占全部请求，与占全部限流",
+    ),
     ("plot.hot_keys_requests", "最热的键 · 占全部请求"),
     ("plot.new_connections", "新建连接"),
     ("plot.cpu_cores", "客户端 CPU（核）"),
@@ -1384,6 +1392,11 @@ static ZH: &[(&str, &str)] = &[
     ("operator.prove_run", "证明"),
     ("operator.reproduce", "复现此负载"),
     ("wf.warm", "复用"),
+    (
+        "plot.prove_tail",
+        "延迟尾部 · A（当前）与 B（改动后），全部试验",
+    ),
+    ("plot.served_of_peak", "已服务，占最高值（{}）"),
     ("wf.cold", "新建"),
     (
         "operator.reproduce_hint",
