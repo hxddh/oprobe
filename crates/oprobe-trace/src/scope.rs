@@ -34,6 +34,90 @@ pub fn note_backend_request() {
     });
 }
 
+/// Cache lookups waiting on a fetch, by path (9.10 T1).
+///
+/// A cache layer such as `FoyerLayer` fetches a miss on a task of its own (`tokio::spawn`): the
+/// lookup's task-locals (its [`OpScope`] and cache probe) do not reach that task, so the miss
+/// read as a hit and its backend requests belonged to no operation. A lookup registers here
+/// while it waits; a call beneath the cache that arrives without a scope, on a path a lookup
+/// waits for, is that lookup's fetch ([`CacheFetches::adopt`]).
+#[derive(Default)]
+pub struct CacheFetches {
+    pending: std::sync::atomic::AtomicUsize,
+    next: AtomicU64,
+    map: Mutex<std::collections::HashMap<String, Vec<(u64, Arc<OpScope>, Arc<AtomicU64>)>>>,
+}
+
+impl std::fmt::Debug for CacheFetches {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CacheFetches")
+    }
+}
+
+/// A lookup's registration in [`CacheFetches`]: removed when dropped.
+pub struct CacheFetchGuard {
+    fetches: Arc<CacheFetches>,
+    path: String,
+    token: u64,
+}
+
+impl Drop for CacheFetchGuard {
+    fn drop(&mut self) {
+        let mut map = self.fetches.map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(v) = map.get_mut(&self.path) {
+            v.retain(|(t, _, _)| *t != self.token);
+            if v.is_empty() {
+                map.remove(&self.path);
+            }
+        }
+        self.fetches.pending.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl CacheFetches {
+    /// Register a lookup of `path` by `scope`, with its probe, until the guard drops.
+    pub fn register(
+        self: &Arc<Self>,
+        path: &str,
+        scope: Arc<OpScope>,
+        probe: Arc<AtomicU64>,
+    ) -> CacheFetchGuard {
+        let token = self.next.fetch_add(1, Ordering::Relaxed);
+        self.pending.fetch_add(1, Ordering::AcqRel);
+        self.map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(path.to_owned())
+            .or_default()
+            .push((token, scope, probe));
+        CacheFetchGuard {
+            fetches: self.clone(),
+            path: path.to_owned(),
+            token,
+        }
+    }
+
+    /// The lookup a call on `path` without a scope fetches for: the first that waits on it. Every
+    /// lookup waiting on `path` is a miss (the others wait on the same fetch), so each probe is
+    /// marked.
+    pub fn adopt(&self, path: &str) -> Option<(Arc<OpScope>, Arc<AtomicU64>)> {
+        if self.pending.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        let waiting = map.get(path)?;
+        for (_, _, probe) in waiting {
+            probe.fetch_add(1, Ordering::AcqRel);
+        }
+        waiting.first().map(|(_, s, p)| (s.clone(), p.clone()))
+    }
+}
+
+/// Run `fut` in `scope`, with `probe` as its cache probe (an adopted fetch, [`CacheFetches`]).
+pub async fn in_fetch<F: Future>(scope: Arc<OpScope>, probe: Arc<AtomicU64>, fut: F) -> F::Output {
+    CURRENT.scope(scope, CACHE_PROBE.scope(probe, fut)).await
+}
+
 static NEXT_OP_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Maximum backend requests retained per logical operation (counts are always exact).

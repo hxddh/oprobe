@@ -118,7 +118,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 pub use dims::{DimensionStats, HotKeyStats, SliceStats};
-pub use layer::{CacheObserveLayer, QueueStampLayer};
+pub use layer::{CacheFetchLayer, CacheObserveLayer, QueueStampLayer};
 pub use net::HttpVersion;
 pub use observe::RetryNotify;
 pub use record::{Api, Protocol, RequestRecord, RequestTiming, ServiceLabels};
@@ -362,8 +362,11 @@ impl opendal_core::raw::Layer for TraceLayer {
         } else {
             srv
         };
-        observe::OperationObserveLayer::new(self.recorder.clone(), self.linker.clone())
-            .apply_service(srv)
+        let srv = observe::OperationObserveLayer::new(self.recorder.clone(), self.linker.clone())
+            .apply_service(srv);
+        // Beneath a cache layer, a miss is fetched on the cache's own task: it runs in the
+        // lookup's operation, not as one of its own (9.10 T1).
+        layer::CacheFetchLayer::new(&self.recorder).apply_service(srv)
     }
 
     fn apply_context(

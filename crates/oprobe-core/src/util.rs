@@ -236,8 +236,9 @@ pub fn fmt_usd(v: f64) -> String {
 /// Keys whose values must never be printed or persisted.
 ///
 /// Covers OpenDAL's credential options across services (`secret_access_key`, `account_key`,
-/// `sas_token`, `session_token`, `password`, `credential`, `private_key`, ...), customer-supplied
-/// encryption keys (`server_side_encryption_customer_key`, `encryption_key`, ...) and generally
+/// `sas_token`, `session_token`, `password`, `credential`, `private_key`, webhdfs's `delegation`
+/// token, ...), customer-supplied encryption keys (`server_side_encryption_customer_key`,
+/// `aws_sse_customer_key_base64`, `encryption_key`, ...), KMS key ids and generally
 /// any `*_key`. `access_key_id` stays redacted as before; non-secret encryption settings such as
 /// `server_side_encryption = "aws:kms"` remain visible, and so do switches
 /// ([`oprobe_trace::util::is_switch_key`]): `skip_signature = true` is how a public bucket is
@@ -249,8 +250,11 @@ pub fn is_secret_key(key: &str) -> bool {
     }
     let k = key.to_ascii_lowercase();
     let k = k.as_str();
-    const NEEDLES: [&str; 13] = [
+    const NEEDLES: [&str; 16] = [
         "secret",
+        "customer_key",
+        "kms_key",
+        "delegation",
         "password",
         "passwd",
         "token",
@@ -482,6 +486,9 @@ mod tests {
             "SSE_KEY",
             "key",
             "api_key",
+            "aws_sse_customer_key_base64",
+            "aws_sse_kms_key_id",
+            "delegation",
         ] {
             assert!(is_secret_key(k), "{k} must be secret");
         }

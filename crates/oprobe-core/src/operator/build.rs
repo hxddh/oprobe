@@ -309,6 +309,12 @@ pub async fn apply_layers_with_recorder(
             "cache" => {
                 let memory = bytes(&p, "memory") as usize;
                 let cache = memory_cache(memory).await?;
+                // The cache fetches a miss on its own task: beneath it, the fetch rejoins the
+                // read that missed (9.10 T1).
+                let op = match &recorder {
+                    Some(rec) if observe => op.layer(crate::trace::CacheFetchLayer::new(rec)),
+                    _ => op,
+                };
                 let op = op.layer(
                     FoyerLayer::new(cache).with_size_limit(..=cache_max_entry_bytes(memory)),
                 );
@@ -407,6 +413,31 @@ pub(crate) async fn memory_cache(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `FoyerLayer` fetches a miss on a task of its own: the miss counts as a miss, inside the
+    /// read that missed, and opens no operation of its own (9.9 counted every miss a hit, with
+    /// the fetch's requests outside the read and, beneath the cache, two more operations).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cache_miss_fetched_on_the_caches_task_is_a_miss() {
+        let (trace, handle) = oprobe_trace::layer(oprobe_trace::Config::default());
+        let cache = memory_cache(1500).await.unwrap();
+        let op = opendal::Operator::new(opendal::services::Memory::default())
+            .unwrap()
+            .layer(trace)
+            .layer(FoyerLayer::new(cache).with_size_limit(..=cache_max_entry_bytes(1500)))
+            .layer(handle.cache_layer());
+        op.write("a", vec![1u8; 1024]).await.unwrap();
+        op.write("b", vec![2u8; 1024]).await.unwrap();
+        // The cache holds one object: reading a and b in turn misses every time.
+        for _ in 0..10 {
+            assert_eq!(op.read("a").await.unwrap().len(), 1024);
+            assert_eq!(op.read("b").await.unwrap().len(), 1024);
+        }
+        let snap = handle.snapshot();
+        assert_eq!(snap.cache.lookups, 20, "{:?}", snap.cache);
+        assert_eq!(snap.cache.hits, 0, "{:?}", snap.cache);
+        assert_eq!(snap.summary.ops, 22, "{:?}", snap.summary);
+    }
 
     /// `cache = { memory = "1KiB" }` holds 1 KiB of data, not 1024 objects: a 1 KiB cache
     /// cannot keep 64 MiB (9.0 weighed every entry 1, so it "fit" 1024 × 64 KiB).

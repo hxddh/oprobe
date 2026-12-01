@@ -1198,7 +1198,7 @@ impl TargetSpec {
         let mut opts: BTreeMap<String, String> = self
             .options
             .iter()
-            .map(|(k, v)| Ok((k.clone(), expand_env(v)?)))
+            .map(|(k, v)| Ok((k.clone(), expand_option(k, v)?)))
             .collect::<Result<_>>()?;
         if self.scheme == "s3"
             && !opts.contains_key("region")
@@ -1407,23 +1407,58 @@ pub fn expand_env(v: &str) -> Result<String> {
     expand_with(v, |name| std::env::var(name).ok())
 }
 
+/// Expand the value of option `key`: an error names the option and never echoes the value (a
+/// secret may hold `${`), and names a secret's reference only when it reads as an environment
+/// variable's name (9.9 printed the whole value).
+pub fn expand_option(key: &str, v: &str) -> Result<String> {
+    expand_named(v, Some(key), |name| std::env::var(name).ok())
+}
+
 /// Expand `${NAME}` references with what `lookup` knows of each name.
 fn expand_with(v: &str, lookup: impl Fn(&str) -> Option<String>) -> Result<String> {
+    expand_named(v, None, lookup)
+}
+
+fn expand_named(
+    v: &str,
+    key: Option<&str>,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<String> {
+    let whose = key.map_or_else(|| "a value".to_owned(), |k| format!("option `{k}`"));
+    let secret = key.is_none_or(crate::util::is_secret_key);
     let mut out = String::with_capacity(v.len());
     let mut rest = v;
     while let Some(start) = rest.find("${") {
         out.push_str(&rest[..start]);
         let after = &rest[start + 2..];
-        let end = after
-            .find('}')
-            .ok_or_else(|| invalid(format!("unterminated `${{` in `{v}`")))?;
-        let name = &after[..end];
-        let val = lookup(name).ok_or_else(|| {
+        let end = after.find('}').ok_or_else(|| {
             crate::errors::OprobeError::new(
                 crate::errors::ErrorCode::ConfigInvalid,
-                format!("environment variable `{name}` referenced by the profile is not set"),
+                format!("unterminated `${{` in {whose}"),
             )
-            .with_hint(format!("export {name}=… or edit the reference"))
+            .with_hint(
+                "close the reference (`${NAME}`), or set the value from a variable that holds it",
+            )
+        })?;
+        let name = &after[..end];
+        let val = lookup(name).ok_or_else(|| {
+            let env_like = !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+            if secret && !env_like {
+                crate::errors::OprobeError::new(
+                    crate::errors::ErrorCode::ConfigInvalid,
+                    format!("{whose} references an environment variable that is not set"),
+                )
+                .with_hint("set the variable, or set the value from a variable that holds it")
+            } else {
+                crate::errors::OprobeError::new(
+                    crate::errors::ErrorCode::ConfigInvalid,
+                    format!("environment variable `{name}` referenced by the profile is not set"),
+                )
+                .with_hint(format!("export {name}=… or edit the reference"))
+            }
         })?;
         out.push_str(&val);
         rest = &after[end + 1..];
@@ -1680,6 +1715,46 @@ mod tests {
             let (_, mix) = preset.defaults();
             assert!(!mix.is_empty());
         }
+    }
+
+    /// A value that fails to expand is never echoed: a secret may hold `${` (9.9 printed
+    /// `unterminated `${` in `wJalr…`` in full). The error names the option instead, and a
+    /// secret's reference only when it reads as an environment variable's name.
+    #[test]
+    fn a_value_that_fails_to_expand_is_not_echoed() {
+        let mut p = Profile::from_url("s3://b");
+        p.operator
+            .options
+            .insert("secret_access_key".into(), "wJalrXUtnFEMI${K7MDENG".into());
+        let e = crate::errors::classify(
+            &p.operator.target().unwrap().resolved_options().unwrap_err(),
+            "s3",
+        );
+        let all = format!("{} {}", e.message, e.hint.unwrap_or_default());
+        assert!(!all.contains("wJalr") && !all.contains("K7MDENG"), "{all}");
+        assert!(all.contains("`secret_access_key`"), "{all}");
+        p.operator
+            .options
+            .insert("secret_access_key".into(), "wJalr${xK7}MDENG".into());
+        let e = crate::errors::classify(
+            &p.operator.target().unwrap().resolved_options().unwrap_err(),
+            "s3",
+        );
+        let all = format!("{} {}", e.message, e.hint.unwrap_or_default());
+        assert!(!all.contains("xK7") && !all.contains("wJalr"), "{all}");
+        p.operator.options.insert(
+            "secret_access_key".into(),
+            "${OPROBE_TEST_NEVER_SET}".into(),
+        );
+        let e = crate::errors::classify(
+            &p.operator.target().unwrap().resolved_options().unwrap_err(),
+            "s3",
+        );
+        assert!(
+            e.message.contains("`OPROBE_TEST_NEVER_SET`"),
+            "{}",
+            e.message
+        );
     }
 
     #[test]

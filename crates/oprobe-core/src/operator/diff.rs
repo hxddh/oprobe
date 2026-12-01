@@ -483,15 +483,17 @@ fn toml_diff(b: &OperatorSpec, changes: &[Change]) -> String {
                 doc.insert("url".into(), toml::Value::String(b.display_url()));
             }
             "options" | "read" | "write" | "http" => {
+                // Every arm reads the redacted operator: a secret option, and a proxy's
+                // password (9.9 wrote it here), never reach the TOML.
+                let rb = b.redacted();
                 let value = match parts[0] {
-                    "options" => b
-                        .redacted()
+                    "options" => rb
                         .options
                         .get(parts[1])
                         .map(|v| toml::Value::String(v.clone())),
-                    "read" => b.read.toml().get(parts[1]).cloned(),
-                    "write" => b.write.toml().get(parts[1]).cloned(),
-                    _ => b.http.toml().get(parts[1]).cloned(),
+                    "read" => rb.read.toml().get(parts[1]).cloned(),
+                    "write" => rb.write.toml().get(parts[1]).cloned(),
+                    _ => rb.http.toml().get(parts[1]).cloned(),
                 };
                 match value {
                     Some(v) => put(&mut doc, parts[0], parts[1], v),
@@ -1423,6 +1425,20 @@ mod tests {
             code.find("op.with_context(").unwrap() < code.find("op.reader_with(").unwrap(),
             "{code}"
         );
+    }
+
+    /// A proxy's password stays out of every part of a diff: the Rust, the changes and the
+    /// TOML (9.9 wrote it into `diff.toml`, and so into the prove file).
+    #[test]
+    fn a_diff_never_carries_a_proxy_password() {
+        let a = OperatorSpec::from_url("lab://demo");
+        let mut b = a.clone();
+        b.set("http.proxy", "http://u:PROXYPASS@127.0.0.1:3999")
+            .unwrap();
+        let d = diff(&a, &b);
+        let all = serde_json::to_string(&d).unwrap();
+        assert!(!all.contains("PROXYPASS"), "{all}");
+        assert!(d.toml.contains("127.0.0.1:3999"), "{}", d.toml);
     }
 
     /// K4-2: the `+`/`~` lines of a diff do not paste; the whole changed operator does, and

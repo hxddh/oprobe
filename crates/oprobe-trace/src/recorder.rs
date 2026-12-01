@@ -784,6 +784,8 @@ pub struct Recorder {
     wire_rx: AtomicU64,
     wire_tx: AtomicU64,
     cache_enabled: AtomicBool,
+    /// Cache lookups waiting on a fetch ([`crate::scope::CacheFetches`]).
+    cache_fetches: Arc<crate::scope::CacheFetches>,
     proxy: Mutex<Option<String>>,
     // await-tree slow-path capture
     tree_registry: Mutex<Option<await_tree::Registry>>,
@@ -827,6 +829,7 @@ impl Recorder {
             wire_rx: AtomicU64::new(0),
             wire_tx: AtomicU64::new(0),
             cache_enabled: AtomicBool::new(false),
+            cache_fetches: Arc::default(),
             proxy: Mutex::new(None),
             tree_registry: Mutex::new(None),
             trees_on: AtomicBool::new(false),
@@ -935,6 +938,11 @@ impl Recorder {
 
     fn agg(&self) -> std::sync::MutexGuard<'_, Agg> {
         self.agg.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Cache lookups waiting on a fetch: the cache layer registers, the call beneath it adopts.
+    pub fn cache_fetches(&self) -> &Arc<crate::scope::CacheFetches> {
+        &self.cache_fetches
     }
 
     pub fn set_cache_enabled(&self, on: bool) {
