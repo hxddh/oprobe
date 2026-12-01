@@ -314,9 +314,16 @@ impl ProfileModel {
     }
 
     /// The slowest operations behind a heatmap cell: started in `[t0, t1)` with a latency in
-    /// `[lo_ms, hi_ms)`.
-    pub fn cell_ops(&self, t0: f64, t1: f64, lo_ms: f64, hi_ms: f64) -> Vec<view::OpLine> {
-        view::ops_in(&self.rows.0, t0, t1, lo_ms, hi_ms, 8)
+    /// `[lo_ms, hi_ms)`, of `verb` when the heatmap is filtered to one.
+    pub fn cell_ops(
+        &self,
+        t0: f64,
+        t1: f64,
+        lo_ms: f64,
+        hi_ms: f64,
+        verb: Option<&str>,
+    ) -> Vec<view::OpLine> {
+        view::ops_in(&self.rows.0, t0, t1, lo_ms, hi_ms, verb, 8)
     }
 
     /// The slowest requests of `api`, in the window or in `range`.

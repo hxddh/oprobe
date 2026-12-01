@@ -60,8 +60,11 @@ pub fn dur_us(us: f64) -> String {
         return "—".into();
     }
     let a = us.abs();
-    if a < 1.0 {
+    if a == 0.0 {
         "0 µs".into()
+    } else if a < 1.0 {
+        // Not zero: under the resolution shown (9.10 B10 printed `0 µs`).
+        "<1 µs".into()
     } else if a < 1_000.0 {
         format!("{us:.0} µs")
     } else if a < 1_000_000.0 {

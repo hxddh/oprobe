@@ -2089,8 +2089,13 @@ impl CompareView {
                     .map(|c| c.path.as_str())
                     .collect();
                 let name = VerdictView::of(r).operator;
-                let workload =
-                    workload_differences(&first.spec.profile.workload, &r.spec.profile.workload);
+                // A trace has no workload of its own to differ from (its reproduction says
+                // whether it reproduced instead).
+                let workload = if first.is_trace() || r.is_trace() {
+                    Vec::new()
+                } else {
+                    workload_differences(&first.spec.profile.workload, &r.spec.profile.workload)
+                };
                 if !workload.is_empty() {
                     differences.push(format!(
                         "{name}: ran a different workload ({})",
@@ -2109,12 +2114,53 @@ impl CompareView {
                 });
             }
         }
+        if let Some((first, rest)) = reports.split_first()
+            && first.is_trace()
+        {
+            for r in rest.iter().filter(|r| !r.is_trace()) {
+                if let Some(line) = reproduced(first, r) {
+                    differences.push(line);
+                }
+            }
+        }
         Self {
             rows,
             apis: compare_apis(reports),
             differences,
         }
     }
+}
+
+/// Whether run `r` reproduced what trace `t` found (9.10): `run: reproduces throttling ✓,
+/// key_limit ✗ (…)`. A remedy proved on a reproduction that does not show the trace's
+/// problem proves nothing about it. `None` when the trace found nothing a run can show.
+fn reproduced(t: &Report, r: &Report) -> Option<String> {
+    let codes: Vec<&str> = t
+        .findings
+        .iter()
+        .map(|f| f.code.as_str())
+        .filter(|c| *c != "invalid_run")
+        .collect();
+    if codes.is_empty() {
+        return None;
+    }
+    let has = |c: &str| r.findings.iter().any(|f| f.code == c);
+    let marks: Vec<String> = codes
+        .iter()
+        .map(|c| format!("{c} {}", if has(c) { "✓" } else { "✗" }))
+        .collect();
+    let name = VerdictView::of(r).operator;
+    Some(if codes.iter().all(|c| has(c)) {
+        format!(
+            "{name}: reproduces {}: prove its remedies on this run",
+            marks.join(", ")
+        )
+    } else {
+        format!(
+            "{name}: reproduces {}: what is missing did not show at this load; run it with more concurrency (-c) or the trace's hot keys before proving",
+            marks.join(", ")
+        )
+    })
 }
 
 /// The workload fields that differ between `a` and `b` (`concurrency 28 vs 16`); empty when
@@ -2930,6 +2976,22 @@ impl RetryView {
         }
     }
 
+    /// The mean wait before a retry (`None` without retries): set beside the longest
+    /// `Retry-After` the service asked for, it says whether the backoff, not the limit, is
+    /// what the retries cost (`layers.retry.{min_delay,max_delay,factor}`, 9.10).
+    pub fn mean_wait_ms(&self) -> Option<f64> {
+        (self.retries_count > 0).then(|| self.backoff_ms / self.retries_count as f64)
+    }
+
+    /// The retries waited well past what the service asked for: on average more than 1.5 ×
+    /// its longest `Retry-After`.
+    pub fn waits_past_retry_after(&self) -> bool {
+        self.max_retry_after_ms > 0
+            && self
+                .mean_wait_ms()
+                .is_some_and(|w| w > 1.5 * self.max_retry_after_ms as f64)
+    }
+
     /// What an unlinked trace's retry numbers mean, and how to link them; `None` otherwise.
     pub fn unlinked_note(&self) -> Option<&'static str> {
         self.unlinked.then_some(
@@ -2961,10 +3023,18 @@ impl RetryView {
         if self.tail_cuts_count > 0 {
             s += &format!(" · {} tail-cut", self.tail_cuts_count);
         }
+        if let Some(w) = self.mean_wait_ms() {
+            s += &format!(" · {} per retry", crate::util::fmt_ms(w));
+        }
         if self.max_retry_after_ms > 0 {
             s += &format!(
-                " (Retry-After up to {})",
-                crate::util::fmt_ms(self.max_retry_after_ms as f64)
+                " (Retry-After up to {}{})",
+                crate::util::fmt_ms(self.max_retry_after_ms as f64),
+                if self.waits_past_retry_after() {
+                    ": the backoff waits longer than the service asks"
+                } else {
+                    ""
+                }
             );
         }
         s += &format!(
@@ -4140,6 +4210,70 @@ mod tests {
         if let Some(c) = LatencyCdf::of_verb(&run, &verb) {
             assert!(!c.exact, "{c:?}");
         }
+    }
+
+    /// Compare of a trace and a run says what the run reproduced (9.10): proving a remedy on a
+    /// reproduction that does not show the trace's problem proves nothing about it.
+    #[test]
+    fn compare_says_what_a_reproduction_reproduced() {
+        let finding = |code: &str| crate::model::Finding {
+            code: code.into(),
+            ..Default::default()
+        };
+        let mut t = crate::report::fixture::report();
+        t.run.source = crate::model::RunSource::Trace;
+        t.findings = vec![finding("throttling"), finding("key_limit")];
+        let mut r = crate::report::fixture::report();
+        r.findings = vec![finding("throttling")];
+        let v = CompareView::of(&[&t, &r]);
+        let line = v
+            .differences
+            .iter()
+            .find(|d| d.contains("reproduces"))
+            .unwrap_or_else(|| panic!("{:?}", v.differences));
+        assert!(
+            line.contains("throttling ✓") && line.contains("key_limit ✗"),
+            "{line}"
+        );
+        assert!(
+            !v.differences
+                .iter()
+                .any(|d| d.contains("different workload")),
+            "{:?}",
+            v.differences
+        );
+        r.findings.push(finding("key_limit"));
+        let v = CompareView::of(&[&t, &r]);
+        assert!(
+            v.differences
+                .iter()
+                .any(|d| d.contains("prove its remedies on this run"))
+        );
+    }
+
+    /// The retries say what each one waited against what the service asked (9.10): +1, +3,
+    /// +7 s backoffs against `Retry-After: 1 s` are the retry layer's cost, not the limit's.
+    #[test]
+    fn the_retries_say_their_wait_against_retry_after() {
+        let v = RetryView {
+            retries_count: 3,
+            backoff_ms: 6000.0,
+            max_retry_after_ms: 1000,
+            status_503_count: 3,
+            ..RetryView::of(&crate::report::fixture::report())
+        };
+        assert_eq!(v.mean_wait_ms(), Some(2000.0));
+        assert!(v.waits_past_retry_after());
+        let line = v.line();
+        assert!(
+            line.contains("per retry") && line.contains("longer than the service asks"),
+            "{line}"
+        );
+        let v = RetryView {
+            backoff_ms: 3000.0,
+            ..v
+        };
+        assert!(!v.waits_past_retry_after());
     }
 
     #[test]

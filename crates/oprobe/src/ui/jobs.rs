@@ -444,6 +444,7 @@ pub fn left() -> Vec<Left> {
 /// Give up on the jobs that have not ended (quitting waited long enough): they are no
 /// longer waited for. What they were.
 pub fn abandon() -> Vec<Left> {
+    note_open_uploads();
     let left = left();
     LIVE.lock().unwrap_or_else(|e| e.into_inner()).clear();
     left
@@ -454,13 +455,26 @@ pub fn abandon() -> Vec<Left> {
 pub fn shutdown(grace: Duration) -> Vec<Left> {
     stop_all();
     let deadline = std::time::Instant::now() + grace;
+    let mut noted = std::time::Instant::now() - Duration::from_secs(1);
     while busy() {
+        // Until the aborts are done, the writes still open are recorded beside the run's
+        // marker, as the CLI does from its first signal: a SIGKILL after SIGTERM (a logout,
+        // `docker stop`) leaves them named for the next run (9.10 E3: the app recorded none).
+        if noted.elapsed() >= Duration::from_millis(200) {
+            note_open_uploads();
+            noted = std::time::Instant::now();
+        }
         if std::time::Instant::now() >= deadline {
             return abandon();
         }
         std::thread::sleep(Duration::from_millis(20));
     }
     Vec::new()
+}
+
+/// Record the writes still open beside their runs' markers (`note_open_uploads`).
+pub fn note_open_uploads() {
+    oprobe_core::store::pending::note_open_uploads(&oprobe_core::engine::upload::open_uploads());
 }
 
 /// What was left of a job quitting gave up on, for the log and the terminal (the app's

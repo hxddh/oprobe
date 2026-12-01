@@ -62,6 +62,7 @@ pub fn run_gui() -> std::process::ExitCode {
                 std::process::exit(stop::EXIT_SIGNALLED.into());
             });
         } else {
+            jobs::note_open_uploads();
             oprobe_core::output::flush_stderr(std::time::Duration::from_millis(200));
             std::process::exit(stop::EXIT_SIGNALLED.into());
         }

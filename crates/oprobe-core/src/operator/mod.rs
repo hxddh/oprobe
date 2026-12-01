@@ -183,7 +183,15 @@ pub struct Retry {
     pub jitter: bool,
     pub min_delay: HumanDuration,
     pub max_delay: HumanDuration,
+    /// Written as typed (`1.1`, not the f32's `1.100000023841858`, 9.10 F8).
+    #[serde(serialize_with = "f32_as_typed")]
     pub factor: f32,
+}
+
+/// An `f32` serialized as the shortest decimal that reads back as it (`1.1`), not widened
+/// to `f64` digit for digit.
+fn f32_as_typed<S: serde::Serializer>(v: &f32, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_f64(v.to_string().parse::<f64>().unwrap_or(*v as f64))
 }
 
 impl Default for Retry {
@@ -1083,6 +1091,17 @@ concurrent = 4
 version = "auto"
 keep_alive = true
 "#;
+
+    #[test]
+    fn a_retry_factor_is_written_as_typed() {
+        let mut op = OperatorSpec::from_url("memory://");
+        op.set("layers.retry.factor", "1.1").unwrap();
+        let toml = op.to_toml();
+        assert!(
+            toml.contains("factor = 1.1") && !toml.contains("1.1000"),
+            "{toml}"
+        );
+    }
 
     #[test]
     fn the_contract_example_parses_and_round_trips() {

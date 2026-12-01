@@ -245,8 +245,17 @@ pub struct Stale {
 }
 
 impl Stale {
-    /// The prefix is gone: remove the marker.
+    /// The prefix is gone: remove the marker, and the run file its run never finished
+    /// (`runs/<id>.oprobe.tmp`): no run is writing it, and nothing else would remove it
+    /// (9.10 E5: a killed run's stayed for good, unseen by `show --list`).
     pub fn finish(self) {
+        if let (Some(pending), Some(id)) = (
+            self.pending.path.parent(),
+            self.pending.path.file_name().and_then(|n| n.to_str()),
+        ) && let Some(data) = pending.parent()
+        {
+            let _ = std::fs::remove_file(data.join("runs").join(format!("{id}.oprobe.tmp")));
+        }
         self.pending.finish();
     }
 }
@@ -327,6 +336,23 @@ mod tests {
         drop(p);
         let s = stale(dir.path(), &m.target, "x");
         assert_eq!(s[0].marker.open_uploads, ["oprobe-dataset/fp/obj-1"]);
+    }
+
+    /// The run file a killed run never finished goes with its marker (9.10 E5).
+    #[test]
+    fn a_swept_marker_takes_its_unfinished_run_file() {
+        let data = tempfile::tempdir().unwrap();
+        let dir = data.path().join("pending");
+        let runs = data.path().join("runs");
+        std::fs::create_dir_all(&runs).unwrap();
+        let tmp = runs.join("20200101-000000-0e5a.oprobe.tmp");
+        std::fs::write(&tmp, b"").unwrap();
+        let m = marker("oprobe-run-e5a/");
+        drop(Pending::create(&dir, "20200101-000000-0e5a", &m).unwrap());
+        for s in stale(&dir, &m.target, "x") {
+            s.finish();
+        }
+        assert!(!tmp.exists());
     }
 
     /// A marker name is one run's: a second create of the same id is refused, and the first

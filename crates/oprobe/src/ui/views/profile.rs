@@ -801,6 +801,16 @@ fn retries(m: &ProfileModel, cx: Ctx) -> View {
         )
         .child((r.tail_cuts_count > 0).then(|| prop(tr("retry.tail_cuts"), n(r.tail_cuts_count))))
         .child(prop(tr("retry.backoff"), fmt::dur_ms(r.backoff_ms)))
+        .child(r.mean_wait_ms().map(|w| {
+            prop(
+                tr("retry.mean_wait"),
+                if r.waits_past_retry_after() {
+                    format!("{} · {}", fmt::dur_ms(w), tr("retry.past_retry_after"))
+                } else {
+                    fmt::dur_ms(w)
+                },
+            )
+        }))
         .child(prop(
             tr("retry.throttled"),
             format!(
@@ -1827,6 +1837,9 @@ fn distribution(m: &Rc<ProfileModel>, cx: Ctx) -> View {
                 (Some(r), Some(v)) => m.range_cdf_for(r.view.since_s, r.view.until_s, v),
                 _ => None,
             };
+            // Whether the chart is the verb's (9.10 B2: the heading named the verb over the
+            // range's all-verb fallback, and not over a sampled verb's own distribution).
+            let of_verb = verb.is_some() && (r.is_none() || ranged_verb.is_some());
             let (cdf, marks) = match (&r, &verb) {
                 (Some(_), Some(_)) if ranged_verb.is_some() => {
                     let c = ranged_verb.unwrap_or_default();
@@ -1863,9 +1876,7 @@ fn distribution(m: &Rc<ProfileModel>, cx: Ctx) -> View {
             } else {
                 tr("plot.tail_buckets").to_owned()
             };
-            if let Some(v) = &verb
-                && (r.is_none() || cdf.exact)
-            {
+            if let Some(v) = verb.as_ref().filter(|_| of_verb) {
                 heading = format!("{heading} · {v}");
             }
             section(tr("profile.distribution"))
@@ -1915,10 +1926,15 @@ fn heat_section(m: &Rc<ProfileModel>, cx: Ctx) -> Option<View> {
             }))
             .child(dynamic(move || {
                 let c = cell.get();
+                let i = cx.verb.get();
                 let m = m.clone();
                 untracked(move || {
+                    let verb = i
+                        .checked_sub(1)
+                        .and_then(|i| m.timeline_verbs.get(i))
+                        .cloned();
                     c.map(|c| {
-                        let ops = m.cell_ops(c.t0_s, c.t1_s, c.lo_ms, c.hi_ms);
+                        let ops = m.cell_ops(c.t0_s, c.t1_s, c.lo_ms, c.hi_ms, verb.as_deref());
                         cell_drill(&m, c, ops, opened, cell)
                     })
                 })

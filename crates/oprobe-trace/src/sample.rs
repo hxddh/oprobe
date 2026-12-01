@@ -126,6 +126,9 @@ pub struct OpSampler {
     /// Capacity of every stratum (`usize::MAX` until the budget is first exceeded).
     stratum_cap: usize,
     always: Vec<WholeOp>,
+    /// Rows (operations plus requests) of `always`: kept, not summed per failed operation
+    /// (9.10 T6: a throttle storm summed thousands of entries for each).
+    always_rows: usize,
     slow: BinaryHeap<Reverse<Slow>>,
     /// Rows (operations plus requests) of `slow`.
     slow_rows: usize,
@@ -150,6 +153,7 @@ impl OpSampler {
             strata: BTreeMap::new(),
             stratum_cap: usize::MAX,
             always: Vec::new(),
+            always_rows: 0,
             slow: BinaryHeap::new(),
             slow_rows: 0,
             unscoped: Vec::new(),
@@ -197,8 +201,9 @@ impl OpSampler {
         let w = WholeOp { op, reqs };
         if !w.op.ok || w.op.throttled {
             // Every failed or throttled operation, while it fits in half the budget.
-            if self.always_rows() + w.rows() <= self.cfg.max_rows / 2 {
+            if self.always_rows + w.rows() <= self.cfg.max_rows / 2 {
                 self.kept_rows += w.rows();
+                self.always_rows += w.rows();
                 self.always.push(w);
                 return;
             }
@@ -249,10 +254,6 @@ impl OpSampler {
                 self.unscoped[j as usize] = row;
             }
         }
-    }
-
-    fn always_rows(&self) -> usize {
-        self.always.iter().map(WholeOp::rows).sum()
     }
 
     fn reservoir(&mut self, w: WholeOp) {
@@ -328,6 +329,7 @@ impl OpSampler {
             ops.push(w.op);
             reqs.extend(w.reqs);
         };
+        self.always_rows = 0;
         for w in self.always.drain(..) {
             push(w, 1.0);
         }

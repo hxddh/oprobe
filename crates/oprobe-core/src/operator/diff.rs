@@ -597,9 +597,13 @@ fn resolved_rust_target(s: &OperatorSpec) -> (String, BTreeMap<String, String>) 
         .unwrap_or_default();
     if raw_scheme == "lab" {
         let mut opts = red.options.clone();
-        let rest = url.strip_prefix("lab://").unwrap_or_default();
-        let path = rest.split_once('/').map_or("", |(_, p)| p);
-        let root = path.split('?').next().unwrap_or_default().trim_matches('/');
+        // The root as the target reads it: from the path, or `?root=` (9.10 F7: the query's
+        // was dropped, and `lab://demo?root=a/b` read as `b`).
+        let root = crate::config::TargetSpec::from_url(&url)
+            .ok()
+            .and_then(|t| t.options.get("root").cloned())
+            .unwrap_or_default();
+        let root = root.trim_matches('/');
         opts.entry("bucket".into())
             .or_insert_with(|| crate::lab::LAB_BUCKET.into());
         opts.entry("region".into())
@@ -824,6 +828,14 @@ pub fn to_rust(s: &OperatorSpec) -> String {
 mod tests {
     use super::*;
     use crate::operator::build::Param;
+
+    #[test]
+    fn a_lab_roots_rust_keeps_its_query_root() {
+        for url in ["lab://demo?root=a/b", "lab://demo/a/b"] {
+            let (_, opts) = resolved_rust_target(&OperatorSpec::from_url(url));
+            assert_eq!(opts.get("root").map(String::as_str), Some("/a/b"), "{url}");
+        }
+    }
 
     #[test]
     fn a_diff_renders_rust_and_toml() {
