@@ -108,6 +108,7 @@ impl Service for ChargeService {
         Ok(ChargeWriter {
             inner: self.inner.write(ctx, path, args)?,
             gate: self.gate.clone(),
+            charged: false,
         })
     }
 
@@ -226,20 +227,30 @@ impl oio::List for ChargeLister {
 pub struct ChargeWriter {
     inner: oio::Writer,
     gate: Gate,
+    /// A write or copy was charged: the close is part of it.
+    charged: bool,
 }
 
 impl oio::Write for ChargeWriter {
     async fn write(&mut self, bs: opendal::Buffer) -> Result<()> {
         self.gate.admit_call(bs.len() as u64)?;
+        self.charged = true;
         oio::Write::write(&mut self.inner, bs).await
     }
 
     async fn copy_from(&mut self, path: &str, args: OpRead, range: BytesRange) -> Result<()> {
         self.gate.admit_call(0)?;
+        self.charged = true;
         oio::Write::copy_from(&mut self.inner, path, args, range).await
     }
 
+    /// An empty write is charged here, once: OpenDAL never calls `write` with no bytes, and
+    /// its close is a request of its own (9.9 C1).
     async fn close(&mut self) -> Result<Metadata> {
+        if !self.charged {
+            self.gate.admit_call(0)?;
+            self.charged = true;
+        }
         oio::Write::close(&mut self.inner).await
     }
 
@@ -348,5 +359,18 @@ mod tests {
         let before = guard.usage().0;
         op.list_with("e/").recursive(true).await.unwrap();
         assert_eq!(guard.usage().0 - before, 1);
+    }
+
+    /// 9.9 C1: an empty write is a request (a PUT of nothing; on `fs://` a file). OpenDAL
+    /// never calls `write` with no bytes, and `close` was not charged: an empty write cost
+    /// nothing, and got past `--max-requests` and the stop.
+    #[tokio::test]
+    async fn an_empty_write_is_a_request() {
+        let (op, guard) = charged();
+        op.write("z", Vec::<u8>::new()).await.unwrap();
+        assert_eq!(guard.usage().0, 1);
+        // A written writer's close is part of its writes: not charged again.
+        op.write("y", vec![0u8; 4]).await.unwrap();
+        assert_eq!(guard.usage().0, 2);
     }
 }
