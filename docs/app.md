@@ -77,7 +77,7 @@ The window works like other professional tools on your platform (design:
   layers: the run still goes where it went), while the rate, the dataset and the seed of the
   old workload go. Choose another operator and it is a new run, with nothing carried over.
   Secrets are never stored in a run: they come from the operator's file, the config file or
-  the environment, as for any run.
+  the environment, as for any run. On a production trace, Run Again is **Reproduce** (below).
 - **Opening a file** (`.oprobe`, a trace, a report): a file is read as untrusted input. A run
   file may hold blocks of at most 256 MiB, decompress to at most 4 GiB and its rows may take
   at most 4 GiB of memory (about nine times the default cap of a million rows); a file beyond
@@ -107,7 +107,10 @@ The window works like other professional tools on your platform (design:
   while a file is dragged over it), or double-click a `.oprobe` / `.json` file: `oprobe.app` (macOS), the `.msi`
   (Windows) and the Linux desktop archive's `.desktop` entry and MIME type
   (`application/x-oprobe-run`) register `.oprobe` files, and run `oprobe FILE`, which opens the
-  file in the app. The archives and the `.deb` / `.rpm` register nothing.
+  file in the app. The archives and the `.deb` / `.rpm` register nothing. A run file opened from
+  outside the store is listed in the sidebar beside the stored runs for the session, so it
+  selects and compares like them: ⌘-click a production trace taken before a rollout and one
+  taken after, or a trace and the run that reproduced it, for **Compare**.
 - **Progress**: a running job shows its progress on the Dock or taskbar icon. When it ends while
   the window is in the background, a notification says so and the Dock icon or taskbar button
   asks for attention.
@@ -134,8 +137,9 @@ The window works like other professional tools on your platform (design:
   waterfall.
 - **Retries and failures**: retries, time spent waiting between attempts, 429 / 503 responses,
   the longest `Retry-After`, other errors and failure classes.
-- **The slowest operations** as a request waterfall. Each request is on a shared time axis and
-  coloured by stage, the body's wait for the consumer (stall) its own segment; the wait before a
+- **The slowest operations** as a request waterfall. Each request is on a shared time axis,
+  labelled with its connection (`conn#3 warm`, `conn#4 cold`: dialled for it) when one was
+  observed, and coloured by stage, the body's wait for the consumer (stall) its own segment; the wait before a
   retry is drawn as a line in the retry colour. Hovering or focusing a request reads out its stages and,
   when recorded, the provider's error code (`SlowDown`), `Retry-After`, tail-cut / incomplete body status, the connection's rtt,
   min rtt and retransmits, `Server-Timing`, HTTP/2 active
@@ -171,7 +175,8 @@ The window works like other professional tools on your platform (design:
 - **Heatmap**: operations by start time and latency, in fine rows (1-1.5-2-3-5-7 per decade, the
   slowest row closed at the next step) when every row was kept, with a colour key from the fewest to the most operations in a cell. Click a cell to list its slowest
   operations (verb, key, latency, status, attempts), and one of those to see its waterfall.
-- **Connections**: the connections dialed, each count with its window (`28 during warm-up · 1
+- **Connections** (behind a disclosure on a run with no finding and no failed dial): the
+  connections dialed, each count with its window (`28 during warm-up · 1
   in the window`), failed dials, reuse, the protocols used, TLS, the proxy, peak requests in
   flight, each dial phase's p50 / p99 (DNS, TCP, proxy CONNECT, TLS), and whether the network or
   the server is the limit: the kernel's minimum round trip (the network's) and its smoothed
@@ -194,8 +199,8 @@ The window works like other professional tools on your platform (design:
 
 **A time range.** The timeline charts and the heatmap share one time cursor: hovering one shows
 the time on all. Drag across any of them to select a range, shaded on every time chart. The key
-numbers, the requests by API, the verbs, the distribution and the slowest operations then show
-that range, recomputed from the trace rows (an operation counts in the range it started in, a
+numbers, the requests by API, the verbs, the distribution, the slowest operations, where the
+time went with its slowest 1 %, and the hottest keys under Details then show that range, recomputed from the trace rows (an operation counts in the range it started in, a
 request in the range it was sent in); when the run kept only a share of its rows, the range says
 so and weights each row by the operations it stands for. Escape, a double-click on a chart or
 **Clear** drops the range. `oprobe show RUN --since 3s --until 8s` prints the same range.
@@ -206,8 +211,8 @@ Each finding carries the evidence it rests on:
 
 | Finding | Evidence |
 |---|---|
-| `throttling` | the share throttled at each number of requests in flight, with the fitted limit's interval shaded |
-| `key_limit`, `repeated_reads` | the hottest keys as horizontal bars of their share of all throttling (of all requests when nothing was throttled) |
+| `throttling` | the share throttled at each number of requests in flight, with the fitted limit's interval shaded, and the requests served per second at each (as a share of the most): it stops rising at the limit |
+| `key_limit`, `repeated_reads` | the hottest keys, each with its share of all requests and, beside it, of all throttling (a key limit: a key with a fifth of the requests and most of the throttling) |
 | `small_ranges` | bytes asked for against bytes downloaded, and requests per operation |
 | `rate_limit` | throttled responses per second |
 | `bandwidth_cap` | bandwidth (MiB/s) over the run |
@@ -221,9 +226,17 @@ it. Toggle a layer or change a value (a limit, a chunk size) yourself and **Prov
 change with the values you set. The trials stream in live and their A/B pairs are drawn as they
 converge: each pair's change as a dot, the running estimate with its 95 % interval narrowing,
 and the noise floor around no change, until the sequential test decides: **improved**,
-**worse** or **inconclusive**. **Copy** puts the winning diff (Rust or TOML) on the clipboard; when
+**worse** or **inconclusive**. Below, A's and B's latency tails, each pooled over all its
+trials, on one chart. **Copy** puts the winning diff (Rust or TOML) on the clipboard; when
 the run came from an `op.toml` file, **Save to op.toml** writes the proven change back to it in
 place (preserving credentials and `${ENV}` references).
+
+On a **production trace** there is no workload to prove a change on, and **Reproduce This
+Workload** takes Prove's place. It opens New Run on a run like the trace's against the same
+service: its operation mix, the sizes it read in ranges and wrote, its hot keys (as
+`hotset:F/P`, when the trace showed a hot key), its concurrency and object size, the command
+the trace's finding names (`oprobe show FILE`). A real target is planned first, as any run of
+one. Prove a change on the run it makes, and compare that run with the trace.
 
 **Compare.** Two runs, or the operators of one multi-operator run, side by side: goodput,
 bandwidth, requests per second, latency p50 / p99 / p99.9, failed operations, retries, throttled

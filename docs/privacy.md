@@ -71,7 +71,8 @@ operations and their requests, with their API, method, status, timing, bytes, co
 request ID. Object keys are never stored: an operation's key is its first path segment (at most
 32 bytes) and a hash of the whole key (`logs/#3f2a…`), so a top-level directory name can be in
 the file, but not a key; an error text has every path it names hashed the same way (OpenDAL's
-`path`, `from`, `to` and `source`, and a key in a URL, however it is encoded). Request IDs and remote addresses are. Credentials never are: the
+`path`, `from`, `to` and `source`, a key in a URL however it is encoded, and the path of every
+URL, and its query values that name a key (`prefix`, `name`, `marker`, …), known key or not). Request IDs and remote addresses are. Credentials never are: the
 text of a failed request or operation loses the credentials it carries
 ([what is removed](#what-is-removed-from-a-text): the signature and token of a presigned or SAS
 URL included, with or without a URL around them) when it is recorded, so neither an

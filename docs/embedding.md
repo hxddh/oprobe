@@ -18,7 +18,7 @@ global, and oprobe-trace moves with OpenDAL (9.4.0 took 0.33, and 9.6 went back 
 
 ```toml
 [dependencies]
-oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v9.8.0" }
+oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v9.9.0" }
 ```
 
 `oprobe-trace` is not on crates.io yet: the git dependency above is the one that resolves today
@@ -279,7 +279,10 @@ of a workload. Its findings are `errors`, `throttling` (and `rate_limit`, `key_l
 `small_ranges`, `slow_multipart` (when the operations issued their requests one after another)
 and `repeated_reads`. The ones that need a load oprobe varied or its own client are not:
 `bandwidth_cap` and `client_bound`. A trace has no workload to replay, so `oprobe prove` refuses
-it. Reproduce the traffic with `oprobe run OPERATOR` and prove that run.
+it. Reproduce the traffic instead and prove that run: the trace's findings name the command
+(`oprobe run URL -c N --object-size S --set mix=… --set access=hotset:F/P`), a workload like the
+trace's (its operation mix, range and write sizes, its hot keys when it found one, its
+concurrency), and the app's **Reproduce This Workload** opens it in New Run.
 
 ## Overhead
 
@@ -323,7 +326,7 @@ oprobe binary and has no semver promise; do not enable it.
 `oprobe.trace/9` is one JSON document, readable without oprobe:
 
 ```text
-{ "format": "oprobe.trace/9", "oprobe_trace_version": "9.8.0", "created_at": "…",
+{ "format": "oprobe.trace/9", "oprobe_trace_version": "9.9.0", "created_at": "…",
   "service": { "scheme": "s3", "name": "my-bucket", "root": "/data/", "http_version": "auto", "keep_alive": true },
   "snapshot": { … }, "rows": { "ops": [ … ], "reqs": [ … ], "info": { … }, "sampling": { … } } }
 ```
