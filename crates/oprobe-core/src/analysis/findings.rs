@@ -336,7 +336,14 @@ fn slowest_ops(run: &Run, ids: impl IntoIterator<Item = u64>) -> Vec<u64> {
 /// summed the request rows instead, which have no row for an operation that waited before its
 /// first request: a run whose time was 97 % queue printed "slowest 1 %: server 99 %".
 pub fn tail_split(run: &Run) -> Vec<(&'static str, f64)> {
-    let mut ops: Vec<&crate::model::OpRow> = run.ops.iter().filter(|o| o.t_us >= 0).collect();
+    tail_split_of(run, run.ops.iter().filter(|o| o.t_us >= 0).collect())
+}
+
+/// [`tail_split`] of `ops`, operations of `run` (a time range's, 9.9 O1).
+pub fn tail_split_of<'a>(
+    run: &Run,
+    mut ops: Vec<&'a crate::model::OpRow>,
+) -> Vec<(&'static str, f64)> {
     if ops.is_empty() {
         return Vec::new();
     }

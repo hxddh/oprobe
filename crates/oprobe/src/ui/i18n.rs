@@ -598,6 +598,8 @@ static EN: &[(&str, &str)] = &[
     ("operator.budget", "Budget"),
     ("operator.prove_run", "Prove"),
     ("operator.reproduce", "Reproduce This Workload"),
+    ("wf.warm", "warm"),
+    ("wf.cold", "cold"),
     (
         "operator.reproduce_hint",
         "A production trace has no workload of its own to prove a change on. Reproduce runs one like it against the same service (its operation mix, range sizes, hot keys and concurrency), planned first; prove a change on that run.",
@@ -766,10 +768,6 @@ static EN: &[(&str, &str)] = &[
     ("hyp.time_varying_limit", "Time-varying limit"),
     ("hyp.no_limit", "No limit"),
     ("profile.time_tail", "The slowest 1 % of operations"),
-    (
-        "profile.time_tail_whole",
-        "The slowest 1 % of operations · whole run",
-    ),
     ("stage.send", "Send"),
     ("stage.ttfb", "Server (TTFB)"),
     ("stage.body", "Body"),
@@ -1385,6 +1383,8 @@ static ZH: &[(&str, &str)] = &[
     ("operator.budget", "预算"),
     ("operator.prove_run", "证明"),
     ("operator.reproduce", "复现此负载"),
+    ("wf.warm", "复用"),
+    ("wf.cold", "新建"),
     (
         "operator.reproduce_hint",
         "生产 trace 本身没有可用来证明改动的负载。「复现此负载」会对同一服务运行一个与它相似的负载（操作比例、range 大小、热点 key 和并发），先给出计划；再在那次运行上证明改动。",
@@ -1527,7 +1527,6 @@ static ZH: &[(&str, &str)] = &[
     ("hyp.time_varying_limit", "随时间变化的上限"),
     ("hyp.no_limit", "未触及上限"),
     ("profile.time_tail", "最慢的 1% 操作"),
-    ("profile.time_tail_whole", "最慢的 1% 操作 · 整次运行"),
     ("stage.send", "发送"),
     ("stage.ttfb", "服务端 (TTFB)"),
     ("stage.body", "响应体"),

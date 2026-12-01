@@ -74,6 +74,14 @@ pub struct RangeView {
     pub retries_count: u64,
     /// Where the operations' time went: `queue`, `cache`, `server`, `retry`, `client`.
     pub stages: Vec<StageShare>,
+    /// Where the slowest 1 % of the range's operations (at least 5) spent their time, retry
+    /// backoff included, largest share first (9.9 O1: the whole run's under a range).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tail: Vec<StageShare>,
+    /// The keys of the range's requests, busiest first (at most 20), with their share of the
+    /// throttled responses (9.9 O1).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hot_keys: Vec<crate::model::HotKey>,
     /// The requests of each API, busiest first.
     pub apis: Vec<ApiRow>,
     /// Each verb, busiest first.
@@ -202,6 +210,46 @@ fn first_n<T, K: Ord>(items: Vec<T>, n: usize, key: impl Fn(&T) -> K) -> Vec<T> 
     v.into_iter().map(|x| x.1).collect()
 }
 
+/// The keys of `reqs` (by their operation's key), busiest first, at most 20.
+fn hot_keys(
+    ops: &[&OpRow],
+    reqs: &[&ReqRow],
+    weight: &dyn Fn(u64) -> f64,
+) -> Vec<crate::model::HotKey> {
+    let key_of: HashMap<u64, &str> = ops.iter().map(|o| (o.op_id, o.key.as_str())).collect();
+    let mut by: HashMap<&str, (f64, f64)> = HashMap::new();
+    let (mut total, mut throttled) = (0.0f64, 0.0f64);
+    for q in reqs {
+        let Some(key) = key_of.get(&q.op_id).filter(|k| !k.is_empty()) else {
+            continue;
+        };
+        let w = weight(q.op_id);
+        let e = by.entry(key).or_default();
+        e.0 += w;
+        total += w;
+        if q.is_throttle() {
+            e.1 += w;
+            throttled += w;
+        }
+    }
+    let mut v: Vec<crate::model::HotKey> = by
+        .into_iter()
+        .map(|(key, (n, thr))| crate::model::HotKey {
+            key: key.to_owned(),
+            requests_count: n.round() as u64,
+            share_ratio: ratio(n, total),
+            throttle_share_ratio: ratio(thr, throttled),
+        })
+        .collect();
+    v.sort_by(|a, b| {
+        b.requests_count
+            .cmp(&a.requests_count)
+            .then_with(|| a.key.cmp(&b.key))
+    });
+    v.truncate(20);
+    v
+}
+
 impl RangeView {
     pub const SLOWEST: usize = 5;
 
@@ -281,6 +329,11 @@ impl RangeView {
             throttled_request_ratio: ratio(throttled_w, requests_w),
             retries_count: retries_w.round() as u64,
             stages: stages(&ops, &weight),
+            tail: super::view::tail_shares(crate::analysis::findings::tail_split_of(
+                run,
+                ops.clone(),
+            )),
+            hot_keys: hot_keys(&ops, &reqs, &weight),
             apis: apis(&reqs, &weight),
             verbs: verbs(&ops, &weight, span),
             slowest_op_ids: first_n(ops.clone(), Self::SLOWEST, |o| {
@@ -623,6 +676,32 @@ mod tests {
         // The whole window, and an empty range.
         assert_eq!(RangeView::of(&run, 0.0, 10.0).ops_count, 100);
         assert!(RangeView::of(&run, 20.0, 30.0).is_empty());
+    }
+
+    /// 9.9 O1: a range's slowest 1 % and hot keys are its own, not the whole run's.
+    #[test]
+    fn a_range_has_its_own_tail_and_hot_keys() {
+        let mut run = run();
+        // Op 31 (key `k30`) is retried ten more times, throttled: the range's hottest key.
+        for n in 0..10 {
+            let mut q = fixture::req(31, 3_000_000 + n, 503, true);
+            q.attempt = 3 + n as u32;
+            run.reqs.push(q);
+        }
+        let v = RangeView::of(&run, 3.0, 5.0);
+        assert_eq!(v.hot_keys[0].key, "k30");
+        assert_eq!(v.hot_keys[0].requests_count, 12);
+        assert!(
+            v.hot_keys[0].throttle_share_ratio > 0.5,
+            "{:?}",
+            v.hot_keys[0]
+        );
+        // The range [3 s, 5 s) has no slow operation (60..70 are at 6–7 s): its tail is
+        // fast ones', still all service time here.
+        assert!(!v.tail.is_empty());
+        let slow = RangeView::of(&run, 6.0, 7.0);
+        assert!(slow.hot_keys.iter().all(|k| k.key != "k30"));
+        assert!(!slow.tail.is_empty());
     }
 
     /// A2: a range to the end of the window keeps the requests sent after it (an operation

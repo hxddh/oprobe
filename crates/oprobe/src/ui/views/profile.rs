@@ -110,7 +110,7 @@ fn content(s: Store, m: Rc<ProfileModel>) -> View {
         .child(kit::disclosure(
             tr("profile.details"),
             "details",
-            move || details(&m2),
+            move || details(&m2, cx),
         ))
         .child(kit::disclosure(tr("profile.setup"), "setup", move || {
             setup(&m3)
@@ -895,8 +895,8 @@ fn traffic(m: &ProfileModel, cx: Ctx) -> Option<View> {
     )
 }
 
-/// Bytes, and where the traffic went.
-fn details(m: &ProfileModel) -> View {
+/// Bytes, and where the traffic went (the hot keys of the range when one is selected).
+fn details(m: &ProfileModel, cx: Ctx) -> View {
     let b = &m.bytes;
     let mut v = view().test_id("details-body").child(
         view()
@@ -1060,8 +1060,20 @@ fn details(m: &ProfileModel) -> View {
             .child(kit::table_bars(&cols, rows, bars))
     };
     let sp = &m.spread;
+    // 9.9 O1: a range's own hot keys (the run's were shown under it).
+    let run_hot = sp.hot_keys.clone();
+    v = v.child(dynamic(move || {
+        let ranged = cx
+            .range
+            .get()
+            .map(|r| crate::report::view::SpreadView::hot_key_slices(&r.view.hot_keys));
+        let run_hot = run_hot.clone();
+        untracked(move || {
+            let xs = ranged.unwrap_or(run_hot);
+            (!xs.is_empty()).then(|| slices("details.hot_keys", "hot-keys", &xs))
+        })
+    }));
     for (title, id, xs) in [
-        ("details.hot_keys", "hot-keys", &sp.hot_keys),
         ("details.sizes", "sizes", &sp.sizes),
         ("details.prefixes", "prefixes", &sp.prefixes),
         ("details.cold_warm", "cold-warm", &sp.cold_warm),
@@ -1236,8 +1248,8 @@ fn stage_rows(stages: &[crate::ui::data::StageBar]) -> Vec<View> {
         .collect()
 }
 
-/// Where the time went: every operation's stages (of the range when one is selected), and
-/// the slowest 1 %'s real split as a second bar (the whole run's).
+/// Where the time went: every operation's stages, and the slowest 1 %'s real split as a
+/// second bar, of the range when one is selected (9.9 O1: the tail stayed the whole run's).
 fn time_went(m: &ProfileModel, cx: Ctx) -> View {
     let all = m.stages.clone();
     let tail = m.tail_stages.clone();
@@ -1255,8 +1267,18 @@ fn time_went(m: &ProfileModel, cx: Ctx) -> View {
                 .collect(),
             _ => all.clone(),
         };
-        let ranged = r.is_some();
-        let tail = tail.clone();
+        let tail: Vec<crate::ui::data::StageBar> = match &r {
+            Some(r) => r
+                .view
+                .tail
+                .iter()
+                .map(|s| crate::ui::data::StageBar {
+                    key: s.key.clone(),
+                    ratio: s.ratio,
+                })
+                .collect(),
+            None => tail.clone(),
+        };
         untracked(move || {
             section(tr("profile.time"))
                 .child(stage_bar(&stages))
@@ -1266,11 +1288,7 @@ fn time_went(m: &ProfileModel, cx: Ctx) -> View {
                         .gap_1()
                         .pt_2()
                         .test_id("time-tail")
-                        .child(caption(if ranged {
-                            tr("profile.time_tail_whole").to_owned()
-                        } else {
-                            tr("profile.time_tail").to_owned()
-                        }))
+                        .child(caption(tr("profile.time_tail")))
                         .child(stage_bar(&tail))
                         .children(stage_rows(&tail))
                 }))

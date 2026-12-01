@@ -549,10 +549,20 @@ fn waterfall_of(w: &view::WaterfallOp) -> Waterfall {
                     .collect();
                 Bar {
                     backoff_us: r.wait_before_us,
-                    label: if r.attempt > 1 {
-                        format!("{} #{} {status}", r.api, r.attempt)
-                    } else {
-                        format!("{} {status}", r.api)
+                    label: {
+                        let mut l = if r.attempt > 1 {
+                            format!("{} #{} {status}", r.api, r.attempt)
+                        } else {
+                            format!("{} {status}", r.api)
+                        };
+                        // 9.9 O2: which connection, and whether it was dialled for it.
+                        if let Some(id) = r.conn_id {
+                            l += &format!(
+                                " · conn#{id} {}",
+                                crate::ui::i18n::tr(if r.reused { "wf.warm" } else { "wf.cold" })
+                            );
+                        }
+                        l
                     },
                     start_us: (r.start_us - t0).max(0) as u64,
                     total_us: r.total_us,
