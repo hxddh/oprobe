@@ -76,6 +76,12 @@ pub struct ServiceRecord {
     /// dial and the sending of its body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http_transport: Option<String>,
+    /// Where the requests were addressed (`https://host`, the port when not the scheme's), as
+    /// the first request's URL named it: what reproduces the trace against the same service.
+    /// Absent for in-process services and in files before 9.10 (an S3-compatible service then
+    /// reproduced against AWS, F3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
 }
 
 impl ServiceRecord {

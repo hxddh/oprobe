@@ -4,6 +4,63 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## v9.10.0 — 2026-12-01
+
+`docs/design/v9.10-plan.md`: a review of 9.9.0 in five parts (the trace layer, the engine and
+store, analysis and prove, config and CLI, the app), and a walk through the loop. Each defect was
+reproduced by a failing test first. The theme: applying and verifying a proven change did not
+work. No command, flag, finding, preset, config key or file-format major was added.
+
+### Fixed
+
+- **A run of a proven `op.toml` now measures the change.** `TailCutLayer` cuts nothing in its
+  first 10 s: `prove` warmed its trials past that, `run` did not, so an 8 s run of the saved file
+  showed p99 unchanged. A run whose operator carries the layer now warms up as long, and says so.
+- **A configured `TailCutLayer` no longer hides the stragglers it lets through.** The finding was
+  switched off whenever the layer was configured, so that run read "No finding".
+- **Cache misses were counted as hits.** `FoyerLayer` fetches a miss on a task of its own, out of
+  reach of the lookup: a run that missed 98 % of its reads reported a hit ratio of 0.86, and the
+  fetch's requests belonged to no operation. The fetch now runs in the read that missed, in
+  `oprobe-trace` for embedders too.
+- **Secrets:** the SSE-C key (`aws_sse_customer_key_base64`), `aws_sse_kms_key_id` and
+  WebHDFS's `delegation` token were stored and printed; every option of every service is now
+  classified by a test. A proxy's password reached `diff.toml` and the prove file. A secret
+  holding `${` was echoed in its error.
+- **Requests after the 512th of an operation count:** their bytes, API, status, budget and time
+  on the network were dropped (a 10 GiB upload in 8 MiB parts read 4 GiB sent).
+- **A limit that changes reads its own rate on each side** (150/s read as up to 214/s), and can
+  be found with high confidence.
+- **A trace of an S3-compatible service (R2, B2, Wasabi, MinIO) reproduces against it,** not
+  against AWS: trace files record where their requests went (`service.endpoint`, additive). A
+  reproduction's objects hold the ranges it reads.
+- **Trace privacy:** a key holding `?` or `&`, a listing's cursor, and the URL of a request that
+  belongs to no operation are hidden too.
+- **Stopping:** the record of uploads a run could not abort is kept (the open-write loop erased
+  it 200 ms later); the app records open uploads when it stops jobs, as the CLI does; two runs
+  that mint the same id no longer share a prefix; a killed run's unfinished run file goes with
+  its marker.
+- **`--set options.root` or `options.bucket` that contradicts the URL is refused,** instead of
+  being used while the output showed the URL.
+- **App:** a verb's distribution is exact (it read bucket bounds: p99 5 s beside a table saying
+  3.02 s); the last interval after a stop no longer shows a surge; Prove on a trace reproduces it;
+  the prove objective follows the run's finding and stays fixed while a prove runs; a heatmap cell
+  lists the filtered verb; Compare shows failures, retries and throttling per second; Save no
+  longer shows the saved values as the run's.
+- `retry.factor` is written as typed (`1.1`), the generated Rust keeps a lab target's `?root=`,
+  and `Handle::save` takes the aggregates and the rows together.
+
+### Added
+
+- **Verify.** `show A B` and the app's Compare say what a stored prove of A expected and what B
+  observed, when B runs the proven candidate: `prove … expected goodput +30.5 % [+18.1, +44.2];
+  this run observed +27.0 % (within the proven interval)`. After Save, the app offers **Run With
+  Saved Operator (用保存的 Operator 运行)**: the run's workload on the saved file, opened beside
+  the run it was proved on.
+- **A reproduction says whether it reproduced:** Compare of a trace and a run marks each of the
+  trace's findings ✓ or ✗, and says what to raise before proving.
+- **Takeaways:** an inconclusive prove says whether the change is within noise (decide on cost)
+  or needs more pairs or longer trials; Retries show the wait per retry against `Retry-After`.
+
 ## v9.9.0 — 2026-12-01
 
 `docs/design/v9.9-plan.md`: a review of 9.8.0 against three proposed workstreams. Each defect was

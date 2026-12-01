@@ -201,4 +201,111 @@ mod tests {
         // An S3 option on GCS is not silently ignored either.
         assert!(validate_keys("gcs", &keys(&["enable_virtual_host_style"])).is_err());
     }
+
+    /// Every option a compiled service accepts is either a secret ([`is_secret_key`]) or named
+    /// here as public. A new alias in OpenDAL (9.9 printed `aws_sse_customer_key_base64`, the
+    /// SSE-C key, in run files) fails this test instead of reaching a file.
+    #[test]
+    fn every_accepted_option_is_a_secret_or_known_public() {
+        const PUBLIC: &[&str] = &[
+            "account_name",
+            "addressing_style",
+            "allow_anonymous",
+            "assume_role_duration_seconds",
+            "assume_role_session_tags",
+            "atomic_write_dir",
+            "authority_host",
+            "aws_bucket",
+            "aws_bucket_name",
+            "aws_checksum_algorithm",
+            "aws_endpoint",
+            "aws_endpoint_url",
+            "aws_profile",
+            "aws_region",
+            "aws_request_payer",
+            "aws_server_side_encryption",
+            "aws_virtual_hosted_style_request",
+            "azure_container_name",
+            "azure_endpoint",
+            "azure_storage_account_name",
+            "azure_storage_endpoint",
+            "batch_max_operations",
+            "bucket",
+            "bucket_id",
+            "bucket_name",
+            "checksum_algorithm",
+            "client_id",
+            "container",
+            "container_name",
+            "default_acl",
+            "default_storage_class",
+            "delete_max_size",
+            "disable_config_load",
+            "disable_copy",
+            "disable_create_dir",
+            "disable_ec2_metadata",
+            "disable_list_batch",
+            "disable_list_objects_v2",
+            "disable_stat_with_override",
+            "disable_vm_metadata",
+            "disable_write_with_if_match",
+            "enable_conditional_read",
+            "enable_hns",
+            "enable_request_payer",
+            "enable_user_metadata",
+            "enable_versioning",
+            "enable_virtual_host_style",
+            "enable_write_with_append",
+            "encryption_algorithm",
+            "endpoint",
+            "endpoint_url",
+            "external_id",
+            "filesystem",
+            "google_bucket",
+            "google_bucket_name",
+            "google_service_account",
+            "google_service_account_path",
+            "oidc_provider_arn",
+            "operator",
+            "predefined_acl",
+            "presign_addressing_style",
+            "presign_endpoint",
+            "profile",
+            "region",
+            "request_payer",
+            "role_arn",
+            "role_session_name",
+            "root",
+            "scope",
+            "server_side_encryption",
+            "server_side_encryption_customer_algorithm",
+            "service_account",
+            "service_account_path",
+            "share_name",
+            "skip_signature",
+            "sts_endpoint",
+            "temp_url_hash_algorithm",
+            "tenant_id",
+            "user_metadata_prefix",
+            "user_metadata_uri",
+            "user_name",
+            "username",
+            "virtual_hosted_style_request",
+        ];
+        let mut unknown = Vec::new();
+        for s in [
+            "s3", "gcs", "azblob", "oss", "cos", "b2", "webdav", "http", "fs", "memory", "azdls",
+            "azfile", "obs", "swift", "tos", "webhdfs", "upyun",
+        ] {
+            for k in accepted_keys(s).unwrap_or_default() {
+                if !crate::util::is_secret_key(k) && !PUBLIC.contains(&k) {
+                    unknown.push(format!("{s}.{k}"));
+                }
+            }
+        }
+        assert!(
+            unknown.is_empty(),
+            "classify these options as secret (util::is_secret_key) or public: {unknown:?}"
+        );
+    }
 }

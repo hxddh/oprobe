@@ -268,7 +268,7 @@ impl ProfileModel {
 
     /// The latency distribution of one verb (`None`, or a verb without rows: every verb).
     pub fn cdf_for(&self, verb: Option<&str>) -> view::LatencyCdf {
-        verb.and_then(|v| view::LatencyCdf::for_verb(&self.rows.0.report, v))
+        verb.and_then(|v| view::LatencyCdf::of_verb(&self.rows.0, v))
             .unwrap_or_else(|| self.cdf.clone())
     }
 
@@ -314,9 +314,16 @@ impl ProfileModel {
     }
 
     /// The slowest operations behind a heatmap cell: started in `[t0, t1)` with a latency in
-    /// `[lo_ms, hi_ms)`.
-    pub fn cell_ops(&self, t0: f64, t1: f64, lo_ms: f64, hi_ms: f64) -> Vec<view::OpLine> {
-        view::ops_in(&self.rows.0, t0, t1, lo_ms, hi_ms, 8)
+    /// `[lo_ms, hi_ms)`, of `verb` when the heatmap is filtered to one.
+    pub fn cell_ops(
+        &self,
+        t0: f64,
+        t1: f64,
+        lo_ms: f64,
+        hi_ms: f64,
+        verb: Option<&str>,
+    ) -> Vec<view::OpLine> {
+        view::ops_in(&self.rows.0, t0, t1, lo_ms, hi_ms, verb, 8)
     }
 
     /// The slowest requests of `api`, in the window or in `range`.
@@ -875,9 +882,17 @@ pub fn compare_rows(ps: &[ProfileModel]) -> Vec<MetricRow> {
         row("p99", false, |p| p.p99_ms),
         row("p999", false, |p| p.p999_ms),
         row("errors", false, |p| p.error_ratio),
-        row("failed", false, |p| p.retry.failed_ops_count as f64),
-        row("retries", false, |p| p.retry.retries_count as f64),
-        row("throttled_count", false, |p| p.throttled_count as f64),
+        // Per second: runs of different lengths (a trace and its reproduction) compare their
+        // rates, not their totals (9.10 B9: a 10 min trace read "retries −95 %" beside 30 s).
+        row("failed", false, |p| {
+            crate::util::ratio(p.retry.failed_ops_count as f64, p.window_s)
+        }),
+        row("retries", false, |p| {
+            crate::util::ratio(p.retry.retries_count as f64, p.window_s)
+        }),
+        row("throttled_count", false, |p| {
+            crate::util::ratio(p.throttled_count as f64, p.window_s)
+        }),
         row("throttled", false, |p| p.throttled_ratio),
     ]
 }
@@ -889,10 +904,14 @@ pub fn compare_apis(ps: &[ProfileModel]) -> Vec<view::CompareApi> {
     view::CompareView::of(&reports).apis
 }
 
-/// Differences in workload or service across the compared runs (`CompareView::differences`).
-pub fn compare_differences(ps: &[ProfileModel]) -> Vec<String> {
+/// Differences in workload or service across the compared runs (`CompareView::differences`),
+/// and what a stored prove of the first run expected of a later run of its candidate
+/// (`App::expectations`, 9.10 Verify).
+pub fn compare_differences(app: &App, ps: &[ProfileModel]) -> Vec<String> {
     let reports: Vec<&Report> = ps.iter().map(|p| &p.rows.0.report).collect();
-    view::CompareView::of(&reports).differences
+    let mut d = view::CompareView::of(&reports).differences;
+    d.extend(app.expectations(&reports));
+    d
 }
 
 /// The runs as the sidebar lists them: grouped under their operator, the group of the newest

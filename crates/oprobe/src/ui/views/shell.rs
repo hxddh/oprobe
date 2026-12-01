@@ -310,11 +310,12 @@ fn detail(s: Store) -> impl IntoElement {
 }
 
 /// The notice bar: an alert screen readers read (`Store::say` announces it), with Undo after a
-/// Delete.
+/// Delete, and Run With Saved Operator after a proven change was saved (9.10 Verify).
 fn notice(s: Store) -> impl IntoElement {
     dynamic(move || {
         let n = s.notice.get();
         let undo = s.trashed.with(|t| t.is_some());
+        let verify = s.saved_offer.with(|o| o.is_some());
         untracked(|| {
             n.map(|(msg, tone)| {
                 view()
@@ -339,6 +340,14 @@ fn notice(s: Store) -> impl IntoElement {
                     .child(undo.then(|| {
                         btn(tr("app.undo"), || Kind::Plain, move || s.undo_delete())
                             .test_id("notice-undo")
+                    }))
+                    .child(verify.then(|| {
+                        btn(
+                            tr("operator.run_saved"),
+                            || Kind::Plain,
+                            move || s.verify_saved(),
+                        )
+                        .test_id("notice-verify")
                     }))
                     .child(btn(tr("app.dismiss"), || Kind::Ghost, move || s.dismiss()))
             })

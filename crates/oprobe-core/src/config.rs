@@ -824,6 +824,15 @@ fn decode_path(path: &str) -> String {
         .map_or_else(|_| path.to_owned(), |p| p.into_owned())
 }
 
+/// The options a target URL names: its bucket or container, and its root.
+const NAMED_BY_URL: [&str; 5] = ["bucket", "container", "filesystem", "share_name", "root"];
+
+/// Whether two values of a bucket or a root name the same place (`/x` is `x/`; `/` is none).
+fn same_place(a: &str, b: &str) -> bool {
+    let norm = |s: &str| s.trim_matches('/').to_owned();
+    norm(a).is_empty() || norm(a) == norm(b)
+}
+
 fn root_twice(raw: &str) -> anyhow::Error {
     crate::input::invalid(format!(
         "`{raw}` names its root twice: in its path and in `?root=`"
@@ -1076,6 +1085,19 @@ impl TargetSpec {
                 .ok_or_else(|| invalid("target needs either `url` or `scheme`"))?;
             let mut base = Self::from_url(url)?;
             for (k, v) in &self.options {
+                // What the URL names (its bucket, container, root) is not named again
+                // differently: the run would go where its report says it did not (9.10 F5).
+                if let Some(given) = base.options.get(k)
+                    && NAMED_BY_URL.contains(&k.as_str())
+                    && !same_place(given, v)
+                {
+                    return Err(crate::input::invalid(format!(
+                        "`{}` names {k} `{given}`, and option `{k}` names `{v}`",
+                        crate::util::redact_url(url)
+                    ))
+                    .with_hint(format!("name the {k} once: in the URL, or in `options.{k}` with a URL that names none"))
+                    .into());
+                }
                 base.options.insert(k.clone(), v.clone());
             }
             base.insecure = self.insecure;
@@ -1198,7 +1220,7 @@ impl TargetSpec {
         let mut opts: BTreeMap<String, String> = self
             .options
             .iter()
-            .map(|(k, v)| Ok((k.clone(), expand_env(v)?)))
+            .map(|(k, v)| Ok((k.clone(), expand_option(k, v)?)))
             .collect::<Result<_>>()?;
         if self.scheme == "s3"
             && !opts.contains_key("region")
@@ -1407,23 +1429,58 @@ pub fn expand_env(v: &str) -> Result<String> {
     expand_with(v, |name| std::env::var(name).ok())
 }
 
+/// Expand the value of option `key`: an error names the option and never echoes the value (a
+/// secret may hold `${`), and names a secret's reference only when it reads as an environment
+/// variable's name (9.9 printed the whole value).
+pub fn expand_option(key: &str, v: &str) -> Result<String> {
+    expand_named(v, Some(key), |name| std::env::var(name).ok())
+}
+
 /// Expand `${NAME}` references with what `lookup` knows of each name.
 fn expand_with(v: &str, lookup: impl Fn(&str) -> Option<String>) -> Result<String> {
+    expand_named(v, None, lookup)
+}
+
+fn expand_named(
+    v: &str,
+    key: Option<&str>,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<String> {
+    let whose = key.map_or_else(|| "a value".to_owned(), |k| format!("option `{k}`"));
+    let secret = key.is_none_or(crate::util::is_secret_key);
     let mut out = String::with_capacity(v.len());
     let mut rest = v;
     while let Some(start) = rest.find("${") {
         out.push_str(&rest[..start]);
         let after = &rest[start + 2..];
-        let end = after
-            .find('}')
-            .ok_or_else(|| invalid(format!("unterminated `${{` in `{v}`")))?;
-        let name = &after[..end];
-        let val = lookup(name).ok_or_else(|| {
+        let end = after.find('}').ok_or_else(|| {
             crate::errors::OprobeError::new(
                 crate::errors::ErrorCode::ConfigInvalid,
-                format!("environment variable `{name}` referenced by the profile is not set"),
+                format!("unterminated `${{` in {whose}"),
             )
-            .with_hint(format!("export {name}=… or edit the reference"))
+            .with_hint(
+                "close the reference (`${NAME}`), or set the value from a variable that holds it",
+            )
+        })?;
+        let name = &after[..end];
+        let val = lookup(name).ok_or_else(|| {
+            let env_like = !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+            if secret && !env_like {
+                crate::errors::OprobeError::new(
+                    crate::errors::ErrorCode::ConfigInvalid,
+                    format!("{whose} references an environment variable that is not set"),
+                )
+                .with_hint("set the variable, or set the value from a variable that holds it")
+            } else {
+                crate::errors::OprobeError::new(
+                    crate::errors::ErrorCode::ConfigInvalid,
+                    format!("environment variable `{name}` referenced by the profile is not set"),
+                )
+                .with_hint(format!("export {name}=… or edit the reference"))
+            }
         })?;
         out.push_str(&val);
         rest = &after[end + 1..];
@@ -1682,6 +1739,46 @@ mod tests {
         }
     }
 
+    /// A value that fails to expand is never echoed: a secret may hold `${` (9.9 printed
+    /// `unterminated `${` in `wJalr…`` in full). The error names the option instead, and a
+    /// secret's reference only when it reads as an environment variable's name.
+    #[test]
+    fn a_value_that_fails_to_expand_is_not_echoed() {
+        let mut p = Profile::from_url("s3://b");
+        p.operator
+            .options
+            .insert("secret_access_key".into(), "wJalrXUtnFEMI${K7MDENG".into());
+        let e = crate::errors::classify(
+            &p.operator.target().unwrap().resolved_options().unwrap_err(),
+            "s3",
+        );
+        let all = format!("{} {}", e.message, e.hint.unwrap_or_default());
+        assert!(!all.contains("wJalr") && !all.contains("K7MDENG"), "{all}");
+        assert!(all.contains("`secret_access_key`"), "{all}");
+        p.operator
+            .options
+            .insert("secret_access_key".into(), "wJalr${xK7}MDENG".into());
+        let e = crate::errors::classify(
+            &p.operator.target().unwrap().resolved_options().unwrap_err(),
+            "s3",
+        );
+        let all = format!("{} {}", e.message, e.hint.unwrap_or_default());
+        assert!(!all.contains("xK7") && !all.contains("wJalr"), "{all}");
+        p.operator.options.insert(
+            "secret_access_key".into(),
+            "${OPROBE_TEST_NEVER_SET}".into(),
+        );
+        let e = crate::errors::classify(
+            &p.operator.target().unwrap().resolved_options().unwrap_err(),
+            "s3",
+        );
+        assert!(
+            e.message.contains("`OPROBE_TEST_NEVER_SET`"),
+            "{}",
+            e.message
+        );
+    }
+
     #[test]
     fn env_expansion_and_secret_placeholders() {
         // A lookup of its own: setting a variable of the process while the other tests'
@@ -1753,6 +1850,35 @@ mod fs_url_tests {
     }
 
     /// 9.5 C7: a path is percent-decoded, for every scheme; a root named twice is refused.
+    /// An option that names what the URL already names, differently (`--set options.root` on
+    /// `fs:///a`, `options.bucket` on `s3://a`), is refused: 9.9 used the option and printed
+    /// the URL, so a run wrote where its report said it did not (F5). The same value, or an
+    /// option where the URL names none, is fine.
+    #[test]
+    fn an_option_cannot_contradict_the_url() {
+        let target = |url: &str, k: &str, v: &str| {
+            let mut t = TargetSpec {
+                url: Some(url.into()),
+                ..Default::default()
+            };
+            t.options.insert(k.into(), v.into());
+            t.normalized().map(|_| ())
+        };
+        for (url, k, v) in [
+            ("s3://a/x", "bucket", "b"),
+            ("fs:///tmp/a", "root", "/tmp/b"),
+            ("s3://a/x", "root", "/y"),
+            ("azblob://c/x", "container", "d"),
+        ] {
+            let e = target(url, k, v).unwrap_err().to_string();
+            assert!(e.contains("names"), "{url} {k}: {e}");
+        }
+        target("s3://a/x", "bucket", "a").unwrap();
+        target("s3://a/x", "root", "/x/").unwrap();
+        target("memory://", "root", "/keep").unwrap();
+        target("s3://a", "root", "/y").unwrap();
+    }
+
     #[test]
     fn paths_are_percent_decoded_and_the_root_is_named_once() {
         assert_eq!(root("fs:///x/a%20b"), "/x/a b");

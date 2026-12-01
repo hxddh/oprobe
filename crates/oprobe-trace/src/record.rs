@@ -305,6 +305,15 @@ impl RequestRecord {
         }
     }
 
+    /// Clean a request that belongs to no operation: its credentials removed, and every URL's
+    /// path and every error-context path hidden, as for an operation's (9.10 T3: only the
+    /// credentials were).
+    pub(crate) fn clean_unscoped(&mut self) {
+        if let Some(err) = self.error.as_mut() {
+            *err = unscoped_error(err);
+        }
+    }
+
     /// Hide the operation's keys in the error text: each of `keys` (the paths its operation
     /// named: `rename`'s and `copy`'s two, every path of a batch delete) is replaced by its
     /// hashed form ([`crate::observe::private_key`]):
@@ -481,6 +490,12 @@ pub fn classify_http(method: &http::Method, path: &str, query: Option<&str>) -> 
 }
 
 /// `text` as [`RequestRecord::hide_keys`] leaves it.
+/// [`RequestRecord::clean_unscoped`] on an error text.
+fn unscoped_error(text: &str) -> String {
+    let clean = crate::util::redacted(text).unwrap_or_else(|| text.to_owned());
+    without_keys(&clean, &[])
+}
+
 fn without_keys(text: &str, keys: &[String]) -> String {
     let keys: Vec<&str> = keys
         .iter()
@@ -515,13 +530,26 @@ fn hide_in_urls(text: &str, keys: &[&str]) -> String {
             .find(|c: char| c.is_whitespace() || matches!(c, ',' | '}' | '"' | '\''))
             .unwrap_or(url.len());
         let (token, tail) = url.split_at(end);
-        let mut d = crate::util::percent_decoded(token).unwrap_or_else(|| token.to_owned());
-        for k in keys {
-            if d.contains(k) {
-                d = d.replace(k, &crate::observe::private_key(k));
+        // Split before decoding: a key's `%3F` or `%26` is the key's, not the query's (9.10 T4).
+        let (base, query) = token.split_once('?').unwrap_or((token, ""));
+        let known = |raw: &str| {
+            let mut d = crate::util::percent_decoded(raw).unwrap_or_else(|| raw.to_owned());
+            for k in keys {
+                if d.contains(k) {
+                    d = d.replace(k, &crate::observe::private_key(k));
+                }
             }
-        }
-        out.push_str(&hashed_url(&d));
+            d
+        };
+        let query: Vec<(String, Option<String>)> = query
+            .split('&')
+            .filter(|p| !p.is_empty())
+            .map(|p| match p.split_once('=') {
+                Some((k, v)) => (k.to_owned(), Some(known(v))),
+                None => (p.to_owned(), None),
+            })
+            .collect();
+        out.push_str(&hashed_url(&known(base), &query));
         rest = tail;
     }
     out.push_str(rest);
@@ -529,7 +557,7 @@ fn hide_in_urls(text: &str, keys: &[&str]) -> String {
 }
 
 /// The query parameters that carry a key or a prefix (S3, GCS, Azure listings and uploads).
-const KEY_PARAMS: [&str; 9] = [
+const KEY_PARAMS: [&str; 12] = [
     "prefix",
     "name",
     "start-after",
@@ -539,16 +567,20 @@ const KEY_PARAMS: [&str; 9] = [
     "startOffset",
     "endOffset",
     "object",
+    // A listing's cursor encodes the last key it returned (GCS's base64, S3's opaque token).
+    "pageToken",
+    "continuation-token",
+    "continuationToken",
 ];
 
-/// `url` with its path, and each query value that names a key, hashed unless they already are.
-fn hashed_url(url: &str) -> String {
-    let after_scheme = url.find("://").map_or(0, |i| i + 3);
-    let Some(slash) = url[after_scheme..].find('/').map(|i| i + after_scheme) else {
-        return url.to_owned();
+/// `base` (a URL without its query, decoded) with its path, and each query value of `query`
+/// (decoded) that names a key, hashed unless they already are.
+fn hashed_url(base: &str, query: &[(String, Option<String>)]) -> String {
+    let after_scheme = base.find("://").map_or(0, |i| i + 3);
+    let (origin, path) = match base[after_scheme..].find('/').map(|i| i + after_scheme) {
+        Some(slash) => base.split_at(slash),
+        None => (base, ""),
     };
-    let (origin, rest) = url.split_at(slash);
-    let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
     let mut out = origin.to_owned();
     let path = path.trim_start_matches('/');
     if !path.is_empty() {
@@ -561,12 +593,13 @@ fn hashed_url(url: &str) -> String {
     }
     if !query.is_empty() {
         let pairs: Vec<String> = query
-            .split('&')
-            .map(|p| match p.split_once('=') {
-                Some((k, v)) if KEY_PARAMS.contains(&k) && !v.is_empty() && !is_hashed(v) => {
+            .iter()
+            .map(|(k, v)| match v {
+                Some(v) if KEY_PARAMS.contains(&k.as_str()) && !v.is_empty() && !is_hashed(v) => {
                     format!("{k}={}", crate::observe::private_key(v))
                 }
-                _ => p.to_owned(),
+                Some(v) => format!("{k}={v}"),
+                None => k.clone(),
             })
             .collect();
         out.push('?');
@@ -638,6 +671,31 @@ mod tests {
 
     fn hidden(text: &str, keys: &[&str]) -> String {
         without_keys(text, &keys.iter().map(|k| (*k).to_owned()).collect::<Vec<_>>())
+    }
+
+    /// A key holding `?` or `&` hides whole: the URL is split into its path and query before
+    /// either is decoded (9.9 decoded first, and `q1%3Fsalaries.csv` kept `?salaries.csv` as a
+    /// query, T4). A listing's cursors name the last key: hidden too.
+    #[test]
+    fn a_key_with_query_characters_hides_whole() {
+        let e = hidden("error: url: https://h/bkt/t/q1%3Fsalaries.csv: refused", &[]);
+        assert!(!e.contains("salaries"), "{e}");
+        let e = hidden("url: https://h/bkt?list-type=2&prefix=a%26secret-dir&max-keys=10", &[]);
+        assert!(!e.contains("secret"), "{e}");
+        assert!(e.contains("max-keys=10"), "{e}");
+        let e = hidden(
+            "url: https://h/storage/v1/b/bkt/o?pageToken=CgtzZWNyZXQtbmFtZQ%3D%3D&continuation-token=c2VjcmV0",
+            &[],
+        );
+        assert!(!e.contains("CgtzZWNyZXQ") && !e.contains("c2VjcmV0"), "{e}");
+    }
+
+    /// A request that belongs to no operation (a cache's own fetch, a background task) has its
+    /// error's URLs and paths hidden too: 9.9 only stripped credentials from it (T3).
+    #[test]
+    fn an_unscoped_requests_error_hides_its_keys() {
+        let e = unscoped_error("error sending request for url (https://u:pw@h/bkt/tenant/secret.csv)");
+        assert!(!e.contains("secret") && !e.contains("pw"), "{e}");
     }
 
     /// 9.8 T1: every path of OpenDAL's error context is hashed, the operation's own or not.

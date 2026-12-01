@@ -55,6 +55,10 @@ pub use diff::{Change, ChangeKind, OperatorDiff};
 /// Format id of an operator spec.
 pub const OPERATOR_FORMAT: &str = "oprobe.operator/6";
 
+/// OpenDAL's `TailCutLayer` cuts nothing in its first 10 s: an operator that carries it is
+/// measured only after this warm-up, by `run` and by `prove`'s trials alike (9.10 V1).
+pub const TAIL_CUT_WARMUP: std::time::Duration = std::time::Duration::from_millis(11_500);
+
 /// One OpenDAL operator: service, layers, read/write options, HTTP client settings.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -179,7 +183,15 @@ pub struct Retry {
     pub jitter: bool,
     pub min_delay: HumanDuration,
     pub max_delay: HumanDuration,
+    // Written as typed (`1.1`, not the f32's `1.100000023841858`, 9.10 F8).
+    #[serde(serialize_with = "f32_as_typed")]
     pub factor: f32,
+}
+
+/// An `f32` serialized as the shortest decimal that reads back as it (`1.1`), not widened
+/// to `f64` digit for digit.
+fn f32_as_typed<S: serde::Serializer>(v: &f32, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_f64(v.to_string().parse::<f64>().unwrap_or(*v as f64))
 }
 
 impl Default for Retry {
@@ -795,6 +807,12 @@ impl OperatorSpec {
         crate::model::spec::redact_operator(self)
     }
 
+    /// The warm-up this operator's layers need before they act ([`TAIL_CUT_WARMUP`] with
+    /// `layers.tail_cut`), if any.
+    pub fn layer_warmup(&self) -> Option<std::time::Duration> {
+        self.layers.tail_cut.is_some().then_some(TAIL_CUT_WARMUP)
+    }
+
     /// `read.concurrent` as OpenDAL applies it (1 when unset).
     pub fn read_concurrent(&self) -> usize {
         self.read.concurrent.unwrap_or(1).max(1)
@@ -1073,6 +1091,17 @@ concurrent = 4
 version = "auto"
 keep_alive = true
 "#;
+
+    #[test]
+    fn a_retry_factor_is_written_as_typed() {
+        let mut op = OperatorSpec::from_url("memory://");
+        op.set("layers.retry.factor", "1.1").unwrap();
+        let toml = op.to_toml();
+        assert!(
+            toml.contains("factor = 1.1") && !toml.contains("1.1000"),
+            "{toml}"
+        );
+    }
 
     #[test]
     fn the_contract_example_parses_and_round_trips() {

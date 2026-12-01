@@ -60,7 +60,7 @@ const COOL_DOWN_MAX: Duration = Duration::from_secs(5);
 /// to half a second.
 const RETRY_MIN_DELAY_MS: (u64, u64) = (20, 500);
 /// OpenDAL's TailCutLayer ignores its first 10 s: trials of a tail-cut change warm up longer.
-const TAIL_CUT_WARMUP: Duration = Duration::from_millis(11_500);
+use crate::operator::TAIL_CUT_WARMUP;
 
 /// What prove judges a change on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -2333,10 +2333,28 @@ const TRIAL_OVERHEAD_S: f64 = 0.5;
 /// (a tail-cut change warms its own layer; the baseline has none to warm).
 fn baseline_warmup(base: &Profile, change: &Change) -> Duration {
     let w = base.workload.warmup.get();
-    if change.long_warmup {
+    // A base that carries the layer itself warms it as long as the candidate.
+    if change.long_warmup && base.operator.layer_warmup().is_none() {
         crate::config::defaults().prove.trial_warmup.get().min(w)
     } else {
         w
+    }
+}
+
+/// What an inconclusive prove means (9.10): a change that moves the objective by less than
+/// 5 % either way neither helps nor hurts it at this load, and is decided on its cost; a wider
+/// interval is one more pairs or longer trials would narrow.
+fn inconclusive_takeaway(d: &Interval, pairs: u64, max_pairs: u64) -> String {
+    if d.low.abs().max(d.high.abs()) <= 0.05 {
+        "takeaway: the change moves the objective by less than 5 % either way at this load: it neither helps nor hurts here; decide on its cost (the secondary metrics)".to_owned()
+    } else if pairs >= max_pairs {
+        format!(
+            "takeaway: {pairs} pairs could not tell the change from noise (the interval spans {:.0} points): longer trials (--trial) or more pairs (--pairs, at most 12) can decide it",
+            (d.high - d.low).abs() * 100.0
+        )
+    } else {
+        "takeaway: the prove stopped before it could decide: more pairs (--pairs) can decide it"
+            .to_owned()
     }
 }
 
@@ -2581,7 +2599,8 @@ async fn prove_run(
         .trial_warmup
         .get()
         .min(base.workload.warmup.get().max(Duration::from_millis(100)));
-    if change.long_warmup {
+    // The change's layer, or the base's own (a run that already carries `tail_cut`).
+    if change.long_warmup || base.operator.layer_warmup().is_some() {
         warmup = warmup.max(TAIL_CUT_WARMUP);
     }
     base.workload.warmup = crate::util::HumanDuration(warmup);
@@ -2976,6 +2995,9 @@ async fn prove_run(
             "--save `{dest}` skipped: verdict is {v_label}, not improved"
         ));
     }
+    if verdict == ProveVerdict::Inconclusive && pairs > 0 && !budget_exceeded {
+        notes.push(inconclusive_takeaway(&delta, pairs, max_pairs as u64));
+    }
     let run_command = Some(profile_command(&r.spec, &sets));
     let mut out = ProveOutput {
         schema: PROVE_SCHEMA.to_owned(),
@@ -3111,6 +3133,24 @@ mod tests {
     }
 
     /// B2: a sizing that ran no trial is unmeasured, never "no value met --max-throttle".
+    /// An inconclusive prove ends in what it means (9.10): within ±5 % it is decided on cost,
+    /// else more pairs or longer trials decide it.
+    #[test]
+    fn an_inconclusive_prove_says_what_it_means() {
+        let iv = |l: f64, h: f64| Interval {
+            estimate: (l + h) / 2.0,
+            low: l,
+            high: h,
+        };
+        assert!(inconclusive_takeaway(&iv(-0.03, 0.04), 6, 6).contains("decide on its cost"));
+        let wide = inconclusive_takeaway(&iv(-0.2, 0.4), 6, 6);
+        assert!(
+            wide.contains("--trial") && wide.contains("60 points"),
+            "{wide}"
+        );
+        assert!(inconclusive_takeaway(&iv(-0.2, 0.4), 3, 6).contains("--pairs"));
+    }
+
     #[test]
     fn a_sizing_without_a_trial_is_unmeasured_not_infeasible() {
         let (v, feasible, why) = sizing_outcome((8, false), 0, 8);

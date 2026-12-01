@@ -78,11 +78,52 @@ fn is_non_public_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
+/// The options that send a run where a trace's requests went (`endpoint`, from the first
+/// request's URL), or none when that is the service's own endpoint (AWS for `s3`, Google for
+/// `gcs`, Azure for `azblob`), which `oprobe run URL` finds by itself. A host that starts with
+/// the bucket's name addressed it virtual-host style: the endpoint is the rest, with
+/// `enable_virtual_host_style`.
+pub fn service_endpoint(scheme: &str, bucket: &str, endpoint: &str) -> Vec<(&'static str, String)> {
+    let Some((proto, rest)) = endpoint.split_once("://") else {
+        return Vec::new();
+    };
+    let host = rest
+        .split(['/', ':'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let own = |suffixes: &[&str]| suffixes.iter().any(|s| host == s[1..] || host.ends_with(s));
+    let default = match scheme {
+        "s3" => own(&[".amazonaws.com", ".amazonaws.com.cn"]),
+        "gcs" => own(&[".googleapis.com"]),
+        "azblob" | "azdls" | "azfile" => own(&[
+            ".core.windows.net",
+            ".core.chinacloudapi.cn",
+            ".core.usgovcloudapi.net",
+        ]),
+        _ => false,
+    };
+    if default || host.is_empty() {
+        return Vec::new();
+    }
+    let prefix = format!("{}.", bucket.to_ascii_lowercase());
+    match rest.strip_prefix(&prefix) {
+        Some(rest) if scheme == "s3" && !bucket.is_empty() => vec![
+            ("endpoint", format!("{proto}://{rest}")),
+            ("enable_virtual_host_style", "true".into()),
+        ],
+        _ => vec![("endpoint", endpoint.to_owned())],
+    }
+}
+
 /// The endpoint a trace's requests went to when it is not the service's default (K8): remotes
 /// on loopback, private, link-local or CGNAT/Tailscale addresses (a lab, MinIO, a gateway), as
 /// `http://ip:port` (`https` when the requests used TLS). `None` otherwise: a public address is
 /// taken for the service's own endpoint, which `oprobe run URL` finds by itself.
 pub fn custom_endpoint(r: &Report) -> Option<String> {
+    if let Some(e) = r.spec.profile.operator.options.get("endpoint") {
+        return Some(e.clone());
+    }
     let addrs: Vec<std::net::SocketAddr> = r
         .network
         .remotes
@@ -147,6 +188,15 @@ pub fn reproduction(r: &Report) -> Option<(String, Vec<(&'static str, String)>)>
     let mut sets: Vec<(&'static str, String)> = Vec::new();
     if let Some(e) = custom_endpoint(r) {
         sets.push(("options.endpoint", e));
+        if let Some(v) = r
+            .spec
+            .profile
+            .operator
+            .options
+            .get("enable_virtual_host_style")
+        {
+            sets.push(("options.enable_virtual_host_style", v.clone()));
+        }
     }
     let preset = inferred_preset(r);
     if let Some(preset) = preset {
@@ -155,13 +205,22 @@ pub fn reproduction(r: &Report) -> Option<(String, Vec<(&'static str, String)>)>
     if let Some(n) = observed_concurrency(r) {
         sets.push(("concurrency", n.to_string()));
     }
+    let mix = observed_mix(r);
+    // The largest range read: objects hold it, or the range reads a whole object (9.10 F6).
+    let largest_range = mix
+        .iter()
+        .filter_map(|o| match o.op {
+            crate::config::OpKind::Read { size: Some(s) } => Some(s.0),
+            _ => None,
+        })
+        .max();
     if preset != Some("range-reads")
         && preset != Some("list-stat")
         && let Some(size) = observed_object_size(r)
     {
+        let size = crate::util::ByteSize(size.0.max(largest_range.unwrap_or(0)));
         sets.push(("object_size", size.to_string()));
     }
-    let mix = observed_mix(r);
     if !mix.is_empty()
         && let Ok(json) = serde_json::to_string(&mix)
     {
@@ -549,6 +608,16 @@ pub fn trace_run(mut file: TraceFile, path: &Path) -> Result<Run, crate::errors:
         if let Some(keep_alive) = svc.keep_alive {
             profile.operator.http.keep_alive = keep_alive;
         }
+        // Where the requests went, unless it is the service's own endpoint (9.10 F3: a trace of
+        // an S3-compatible service reproduced against AWS).
+        for (k, v) in svc
+            .endpoint
+            .as_deref()
+            .map(|e| service_endpoint(&svc.scheme, &svc.name, e))
+            .unwrap_or_default()
+        {
+            profile.operator.options.insert(k.to_owned(), v);
+        }
         if let Some(limit) = svc.max_inflight_count {
             profile.operator.layers.concurrent_limit = Some(crate::operator::ConcurrentLimit {
                 http: Some(limit),
@@ -674,6 +743,40 @@ fn next_command(file: &str, run: Option<&str>, f: &Finding) -> String {
 mod tests {
     use super::*;
 
+    /// A trace of an S3-compatible service reproduces against that service, not AWS (9.9 kept
+    /// only private addresses: R2, B2, Wasabi or a public MinIO reproduced as a bare
+    /// `s3://bucket`, sent to AWS with whatever credentials were around, F3).
+    #[test]
+    fn a_trace_reproduces_against_the_service_it_recorded() {
+        let none: Vec<(&str, String)> = Vec::new();
+        for (scheme, bucket, e) in [
+            ("s3", "bkt", "https://bkt.s3.us-west-2.amazonaws.com"),
+            ("s3", "bkt", "https://s3.amazonaws.com"),
+            ("gcs", "bkt", "https://storage.googleapis.com"),
+            ("azblob", "c", "https://acct.blob.core.windows.net"),
+        ] {
+            assert_eq!(service_endpoint(scheme, bucket, e), none, "{e}");
+        }
+        assert_eq!(
+            service_endpoint("s3", "bkt", "https://acct.r2.cloudflarestorage.com"),
+            [(
+                "endpoint",
+                "https://acct.r2.cloudflarestorage.com".to_owned()
+            )]
+        );
+        assert_eq!(
+            service_endpoint("s3", "bkt", "http://minio.example.com:9000"),
+            [("endpoint", "http://minio.example.com:9000".to_owned())]
+        );
+        assert_eq!(
+            service_endpoint("s3", "bkt", "https://bkt.s3.wasabisys.com"),
+            [
+                ("endpoint", "https://s3.wasabisys.com".to_owned()),
+                ("enable_virtual_host_style", "true".to_owned())
+            ]
+        );
+    }
+
     #[test]
     fn operator_urls_name_the_service() {
         let s = |scheme: &str, name: &str, root: &str| ServiceRecord {
@@ -776,6 +879,10 @@ mod tests {
         );
         assert_eq!(get("objects").unwrap(), "200");
         assert_eq!(get("access").unwrap(), "hotset:0.020/0.60");
+        // Objects hold the ranges read from them (9.9 sized them from the 64 KiB writes, so a
+        // 256 KiB range read a whole object, F6).
+        let size: crate::util::ByteSize = get("object_size").unwrap().parse().unwrap();
+        assert!(size.0 >= 256 << 10, "{size}");
         let mut o = crate::model::spec::Overrides::new();
         for (k, v) in &sets {
             o.set(k, v).unwrap();

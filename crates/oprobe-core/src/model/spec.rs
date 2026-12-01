@@ -611,7 +611,7 @@ pub fn is_operator_set(pair: &str) -> bool {
 }
 
 /// Whether `name` is an operator path (`url`, `options.KEY`, `layers.…`, `read.…`, …).
-fn is_operator_path(name: &str) -> bool {
+pub(crate) fn is_operator_path(name: &str) -> bool {
     name == "url"
         || ["options.", "layers.", "read.", "write.", "http."]
             .iter()

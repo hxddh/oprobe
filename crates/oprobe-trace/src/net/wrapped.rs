@@ -228,7 +228,9 @@ mod tests {
         let failed = rows.iter().find(|r| r.status == 0).expect("the failure");
         let error = failed.error.as_deref().unwrap();
         assert!(error.starts_with("send http request"), "{error}");
-        assert!(error.contains("bucket.example/refused"), "{error}");
+        // Unscoped, its path is hidden like an operation's (9.10 T3).
+        assert!(error.contains("bucket.example/#"), "{error}");
+        assert!(!error.contains("refused"), "{error}");
         assert!(!error.contains("SECRET"), "{error}");
     }
 

@@ -483,15 +483,17 @@ fn toml_diff(b: &OperatorSpec, changes: &[Change]) -> String {
                 doc.insert("url".into(), toml::Value::String(b.display_url()));
             }
             "options" | "read" | "write" | "http" => {
+                // Every arm reads the redacted operator: a secret option, and a proxy's
+                // password (9.9 wrote it here), never reach the TOML.
+                let rb = b.redacted();
                 let value = match parts[0] {
-                    "options" => b
-                        .redacted()
+                    "options" => rb
                         .options
                         .get(parts[1])
                         .map(|v| toml::Value::String(v.clone())),
-                    "read" => b.read.toml().get(parts[1]).cloned(),
-                    "write" => b.write.toml().get(parts[1]).cloned(),
-                    _ => b.http.toml().get(parts[1]).cloned(),
+                    "read" => rb.read.toml().get(parts[1]).cloned(),
+                    "write" => rb.write.toml().get(parts[1]).cloned(),
+                    _ => rb.http.toml().get(parts[1]).cloned(),
                 };
                 match value {
                     Some(v) => put(&mut doc, parts[0], parts[1], v),
@@ -595,9 +597,13 @@ fn resolved_rust_target(s: &OperatorSpec) -> (String, BTreeMap<String, String>) 
         .unwrap_or_default();
     if raw_scheme == "lab" {
         let mut opts = red.options.clone();
-        let rest = url.strip_prefix("lab://").unwrap_or_default();
-        let path = rest.split_once('/').map_or("", |(_, p)| p);
-        let root = path.split('?').next().unwrap_or_default().trim_matches('/');
+        // The root as the target reads it: from the path, or `?root=` (9.10 F7: the query's
+        // was dropped, and `lab://demo?root=a/b` read as `b`).
+        let root = crate::config::TargetSpec::from_url(&url)
+            .ok()
+            .and_then(|t| t.options.get("root").cloned())
+            .unwrap_or_default();
+        let root = root.trim_matches('/');
         opts.entry("bucket".into())
             .or_insert_with(|| crate::lab::LAB_BUCKET.into());
         opts.entry("region".into())
@@ -822,6 +828,14 @@ pub fn to_rust(s: &OperatorSpec) -> String {
 mod tests {
     use super::*;
     use crate::operator::build::Param;
+
+    #[test]
+    fn a_lab_roots_rust_keeps_its_query_root() {
+        for url in ["lab://demo?root=a/b", "lab://demo/a/b"] {
+            let (_, opts) = resolved_rust_target(&OperatorSpec::from_url(url));
+            assert_eq!(opts.get("root").map(String::as_str), Some("/a/b"), "{url}");
+        }
+    }
 
     #[test]
     fn a_diff_renders_rust_and_toml() {
@@ -1423,6 +1437,20 @@ mod tests {
             code.find("op.with_context(").unwrap() < code.find("op.reader_with(").unwrap(),
             "{code}"
         );
+    }
+
+    /// A proxy's password stays out of every part of a diff: the Rust, the changes and the
+    /// TOML (9.9 wrote it into `diff.toml`, and so into the prove file).
+    #[test]
+    fn a_diff_never_carries_a_proxy_password() {
+        let a = OperatorSpec::from_url("lab://demo");
+        let mut b = a.clone();
+        b.set("http.proxy", "http://u:PROXYPASS@127.0.0.1:3999")
+            .unwrap();
+        let d = diff(&a, &b);
+        let all = serde_json::to_string(&d).unwrap();
+        assert!(!all.contains("PROXYPASS"), "{all}");
+        assert!(d.toml.contains("127.0.0.1:3999"), "{}", d.toml);
     }
 
     /// K4-2: the `+`/`~` lines of a diff do not paste; the whole changed operator does, and

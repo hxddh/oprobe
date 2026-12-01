@@ -219,6 +219,13 @@ pub fn run_profile(ctx: &Ctx, a: &ProfileRequest) -> Result<(Profile, OperatorSo
             p.workload.warmup = crate::util::HumanDuration(half);
         }
     }
+    // A layer that acts only after a warm-up is measured after it, whatever warm-up was asked
+    // for: 9.9 measured a proven `op.toml` with `tail_cut` before the layer cut anything (V1).
+    if let Some(need) = p.operator.layer_warmup()
+        && p.workload.warmup.0 < need
+    {
+        p.workload.warmup = crate::util::HumanDuration(need);
+    }
     p.validate()?;
     Ok((p, source))
 }

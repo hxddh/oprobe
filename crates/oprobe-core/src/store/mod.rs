@@ -124,6 +124,19 @@ pub fn atomic_replace(path: &Path, bytes: &[u8]) -> Result<()> {
 
 /// Create (or truncate) `path` for writing (and reading back), readable by its owner only (`0600`
 /// on unix).
+/// [`private_file`] that refuses a file that already exists (`AlreadyExists`): a name that must
+/// belong to one writer, such as a run's marker (9.10 E2).
+pub fn private_file_new(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    o.open(path)
+}
+
 pub fn private_file(path: &Path) -> std::io::Result<std::fs::File> {
     let mut o = std::fs::OpenOptions::new();
     o.read(true).write(true).create(true).truncate(true);

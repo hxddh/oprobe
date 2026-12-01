@@ -67,8 +67,29 @@ pub fn dir(data_dir: &Path) -> PathBuf {
 
 /// The markers of this process's live runs, for [`note_open_uploads`]: each with the open
 /// writes last recorded for it.
-static LIVE: std::sync::Mutex<Vec<(PathBuf, Marker, Vec<String>)>> =
-    std::sync::Mutex::new(Vec::new());
+static LIVE: std::sync::Mutex<Vec<Live>> = std::sync::Mutex::new(Vec::new());
+
+/// A live run's marker, with what is recorded beside it.
+struct Live {
+    path: PathBuf,
+    marker: Marker,
+    /// The writes recorded beside the marker.
+    noted: Vec<String>,
+    /// The writes the run could not abort ([`Pending::note_unaborted`]): always recorded,
+    /// whatever is open (9.10 E1: the open-write loop erased them).
+    unaborted: Vec<String>,
+}
+
+impl Live {
+    fn new(path: PathBuf, marker: Marker) -> Self {
+        Self {
+            path,
+            marker,
+            noted: Vec::new(),
+            unaborted: Vec::new(),
+        }
+    }
+}
 
 /// Where the open writes of the run whose marker is `marker` are recorded: a file of its own,
 /// replaced whole (written aside, then renamed), so the marker is never rewritten. A marker
@@ -101,20 +122,25 @@ pub fn note_open_uploads(paths: &[String]) {
     note_in(&mut LIVE.lock().unwrap_or_else(|e| e.into_inner()), paths);
 }
 
-fn note_in(live: &mut [(PathBuf, Marker, Vec<String>)], paths: &[String]) {
-    for (path, marker, noted) in live.iter_mut() {
-        let own: Vec<String> = paths
+fn note_in(live: &mut [Live], paths: &[String]) {
+    for l in live.iter_mut() {
+        let mut own: Vec<String> = paths
             .iter()
             .filter(|p| {
-                p.starts_with(&marker.run_prefix)
+                p.starts_with(&l.marker.run_prefix)
                     || p.starts_with(crate::engine::dataset::DATASET_ROOT)
             })
             .cloned()
             .collect();
-        if own == *noted {
+        for u in &l.unaborted {
+            if !own.contains(u) {
+                own.push(u.clone());
+            }
+        }
+        if own == l.noted {
             continue;
         }
-        let side = uploads_path(path);
+        let side = uploads_path(&l.path);
         let done = if own.is_empty() {
             std::fs::remove_file(&side).or_else(|e| match e.kind() {
                 std::io::ErrorKind::NotFound => Ok(()),
@@ -126,7 +152,7 @@ fn note_in(live: &mut [(PathBuf, Marker, Vec<String>)], paths: &[String]) {
                 .and_then(|json| replace(&side, &json))
         };
         if done.is_ok() {
-            *noted = own;
+            l.noted = own;
         }
     }
 }
@@ -145,17 +171,17 @@ impl Pending {
         super::create_private_dir_all(dir)
             .with_context(|| format!("cannot create `{}`", dir.display()))?;
         let path = dir.join(run_id);
-        let mut file = super::private_file(&path)
+        // A new file only: another process that minted the same id in the same millisecond
+        // (1 in 64) owns this one, and truncating it would leave its run unswept (9.10 E2).
+        let mut file = super::private_file_new(&path)
             .with_context(|| format!("cannot write `{}`", path.display()))?;
         file.lock()
             .with_context(|| format!("cannot lock `{}`", path.display()))?;
         file.write_all(serde_json::to_string(marker)?.as_bytes())?;
         file.sync_all()?;
-        LIVE.lock().unwrap_or_else(|e| e.into_inner()).push((
-            path.clone(),
-            marker.clone(),
-            Vec::new(),
-        ));
+        LIVE.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Live::new(path.clone(), marker.clone()));
         Ok(Self { path, _file: file })
     }
 
@@ -163,20 +189,11 @@ impl Pending {
     /// already recorded): the next run against the target names them once unless this one is
     /// saved saying so (9.9 E2).
     pub fn note_unaborted(&self, paths: &[String]) {
-        let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(entry) = live.iter_mut().find(|(p, _, _)| *p == self.path) else {
-            return;
-        };
-        let mut all = entry.2.clone();
-        all.extend(paths.iter().cloned());
-        all.sort();
-        all.dedup();
-        let written = serde_json::to_string(&all)
-            .map_err(std::io::Error::other)
-            .and_then(|json| replace(&uploads_path(&self.path), &json));
-        if written.is_ok() {
-            entry.2 = all;
-        }
+        note_unaborted_in(
+            &mut LIVE.lock().unwrap_or_else(|e| e.into_inner()),
+            &self.path,
+            paths,
+        );
     }
 
     /// The run's data is gone (or kept on purpose): remove the marker.
@@ -194,8 +211,29 @@ impl Drop for Pending {
     fn drop(&mut self) {
         LIVE.lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|(p, _, _)| *p != self.path);
+            .retain(|l| l.path != self.path);
     }
+}
+
+/// [`Pending::note_unaborted`] on `live`: the paths join the run's unaborted writes, recorded
+/// with whatever else is recorded for it.
+fn note_unaborted_in(live: &mut [Live], marker: &Path, paths: &[String]) {
+    let Some(l) = live.iter_mut().find(|l| l.path == marker) else {
+        return;
+    };
+    l.unaborted.extend(paths.iter().cloned());
+    l.unaborted.sort();
+    l.unaborted.dedup();
+    let open = l.noted.clone();
+    note_in(std::slice::from_mut(l), &open);
+}
+
+/// Whether `e` is [`Pending::create`]'s refusal of an id another run already holds.
+pub fn is_taken(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::AlreadyExists)
+    })
 }
 
 /// A marker left by a run that is no longer going (its lock is free), held locked while its
@@ -207,8 +245,17 @@ pub struct Stale {
 }
 
 impl Stale {
-    /// The prefix is gone: remove the marker.
+    /// The prefix is gone: remove the marker, and the run file its run never finished
+    /// (`runs/<id>.oprobe.tmp`): no run is writing it, and nothing else would remove it
+    /// (9.10 E5: a killed run's stayed for good, unseen by `show --list`).
     pub fn finish(self) {
+        if let (Some(pending), Some(id)) = (
+            self.pending.path.parent(),
+            self.pending.path.file_name().and_then(|n| n.to_str()),
+        ) && let Some(data) = pending.parent()
+        {
+            let _ = std::fs::remove_file(data.join("runs").join(format!("{id}.oprobe.tmp")));
+        }
         self.pending.finish();
     }
 }
@@ -291,6 +338,55 @@ mod tests {
         assert_eq!(s[0].marker.open_uploads, ["oprobe-dataset/fp/obj-1"]);
     }
 
+    /// The run file a killed run never finished goes with its marker (9.10 E5).
+    #[test]
+    fn a_swept_marker_takes_its_unfinished_run_file() {
+        let data = tempfile::tempdir().unwrap();
+        let dir = data.path().join("pending");
+        let runs = data.path().join("runs");
+        std::fs::create_dir_all(&runs).unwrap();
+        let tmp = runs.join("20200101-000000-0e5a.oprobe.tmp");
+        std::fs::write(&tmp, b"").unwrap();
+        let m = marker("oprobe-run-e5a/");
+        drop(Pending::create(&dir, "20200101-000000-0e5a", &m).unwrap());
+        for s in stale(&dir, &m.target, "x") {
+            s.finish();
+        }
+        assert!(!tmp.exists());
+    }
+
+    /// A marker name is one run's: a second create of the same id is refused, and the first
+    /// marker is left whole (9.9 truncated it, then waited on its lock, E2).
+    #[test]
+    fn a_marker_of_the_same_id_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = marker("oprobe-run-e2b/");
+        let p = Pending::create(dir.path(), "20200101-000000-0e2b", &m).unwrap();
+        let e = Pending::create(dir.path(), "20200101-000000-0e2b", &m).unwrap_err();
+        assert!(is_taken(&e), "{e:#}");
+        drop(p);
+        let s = stale(dir.path(), &m.target, "x");
+        assert_eq!(s[0].marker.run_prefix, "oprobe-run-e2b/");
+    }
+
+    /// The open-write loop that runs from the stop signal on never erases the writes the run
+    /// could not abort: its writers are gone by then, so it sees no open write, and 9.9
+    /// removed the record 200 ms after `note_unaborted` wrote it (9.10 E1).
+    #[test]
+    fn the_open_write_loop_keeps_the_unaborted_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = marker("oprobe-run-e1b/");
+        let p = Pending::create(dir.path(), "20200101-000000-0e1b", &m).unwrap();
+        let mut live = vec![Live::new(p.path.clone(), m.clone())];
+        note_unaborted_in(&mut live, &p.path, &["oprobe-run-e1b/mp-0.bin".into()]);
+        note_in(&mut live, &[]);
+        note_in(&mut live, &["oprobe-run-e1b/w.bin".into()]);
+        note_in(&mut live, &[]);
+        drop(p);
+        let s = stale(dir.path(), &m.target, "x");
+        assert_eq!(s[0].marker.open_uploads, ["oprobe-run-e1b/mp-0.bin"]);
+    }
+
     /// 9.7 E1, 9.8 E5/E6: the open writes are recorded beside the run's marker, which is never
     /// rewritten; a dataset's are every live run's; a later sweep reads them; an empty set
     /// clears them.
@@ -301,7 +397,7 @@ mod tests {
         let p = Pending::create(dir.path(), "20200101-000000-0e1a", &m).unwrap();
         let before = std::fs::metadata(&p.path).unwrap().len();
         // The live runs of this process, without the other tests' (they run in parallel).
-        let mut live = vec![(p.path.clone(), m.clone(), Vec::new())];
+        let mut live = vec![Live::new(p.path.clone(), m.clone())];
         let open: Vec<String> = vec![
             "oprobe-run-e1a/w.bin".into(),
             "oprobe-run-other/x.bin".into(),
@@ -319,7 +415,7 @@ mod tests {
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 
         let p = Pending::create(dir.path(), "20200101-000000-0e1b", &m).unwrap();
-        let mut live = vec![(p.path.clone(), m.clone(), Vec::new())];
+        let mut live = vec![Live::new(p.path.clone(), m.clone())];
         note_in(&mut live, &open);
         note_in(&mut live, &[]);
         drop(p);

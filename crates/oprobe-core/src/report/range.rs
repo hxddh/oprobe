@@ -519,12 +519,14 @@ impl OpLine {
 /// The slowest operations (at most `n`) that started in `[since_s, until_s)` with a latency
 /// in `[lo_ms, hi_ms)` — the operations behind a heatmap cell, slowest first. (Rows only:
 /// when the run was sampled, these are the kept ones.)
+#[allow(clippy::too_many_arguments)]
 pub fn ops_in(
     run: &Run,
     since_s: f64,
     until_s: f64,
     lo_ms: f64,
     hi_ms: f64,
+    verb: Option<&str>,
     n: usize,
 ) -> Vec<OpLine> {
     let (t0, t1) = ((since_s * 1e6) as i64, (until_s * 1e6) as i64);
@@ -532,6 +534,8 @@ pub fn ops_in(
     let v: Vec<&OpRow> = run
         .ops
         .iter()
+        // The verb the heatmap is filtered to (9.10 B3: a cell listed every verb's).
+        .filter(|o| verb.is_none_or(|v| o.verb == v))
         .filter(|o| o.t_us >= t0 && o.t_us < t1)
         .filter(|o| (o.latency_us as f64) >= l0 && (o.latency_us as f64) < l1)
         .collect();
@@ -856,12 +860,12 @@ mod tests {
     #[test]
     fn drill_downs_list_the_operations_behind_a_cell_and_an_api() {
         let run = run();
-        let cell = ops_in(&run, 6.0, 7.0, 100.0, 200.0, 3);
+        let cell = ops_in(&run, 6.0, 7.0, 100.0, 200.0, None, 3);
         assert_eq!(cell.len(), 3);
         assert_eq!(cell[0].op_id, 70);
         assert_eq!(cell[0].latency_us, 110_000);
         assert_eq!(cell[0].status, 200);
-        assert!(ops_in(&run, 0.0, 1.0, 100.0, 200.0, 3).is_empty());
+        assert!(ops_in(&run, 0.0, 1.0, 100.0, 200.0, None, 3).is_empty());
         let slow = slowest_requests(&run, "GetObject", Some((6.0, 7.0)), 2);
         assert_eq!(slow.len(), 2);
         assert!(slow[0].total_us >= slow[1].total_us);
@@ -1005,7 +1009,7 @@ mod tests {
         assert_eq!(SORTS.with(|n| n.get()), 1);
         assert_eq!(cdf.pts.last().unwrap().1, 1.0);
         // The drill-downs select too: the slowest first, the earlier of equals first.
-        let cell: Vec<u64> = ops_in(&run, 0.0, 100.0, 0.0, 1e9, 8)
+        let cell: Vec<u64> = ops_in(&run, 0.0, 100.0, 0.0, 1e9, None, 8)
             .iter()
             .map(|o| o.op_id)
             .collect();

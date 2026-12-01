@@ -191,6 +191,9 @@ pub struct Store {
     pub notice: Signal<Option<(String, Tone)>>,
     /// The runs the last Delete moved to the trash, while the notice offers Undo.
     pub trashed: Signal<Option<TrashedRuns>>,
+    /// The operator file a proven change was just saved to, and the run it was proved on,
+    /// while the notice offers to run it (9.10 Verify).
+    pub saved_offer: Signal<Option<(String, String)>>,
     /// The finding the next Prove sizes and proves (its remedy), when no value was changed.
     pub prove_finding: Signal<Option<String>>,
     /// The New Run form's plan (real targets plan before they run).
@@ -212,6 +215,8 @@ pub struct Store {
     run_job: Stored<Option<Job>>,
     prove_job: Stored<Option<Job>>,
     prove_run_id: Stored<Option<String>>,
+    /// The run a verifying run (`verify_saved`) is compared with when it ends.
+    verify_origin: Stored<Option<String>>,
     /// The request of the run `Run Again` repeats (`App::replaying`), behind the New Run form
     /// while the dialog is open: what the form has no field for comes from it.
     replay: Stored<Option<RunRequest>>,
@@ -298,6 +303,7 @@ impl Store {
             compared: signal(Vec::new()),
             notice: signal(None),
             trashed: signal(None),
+            saved_offer: signal(None),
             prove_finding: signal(None),
             plan: signal(None),
             recent: signal(settings.recent),
@@ -312,6 +318,7 @@ impl Store {
             run_job: stored(None),
             prove_job: stored(None),
             prove_run_id: stored(None),
+            verify_origin: stored(None),
             replay: stored(None),
             quit_since: stored(None),
             stop_grace: stored(l.stop_grace.unwrap_or(crate::app::STOP_GRACE)),
@@ -424,7 +431,7 @@ impl Store {
         self.data_dir.with(|d| d.clone())
     }
 
-    fn app(&self) -> App {
+    pub fn app(&self) -> App {
         self.app.with(|a| a.clone())
     }
 
@@ -449,6 +456,7 @@ impl Store {
     pub fn say(&self, msg: impl Into<String>, tone: Tone) {
         let msg = msg.into();
         self.let_trash_go();
+        self.saved_offer.set(None);
         announce_for_accessibility(msg.clone());
         self.notice.set(Some((msg, tone)));
     }
@@ -456,6 +464,7 @@ impl Store {
     /// Dismiss the notice bar.
     pub fn dismiss(&self) {
         self.let_trash_go();
+        self.saved_offer.set(None);
         self.notice.set(None);
     }
 
@@ -925,6 +934,19 @@ impl Store {
                                 outcome: Some(Outcome::Proved(Box::new(p))),
                                 ..Default::default()
                             });
+                        // The objective follows the run's top finding, as `show`'s `next` does
+                        // (9.10 B6: it kept the last prove's), unless a prove of it is running.
+                        if !s.prove_run_id.with(|r| r.as_deref() == Some(m.id.as_str())) {
+                            s.objective.set(
+                                m.rows
+                                    .0
+                                    .report
+                                    .findings
+                                    .first()
+                                    .map(|f| ProveObjective::of_finding(&f.code))
+                                    .unwrap_or_default(),
+                            );
+                        }
                         s.current.set(Some(Rc::new(m)));
                         s.edits.set(BTreeMap::new());
                         s.prove_finding.set(None);
@@ -969,11 +991,51 @@ impl Store {
         });
     }
 
+    /// Run the operator file a proven change was saved to with the workload of the run it was
+    /// proved on (`App::verifying`); when it ends, the two runs open side by side (9.10).
+    pub fn verify_saved(&self) {
+        let Some((file, origin)) = self.saved_offer.get_untracked() else {
+            return;
+        };
+        let Some(cur) = self.current.get_untracked() else {
+            return;
+        };
+        if cur.id != origin {
+            return;
+        }
+        let f = self.form;
+        let request = self.app().verifying(&cur.rows.0.report.spec, &file);
+        let shown = RunForm::of(&request);
+        batch(|| {
+            f.operator.set(quote_operator_arg(&file));
+            if let Some(p) = PRESETS
+                .iter()
+                .find(|p| Some(**p) == shown.preset.as_deref())
+            {
+                f.preset.set(p);
+            }
+            f.duration.set(shown.duration.unwrap_or_default());
+            f.concurrency
+                .set(shown.concurrency.map(|c| c.to_string()).unwrap_or_default());
+            f.existing.set(shown.existing.unwrap_or_default());
+        });
+        self.replay.replace(Some(request));
+        self.verify_origin.replace(Some(origin));
+        if untracked(|| self.form_is_lab()) {
+            self.start_run();
+            self.replay.replace(None);
+        } else {
+            self.dialog.set(Some(Dialog::NewRun));
+            self.plan_run();
+        }
+    }
+
     /// Run the selected run again, as it ran: its operator and its whole workload
     /// (`App::replaying` of its spec). Local `lab://` targets start at once; real
     /// storage targets open New Run with their plan so writes are reviewed first. A production
     /// trace has no workload to repeat: New Run opens on its operator.
     pub fn run_again(&self) {
+        self.verify_origin.replace(None);
         let Some(cur) = self.current.get_untracked() else {
             return;
         };
@@ -1020,6 +1082,7 @@ impl Store {
     /// planned first on a real target, as every run of one is. A trace that does not name its
     /// service opens New Run on what it has.
     pub fn reproduce(&self) {
+        self.verify_origin.replace(None);
         let Some(cur) = self.current.get_untracked() else {
             return;
         };
@@ -1351,6 +1414,12 @@ impl Store {
         let Some(cur) = self.current.get_untracked() else {
             return;
         };
+        // A trace has no workload to prove on: its remedies are proved on a reproduction
+        // (9.10 B5: the finding's button, the menu and the shortcut reached core's refusal).
+        if cur.rows.0.report.is_trace() {
+            self.reproduce();
+            return;
+        }
         let with = data::prove_with(&self.edits.get_untracked());
         let finding = if with.is_empty() {
             self.prove_finding.get_untracked()
@@ -1400,19 +1469,17 @@ impl Store {
             &cur.operator_ref,
             edits,
         ) {
-            Ok(saved) => {
-                let spec = saved.operator;
+            Ok(_) => {
                 let name = path
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| path.display().to_string());
-                let mut updated = (*cur).clone();
-                updated.operator = spec.redacted();
-                batch(|| {
-                    self.current.set(Some(Rc::new(updated)));
-                    self.edits.set(BTreeMap::new());
-                });
+                // The run keeps the operator it ran with (9.9 showed the saved values as the
+                // run's, while Run Again ran the old ones, B8): running the file is Verify.
+                self.edits.set(BTreeMap::new());
                 self.say(i18n::trf("operator.saved_toml", &[&name]), Tone::Ok);
+                self.saved_offer
+                    .set(Some((path.display().to_string(), cur.id.clone())));
             }
             Err(e) => self.say(format!("{e:#}"), Tone::Crit),
         }
@@ -1449,7 +1516,6 @@ impl Store {
                             .save_operator(&dest, &base_spec, &cur.operator_ref, &edits)
                         {
                             Ok(saved) => {
-                                let spec = saved.operator;
                                 let name = match &saved.file {
                                     Some(f) => f
                                         .file_name()
@@ -1457,26 +1523,22 @@ impl Store {
                                         .unwrap_or_else(|| saved.to.clone()),
                                     None => saved.to.clone(),
                                 };
+                                // The run keeps the operator it ran with (B8): running the
+                                // file is Verify.
                                 if s.current
                                     .with_untracked(|c| c.as_ref().map(|m| &m.id) == Some(&cur.id))
                                 {
-                                    let mut updated = (*cur).clone();
-                                    // A config file's entry is no file to run (`saved.file`
-                                    // is `None` then); core says what the run refers to now.
-                                    if let Some(r) = saved.operator_ref {
-                                        updated.operator_ref = r;
-                                    }
-                                    updated.operator_file = saved.file;
-                                    updated.operator = spec.redacted();
-                                    batch(|| {
-                                        s.current.set(Some(Rc::new(updated)));
-                                        s.edits.set(BTreeMap::new());
-                                    });
+                                    s.edits.set(BTreeMap::new());
                                 }
                                 if let Ok(cfg_ops) = s.app().configured_operators() {
                                     s.configured.set(cfg_ops);
                                 }
                                 s.say(i18n::trf("operator.saved_toml", &[&name]), Tone::Ok);
+                                // A config file's entry is no file to run.
+                                if let Some(f) = saved.file {
+                                    s.saved_offer
+                                        .set(Some((f.display().to_string(), cur.id.clone())));
+                                }
                             }
                             Err(e) => s.say(format!("{e:#}"), Tone::Crit),
                         }
@@ -1621,7 +1683,14 @@ impl Store {
                     .to_owned(),
                     self.running_label.get_untracked(),
                 );
+                let origin = self.verify_origin.with(|o| o.clone());
+                self.verify_origin.replace(None);
                 match o {
+                    // A verifying run opens beside the run it verifies: Compare says what the
+                    // prove expected and what this run observed.
+                    Outcome::Ran(ids) if ids.len() == 1 && origin.is_some() => {
+                        self.show_selection(vec![origin.unwrap_or_default(), ids[0].clone()])
+                    }
                     Outcome::Ran(ids) if ids.len() == 1 => self.open_run(&ids[0]),
                     Outcome::Ran(ids) if ids.len() > 1 => self.show_selection(ids),
                     Outcome::Failed { message, hint } => self.say(

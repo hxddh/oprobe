@@ -80,7 +80,18 @@ impl VerdictView {
 
 /// [`VerdictView::ceiling_command`].
 fn ceiling_command(r: &Report) -> Option<String> {
-    r.ceiling_spec().map(|s| s.command())
+    let s = r.ceiling_spec()?;
+    // On top of what the reference names (an operator file): what the file says is not
+    // repeated as `--set` pairs (9.9 repeated every layer of a proven `op.toml`, V3).
+    let given = crate::operator::resolve::replayed_operator(
+        &s.operator_ref,
+        &s.profile.operator,
+        &crate::store::ConfigFile::default(),
+    );
+    Some(match given {
+        Ok(Some(op)) => crate::model::spec::command_line(&s.args_on(&op)),
+        _ => s.command(),
+    })
 }
 
 /// Whether a finding's evidence value says something the others do not (9.4): the share of
@@ -1035,6 +1046,11 @@ fn window_points(r: &Report) -> std::borrow::Cow<'_, [crate::trace::TimelinePoin
     let mut pts: Vec<crate::trace::TimelinePoint> = r.timeline[..inside].to_vec();
     let last_i = pts.len() - 1;
     let width = interval_width(r, &pts[last_i], true);
+    // The drain's events happened over the drain too: the last interval carries their rate
+    // over both, not all of them over its own short width (9.10 B4: a run stopped early ended
+    // in a fake surge, 347 retries/s against 56/s).
+    let drain_s: f64 = r.timeline[inside..].iter().map(interval_len).sum();
+    let share = width / (width + drain_s).max(1e-9);
     let p = &mut pts[last_i];
     for s in &r.timeline[inside..] {
         p.errors += s.errors;
@@ -1058,6 +1074,19 @@ fn window_points(r: &Report) -> std::borrow::Cow<'_, [crate::trace::TimelinePoin
                 });
             }
         }
+    }
+    let scale = |all: u64| (all as f64 * share).round() as u64;
+    p.errors = scale(p.errors);
+    p.throttled = scale(p.throttled);
+    p.throttled_ops = scale(p.throttled_ops);
+    p.retries_count = scale(p.retries_count);
+    p.missed_arrivals = scale(p.missed_arrivals);
+    p.new_connections = scale(p.new_connections);
+    p.requests_count = scale(p.requests_count);
+    // Started operations are the interval's own; only the events are spread.
+    for v in &mut p.verbs {
+        v.errors_count = scale(v.errors_count);
+        v.throttled_count = scale(v.throttled_count);
     }
     p.requests_per_s = p.requests_count as f64 / width.max(1e-9);
     std::borrow::Cow::Owned(pts)
@@ -2060,8 +2089,13 @@ impl CompareView {
                     .map(|c| c.path.as_str())
                     .collect();
                 let name = VerdictView::of(r).operator;
-                let workload =
-                    workload_differences(&first.spec.profile.workload, &r.spec.profile.workload);
+                // A trace has no workload of its own to differ from (its reproduction says
+                // whether it reproduced instead).
+                let workload = if first.is_trace() || r.is_trace() {
+                    Vec::new()
+                } else {
+                    workload_differences(&first.spec.profile.workload, &r.spec.profile.workload)
+                };
                 if !workload.is_empty() {
                     differences.push(format!(
                         "{name}: ran a different workload ({})",
@@ -2080,12 +2114,53 @@ impl CompareView {
                 });
             }
         }
+        if let Some((first, rest)) = reports.split_first()
+            && first.is_trace()
+        {
+            for r in rest.iter().filter(|r| !r.is_trace()) {
+                if let Some(line) = reproduced(first, r) {
+                    differences.push(line);
+                }
+            }
+        }
         Self {
             rows,
             apis: compare_apis(reports),
             differences,
         }
     }
+}
+
+/// Whether run `r` reproduced what trace `t` found (9.10): `run: reproduces throttling ✓,
+/// key_limit ✗ (…)`. A remedy proved on a reproduction that does not show the trace's
+/// problem proves nothing about it. `None` when the trace found nothing a run can show.
+fn reproduced(t: &Report, r: &Report) -> Option<String> {
+    let codes: Vec<&str> = t
+        .findings
+        .iter()
+        .map(|f| f.code.as_str())
+        .filter(|c| *c != "invalid_run")
+        .collect();
+    if codes.is_empty() {
+        return None;
+    }
+    let has = |c: &str| r.findings.iter().any(|f| f.code == c);
+    let marks: Vec<String> = codes
+        .iter()
+        .map(|c| format!("{c} {}", if has(c) { "✓" } else { "✗" }))
+        .collect();
+    let name = VerdictView::of(r).operator;
+    Some(if codes.iter().all(|c| has(c)) {
+        format!(
+            "{name}: reproduces {}: prove its remedies on this run",
+            marks.join(", ")
+        )
+    } else {
+        format!(
+            "{name}: reproduces {}: what is missing did not show at this load; run it with more concurrency (-c) or the trace's hot keys before proving",
+            marks.join(", ")
+        )
+    })
 }
 
 /// The workload fields that differ between `a` and `b` (`concurrency 28 vs 16`); empty when
@@ -2298,6 +2373,20 @@ impl LatencyCdf {
             .map(|o| (o.latency_us, w.get(&o.op_id).copied().unwrap_or(1.0)))
             .collect();
         (!lat.is_empty()).then(|| super::range::Weighted::new(lat).cdf(!sampled))
+    }
+
+    /// The distribution of one verb over the window: exact from the rows when every operation
+    /// was kept, else [`Self::for_verb`]'s buckets (9.10 B1: the app always read the buckets,
+    /// and marked a p99 of 3.02 s at the 5 s bound beside a table that said 3.02 s).
+    pub fn of_verb(run: &Run, verb: &str) -> Option<Self> {
+        let s = &run.report.sampling;
+        let complete = s.seen_ops_count == 0 || s.kept_ops_count >= s.seen_ops_count;
+        if complete
+            && let Some(c) = Self::of_range_verb(run, 0.0, run.report.run.window_s.max(1e-6), verb)
+        {
+            return Some(c);
+        }
+        Self::for_verb(&run.report, verb)
     }
 
     /// The distribution of one verb, from the timeline's per-verb latency rows (every
@@ -2887,6 +2976,22 @@ impl RetryView {
         }
     }
 
+    /// The mean wait before a retry (`None` without retries): set beside the longest
+    /// `Retry-After` the service asked for, it says whether the backoff, not the limit, is
+    /// what the retries cost (`layers.retry.{min_delay,max_delay,factor}`, 9.10).
+    pub fn mean_wait_ms(&self) -> Option<f64> {
+        (self.retries_count > 0).then(|| self.backoff_ms / self.retries_count as f64)
+    }
+
+    /// The retries waited well past what the service asked for: on average more than 1.5 ×
+    /// its longest `Retry-After`.
+    pub fn waits_past_retry_after(&self) -> bool {
+        self.max_retry_after_ms > 0
+            && self
+                .mean_wait_ms()
+                .is_some_and(|w| w > 1.5 * self.max_retry_after_ms as f64)
+    }
+
     /// What an unlinked trace's retry numbers mean, and how to link them; `None` otherwise.
     pub fn unlinked_note(&self) -> Option<&'static str> {
         self.unlinked.then_some(
@@ -2918,10 +3023,18 @@ impl RetryView {
         if self.tail_cuts_count > 0 {
             s += &format!(" · {} tail-cut", self.tail_cuts_count);
         }
+        if let Some(w) = self.mean_wait_ms() {
+            s += &format!(" · {} per retry", crate::util::fmt_ms(w));
+        }
         if self.max_retry_after_ms > 0 {
             s += &format!(
-                " (Retry-After up to {})",
-                crate::util::fmt_ms(self.max_retry_after_ms as f64)
+                " (Retry-After up to {}{})",
+                crate::util::fmt_ms(self.max_retry_after_ms as f64),
+                if self.waits_past_retry_after() {
+                    ": the backoff waits longer than the service asks"
+                } else {
+                    ""
+                }
             );
         }
         s += &format!(
@@ -4061,12 +4174,106 @@ mod tests {
         assert!((v.t_s[2] + v.len_s[2] - 2.98).abs() < 1e-9, "{:?}", v.len_s);
         // No drop to zero at the end: the last interval's goodput is over its 0.98 s.
         assert!((v.goodput_ops_per_s[2] - 100.0).abs() < 1e-6);
-        // The drain's events are in the last interval.
-        assert_eq!(v.retries_count[2], 10);
-        assert_eq!(v.errors_count[2], 3);
-        assert!((v.requests_per_s[2] - 108.0 / 0.98).abs() < 1e-6);
+        // The drain's events are in the last interval, at their rate over it and the drain
+        // (9.10 B4: all of them over its 0.98 s, a surge that never happened).
+        let rate = |n: u64| n as f64 / v.len_s[2];
+        assert!(
+            (rate(v.retries_count[2]) - 10.0 / 2.98).abs() <= 1.0 / 0.98,
+            "{:?}",
+            v.retries_count
+        );
+        assert!(
+            (rate(v.errors_count[2]) - 3.0 / 2.98).abs() <= 1.0 / 0.98,
+            "{:?}",
+            v.errors_count
+        );
+        assert!(
+            (v.requests_per_s[2] - 108.0 / 2.98).abs() <= 1.0 / 0.98,
+            "{:?}",
+            v.requests_per_s
+        );
         let read = TimelineView::for_verb(&r, "x");
         assert!(read.is_none());
+    }
+
+    /// A verb's distribution is exact when every operation was kept (9.10 B1: the app read
+    /// the timeline's buckets, each point at its row's upper bound).
+    #[test]
+    fn a_verbs_distribution_is_exact_when_every_row_was_kept() {
+        let mut run = crate::report::fixture::run();
+        run.report.sampling.seen_ops_count = run.ops.len() as u64;
+        run.report.sampling.kept_ops_count = run.ops.len() as u64;
+        let verb = run.ops.iter().find(|o| o.t_us >= 0).unwrap().verb.clone();
+        let c = LatencyCdf::of_verb(&run, &verb).unwrap();
+        assert!(c.exact, "{c:?}");
+        run.report.sampling.kept_ops_count = 1;
+        if let Some(c) = LatencyCdf::of_verb(&run, &verb) {
+            assert!(!c.exact, "{c:?}");
+        }
+    }
+
+    /// Compare of a trace and a run says what the run reproduced (9.10): proving a remedy on a
+    /// reproduction that does not show the trace's problem proves nothing about it.
+    #[test]
+    fn compare_says_what_a_reproduction_reproduced() {
+        let finding = |code: &str| crate::model::Finding {
+            code: code.into(),
+            ..Default::default()
+        };
+        let mut t = crate::report::fixture::report();
+        t.run.source = crate::model::RunSource::Trace;
+        t.findings = vec![finding("throttling"), finding("key_limit")];
+        let mut r = crate::report::fixture::report();
+        r.findings = vec![finding("throttling")];
+        let v = CompareView::of(&[&t, &r]);
+        let line = v
+            .differences
+            .iter()
+            .find(|d| d.contains("reproduces"))
+            .unwrap_or_else(|| panic!("{:?}", v.differences));
+        assert!(
+            line.contains("throttling ✓") && line.contains("key_limit ✗"),
+            "{line}"
+        );
+        assert!(
+            !v.differences
+                .iter()
+                .any(|d| d.contains("different workload")),
+            "{:?}",
+            v.differences
+        );
+        r.findings.push(finding("key_limit"));
+        let v = CompareView::of(&[&t, &r]);
+        assert!(
+            v.differences
+                .iter()
+                .any(|d| d.contains("prove its remedies on this run"))
+        );
+    }
+
+    /// The retries say what each one waited against what the service asked (9.10): +1, +3,
+    /// +7 s backoffs against `Retry-After: 1 s` are the retry layer's cost, not the limit's.
+    #[test]
+    fn the_retries_say_their_wait_against_retry_after() {
+        let v = RetryView {
+            retries_count: 3,
+            backoff_ms: 6000.0,
+            max_retry_after_ms: 1000,
+            status_503_count: 3,
+            ..RetryView::of(&crate::report::fixture::report())
+        };
+        assert_eq!(v.mean_wait_ms(), Some(2000.0));
+        assert!(v.waits_past_retry_after());
+        let line = v.line();
+        assert!(
+            line.contains("per retry") && line.contains("longer than the service asks"),
+            "{line}"
+        );
+        let v = RetryView {
+            backoff_ms: 3000.0,
+            ..v
+        };
+        assert!(!v.waits_past_retry_after());
     }
 
     #[test]

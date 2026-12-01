@@ -704,10 +704,79 @@ pub fn compare(app: &App, refs: &[RunRef], detail: bool) -> Result<Comparison> {
             breach: None,
         });
     }
-    Ok(Comparison {
-        set: super::run::RunSet::new(runs),
-        detail,
-    })
+    let mut set = super::run::RunSet::new(runs);
+    let reports: Vec<&crate::model::Report> = set.runs.iter().map(|r| &r.report).collect();
+    let lines = expectations(app, &reports);
+    if let Some(cmp) = set.comparison.as_mut() {
+        cmp.differences.extend(lines);
+    }
+    Ok(Comparison { set, detail })
+}
+
+/// The proof behind a compared run (9.10, the loop's last step): for each run after the first
+/// whose operator is the candidate a stored prove of the first run proved, what that prove
+/// expected of its objective and what this run observed. The line is what tells whether the
+/// proven gain held outside the trials.
+pub fn expectations(app: &App, reports: &[&crate::model::Report]) -> Vec<String> {
+    let Some((a, rest)) = reports.split_first() else {
+        return Vec::new();
+    };
+    let proves: Vec<super::prove::ProveOutput> = app
+        .store()
+        .proves()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|v| v["run_id"].as_str() == Some(a.run.id.as_str()))
+        .filter_map(|v| serde_json::from_value(v).ok())
+        .filter(|p: &super::prove::ProveOutput| p.verdict == super::prove::ProveVerdict::Improved)
+        .collect();
+    let mut out = Vec::new();
+    for b in rest {
+        let used = crate::model::spec::redact_operator(&b.spec.profile.operator);
+        let Some(p) = proves.iter().find(|p| {
+            crate::operator::diff::diff(&p.operator, &used)
+                .changes
+                .iter()
+                .all(|c| c.path == "url")
+        }) else {
+            continue;
+        };
+        let (na, nb) = (
+            crate::report::view::NumbersView::of(a),
+            crate::report::view::NumbersView::of(b),
+        );
+        let (base, now) = match p.objective {
+            super::prove::ProveObjective::Goodput => (na.goodput_ops_per_s, nb.goodput_ops_per_s),
+            super::prove::ProveObjective::P99 => (na.p99_ms, nb.p99_ms),
+        };
+        if base <= 0.0 || now <= 0.0 {
+            continue;
+        }
+        let observed = now / base - 1.0;
+        let d = &p.objective_delta;
+        // The proven direction: goodput up, p99 down (the estimate's sign).
+        let (lo, hi) = (d.low.min(d.high), d.low.max(d.high));
+        let up = d.estimate >= 0.0;
+        let held = if (lo..=hi).contains(&observed) {
+            "within the proven interval"
+        } else if (up && observed > hi) || (!up && observed < lo) {
+            "beyond the proven interval"
+        } else {
+            "short of the proven interval: another load, or the gain did not hold here"
+        };
+        let pct = |v: f64| format!("{:+.1} %", v * 100.0);
+        out.push(format!(
+            "{}: prove {} expected {} {} [{}, {}]; this run observed {} ({held})",
+            b.run.id,
+            p.prove_id,
+            p.objective.label(),
+            pct(d.estimate),
+            pct(d.low),
+            pct(d.high),
+            pct(observed),
+        ));
+    }
+    out
 }
 
 /// The run `r` names, with its rows.

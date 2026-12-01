@@ -161,7 +161,7 @@ fn value(key: &str, v: f64) -> String {
         "goodput" | "requests_per_s" => format!("{}/s", fmt::compact(v)),
         "bandwidth" => format!("{} MiB/s", fmt::sig3(v)),
         "p50" | "p99" | "p999" => fmt::dur_ms(v),
-        "failed" | "retries" | "throttled_count" => fmt::count(v.max(0.0) as u64),
+        "failed" | "retries" | "throttled_count" => format!("{:.1}/s", v.max(0.0)),
         _ => fmt::ratio(v),
     }
 }
@@ -185,7 +185,7 @@ fn label(key: &str) -> &'static str {
 
 fn table(ms: &[Rc<ProfileModel>]) -> View {
     let plain: Vec<ProfileModel> = ms.iter().map(|m| (**m).clone()).collect();
-    let diffs = data::compare_differences(&plain);
+    let diffs = data::compare_differences(&store().app(), &plain);
     let first = plain[0].operator.clone();
     let min_w = HEAD + ms.len() as f32 * (COL + 8.0);
     let mut inner = view()

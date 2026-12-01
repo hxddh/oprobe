@@ -332,6 +332,23 @@ fn proven_change_saves_back_to_op_toml() {
     let saved = std::fs::read_to_string(&op_file).unwrap();
     assert!(saved.contains("jitter = true"), "{saved}");
     assert!(saved.contains("root = \"/keep\""), "{saved}");
+    // Verify (9.10): the notice runs the saved file on the run's workload, planned first as a
+    // file's run is; it then opens beside the run it was proved on.
+    app.press("id:notice-verify").unwrap();
+    wait_long(&mut app, "id:new-run-dialog");
+    let texts = app.screen().texts();
+    assert!(
+        texts
+            .iter()
+            // A Windows path is quoted (`'C:\…\op.toml' --preset …`).
+            .any(|t| t.starts_with("oprobe run ")
+                && t.contains("op.toml")
+                && t.contains("--preset small-files")
+                && !t.contains("layers.")),
+        "{texts:?}"
+    );
+    app.press("id:run-start").unwrap();
+    wait_long(&mut app, "id:compare-table");
 }
 
 #[test]
@@ -1523,7 +1540,8 @@ fn a_trace_reproduces_its_workload_from_operator() {
         !has(&app, "id:prove-start"),
         "a trace has nothing to prove on"
     );
-    app.press("id:reproduce").unwrap();
+    // The Prove shortcut on a trace reproduces it too (9.10 B5: it reached core's refusal).
+    app.press_key("ctrl+shift+p").unwrap();
     wait_long(&mut app, "id:new-run-dialog");
     wait_long(&mut app, "text:/^oprobe run memory:\\/\\/ .*mix=/");
     app.clear("id:run-duration").unwrap();

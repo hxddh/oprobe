@@ -30,8 +30,9 @@ pub fn is_secret_query_key(name: &str) -> bool {
         "endkey",
         "partitionkey",
     ];
-    const NEEDLES: [&str; 14] = [
+    const NEEDLES: [&str; 15] = [
         "signature",
+        "delegation",
         "token",
         "credential",
         "secret",
@@ -676,6 +677,8 @@ mod tests {
         for k in [
             "X-Amz-Signature",
             "x-amz-signature",
+            // WebHDFS's delegation token rides in every request's query (9.10).
+            "delegation",
             "X-Amz-Credential",
             "X-Amz-Security-Token",
             "Signature",

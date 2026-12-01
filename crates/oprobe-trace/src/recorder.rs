@@ -784,6 +784,10 @@ pub struct Recorder {
     wire_rx: AtomicU64,
     wire_tx: AtomicU64,
     cache_enabled: AtomicBool,
+    /// Cache lookups waiting on a fetch ([`crate::scope::CacheFetches`]).
+    cache_fetches: Arc<crate::scope::CacheFetches>,
+    /// Where the first request was addressed ([`crate::file::ServiceRecord::endpoint`]).
+    endpoint: OnceLock<String>,
     proxy: Mutex<Option<String>>,
     // await-tree slow-path capture
     tree_registry: Mutex<Option<await_tree::Registry>>,
@@ -827,6 +831,8 @@ impl Recorder {
             wire_rx: AtomicU64::new(0),
             wire_tx: AtomicU64::new(0),
             cache_enabled: AtomicBool::new(false),
+            cache_fetches: Arc::default(),
+            endpoint: OnceLock::new(),
             proxy: Mutex::new(None),
             tree_registry: Mutex::new(None),
             trees_on: AtomicBool::new(false),
@@ -935,6 +941,38 @@ impl Recorder {
 
     fn agg(&self) -> std::sync::MutexGuard<'_, Agg> {
         self.agg.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Where the requests were addressed (`https://host[:port]`), from the first that named
+    /// its host.
+    pub fn endpoint(&self) -> Option<String> {
+        self.endpoint.get().cloned()
+    }
+
+    fn note_endpoint(&self, r: &RequestRecord) {
+        if self.endpoint.get().is_some() {
+            return;
+        }
+        let Some((host, port)) = &r.server else {
+            return;
+        };
+        let tls = r.tls.is_some() || *port == 443;
+        let scheme = if tls { "https" } else { "http" };
+        let host = if host.contains(':') {
+            format!("[{host}]")
+        } else {
+            host.to_string()
+        };
+        let e = match (tls, *port) {
+            (true, 443) | (false, 80) => format!("{scheme}://{host}"),
+            (_, p) => format!("{scheme}://{host}:{p}"),
+        };
+        let _ = self.endpoint.set(e);
+    }
+
+    /// Cache lookups waiting on a fetch: the cache layer registers, the call beneath it adopts.
+    pub fn cache_fetches(&self) -> &Arc<crate::scope::CacheFetches> {
+        &self.cache_fetches
     }
 
     pub fn set_cache_enabled(&self, on: bool) {
@@ -1239,8 +1277,24 @@ impl Recorder {
     }
 
     /// Request issued outside any operation scope (rare: background OpenDAL work).
+    /// A request of a scoped operation past the rows it keeps
+    /// ([`crate::scope::MAX_REQUESTS_PER_OP`]): it counts in the aggregates (bytes, its API,
+    /// status and connection) as it is captured, the budget's bytes included; its operation
+    /// counts it among its requests when it completes (9.10 T2).
+    pub fn record_overflow_request(&self, r: &RequestRecord, measured: bool) {
+        self.note_endpoint(r);
+        if let Some(g) = self.guard.get() {
+            g.add(0, r.bytes_up + r.bytes_down);
+        }
+        if measured && self.is_measuring() {
+            let (mut a, _) = self.agg_at();
+            a.record_request(r);
+        }
+    }
+
     pub fn record_unscoped_request(&self, r: &RequestRecord) {
         crate::scope::note_backend_request();
+        self.note_endpoint(r);
         // The capture boundary: an error text never keeps a URL's credentials.
         let redacted;
         let r = match r.error.as_deref().and_then(crate::util::redacted) {
@@ -1402,6 +1456,11 @@ impl Recorder {
 
     fn complete_op_inner(&self, measured: bool, c: OpCompletion) {
         self.inflight_ops.fetch_sub(1, Ordering::Relaxed);
+        if self.endpoint.get().is_none()
+            && let Some(r) = c.data.requests.first()
+        {
+            self.note_endpoint(r);
+        }
         if let Some(e) = self.exporter.get() {
             let first = c.data.exported_requests.min(c.data.requests.len());
             for r in &c.data.requests[first..] {
@@ -1460,7 +1519,8 @@ impl Recorder {
             .requests
             .iter()
             .filter(|r| r.is_throttle())
-            .count() as u64;
+            .count() as u64
+            + c.data.dropped_throttled;
         let bytes = c.logical_read + c.logical_write;
         let req_count = c.data.requests.len() as u64 + c.data.dropped_requests;
 
@@ -1844,6 +1904,15 @@ impl Recorder {
     /// ([`Recorder::take_trace`]): taken in the same critical section, so every row's operation
     /// is in the snapshot's aggregates, and every operation in the aggregates whose row was
     /// kept has its row here.
+    /// The aggregates and the rows taken in one critical section, without a reset: an
+    /// operation that completes meanwhile is in both or in neither (9.10 T5: `Handle::save`
+    /// took them apart, and such a row was in the file but not its aggregates).
+    pub fn snapshot_with_rows(&self) -> (Snapshot, TraceRows) {
+        let mut rows = TraceRows::default();
+        let snap = self.snapshot_with(false, Some(&mut rows));
+        (snap, rows)
+    }
+
     pub fn snapshot_and_reset_with_rows(&self) -> (Snapshot, TraceRows) {
         let mut rows = TraceRows::default();
         let snap = self.snapshot_with(true, Some(&mut rows));
@@ -2155,6 +2224,10 @@ pub fn breakdown_us(d: &OpScopeData, total_us: u64) -> [u64; 5] {
             ev.push((q_end, 0, 1, 0));
             ev.push((n_end, 0, -1, 0));
         }
+    }
+    for &(s, e) in &d.overflow_net {
+        ev.push((s, 0, 1, 0));
+        ev.push((e, 0, -1, 0));
     }
     for &(s, e) in &d.retry_waits {
         if e > s {
@@ -2892,6 +2965,48 @@ mod tests {
         assert_eq!(d.retry_waits.len(), 1);
         assert_eq!(d.retry_waits[0].1 - d.retry_waits[0].0, 5000);
         assert!(d.throttled);
+    }
+
+    /// An operation's requests past the 512 it keeps rows for still count: in the bytes, the
+    /// API counts and the time on the network (9.9 counted only the kept ones, so a 10 GiB
+    /// upload in 8 MiB parts read 4 GiB sent and its lost backend time as the client's, T2).
+    #[test]
+    fn requests_past_the_kept_rows_still_count() {
+        let r = Recorder::always_on(8);
+        let started = Instant::now();
+        let s = crate::OpScope::new_at(true, started, Some(r.clone()));
+        r.op_started(s.id);
+        for i in 0..600u64 {
+            s.push_request(RequestRecord {
+                api: Api::UploadPart,
+                method: "PUT".into(),
+                bytes_up: 1 << 20,
+                ..req(i * 1000, 0, 1000)
+            });
+        }
+        r.complete_op(
+            true,
+            OpCompletion {
+                verb: "write",
+                op_id: s.id,
+                started,
+                latency_us: 600_000,
+                logical_read: 0,
+                logical_write: 600 << 20,
+                error: None,
+                key: String::new(),
+                data: s.take(),
+                schedule_us: None,
+            },
+        );
+        let snap = r.snapshot();
+        assert_eq!(snap.connections.requests, 600, "{:?}", snap.connections);
+        assert_eq!(snap.bytes.backend_up, 600 << 20, "{:?}", snap.bytes);
+        let api = snap.apis.iter().find(|a| a.api == Api::UploadPart).unwrap();
+        assert_eq!(api.count, 600);
+        // The time on the network is the operation's: nothing is left as the client's.
+        let w = snap.verbs.iter().find(|v| v.verb == "write").unwrap();
+        assert!(w.breakdown.client_ms < 10.0, "{w:?}");
     }
 
     /// A request answered on a connection nobody observed (a transport the layer only wraps:
