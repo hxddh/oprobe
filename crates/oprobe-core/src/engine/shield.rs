@@ -228,9 +228,12 @@ impl Service for ShieldService {
 /// Where an upload stands.
 enum State {
     Live(oio::Writer),
-    /// A write runs on a task: the writer comes back with its result. A write that a timer
-    /// above cut is still running here, and the next call waits for it.
-    Writing(oneshot::Receiver<(oio::Writer, Result<()>)>),
+    /// A write of these bytes runs on a task: the writer comes back with its result. A write
+    /// that a timer above cut is still running here, and the next call waits for it.
+    Writing(
+        opendal::Buffer,
+        oneshot::Receiver<(oio::Writer, Result<()>)>,
+    ),
     /// Its abort runs on a task: the writer comes back with the abort's result.
     Aborting(oneshot::Receiver<(oio::Writer, Result<()>)>),
     /// Aborted (or there was nothing to abort).
@@ -257,14 +260,25 @@ fn stopped() -> Error {
 
 impl Slot {
     /// Wait for a write a dropped call left running (`state` is this slot's, locked): its
-    /// writer comes back, with the upload id it may have created. Its result is nobody's
-    /// any more: the call that started it is gone.
-    async fn settle(&self, state: &mut State) {
-        if let State::Writing(rx) = state {
-            *state = match rx.await {
-                Ok((writer, _)) => State::Live(writer),
-                Err(_) => State::Lost,
-            };
+    /// writer comes back, with the upload id it may have created. The bytes it wrote come
+    /// back when it went through: the call that started it is gone, and only a retry of it
+    /// can follow ([`Slot::write`]).
+    async fn settle(&self, state: &mut State) -> Option<opendal::Buffer> {
+        let State::Writing(bs, rx) = state else {
+            return None;
+        };
+        let bs = bs.clone();
+        // Awaited in place: a call dropped here leaves the write where the next one finds it.
+        let answer = rx.await;
+        match answer {
+            Ok((writer, res)) => {
+                *state = State::Live(writer);
+                res.is_ok().then_some(bs)
+            }
+            Err(_) => {
+                *state = State::Lost;
+                None
+            }
         }
     }
 
@@ -272,21 +286,30 @@ impl Slot {
     /// upload inside a write: a `TimeoutLayer` or `TailCutLayer` above that cut the write while
     /// `CreateMultipartUpload` was in flight lost the upload id, and the abort that followed
     /// found nothing to abort, so the upload stayed on the target, unreported.
+    ///
+    /// A write a timer above cut, and that went through beneath it, is not written again by
+    /// the retry that follows (9.9 S1): OpenDAL's multipart writer had taken the chunk, and a
+    /// second write of it stored it twice. Nothing but that retry can follow a cut write:
+    /// [`super::upload::Upload`] aborts on any failed call, so the same bytes are its retry.
     async fn write(&self, state: &mut State, bs: opendal::Buffer) -> Result<()> {
-        self.settle(state).await;
+        let written = self.settle(state).await;
         if !matches!(state, State::Live(_)) {
             return Err(not_live(state));
+        }
+        if written.is_some_and(|w| w.len() == bs.len() && w.to_bytes() == bs.to_bytes()) {
+            return Ok(());
         }
         let State::Live(mut writer) = std::mem::replace(state, State::Lost) else {
             unreachable!()
         };
         let (tx, rx) = oneshot::channel();
+        let sent = bs.clone();
         self.executor.execute(Box::pin(async move {
-            let res = oio::Write::write(&mut writer, bs).await;
+            let res = oio::Write::write(&mut writer, sent).await;
             let _ = tx.send((writer, res));
         }));
-        *state = State::Writing(rx);
-        let State::Writing(rx) = state else {
+        *state = State::Writing(bs, rx);
+        let State::Writing(_, rx) = state else {
             unreachable!()
         };
         match rx.await {
@@ -306,14 +329,22 @@ impl Slot {
 
     /// Abort the upload (`state` is this slot's, locked), on a task no caller can drop. A
     /// call dropped while it waits leaves the abort running, and the next call waits for it.
+    /// The task also waits for a write still running (9.9 S2: that wait ran in the caller, and
+    /// an abort cut there never started).
     async fn abort(&self, state: &mut State) -> Result<()> {
-        self.settle(state).await;
-        if let State::Live(_) = state {
-            let State::Live(mut writer) = std::mem::replace(state, State::Lost) else {
-                unreachable!()
-            };
+        if matches!(state, State::Live(_) | State::Writing(..)) {
+            let taken = std::mem::replace(state, State::Lost);
             let (tx, rx) = oneshot::channel();
             self.executor.execute(Box::pin(async move {
+                let mut writer = match taken {
+                    State::Live(writer) => writer,
+                    State::Writing(_, running) => match running.await {
+                        Ok((writer, _)) => writer,
+                        // Lost with its task: nothing is left to abort with.
+                        Err(_) => return,
+                    },
+                    _ => unreachable!("only a live or writing upload is taken"),
+                };
                 let res = oio::Write::abort(&mut writer).await;
                 let _ = tx.send((writer, res));
             }));
@@ -322,25 +353,38 @@ impl Slot {
         match state {
             State::Aborting(rx) => {
                 let answer = rx.await;
-                let (writer, res) = answer.map_err(|_| {
-                    Error::new(
+                let Ok((writer, res)) = answer else {
+                    *state = State::Lost;
+                    return Err(Error::new(
                         ErrorKind::Unexpected,
                         "the abort's task ended without an answer",
-                    )
-                })?;
-                *state = match res {
-                    Ok(()) => State::Aborted,
-                    // Failed: it may be tried again.
-                    Err(_) => State::Live(writer),
+                    ));
                 };
-                res
+                match res {
+                    Ok(()) => {
+                        *state = State::Aborted;
+                        Ok(())
+                    }
+                    // Nothing to abort: a writer without multipart uploads (OpenDAL's default
+                    // `abort`), or an upload already gone. Kept live, it held a stop for the
+                    // whole grace and was named as left open (9.9 S3).
+                    Err(e) if matches!(e.kind(), ErrorKind::Unsupported | ErrorKind::NotFound) => {
+                        *state = State::Aborted;
+                        Ok(())
+                    }
+                    // Failed: it may be tried again.
+                    Err(e) => {
+                        *state = State::Live(writer);
+                        Err(e)
+                    }
+                }
             }
             State::Aborted | State::Closed => Ok(()),
             State::Lost => Err(Error::new(
                 ErrorKind::Unexpected,
                 "the writer was lost in a dropped call",
             )),
-            State::Live(_) | State::Writing(_) => unreachable!("handled above"),
+            State::Live(_) | State::Writing(..) => unreachable!("handled above"),
         }
     }
 }
@@ -392,5 +436,99 @@ impl oio::Write for ShieldWriter {
     async fn abort(&mut self) -> Result<()> {
         let mut state = self.slot.state.lock().await;
         self.slot.abort(&mut state).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::*;
+
+    /// A writer whose write takes `write_ms`, and whose abort answers `abort`.
+    struct Mock {
+        write_ms: u64,
+        abort: ErrorKind,
+        aborted: Arc<AtomicBool>,
+    }
+
+    impl oio::Write for Mock {
+        async fn write(&mut self, _: opendal::Buffer) -> Result<()> {
+            tokio::time::sleep(Duration::from_millis(self.write_ms)).await;
+            Ok(())
+        }
+        async fn close(&mut self) -> Result<Metadata> {
+            unimplemented!("not called")
+        }
+        async fn abort(&mut self) -> Result<()> {
+            self.aborted.store(true, Ordering::SeqCst);
+            match self.abort {
+                ErrorKind::Unexpected => Ok(()),
+                kind => Err(Error::new(kind, "mock")),
+            }
+        }
+    }
+
+    fn slot(shields: &Shields, mock: Mock) -> Arc<Slot> {
+        let slot = Arc::new(Slot {
+            path: "k".into(),
+            executor: opendal::Executor::new().into_inner(),
+            state: tokio::sync::Mutex::new(State::Live(Box::new(mock))),
+        });
+        shields.register(&slot);
+        slot
+    }
+
+    /// 9.9 S3: a writer with no multipart upload to abort (OpenDAL's default `abort` answers
+    /// `Unsupported`) is aborted for the stop: it was kept live, the stop waited the whole
+    /// grace for its task, and the write was named as a left-open upload.
+    #[tokio::test]
+    async fn a_writer_with_nothing_to_abort_counts_as_aborted() {
+        let shields = Shields::default();
+        let aborted = Arc::new(AtomicBool::new(false));
+        let _slot = slot(
+            &shields,
+            Mock {
+                write_ms: 0,
+                abort: ErrorKind::Unsupported,
+                aborted: aborted.clone(),
+            },
+        );
+        let paths = shields.abort_idle(Duration::from_secs(1)).await;
+        assert!(aborted.load(Ordering::SeqCst));
+        assert_eq!(paths, ["k"]);
+        assert!(shields.open_paths().is_empty());
+    }
+
+    /// 9.9 S2: an abort cut while it waits for a cut write still aborts once the write ends,
+    /// though nobody holds the writer any more: the wait ran in the caller, outside the
+    /// abort's task, and the upload was dropped with the writer.
+    #[tokio::test]
+    async fn an_abort_cut_while_a_write_runs_still_aborts() {
+        let shields = Shields::default();
+        let aborted = Arc::new(AtomicBool::new(false));
+        let slot = slot(
+            &shields,
+            Mock {
+                write_ms: 300,
+                abort: ErrorKind::Unexpected,
+                aborted: aborted.clone(),
+            },
+        );
+        let mut w = ShieldWriter { slot };
+        let cut = Duration::from_millis(50);
+        let write = oio::Write::write(&mut w, opendal::Buffer::from(vec![1u8; 4]));
+        assert!(tokio::time::timeout(cut, write).await.is_err());
+        assert!(
+            tokio::time::timeout(cut, oio::Write::abort(&mut w))
+                .await
+                .is_err()
+        );
+        drop(w);
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(
+            aborted.load(Ordering::SeqCst),
+            "the upload was never aborted"
+        );
     }
 }
