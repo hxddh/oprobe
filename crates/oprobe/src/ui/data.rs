@@ -889,10 +889,14 @@ pub fn compare_apis(ps: &[ProfileModel]) -> Vec<view::CompareApi> {
     view::CompareView::of(&reports).apis
 }
 
-/// Differences in workload or service across the compared runs (`CompareView::differences`).
-pub fn compare_differences(ps: &[ProfileModel]) -> Vec<String> {
+/// Differences in workload or service across the compared runs (`CompareView::differences`),
+/// and what a stored prove of the first run expected of a later run of its candidate
+/// (`App::expectations`, 9.10 Verify).
+pub fn compare_differences(app: &App, ps: &[ProfileModel]) -> Vec<String> {
     let reports: Vec<&Report> = ps.iter().map(|p| &p.rows.0.report).collect();
-    view::CompareView::of(&reports).differences
+    let mut d = view::CompareView::of(&reports).differences;
+    d.extend(app.expectations(&reports));
+    d
 }
 
 /// The runs as the sidebar lists them: grouped under their operator, the group of the newest

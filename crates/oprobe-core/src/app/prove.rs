@@ -60,7 +60,7 @@ const COOL_DOWN_MAX: Duration = Duration::from_secs(5);
 /// to half a second.
 const RETRY_MIN_DELAY_MS: (u64, u64) = (20, 500);
 /// OpenDAL's TailCutLayer ignores its first 10 s: trials of a tail-cut change warm up longer.
-const TAIL_CUT_WARMUP: Duration = Duration::from_millis(11_500);
+use crate::operator::TAIL_CUT_WARMUP;
 
 /// What prove judges a change on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -2333,7 +2333,8 @@ const TRIAL_OVERHEAD_S: f64 = 0.5;
 /// (a tail-cut change warms its own layer; the baseline has none to warm).
 fn baseline_warmup(base: &Profile, change: &Change) -> Duration {
     let w = base.workload.warmup.get();
-    if change.long_warmup {
+    // A base that carries the layer itself warms it as long as the candidate.
+    if change.long_warmup && base.operator.layer_warmup().is_none() {
         crate::config::defaults().prove.trial_warmup.get().min(w)
     } else {
         w
@@ -2581,7 +2582,8 @@ async fn prove_run(
         .trial_warmup
         .get()
         .min(base.workload.warmup.get().max(Duration::from_millis(100)));
-    if change.long_warmup {
+    // The change's layer, or the base's own (a run that already carries `tail_cut`).
+    if change.long_warmup || base.operator.layer_warmup().is_some() {
         warmup = warmup.max(TAIL_CUT_WARMUP);
     }
     base.workload.warmup = crate::util::HumanDuration(warmup);

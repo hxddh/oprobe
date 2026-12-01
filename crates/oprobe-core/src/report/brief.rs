@@ -216,6 +216,31 @@ mod tests {
         assert!(!render_width(&r, 100).contains("no layer to add"));
     }
 
+    /// The next step of a run of an operator file does not repeat what the file says: 9.9
+    /// added `--set layers.tail_cut=on` and the retry values of a proven `op.toml` to its own
+    /// command (V3).
+    #[test]
+    fn the_ceiling_command_does_not_repeat_the_operator_file() {
+        set(false);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("op.toml");
+        let mut op = crate::operator::OperatorSpec::from_url("lab://demo");
+        op.set("layers.tail_cut", "on").unwrap();
+        op.set("layers.retry.min_delay", "20ms").unwrap();
+        std::fs::write(&path, op.to_toml()).unwrap();
+        let op = crate::operator::OperatorSpec::load(&path).unwrap();
+        let mut r = crate::report::fixture::report();
+        r.findings.clear();
+        r.run.partial = None;
+        r.summary.ops = 1000;
+        let file = path.display().to_string();
+        r.spec = crate::model::RunSpec::new(&crate::config::Profile::from_operator(op), &file);
+        let out = render_width(&r, 400);
+        let next = out.lines().find(|l| l.contains("next:")).unwrap();
+        assert!(next.contains(&file), "{next}");
+        assert!(!next.contains("layers."), "{next}");
+    }
+
     /// 9.7 U1: the first finding's cause is not printed again under the headline that says it.
     #[test]
     fn the_brief_says_the_headline_once() {

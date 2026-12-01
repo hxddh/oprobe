@@ -80,7 +80,18 @@ impl VerdictView {
 
 /// [`VerdictView::ceiling_command`].
 fn ceiling_command(r: &Report) -> Option<String> {
-    r.ceiling_spec().map(|s| s.command())
+    let s = r.ceiling_spec()?;
+    // On top of what the reference names (an operator file): what the file says is not
+    // repeated as `--set` pairs (9.9 repeated every layer of a proven `op.toml`, V3).
+    let given = crate::operator::resolve::replayed_operator(
+        &s.operator_ref,
+        &s.profile.operator,
+        &crate::store::ConfigFile::default(),
+    );
+    Some(match given {
+        Ok(Some(op)) => crate::model::spec::command_line(&s.args_on(&op)),
+        _ => s.command(),
+    })
 }
 
 /// Whether a finding's evidence value says something the others do not (9.4): the share of

@@ -1534,6 +1534,41 @@ fn show_compares_multiple_runs_and_prove_saves_when_improved() {
     )
     .unwrap();
     assert_eq!(stored["saved_to"], pv["saved_to"]);
+    // Verify (9.10): a run of the saved operator, compared with the run it was proved on,
+    // says what the prove expected and what this run observed.
+    let lim_id = json(&o_lim)["runs"][0]["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let o_saved = env.run(&[
+        "run",
+        save_path.to_str().unwrap(),
+        "-c",
+        "16",
+        "-d",
+        "800ms",
+        "--warmup",
+        "0s",
+        "-q",
+        "-o",
+        "json",
+    ]);
+    assert_eq!(code(&o_saved), 0, "{}", stderr(&o_saved));
+    let saved_id = json(&o_saved)["runs"][0]["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let cmp = env.run(&["show", &lim_id, &saved_id, "-o", "json"]);
+    let v = json(&cmp);
+    validate("run", &v);
+    let diffs = v["comparison"]["differences"].to_string();
+    assert!(
+        diffs.contains(&format!(
+            "prove {} expected goodput",
+            pv["prove_id"].as_str().unwrap()
+        )) && diffs.contains("this run observed"),
+        "{v:#}"
+    );
     // Not improved (sixteen workers down to one operation at a time): nothing is written.
     let o_free = env.run(&[
         "run",
@@ -1881,4 +1916,32 @@ fn a_run_of_several_operators_names_its_runs() {
             stdout(&o)
         );
     }
+}
+
+/// A run whose operator carries `layers.tail_cut` warms up past the layer's blind first 10 s,
+/// as `prove`'s trials do: 9.9 measured an 8 s run of a proven `op.toml` before the layer cut
+/// anything (p99 unchanged) and reported "No finding" (9.10 V1). The warm-up holds against a
+/// `--set warmup` too: `next` lines carry one.
+#[test]
+fn a_run_with_tail_cut_warms_up_past_the_layers_blind_start() {
+    let env = Env::new();
+    let base = ["run", "lab://demo", "-d", "2s", "--dry-run", "-o", "json"];
+    for extra in [
+        &[][..],
+        &["--warmup", "500ms"][..],
+        &["--set", "warmup=0s"][..],
+    ] {
+        let mut args = base.to_vec();
+        args.extend_from_slice(&["--set", "layers.tail_cut=on"]);
+        args.extend_from_slice(extra);
+        let o = env.run(&args);
+        assert_eq!(code(&o), 0, "{}", stderr(&o));
+        let v = json(&o);
+        validate("plan", &v);
+        assert!(v["plans"][0]["warmup_s"].as_f64().unwrap() >= 11.5, "{v}");
+        assert!(v["warnings"].to_string().contains("TailCutLayer"), "{v}");
+    }
+    // Without the layer, the warm-up is as before.
+    let o = env.run(&base);
+    assert!(json(&o)["plans"][0]["warmup_s"].as_f64().unwrap() < 1.0);
 }

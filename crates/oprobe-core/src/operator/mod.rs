@@ -55,6 +55,10 @@ pub use diff::{Change, ChangeKind, OperatorDiff};
 /// Format id of an operator spec.
 pub const OPERATOR_FORMAT: &str = "oprobe.operator/6";
 
+/// OpenDAL's `TailCutLayer` cuts nothing in its first 10 s: an operator that carries it is
+/// measured only after this warm-up, by `run` and by `prove`'s trials alike (9.10 V1).
+pub const TAIL_CUT_WARMUP: std::time::Duration = std::time::Duration::from_millis(11_500);
+
 /// One OpenDAL operator: service, layers, read/write options, HTTP client settings.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -793,6 +797,12 @@ impl OperatorSpec {
     /// redacted while preserving `${ENV}` references (stored in reports, proves and run files).
     pub fn redacted(&self) -> Self {
         crate::model::spec::redact_operator(self)
+    }
+
+    /// The warm-up this operator's layers need before they act ([`TAIL_CUT_WARMUP`] with
+    /// `layers.tail_cut`), if any.
+    pub fn layer_warmup(&self) -> Option<std::time::Duration> {
+        self.layers.tail_cut.is_some().then_some(TAIL_CUT_WARMUP)
     }
 
     /// `read.concurrent` as OpenDAL applies it (1 when unset).

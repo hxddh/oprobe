@@ -1066,9 +1066,18 @@ fn waits_for_first_byte(q: &ReqRow) -> bool {
 
 fn tail_stragglers(c: &Ctx) -> Option<Finding> {
     let run = c.run;
-    if c.spec().layers.tail_cut.is_some() || run.reqs.len() < 50 {
+    if run.reqs.len() < 50 {
         return None;
     }
+    // A configured layer is judged on what it let through once it could act: past its blind
+    // first 10 s (9.9 dropped the finding whenever the layer was configured, V2).
+    let configured = c.spec().layers.tail_cut.is_some();
+    let acting_from_us = if configured {
+        ((crate::engine::stack::TAIL_CUT_BLIND_START.as_secs_f64() - c.r.workload.warmup_s) * 1e6)
+            as i64
+    } else {
+        i64::MIN
+    };
     // Sampled rows over-weigh the tail (the slowest, failed and throttled operations are
     // always kept): the run's exact distribution, else the rows weighted by what they stand
     // for.
@@ -1094,7 +1103,8 @@ fn tail_stragglers(c: &Ctx) -> Option<Finding> {
     }
     // T4: the requests themselves must wait for the first byte; a tail of retry backoff or
     // queueing has no stragglers to cut (the replay below only counts TTFB-bound requests).
-    let setup = remedy_setup(c.r);
+    let mut setup = remedy_setup(c.r);
+    setup.blind_until_us = acting_from_us;
     let mut apis: Vec<crate::trace::Api> = run.reqs.iter().map(|q| q.api).collect();
     apis.sort_by_key(|a| a.label());
     apis.dedup();
@@ -1115,7 +1125,9 @@ fn tail_stragglers(c: &Ctx) -> Option<Finding> {
         let over: Vec<&ReqRow> = run
             .reqs
             .iter()
-            .filter(|q| q.api == api && !q.is_error() && q.total_us > deadline)
+            .filter(|q| {
+                q.api == api && !q.is_error() && q.total_us > deadline && q.t_us >= acting_from_us
+            })
             .collect();
         let ttfb_bound = over.iter().filter(|q| waits_for_first_byte(q)).count();
         if over.len() < 3 || ttfb_bound * 2 < over.len() {
@@ -1203,10 +1215,17 @@ fn tail_stragglers(c: &Ctx) -> Option<Finding> {
         } else {
             Confidence::Medium
         },
-        cause: format!(
-            "{} requests wait far longer for the server's first byte than their peers (stragglers).",
-            join_and(&shares)
-        ),
+        cause: if configured {
+            format!(
+                "{} requests wait far longer for the server's first byte than their peers (stragglers), past the deadline of the TailCutLayer already configured.",
+                join_and(&shares)
+            )
+        } else {
+            format!(
+                "{} requests wait far longer for the server's first byte than their peers (stragglers).",
+                join_and(&shares)
+            )
+        },
         evidence: Evidence {
             text,
             values: values(&[
@@ -1930,7 +1949,14 @@ pub fn run_validity(r: &Report) -> Validity {
             error_ratio * 100.0,
             r.sla.max_error_ratio * 100.0
         ))
-    } else if !r.is_trace() && r.workload.warmup_s > 0.0 && window < r.workload.warmup_s {
+    } else if !r.is_trace()
+        && r.workload.warmup_s > 0.0
+        && window < r.workload.warmup_s
+        // A warm-up the operator's layers need (`tail_cut`, 9.10 V1) is not a misconfigured one.
+        && r.spec.profile.operator.layer_warmup().is_none_or(|need| {
+            r.workload.warmup_s > need.as_secs_f64() + 1e-6
+        })
+    {
         Some(format!(
             "the measurement window ({window:.1} s) is shorter than the warmup ({:.1} s)",
             r.workload.warmup_s
@@ -2119,6 +2145,26 @@ pub(crate) mod tests {
         );
         assert!(!t.evidence.op_ids.is_empty());
         assert!(!t.remedy.text.chars().any(|c| c.is_ascii_digit()), "{t:#?}");
+    }
+
+    /// A configured `TailCutLayer` does not hide stragglers it let through: past its blind
+    /// first 10 s they are still a finding (9.9 dropped the finding whenever the layer was
+    /// configured, so a run of a proven `op.toml` read "No finding" with p99 unchanged, V2).
+    /// Inside the blind start, the layer could not act, and nothing is judged.
+    #[test]
+    fn stragglers_past_a_configured_tail_cut_are_still_a_finding() {
+        let mut run = base();
+        run.report.spec.profile.operator.layers.tail_cut = Some(Default::default());
+        run.report.workload.warmup_s = 11.5;
+        let f = derive(&run);
+        let t = f
+            .iter()
+            .find(|x| x.code == "tail_stragglers")
+            .unwrap_or_else(|| panic!("{f:#?}"));
+        assert!(t.cause.contains("TailCutLayer"), "{}", t.cause);
+        run.report.workload.warmup_s = 0.5;
+        let f = derive(&run);
+        assert!(!f.iter().any(|x| x.code == "tail_stragglers"), "{f:#?}");
     }
 
     /// Through a transport the layer only wraps, an upload's slow "first byte" includes its

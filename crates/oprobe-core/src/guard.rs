@@ -654,6 +654,15 @@ pub fn target_ref(profile: &Profile) -> String {
 /// Warnings about a workload that would run but probably not as meant (AG-9): a warmup at
 /// least as long as the measurement window spends most of the run unmeasured.
 pub fn workload_warnings(profile: &Profile) -> Vec<String> {
+    // A warm-up a layer needs is not one to shorten (9.10 V1).
+    if let Some(need) = profile.operator.layer_warmup()
+        && profile.workload.warmup.get() >= need
+    {
+        return vec![format!(
+            "warming up {}: TailCutLayer cuts nothing in its first 10 s, so the run is measured after it",
+            crate::util::HumanDuration(need)
+        )];
+    }
     warmup_warning(profile).into_iter().collect()
 }
 

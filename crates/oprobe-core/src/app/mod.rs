@@ -474,6 +474,27 @@ impl App {
         Some((pooled(TrialKind::Baseline)?, pooled(TrialKind::Candidate)?))
     }
 
+    /// The run that verifies a saved operator (9.10, the loop's last step): the workload of
+    /// `spec`, the run it was proved on, against the operator file `file`. None of the run's
+    /// own operator values is repeated: the file holds the proven change, and a `--set` of an
+    /// old value would undo it. Comparing the two runs then shows what the prove expected.
+    pub fn verifying(&self, spec: &RunSpec, file: &str) -> RunRequest {
+        let (workload, set) = spec.replay();
+        let set = set
+            .into_iter()
+            .filter(|kv| {
+                let key = kv.split_once('=').map_or(kv.as_str(), |(k, _)| k);
+                !crate::model::spec::is_operator_path(key)
+            })
+            .collect();
+        RunRequest {
+            operators: vec![file.to_owned()],
+            workload,
+            set,
+            ..Default::default()
+        }
+    }
+
     /// The run that reproduces the workload a production trace recorded (9.9 L1/L2): its
     /// service, with [`crate::model::trace_file::reproduction`]'s settings (the preset and the
     /// concurrency in their fields, the rest as `--set` pairs). A workload like the trace's,
@@ -646,6 +667,12 @@ impl App {
     /// Compare two or more stored runs or `.oprobe` files side by side (`oprobe show A B`).
     pub fn compare(&self, r: &[RunRef], detail: bool) -> Result<Comparison> {
         runs::compare(self, r, detail)
+    }
+
+    /// What a stored prove of the first report expected of each later one that runs its
+    /// proven candidate, against what that run observed ([`runs::expectations`]).
+    pub fn expectations(&self, reports: &[&crate::model::Report]) -> Vec<String> {
+        runs::expectations(self, reports)
     }
 
     /// The stored prove `r` names (`oprobe show PROVE_ID`), or `None` when it names no prove.

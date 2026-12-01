@@ -588,6 +588,7 @@ static EN: &[(&str, &str)] = &[
     ("operator.copy_toml", "Copy TOML"),
     ("operator.save_toml", "Save to op.toml"),
     ("operator.saved_toml", "Saved to {}."),
+    ("operator.run_saved", "Run With Saved Operator"),
     ("operator.reset", "Reset"),
     ("operator.prove", "Prove"),
     (
@@ -1381,6 +1382,7 @@ static ZH: &[(&str, &str)] = &[
     ("operator.copy_toml", "复制 TOML"),
     ("operator.save_toml", "写入 op.toml"),
     ("operator.saved_toml", "已写入 {}。"),
+    ("operator.run_saved", "用保存的 Operator 运行"),
     ("operator.reset", "重置"),
     ("operator.prove", "证明"),
     (
