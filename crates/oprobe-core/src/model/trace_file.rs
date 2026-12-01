@@ -103,37 +103,169 @@ pub fn custom_endpoint(r: &Report) -> Option<String> {
 
 /// The run that profiles the service a trace recorded, to prove a remedy on (`oprobe run
 /// s3://bucket/root`, with `--set options.endpoint=…` when the requests went to a custom
-/// endpoint, `--preset …` when the recorded operations match a non-default preset, `-c` the
-/// operations the application kept in flight and `--object-size` the size it read or wrote
-/// whole); `None` when the file does not name the service.
+/// endpoint, then [`reproduction`]'s settings: `--preset`, `-c`, `--object-size` and the
+/// other keys as `--set`); `None` when the file does not name the service.
 pub fn run_command(r: &Report) -> Option<String> {
+    let (url, sets) = reproduction(r)?;
+    let mut c = format!("oprobe run {}", super::spec::shell_quote(&url));
+    for (key, value) in sets {
+        match key {
+            "preset" => c += &format!(" --preset {value}"),
+            "concurrency" => c += &format!(" -c {value}"),
+            "object_size" => c += &format!(" --object-size {value}"),
+            _ => {
+                c += &format!(
+                    " --set {}",
+                    super::spec::shell_quote(&format!("{key}={value}"))
+                )
+            }
+        }
+    }
+    Some(c)
+}
+
+/// The service a trace recorded and the `--set` settings, in order, of the run that reproduces
+/// its workload (9.9 L1): a workload *like* the trace's, from the existing workload keys, not a
+/// replay (a trace has none to replay).
+///
+/// - `options.endpoint` when the requests went to a custom endpoint;
+/// - `preset` for the dataset's shape, when the operations match a non-default one;
+/// - `concurrency`: the operations the application kept in flight;
+/// - `object_size`: what it read or wrote whole;
+/// - `mix`: its operations by count, a range read at the size it read and a write at the size
+///   it wrote (9.4–9.8 kept only the preset's mix: a 90/10 read/write application ran 60/30/10,
+///   and its range sizes were lost);
+/// - `objects` and `access` (`hotset:F/P`), when a hot key was found (`key_limit`,
+///   `repeated_reads`): the keys it read, and the share its hottest took.
+///
+/// `None` when the file does not name the service.
+pub fn reproduction(r: &Report) -> Option<(String, Vec<(&'static str, String)>)> {
     let url = &r.spec.operator_ref;
     if url.is_empty() || url.starts_with("unknown://") {
         return None;
     }
-    let mut c = format!("oprobe run {}", super::spec::shell_quote(url));
+    let mut sets: Vec<(&'static str, String)> = Vec::new();
     if let Some(e) = custom_endpoint(r) {
-        c += &format!(
-            " --set {}",
-            super::spec::shell_quote(&format!("options.endpoint={e}"))
-        );
+        sets.push(("options.endpoint", e));
     }
     let preset = inferred_preset(r);
     if let Some(preset) = preset {
-        c += &format!(" --preset {preset}");
+        sets.push(("preset", preset.to_owned()));
     }
-    // The traffic's shape, so the run reproduces it (9.4: the preset alone said nothing of
-    // the application's concurrency or object sizes).
     if let Some(n) = observed_concurrency(r) {
-        c += &format!(" -c {n}");
+        sets.push(("concurrency", n.to_string()));
     }
     if preset != Some("range-reads")
         && preset != Some("list-stat")
         && let Some(size) = observed_object_size(r)
     {
-        c += &format!(" --object-size {size}");
+        sets.push(("object_size", size.to_string()));
     }
-    Some(c)
+    let mix = observed_mix(r);
+    if !mix.is_empty()
+        && let Ok(json) = serde_json::to_string(&mix)
+    {
+        sets.push(("mix", json));
+    }
+    if let Some((objects, access)) = observed_hotset(r) {
+        sets.push(("objects", objects.to_string()));
+        sets.push(("access", access));
+    }
+    Some((url.clone(), sets))
+}
+
+/// The operations of a trace as a workload mix: each verb a workload can issue, weighted by its
+/// share of the operations (in percent, at least 1); a range read at the size it read, a write
+/// at the size it wrote.
+fn observed_mix(r: &Report) -> Vec<crate::config::OpSpec> {
+    use crate::config::{OpKind, OpSpec};
+    let size = |bytes: f64| {
+        let unit = if bytes >= (1u64 << 20) as f64 {
+            1u64 << 20
+        } else {
+            1u64 << 10
+        };
+        crate::util::ByteSize(((bytes / unit as f64).round().max(1.0) as u64) * unit)
+    };
+    let kinds: Vec<(OpKind, u64)> = r
+        .verbs
+        .iter()
+        .filter(|v| v.count > 0)
+        .filter_map(|v| {
+            let kind = match v.verb.as_str() {
+                "read.full" | "read" => OpKind::Read { size: None },
+                "read.range" => OpKind::Read {
+                    size: Some(size(v.bytes_per_op)),
+                },
+                "write" => OpKind::Write {
+                    size: size(v.bytes_per_op),
+                },
+                "write.multipart" => OpKind::MultipartWrite {
+                    size: size(v.bytes_per_op),
+                },
+                "stat" => OpKind::Stat,
+                "list" => OpKind::List { recursive: false },
+                "copy" => OpKind::Copy,
+                d if d.starts_with("delete") => OpKind::Delete { batch: 1 },
+                _ => return None,
+            };
+            Some((kind, v.count))
+        })
+        .collect();
+    let total: u64 = kinds.iter().map(|k| k.1).sum();
+    if total == 0 {
+        return Vec::new();
+    }
+    let mut mix: Vec<OpSpec> = Vec::new();
+    for (op, count) in kinds {
+        let weight = ((count as f64 * 100.0 / total as f64).round() as u32).max(1);
+        match mix.iter_mut().find(|m| m.op == op) {
+            Some(m) => m.weight += weight,
+            None => mix.push(OpSpec { weight, op }),
+        }
+    }
+    mix
+}
+
+/// The keys a trace read and its hot set as `hotset:F/P`, when a hot key was found (a
+/// `key_limit` or `repeated_reads` finding): `F` the share of the keys at least twice as
+/// popular as an even spread, `P` the share of the requests they took. The keys are the first
+/// reads of a key (`cold`), at least 2 and at most 1 000. `None` without such a finding, or
+/// when the keys are not skewed.
+fn observed_hotset(r: &Report) -> Option<(u64, String)> {
+    if !r
+        .findings
+        .iter()
+        .any(|f| matches!(f.code.as_str(), "key_limit" | "repeated_reads"))
+    {
+        return None;
+    }
+    let keys = r
+        .dimensions
+        .cold_warm
+        .iter()
+        .find(|s| s.key == "cold")
+        .map(|s| s.ops_count)?;
+    if keys < 2 {
+        return None;
+    }
+    let even = 1.0 / keys as f64;
+    let hot: Vec<f64> = r
+        .dimensions
+        .hot_keys
+        .iter()
+        .map(|k| k.share_ratio)
+        .filter(|s| *s >= 2.0 * even)
+        .collect();
+    let fraction = hot.len() as f64 / keys as f64;
+    let probability: f64 = hot.iter().sum::<f64>().min(0.99);
+    if hot.is_empty() || probability <= fraction * 1.5 {
+        return None;
+    }
+    let objects = keys.clamp(2, 1_000);
+    // At least one hot key of the objects the run generates.
+    let fraction = fraction.max(1.0 / objects as f64);
+    Some((objects, format!("hotset:{fraction:.3}/{probability:.2}")))
 }
 
 /// The operations the application kept in flight on average (Little's law: the rate of each
@@ -582,18 +714,83 @@ mod tests {
             verb("read.full", 4000, 400.0, 30.0, 1.6e6),
             verb("stat", 500, 50.0, 20.0, 0.0),
         ];
+        // 9.9 L1: and its mix, 89 % reads and 11 % stats.
         assert_eq!(
             run_command(&r).unwrap(),
-            "oprobe run s3://bkt/data -c 13 --object-size 2MiB"
+            r#"oprobe run s3://bkt/data -c 13 --object-size 2MiB --set 'mix=[{"weight":89,"op":"read"},{"weight":11,"op":"stat"}]'"#
         );
         r.verbs[0].bytes_per_op = 60_000.0;
-        assert!(run_command(&r).unwrap().ends_with("--object-size 59KiB"));
-        // Range reads: what moved is the range, not the object.
+        assert!(run_command(&r).unwrap().contains("--object-size 59KiB"));
+        // Range reads: what moved is the range, not the object; the run reads ranges of it.
         r.verbs = vec![verb("read.range", 900, 90.0, 10.0, 8192.0)];
         assert_eq!(
             run_command(&r).unwrap(),
-            "oprobe run s3://bkt/data --preset range-reads -c 1"
+            r#"oprobe run s3://bkt/data --preset range-reads -c 1 --set 'mix=[{"weight":100,"op":"read","size":"8KiB"}]'"#
         );
+    }
+
+    /// 9.9 L1: the run a trace names reproduces its mix, range sizes and hot keys, with keys
+    /// `--set` takes; a run of it applies them.
+    #[test]
+    fn the_reproduction_keeps_the_mix_ranges_and_hot_keys() {
+        let mut r = crate::report::fixture::report();
+        r.spec.operator_ref = "s3://bkt/data".into();
+        r.network.remotes.clear();
+        let verb = |name: &str, count: u64, bytes: f64| crate::trace::VerbStats {
+            verb: name.into(),
+            count,
+            ops_per_s: count as f64 / 10.0,
+            latency: crate::trace::Quantiles {
+                mean: 10.0,
+                ..Default::default()
+            },
+            bytes_per_op: bytes,
+            ..Default::default()
+        };
+        r.verbs = vec![
+            verb("read.range", 900, 256.0 * 1024.0),
+            verb("write", 100, 64.0 * 1024.0),
+        ];
+        r.findings.push(crate::model::Finding {
+            code: "key_limit".into(),
+            ..Default::default()
+        });
+        r.dimensions.cold_warm = vec![crate::model::DimensionSlice {
+            key: "cold".into(),
+            ops_count: 200,
+            ..Default::default()
+        }];
+        r.dimensions.hot_keys = (0..20)
+            .map(|i| crate::model::HotKey {
+                key: format!("k{i}"),
+                share_ratio: if i < 4 { 0.15 } else { 0.002 },
+                ..Default::default()
+            })
+            .collect();
+        let (url, sets) = reproduction(&r).unwrap();
+        assert_eq!(url, "s3://bkt/data");
+        let get = |k: &str| sets.iter().find(|s| s.0 == k).map(|s| s.1.clone());
+        assert_eq!(
+            get("mix").unwrap(),
+            r#"[{"weight":90,"op":"read","size":"256KiB"},{"weight":10,"op":"write","size":"64KiB"}]"#
+        );
+        assert_eq!(get("objects").unwrap(), "200");
+        assert_eq!(get("access").unwrap(), "hotset:0.020/0.60");
+        let mut o = crate::model::spec::Overrides::new();
+        for (k, v) in &sets {
+            o.set(k, v).unwrap();
+        }
+        let mut p = crate::config::Profile::from_url(&url);
+        o.apply(&mut p, &mut None).unwrap();
+        assert_eq!(p.workload.mix.len(), 2);
+        assert!(matches!(
+            p.workload.access,
+            crate::config::Access::Hotset { .. }
+        ));
+        // Without a hot-key finding, the access stays even.
+        r.findings.clear();
+        let (_, sets) = reproduction(&r).unwrap();
+        assert!(!sets.iter().any(|s| s.0 == "access"));
     }
 
     #[test]

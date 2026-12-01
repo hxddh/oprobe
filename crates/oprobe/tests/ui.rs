@@ -1479,3 +1479,65 @@ fn run_again_on_a_real_target_keeps_what_the_form_has_no_field_for() {
     assert_eq!(third.profile.workload.preset.slug(), "list-stat");
     assert_eq!(third.profile.workload.rate, None);
 }
+
+/// 9.9 L2: a production trace has nothing to prove a change on: Operator offers Reproduce in
+/// Prove's place, which opens New Run on a workload like the trace's (its mix, its sizes, its
+/// concurrency), planned first; the run it starts keeps that workload.
+#[test]
+fn a_trace_reproduces_its_workload_from_operator() {
+    let cx = Ctx::new();
+    let file = cx.dir.path().join("prod.oprobe");
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let (layer, handle) = oprobe::trace::layer(oprobe::trace::Config::default());
+        let op = opendal::Operator::new(opendal::services::Memory::default())
+            .unwrap()
+            .layer(layer);
+        for i in 0..20 {
+            op.write(&format!("logs/k{i}"), vec![7u8; 4096])
+                .await
+                .unwrap();
+        }
+        for _ in 0..4 {
+            for i in 0..20 {
+                op.read(&format!("logs/k{i}")).await.unwrap();
+            }
+        }
+        handle.save(&file).unwrap();
+    });
+    cx.launch(Some(file.to_string_lossy().into_owned()));
+    let mut app = cx.start();
+    choose(&mut app, "English");
+    wait_long(&mut app, "id:profile");
+    app.press_key("ctrl+2").unwrap();
+    wait_long(&mut app, "id:operator");
+    wait_long(&mut app, "id:reproduce");
+    assert!(
+        !has(&app, "id:prove-start"),
+        "a trace has nothing to prove on"
+    );
+    app.press("id:reproduce").unwrap();
+    wait_long(&mut app, "id:new-run-dialog");
+    wait_long(&mut app, "text:/^oprobe run memory:\\/\\/ .*mix=/");
+    app.clear("id:run-duration").unwrap();
+    app.type_text("id:run-duration", "300ms").unwrap();
+    wait_long(&mut app, "text:Review Plan");
+    app.press("id:run-start").unwrap();
+    wait_long(&mut app, "id:run-plan-ready");
+    app.press("id:run-start").unwrap();
+    wait_for_runs(&cx, &mut app, 1);
+    let spec = &svc_specs(&cx)[0];
+    let mix = &spec.profile.workload.mix;
+    // 20 writes and 80 reads of 4 KiB: the trace's mix, not the preset's 60/30/10.
+    assert_eq!(mix.len(), 2, "{mix:?}");
+    let weight = |write: bool| {
+        mix.iter()
+            .find(|m| matches!(m.op, oprobe::config::OpKind::Write { .. }) == write)
+            .map(|m| m.weight)
+    };
+    assert_eq!(
+        (weight(false), weight(true)),
+        (Some(80), Some(20)),
+        "{mix:?}"
+    );
+}

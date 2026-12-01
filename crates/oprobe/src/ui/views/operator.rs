@@ -344,9 +344,26 @@ fn prove(
     edited_spec: Edited,
     stored_proves: Vec<crate::ui::jobs::Proved>,
 ) -> View {
+    // A trace has nothing to prove a change on: Reproduce takes Prove's place (9.9 L2).
+    if is_trace {
+        return section(tr("operator.prove"))
+            .test_id("prove")
+            .child(small(tr("operator.reproduce_hint")))
+            .child(
+                view().flex_row().child(view().flex_1()).child(
+                    btn(
+                        tr("operator.reproduce"),
+                        || Kind::Primary,
+                        move || s.reproduce(),
+                    )
+                    .disabled(move || s.running())
+                    .test_id("reproduce"),
+                ),
+            )
+            .into();
+    }
     let can_prove = move || {
-        !is_trace
-            && edited_spec.with(|(_, bad)| bad.is_none())
+        edited_spec.with(|(_, bad)| bad.is_none())
             && (has_remedies || s.edits.with(|e| !e.is_empty()))
     };
     let history =

@@ -597,6 +597,11 @@ static EN: &[(&str, &str)] = &[
     ("operator.objective", "Objective"),
     ("operator.budget", "Budget"),
     ("operator.prove_run", "Prove"),
+    ("operator.reproduce", "Reproduce This Workload"),
+    (
+        "operator.reproduce_hint",
+        "A production trace has no workload of its own to prove a change on. Reproduce runs one like it against the same service (its operation mix, range sizes, hot keys and concurrency), planned first; prove a change on that run.",
+    ),
     ("operator.trials", "{} trials finished"),
     ("operator.pair", "Pair {}"),
     ("operator.pairs_count", "{} pairs of trials"),
@@ -1379,6 +1384,11 @@ static ZH: &[(&str, &str)] = &[
     ("operator.objective", "目标"),
     ("operator.budget", "预算"),
     ("operator.prove_run", "证明"),
+    ("operator.reproduce", "复现此负载"),
+    (
+        "operator.reproduce_hint",
+        "生产 trace 本身没有可用来证明改动的负载。「复现此负载」会对同一服务运行一个与它相似的负载（操作比例、range 大小、热点 key 和并发），先给出计划；再在那次运行上证明改动。",
+    ),
     ("operator.trials", "已完成 {} 次试验"),
     ("operator.pair", "第 {} 对"),
     ("operator.pairs_count", "{} 对试验"),

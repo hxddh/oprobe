@@ -947,17 +947,7 @@ impl Store {
         let f = self.form;
         let report = &cur.rows.0.report;
         if report.is_trace() {
-            batch(|| {
-                f.operator.set(cur.operator_ref.clone());
-                if let Some(p) = PRESETS.iter().find(|p| **p == cur.preset) {
-                    f.preset.set(p);
-                }
-                f.existing.set(String::new());
-            });
-            self.dialog.set(Some(Dialog::NewRun));
-            if !untracked(|| self.form_is_lab()) {
-                self.plan_run();
-            }
+            self.reproduce();
             return;
         }
         let request = self.app().replaying(&report.spec);
@@ -988,6 +978,45 @@ impl Store {
             self.replay.replace(None);
         } else {
             self.dialog.set(Some(Dialog::NewRun));
+            self.plan_run();
+        }
+    }
+
+    /// Reproduce the workload of the selected production trace (9.9 L2): New Run opens on the
+    /// run `App::reproducing` names (its service, mix, range sizes, hot keys, concurrency),
+    /// planned first on a real target, as every run of one is. A trace that does not name its
+    /// service opens New Run on what it has.
+    pub fn reproduce(&self) {
+        let Some(cur) = self.current.get_untracked() else {
+            return;
+        };
+        let f = self.form;
+        let report = &cur.rows.0.report;
+        let request = self.app().reproducing(report);
+        let shown = request.as_ref().map(RunForm::of);
+        batch(|| {
+            f.operator.set(
+                shown
+                    .as_ref()
+                    .and_then(|s| s.operators.first().cloned())
+                    .unwrap_or_else(|| cur.operator_ref.clone()),
+            );
+            let preset = shown.as_ref().and_then(|s| s.preset.clone());
+            if let Some(p) = PRESETS.iter().find(|p| Some(**p) == preset.as_deref()) {
+                f.preset.set(p);
+            }
+            f.concurrency.set(
+                shown
+                    .as_ref()
+                    .and_then(|s| s.concurrency)
+                    .map(|c| c.to_string())
+                    .unwrap_or_default(),
+            );
+            f.existing.set(String::new());
+        });
+        self.replay.replace(request);
+        self.dialog.set(Some(Dialog::NewRun));
+        if !untracked(|| self.form_is_lab()) {
             self.plan_run();
         }
     }

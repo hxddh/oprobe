@@ -447,6 +447,34 @@ impl App {
         }
     }
 
+    /// The run that reproduces the workload a production trace recorded (9.9 L1/L2): its
+    /// service, with [`crate::model::trace_file::reproduction`]'s settings (the preset and the
+    /// concurrency in their fields, the rest as `--set` pairs). A workload like the trace's,
+    /// not a replay: a trace has none. `None` for a run that is not a trace, or a trace that
+    /// does not name its service.
+    pub fn reproducing(&self, report: &crate::model::Report) -> Option<RunRequest> {
+        if !report.is_trace() {
+            return None;
+        }
+        let (url, sets) = crate::model::trace_file::reproduction(report)?;
+        let mut req = RunRequest::new([url]);
+        for (key, value) in sets {
+            match key {
+                "preset" => req.workload.preset = Some(value),
+                "concurrency" => req.workload.concurrency = value.parse().ok(),
+                _ => req.set.push(format!("{key}={value}")),
+            }
+        }
+        // Named, so a form that shows the preset keeps the rest of the workload.
+        req.workload.preset.get_or_insert_with(|| {
+            serde_json::to_value(crate::config::Preset::default())
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_default()
+        });
+        Some(req)
+    }
+
     /// Resolve and validate the profile of every operator of `req`.
     pub fn resolve(&self, req: &RunRequest) -> Result<Vec<Resolved>> {
         if req.operators.is_empty() {
