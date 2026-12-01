@@ -72,7 +72,11 @@ request ID. Object keys are never stored: an operation's key is its first path s
 32 bytes) and a hash of the whole key (`logs/#3f2a…`), so a top-level directory name can be in
 the file, but not a key; an error text has every path it names hashed the same way (OpenDAL's
 `path`, `from`, `to` and `source`, a key in a URL however it is encoded, and the path of every
-URL, and its query values that name a key (`prefix`, `name`, `marker`, …), known key or not). Request IDs and remote addresses are. Credentials never are: the
+URL, and its query values that name a key (`prefix`, `name`, `marker`, a listing's cursor, …),
+known key or not, also for a request that belongs to no operation). Request IDs and remote
+addresses are, and so is the endpoint the requests were addressed to (`https://host`, the
+service's own host for AWS, GCS or Azure, which is not used), so that the trace reproduces
+against the same service. Credentials never are: the
 text of a failed request or operation loses the credentials it carries
 ([what is removed](#what-is-removed-from-a-text): the signature and token of a presigned or SAS
 URL included, with or without a URL around them) when it is recorded, so neither an

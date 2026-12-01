@@ -229,18 +229,24 @@ and the noise floor around no change, until the sequential test decides: **impro
 **worse** or **inconclusive**. Below, A's and B's latency tails, each pooled over all its
 trials, on one chart. **Copy** puts the winning diff (Rust or TOML) on the clipboard; when
 the run came from an `op.toml` file, **Save to op.toml** writes the proven change back to it in
-place (preserving credentials and `${ENV}` references).
+place (preserving credentials and `${ENV}` references). The notice then offers **Run With
+Saved Operator**: New Run on the saved file with the run's own workload (the run itself keeps
+the operator it ran with). When that run ends it opens beside the run it was proved on, and
+Compare says what the prove expected and what this run observed. A change that needs
+`TailCutLayer` warms up past the layer's first 10 s, in that run as in the trials.
 
 On a **production trace** there is no workload to prove a change on, and **Reproduce This
 Workload** takes Prove's place. It opens New Run on a run like the trace's against the same
 service: its operation mix, the sizes it read in ranges and wrote, its hot keys (as
 `hotset:F/P`, when the trace showed a hot key), its concurrency and object size, the command
 the trace's finding names (`oprobe show FILE`). A real target is planned first, as any run of
-one. Prove a change on the run it makes, and compare that run with the trace.
+one. Compare that run with the trace: it marks each of the trace's findings as reproduced or not
+(✓ / ✗), and says what to raise when one is missing. Prove on the run once it reproduces the
+trace's problem.
 
 **Compare.** Two runs, or the operators of one multi-operator run, side by side: goodput,
-bandwidth, requests per second, latency p50 / p99 / p99.9, failed operations, retries, throttled
-responses, the stage split and the findings of each, with their goodput, p99 and requests per
+bandwidth, requests per second, latency p50 / p99 / p99.9, failed operations, retries and
+throttled responses per second (runs of different lengths compare), the stage split and the findings of each, with their goodput, p99 and requests per
 second over time and their latency tails drawn on one chart each, and each backend API's
 requests and TTFB p99 in every run. Shares (errors, throttled) change by percentage
 points. The changes are shown in a neutral colour, never as better or worse: each column is a

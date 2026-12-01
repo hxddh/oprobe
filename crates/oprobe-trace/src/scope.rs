@@ -45,7 +45,7 @@ pub fn note_backend_request() {
 pub struct CacheFetches {
     pending: std::sync::atomic::AtomicUsize,
     next: AtomicU64,
-    map: Mutex<std::collections::HashMap<String, Vec<(u64, Arc<OpScope>, Arc<AtomicU64>)>>>,
+    map: Mutex<std::collections::HashMap<String, Vec<Waiting>>>,
 }
 
 impl std::fmt::Debug for CacheFetches {
@@ -53,6 +53,9 @@ impl std::fmt::Debug for CacheFetches {
         f.write_str("CacheFetches")
     }
 }
+
+/// A lookup waiting on a fetch: its registration token, its operation and its probe.
+type Waiting = (u64, Arc<OpScope>, Arc<AtomicU64>);
 
 /// A lookup's registration in [`CacheFetches`]: removed when dropped.
 pub struct CacheFetchGuard {

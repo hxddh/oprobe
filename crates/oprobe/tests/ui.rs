@@ -340,7 +340,11 @@ fn proven_change_saves_back_to_op_toml() {
     assert!(
         texts
             .iter()
-            .any(|t| t.contains("op.toml --preset small-files") && !t.contains("layers.")),
+            // A Windows path is quoted (`'C:\…\op.toml' --preset …`).
+            .any(|t| t.starts_with("oprobe run ")
+                && t.contains("op.toml")
+                && t.contains("--preset small-files")
+                && !t.contains("layers.")),
         "{texts:?}"
     );
     app.press("id:run-start").unwrap();

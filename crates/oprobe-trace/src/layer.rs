@@ -857,7 +857,7 @@ impl Drop for CacheObserveStream {
 
 /// Placed beneath a cache layer: a call that arrives without an operation, on a path a cache
 /// lookup waits for, is that lookup's fetch, run on the cache's own task
-/// ([`crate::scope::CacheFetches`], 9.10 T1). It runs in the lookup's operation, and its
+/// (the recorder's cache-fetch registry, 9.10 T1). It runs in the lookup's operation, and its
 /// backend requests mark the lookup a miss.
 #[derive(Clone)]
 pub struct CacheFetchLayer {

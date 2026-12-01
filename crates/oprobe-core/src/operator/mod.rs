@@ -183,7 +183,7 @@ pub struct Retry {
     pub jitter: bool,
     pub min_delay: HumanDuration,
     pub max_delay: HumanDuration,
-    /// Written as typed (`1.1`, not the f32's `1.100000023841858`, 9.10 F8).
+    // Written as typed (`1.1`, not the f32's `1.100000023841858`, 9.10 F8).
     #[serde(serialize_with = "f32_as_typed")]
     pub factor: f32,
 }
