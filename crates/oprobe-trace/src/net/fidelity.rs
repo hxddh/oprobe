@@ -1064,7 +1064,7 @@ impl Finisher {
         // credentials and key included); the scope and the recorder clean it again, harmlessly.
         match scope {
             Some(s) => s.clean(&mut record),
-            None => record.redact(),
+            None => record.clean_unscoped(),
         }
         match scope {
             Some(s) => s.push_request(record),

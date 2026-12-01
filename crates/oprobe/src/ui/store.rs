@@ -934,6 +934,19 @@ impl Store {
                                 outcome: Some(Outcome::Proved(Box::new(p))),
                                 ..Default::default()
                             });
+                        // The objective follows the run's top finding, as `show`'s `next` does
+                        // (9.10 B6: it kept the last prove's), unless a prove of it is running.
+                        if !s.prove_run_id.with(|r| r.as_deref() == Some(m.id.as_str())) {
+                            s.objective.set(
+                                m.rows
+                                    .0
+                                    .report
+                                    .findings
+                                    .first()
+                                    .map(|f| ProveObjective::of_finding(&f.code))
+                                    .unwrap_or_default(),
+                            );
+                        }
                         s.current.set(Some(Rc::new(m)));
                         s.edits.set(BTreeMap::new());
                         s.prove_finding.set(None);
@@ -1401,6 +1414,12 @@ impl Store {
         let Some(cur) = self.current.get_untracked() else {
             return;
         };
+        // A trace has no workload to prove on: its remedies are proved on a reproduction
+        // (9.10 B5: the finding's button, the menu and the shortcut reached core's refusal).
+        if cur.rows.0.report.is_trace() {
+            self.reproduce();
+            return;
+        }
         let with = data::prove_with(&self.edits.get_untracked());
         let finding = if with.is_empty() {
             self.prove_finding.get_untracked()

@@ -824,6 +824,15 @@ fn decode_path(path: &str) -> String {
         .map_or_else(|_| path.to_owned(), |p| p.into_owned())
 }
 
+/// The options a target URL names: its bucket or container, and its root.
+const NAMED_BY_URL: [&str; 5] = ["bucket", "container", "filesystem", "share_name", "root"];
+
+/// Whether two values of a bucket or a root name the same place (`/x` is `x/`; `/` is none).
+fn same_place(a: &str, b: &str) -> bool {
+    let norm = |s: &str| s.trim_matches('/').to_owned();
+    norm(a).is_empty() || norm(a) == norm(b)
+}
+
 fn root_twice(raw: &str) -> anyhow::Error {
     crate::input::invalid(format!(
         "`{raw}` names its root twice: in its path and in `?root=`"
@@ -1076,6 +1085,19 @@ impl TargetSpec {
                 .ok_or_else(|| invalid("target needs either `url` or `scheme`"))?;
             let mut base = Self::from_url(url)?;
             for (k, v) in &self.options {
+                // What the URL names (its bucket, container, root) is not named again
+                // differently: the run would go where its report says it did not (9.10 F5).
+                if let Some(given) = base.options.get(k)
+                    && NAMED_BY_URL.contains(&k.as_str())
+                    && !same_place(given, v)
+                {
+                    return Err(crate::input::invalid(format!(
+                        "`{}` names {k} `{given}`, and option `{k}` names `{v}`",
+                        crate::util::redact_url(url)
+                    ))
+                    .with_hint(format!("name the {k} once: in the URL, or in `options.{k}` with a URL that names none"))
+                    .into());
+                }
                 base.options.insert(k.clone(), v.clone());
             }
             base.insecure = self.insecure;
@@ -1828,6 +1850,35 @@ mod fs_url_tests {
     }
 
     /// 9.5 C7: a path is percent-decoded, for every scheme; a root named twice is refused.
+    /// An option that names what the URL already names, differently (`--set options.root` on
+    /// `fs:///a`, `options.bucket` on `s3://a`), is refused: 9.9 used the option and printed
+    /// the URL, so a run wrote where its report said it did not (F5). The same value, or an
+    /// option where the URL names none, is fine.
+    #[test]
+    fn an_option_cannot_contradict_the_url() {
+        let target = |url: &str, k: &str, v: &str| {
+            let mut t = TargetSpec {
+                url: Some(url.into()),
+                ..Default::default()
+            };
+            t.options.insert(k.into(), v.into());
+            t.normalized().map(|_| ())
+        };
+        for (url, k, v) in [
+            ("s3://a/x", "bucket", "b"),
+            ("fs:///tmp/a", "root", "/tmp/b"),
+            ("s3://a/x", "root", "/y"),
+            ("azblob://c/x", "container", "d"),
+        ] {
+            let e = target(url, k, v).unwrap_err().to_string();
+            assert!(e.contains("names"), "{url} {k}: {e}");
+        }
+        target("s3://a/x", "bucket", "a").unwrap();
+        target("s3://a/x", "root", "/x/").unwrap();
+        target("memory://", "root", "/keep").unwrap();
+        target("s3://a", "root", "/y").unwrap();
+    }
+
     #[test]
     fn paths_are_percent_decoded_and_the_root_is_named_once() {
         assert_eq!(root("fs:///x/a%20b"), "/x/a b");

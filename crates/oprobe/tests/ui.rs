@@ -1536,7 +1536,8 @@ fn a_trace_reproduces_its_workload_from_operator() {
         !has(&app, "id:prove-start"),
         "a trace has nothing to prove on"
     );
-    app.press("id:reproduce").unwrap();
+    // The Prove shortcut on a trace reproduces it too (9.10 B5: it reached core's refusal).
+    app.press_key("ctrl+shift+p").unwrap();
     wait_long(&mut app, "id:new-run-dialog");
     wait_long(&mut app, "text:/^oprobe run memory:\\/\\/ .*mix=/");
     app.clear("id:run-duration").unwrap();

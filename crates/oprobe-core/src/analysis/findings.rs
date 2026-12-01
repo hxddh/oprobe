@@ -449,8 +449,16 @@ fn halves_agree(c: &Ctx, kind: HypothesisKind) -> bool {
             },
             &inputs,
         );
-        super::hypothesis::selected(&hs).is_some_and(|s| s.kind == kind)
+        super::hypothesis::selected(&hs).is_some_and(|s| same_finding(s.kind, kind))
     })
+}
+
+/// Whether two limit models raise the same finding: a rate that changes once (`TimeVarying`)
+/// lies in one half of the window, where the other half sees one rate (`RateLimit`), and both
+/// are `rate_limit` (9.10 A2: such a limit could never be High).
+fn same_finding(a: HypothesisKind, b: HypothesisKind) -> bool {
+    use HypothesisKind::{RateLimit, TimeVarying};
+    a == b || matches!((a, b), (RateLimit, TimeVarying) | (TimeVarying, RateLimit))
 }
 
 /// Client CPU busy share of its cores.
@@ -2145,6 +2153,16 @@ pub(crate) mod tests {
         );
         assert!(!t.evidence.op_ids.is_empty());
         assert!(!t.remedy.text.chars().any(|c| c.is_ascii_digit()), "{t:#?}");
+    }
+
+    #[test]
+    fn a_changing_rate_and_one_rate_agree_across_the_halves() {
+        use HypothesisKind::*;
+        assert!(same_finding(TimeVarying, RateLimit));
+        assert!(same_finding(RateLimit, TimeVarying));
+        assert!(same_finding(KeyLimit, KeyLimit));
+        assert!(!same_finding(InflightLimit, RateLimit));
+        assert!(!same_finding(TimeVarying, InflightLimit));
     }
 
     /// A configured `TailCutLayer` does not hide stragglers it let through: past its blind

@@ -205,13 +205,22 @@ pub fn reproduction(r: &Report) -> Option<(String, Vec<(&'static str, String)>)>
     if let Some(n) = observed_concurrency(r) {
         sets.push(("concurrency", n.to_string()));
     }
+    let mix = observed_mix(r);
+    // The largest range read: objects hold it, or the range reads a whole object (9.10 F6).
+    let largest_range = mix
+        .iter()
+        .filter_map(|o| match o.op {
+            crate::config::OpKind::Read { size: Some(s) } => Some(s.0),
+            _ => None,
+        })
+        .max();
     if preset != Some("range-reads")
         && preset != Some("list-stat")
         && let Some(size) = observed_object_size(r)
     {
+        let size = crate::util::ByteSize(size.0.max(largest_range.unwrap_or(0)));
         sets.push(("object_size", size.to_string()));
     }
-    let mix = observed_mix(r);
     if !mix.is_empty()
         && let Ok(json) = serde_json::to_string(&mix)
     {
@@ -870,6 +879,10 @@ mod tests {
         );
         assert_eq!(get("objects").unwrap(), "200");
         assert_eq!(get("access").unwrap(), "hotset:0.020/0.60");
+        // Objects hold the ranges read from them (9.9 sized them from the 64 KiB writes, so a
+        // 256 KiB range read a whole object, F6).
+        let size: crate::util::ByteSize = get("object_size").unwrap().parse().unwrap();
+        assert!(size.0 >= 256 << 10, "{size}");
         let mut o = crate::model::spec::Overrides::new();
         for (k, v) in &sets {
             o.set(k, v).unwrap();

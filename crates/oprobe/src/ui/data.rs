@@ -268,7 +268,7 @@ impl ProfileModel {
 
     /// The latency distribution of one verb (`None`, or a verb without rows: every verb).
     pub fn cdf_for(&self, verb: Option<&str>) -> view::LatencyCdf {
-        verb.and_then(|v| view::LatencyCdf::for_verb(&self.rows.0.report, v))
+        verb.and_then(|v| view::LatencyCdf::of_verb(&self.rows.0, v))
             .unwrap_or_else(|| self.cdf.clone())
     }
 
@@ -875,9 +875,17 @@ pub fn compare_rows(ps: &[ProfileModel]) -> Vec<MetricRow> {
         row("p99", false, |p| p.p99_ms),
         row("p999", false, |p| p.p999_ms),
         row("errors", false, |p| p.error_ratio),
-        row("failed", false, |p| p.retry.failed_ops_count as f64),
-        row("retries", false, |p| p.retry.retries_count as f64),
-        row("throttled_count", false, |p| p.throttled_count as f64),
+        // Per second: runs of different lengths (a trace and its reproduction) compare their
+        // rates, not their totals (9.10 B9: a 10 min trace read "retries −95 %" beside 30 s).
+        row("failed", false, |p| {
+            crate::util::ratio(p.retry.failed_ops_count as f64, p.window_s)
+        }),
+        row("retries", false, |p| {
+            crate::util::ratio(p.retry.retries_count as f64, p.window_s)
+        }),
+        row("throttled_count", false, |p| {
+            crate::util::ratio(p.throttled_count as f64, p.window_s)
+        }),
         row("throttled", false, |p| p.throttled_ratio),
     ]
 }

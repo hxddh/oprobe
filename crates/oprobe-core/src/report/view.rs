@@ -1046,6 +1046,11 @@ fn window_points(r: &Report) -> std::borrow::Cow<'_, [crate::trace::TimelinePoin
     let mut pts: Vec<crate::trace::TimelinePoint> = r.timeline[..inside].to_vec();
     let last_i = pts.len() - 1;
     let width = interval_width(r, &pts[last_i], true);
+    // The drain's events happened over the drain too: the last interval carries their rate
+    // over both, not all of them over its own short width (9.10 B4: a run stopped early ended
+    // in a fake surge, 347 retries/s against 56/s).
+    let drain_s: f64 = r.timeline[inside..].iter().map(interval_len).sum();
+    let share = width / (width + drain_s).max(1e-9);
     let p = &mut pts[last_i];
     for s in &r.timeline[inside..] {
         p.errors += s.errors;
@@ -1069,6 +1074,19 @@ fn window_points(r: &Report) -> std::borrow::Cow<'_, [crate::trace::TimelinePoin
                 });
             }
         }
+    }
+    let scale = |all: u64| (all as f64 * share).round() as u64;
+    p.errors = scale(p.errors);
+    p.throttled = scale(p.throttled);
+    p.throttled_ops = scale(p.throttled_ops);
+    p.retries_count = scale(p.retries_count);
+    p.missed_arrivals = scale(p.missed_arrivals);
+    p.new_connections = scale(p.new_connections);
+    p.requests_count = scale(p.requests_count);
+    // Started operations are the interval's own; only the events are spread.
+    for v in &mut p.verbs {
+        v.errors_count = scale(v.errors_count);
+        v.throttled_count = scale(v.throttled_count);
     }
     p.requests_per_s = p.requests_count as f64 / width.max(1e-9);
     std::borrow::Cow::Owned(pts)
@@ -2309,6 +2327,20 @@ impl LatencyCdf {
             .map(|o| (o.latency_us, w.get(&o.op_id).copied().unwrap_or(1.0)))
             .collect();
         (!lat.is_empty()).then(|| super::range::Weighted::new(lat).cdf(!sampled))
+    }
+
+    /// The distribution of one verb over the window: exact from the rows when every operation
+    /// was kept, else [`Self::for_verb`]'s buckets (9.10 B1: the app always read the buckets,
+    /// and marked a p99 of 3.02 s at the 5 s bound beside a table that said 3.02 s).
+    pub fn of_verb(run: &Run, verb: &str) -> Option<Self> {
+        let s = &run.report.sampling;
+        let complete = s.seen_ops_count == 0 || s.kept_ops_count >= s.seen_ops_count;
+        if complete
+            && let Some(c) = Self::of_range_verb(run, 0.0, run.report.run.window_s.max(1e-6), verb)
+        {
+            return Some(c);
+        }
+        Self::for_verb(&run.report, verb)
     }
 
     /// The distribution of one verb, from the timeline's per-verb latency rows (every
@@ -4072,12 +4104,42 @@ mod tests {
         assert!((v.t_s[2] + v.len_s[2] - 2.98).abs() < 1e-9, "{:?}", v.len_s);
         // No drop to zero at the end: the last interval's goodput is over its 0.98 s.
         assert!((v.goodput_ops_per_s[2] - 100.0).abs() < 1e-6);
-        // The drain's events are in the last interval.
-        assert_eq!(v.retries_count[2], 10);
-        assert_eq!(v.errors_count[2], 3);
-        assert!((v.requests_per_s[2] - 108.0 / 0.98).abs() < 1e-6);
+        // The drain's events are in the last interval, at their rate over it and the drain
+        // (9.10 B4: all of them over its 0.98 s, a surge that never happened).
+        let rate = |n: u64| n as f64 / v.len_s[2];
+        assert!(
+            (rate(v.retries_count[2]) - 10.0 / 2.98).abs() <= 1.0 / 0.98,
+            "{:?}",
+            v.retries_count
+        );
+        assert!(
+            (rate(v.errors_count[2]) - 3.0 / 2.98).abs() <= 1.0 / 0.98,
+            "{:?}",
+            v.errors_count
+        );
+        assert!(
+            (v.requests_per_s[2] - 108.0 / 2.98).abs() <= 1.0 / 0.98,
+            "{:?}",
+            v.requests_per_s
+        );
         let read = TimelineView::for_verb(&r, "x");
         assert!(read.is_none());
+    }
+
+    /// A verb's distribution is exact when every operation was kept (9.10 B1: the app read
+    /// the timeline's buckets, each point at its row's upper bound).
+    #[test]
+    fn a_verbs_distribution_is_exact_when_every_row_was_kept() {
+        let mut run = crate::report::fixture::run();
+        run.report.sampling.seen_ops_count = run.ops.len() as u64;
+        run.report.sampling.kept_ops_count = run.ops.len() as u64;
+        let verb = run.ops.iter().find(|o| o.t_us >= 0).unwrap().verb.clone();
+        let c = LatencyCdf::of_verb(&run, &verb).unwrap();
+        assert!(c.exact, "{c:?}");
+        run.report.sampling.kept_ops_count = 1;
+        if let Some(c) = LatencyCdf::of_verb(&run, &verb) {
+            assert!(!c.exact, "{c:?}");
+        }
     }
 
     #[test]

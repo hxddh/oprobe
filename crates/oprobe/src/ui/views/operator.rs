@@ -431,7 +431,13 @@ fn prove(
                         (ProveObjective::P99, SharedString::from(tr("metric.p99"))),
                     ],
                     move || s.objective.get(),
-                    move |o| s.objective.set(o),
+                    // Fixed while a prove runs: its trials are paired on the objective it
+                    // started with (9.10 B7).
+                    move |o| {
+                        if !s.proving() {
+                            s.objective.set(o)
+                        }
+                    },
                 ))
                 .child(small(tr("operator.budget")))
                 .child(

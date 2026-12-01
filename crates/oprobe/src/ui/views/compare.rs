@@ -161,7 +161,7 @@ fn value(key: &str, v: f64) -> String {
         "goodput" | "requests_per_s" => format!("{}/s", fmt::compact(v)),
         "bandwidth" => format!("{} MiB/s", fmt::sig3(v)),
         "p50" | "p99" | "p999" => fmt::dur_ms(v),
-        "failed" | "retries" | "throttled_count" => fmt::count(v.max(0.0) as u64),
+        "failed" | "retries" | "throttled_count" => format!("{:.1}/s", v.max(0.0)),
         _ => fmt::ratio(v),
     }
 }
