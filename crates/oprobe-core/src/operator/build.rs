@@ -439,6 +439,78 @@ mod tests {
         assert_eq!(snap.summary.ops, 22, "{:?}", snap.summary);
     }
 
+    /// A read that joins a fetch already streaming (foyer's herd waiter) is a miss too: 9.10
+    /// marked only the lookups registered when the fetch began, so a later one counted as a
+    /// hit, its wait as cache time (9.11 A1).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_herd_waiter_on_a_fetch_in_flight_is_a_miss() {
+        use crate::lab::{LabConfig, LabServer};
+        let faults = LabConfig {
+            base_ttfb_delay: std::time::Duration::from_millis(300),
+            ..Default::default()
+        };
+        let lab = LabServer::spawn("127.0.0.1:0", faults).await.unwrap();
+        let target = lab.profile("b").operator.target().unwrap();
+        let base = crate::engine::operator::base_operator(&target).unwrap();
+        let (trace, handle) = oprobe_trace::layer(oprobe_trace::Config::default());
+        let base = base.layer(trace);
+        base.write("a", vec![1u8; 4096]).await.unwrap();
+        let cache = memory_cache(1 << 20).await.unwrap();
+        let op = base
+            .layer(FoyerLayer::new(cache).with_size_limit(..=cache_max_entry_bytes(1 << 20)))
+            .layer(handle.cache_layer());
+        let first = {
+            let op = op.clone();
+            tokio::spawn(async move { op.read("a").await.unwrap().len() })
+        };
+        // The stat takes 300 ms, the GET 300 ms more: at 450 ms the fetch is streaming.
+        tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+        assert_eq!(op.read("a").await.unwrap().len(), 4096);
+        assert_eq!(first.await.unwrap(), 4096);
+        let snap = handle.snapshot();
+        assert_eq!(snap.cache.lookups, 2, "{:?}", snap.cache);
+        assert_eq!(snap.cache.hits, 0, "{:?}", snap.cache);
+    }
+
+    /// One `TraceLayer` on two operators: a call on one never joins the other's pending cache
+    /// lookup of the same path (9.10 keyed lookups by the path alone, and the call's whole
+    /// operation was charged to the other operator, 9.11 A1).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_shared_trace_layer_keeps_each_operators_operations() {
+        use crate::lab::{LabConfig, LabServer};
+        let faults = LabConfig {
+            base_ttfb_delay: std::time::Duration::from_millis(300),
+            ..Default::default()
+        };
+        let lab = LabServer::spawn("127.0.0.1:0", faults).await.unwrap();
+        let target = lab.profile("b").operator.target().unwrap();
+        let (trace, handle) = oprobe_trace::layer(oprobe_trace::Config::default());
+        let cached_base = crate::engine::operator::base_operator(&target)
+            .unwrap()
+            .layer(trace.clone());
+        cached_base.write("k", vec![1u8; 4096]).await.unwrap();
+        let other = opendal::Operator::new(opendal::services::Memory::default())
+            .unwrap()
+            .layer(trace);
+        other.write("k", vec![2u8; 16]).await.unwrap();
+        let cache = memory_cache(1 << 20).await.unwrap();
+        let cached = cached_base
+            .layer(FoyerLayer::new(cache).with_size_limit(..=cache_max_entry_bytes(1 << 20)))
+            .layer(handle.cache_layer());
+        let miss = {
+            let op = cached.clone();
+            tokio::spawn(async move { op.read("k").await.unwrap().len() })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        // While the cached operator's miss waits, the other operator reads the same path.
+        assert_eq!(other.read("k").await.unwrap().len(), 16);
+        assert_eq!(miss.await.unwrap(), 4096);
+        let snap = handle.snapshot();
+        // Two writes, the miss and the other read: each an operation of its own.
+        assert_eq!(snap.summary.ops, 4, "{:?}", snap.summary);
+        assert_eq!(snap.cache.lookups, 1, "{:?}", snap.cache);
+    }
+
     /// `cache = { memory = "1KiB" }` holds 1 KiB of data, not 1024 objects: a 1 KiB cache
     /// cannot keep 64 MiB (9.0 weighed every entry 1, so it "fit" 1024 × 64 KiB).
     #[tokio::test]
