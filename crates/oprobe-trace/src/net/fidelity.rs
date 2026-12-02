@@ -1402,6 +1402,9 @@ impl HttpTransport for FidelityTransport {
         let server = url
             .host_str()
             .map(|host| (Arc::from(host), url.port_or_known_default().unwrap_or(0)));
+        if let (Some(r), Some((host, port))) = (&recorder, &server) {
+            r.note_endpoint(url.scheme() == "https", host, *port);
+        }
         let Entered {
             t_start,
             scope,

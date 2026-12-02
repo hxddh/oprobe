@@ -949,21 +949,20 @@ impl Recorder {
         self.endpoint.get().cloned()
     }
 
-    fn note_endpoint(&self, r: &RequestRecord) {
+    /// Note where requests are addressed, from the transport that sends them (the URL's own
+    /// scheme: 9.10 guessed it from a TLS handshake the request may not have made, and recorded
+    /// `https://h:9000` as `http://`, 9.11 A3). The first request's wins.
+    pub(crate) fn note_endpoint(&self, https: bool, host: &str, port: u16) {
         if self.endpoint.get().is_some() {
             return;
         }
-        let Some((host, port)) = &r.server else {
-            return;
-        };
-        let tls = r.tls.is_some() || *port == 443;
-        let scheme = if tls { "https" } else { "http" };
-        let host = if host.contains(':') {
+        let scheme = if https { "https" } else { "http" };
+        let host = if host.contains(':') && !host.starts_with('[') {
             format!("[{host}]")
         } else {
-            host.to_string()
+            host.to_owned()
         };
-        let e = match (tls, *port) {
+        let e = match (https, port) {
             (true, 443) | (false, 80) => format!("{scheme}://{host}"),
             (_, p) => format!("{scheme}://{host}:{p}"),
         };
@@ -1282,7 +1281,6 @@ impl Recorder {
     /// status and connection) as it is captured, the budget's bytes included; its operation
     /// counts it among its requests when it completes (9.10 T2).
     pub fn record_overflow_request(&self, r: &RequestRecord, measured: bool) {
-        self.note_endpoint(r);
         if let Some(g) = self.guard.get() {
             g.add(0, r.bytes_up + r.bytes_down);
         }
@@ -1294,7 +1292,6 @@ impl Recorder {
 
     pub fn record_unscoped_request(&self, r: &RequestRecord) {
         crate::scope::note_backend_request();
-        self.note_endpoint(r);
         // The capture boundary: an error text never keeps a URL's credentials.
         let redacted;
         let r = match r.error.as_deref().and_then(crate::util::redacted) {
@@ -1456,11 +1453,6 @@ impl Recorder {
 
     fn complete_op_inner(&self, measured: bool, c: OpCompletion) {
         self.inflight_ops.fetch_sub(1, Ordering::Relaxed);
-        if self.endpoint.get().is_none()
-            && let Some(r) = c.data.requests.first()
-        {
-            self.note_endpoint(r);
-        }
         if let Some(e) = self.exporter.get() {
             let first = c.data.exported_requests.min(c.data.requests.len());
             for r in &c.data.requests[first..] {
@@ -3007,6 +2999,18 @@ mod tests {
         // The time on the network is the operation's: nothing is left as the client's.
         let w = snap.verbs.iter().find(|v| v.verb == "write").unwrap();
         assert!(w.breakdown.client_ms < 10.0, "{w:?}");
+    }
+
+    /// The endpoint keeps the URL's scheme, whatever port it is on.
+    #[test]
+    fn the_endpoint_keeps_the_urls_scheme() {
+        let r = Recorder::always_on(8);
+        r.note_endpoint(true, "minio.example", 9000);
+        r.note_endpoint(false, "other", 80);
+        assert_eq!(r.endpoint().as_deref(), Some("https://minio.example:9000"));
+        let r = Recorder::always_on(8);
+        r.note_endpoint(true, "s3.example", 443);
+        assert_eq!(r.endpoint().as_deref(), Some("https://s3.example"));
     }
 
     /// A request answered on a connection nobody observed (a transport the layer only wraps:
