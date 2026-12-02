@@ -240,7 +240,7 @@ Workload** takes Prove's place. It opens New Run on a run like the trace's again
 service: its operation mix, the sizes it read in ranges and wrote, its hot keys (as
 `hotset:F/P`, when the trace showed a hot key), its concurrency and object size, the command
 the trace's finding names (`oprobe show FILE`). A real target is planned first, as any run of
-one. Compare that run with the trace: it marks each of the trace's findings as reproduced or not
+one. When that run ends it opens beside the trace in Compare, which marks each of the trace's findings as reproduced or not
 (✓ / ✗), and says what to raise when one is missing. Prove on the run once it reproduces the
 trace's problem.
 
