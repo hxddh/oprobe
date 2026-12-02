@@ -505,6 +505,14 @@ impl ProveOutput {
         }
         if let Some(dest) = &self.saved_to {
             o += &format!("{} {dest}\n", green("saved"));
+            // The loop's last step: the saved file on the run's workload, then the two compared
+            // (9.11 B3: only the JSON carried it).
+            if let Some(cmd) = &self.run_command {
+                o += &dim(&format!(
+                    "next: {cmd}, then `oprobe show {} last`\n",
+                    self.run_id
+                ));
+            }
         }
         o
     }
@@ -1034,6 +1042,31 @@ fn mean_request_s(run: &Run) -> f64 {
 }
 
 /// The change of a finding's remedy.
+/// The `PATH=VALUE` pairs that bring a configured tail cut back to the layer's defaults: the
+/// values of `tc` that differ from them (a value left unset where the default sets one, and the
+/// reverse, by the default's own).
+fn tail_cut_back_to_defaults(tc: &crate::operator::TailCut) -> Vec<(String, String)> {
+    let table = |t: &crate::operator::TailCut| match toml::Value::try_from(t) {
+        Ok(toml::Value::Table(m)) => m,
+        _ => Default::default(),
+    };
+    let (mine, defaults) = (table(tc), table(&crate::operator::TailCut::default()));
+    let mut keys: Vec<&String> = mine.keys().chain(defaults.keys()).collect();
+    keys.sort();
+    keys.dedup();
+    keys.into_iter()
+        .filter(|k| mine.get(*k) != defaults.get(*k))
+        .map(|k| {
+            let v = match defaults.get(k) {
+                Some(toml::Value::String(s)) => s.clone(),
+                Some(v) => v.to_string(),
+                None => "none".to_owned(),
+            };
+            (format!("layers.tail_cut.{k}"), v)
+        })
+        .collect()
+}
+
 fn remedy_change(run: &Run, f: &Finding) -> Result<Change> {
     // A remedy that is not a layer (the key layout, a cap on reads, the client, a failing
     // request) has nothing to prove: say where to look instead, as the finding's `next` does.
@@ -1137,7 +1170,13 @@ fn remedy_change(run: &Run, f: &Finding) -> Result<Change> {
             });
         }
         "tail_stragglers" => {
-            c.fixed.push(("layers.tail_cut".into(), "on".into()));
+            // A layer already configured keeps its table on `on` (9.11 A2: a deadline set above
+            // the stragglers was proved against itself): name each value that differs from the
+            // layer's defaults instead.
+            match &spec.layers.tail_cut {
+                Some(tc) => c.fixed.extend(tail_cut_back_to_defaults(tc)),
+                None => c.fixed.push(("layers.tail_cut".into(), "on".into())),
+            }
             let us = crate::analysis::findings::TAIL_CUT_REISSUE_US;
             if retry_on {
                 c.fixed
@@ -3189,6 +3228,41 @@ mod tests {
         );
     }
 
+    /// The stragglers' remedy on a run that already carries `tail_cut` is the layer's default
+    /// deadline: `on` kept the run's own table, so the trial proved nothing (9.11 A2).
+    #[test]
+    fn a_loose_tail_cut_is_proved_against_the_defaults() {
+        let mut run = crate::report::fixture::run();
+        let f = Finding {
+            code: "tail_stragglers".into(),
+            remedy: crate::analysis::findings::remedy("tail_stragglers", None),
+            ..Default::default()
+        };
+        let loose: crate::operator::TailCut = toml::from_str("min_deadline = \"1s\"").unwrap();
+        run.report.spec.profile.operator.layers.tail_cut = Some(loose);
+        let c = remedy_change(&run, &f).unwrap();
+        assert!(
+            c.fixed
+                .iter()
+                .any(|(p, v)| p == "layers.tail_cut.min_deadline" && v == "50ms"),
+            "{:?}",
+            c.fixed
+        );
+        assert!(
+            c.fixed.iter().all(|(p, _)| p != "layers.tail_cut"),
+            "{:?}",
+            c.fixed
+        );
+        // Unconfigured, the remedy switches the layer on.
+        run.report.spec.profile.operator.layers.tail_cut = None;
+        let c = remedy_change(&run, &f).unwrap();
+        assert!(
+            c.fixed
+                .iter()
+                .any(|(p, v)| p == "layers.tail_cut" && v == "on")
+        );
+    }
+
     /// The decision shows the cost side (9.4): a change that sends twice the requests per
     /// operation and transfers three times the bytes says so beside its latency.
     #[test]
@@ -3332,6 +3406,21 @@ mod tests {
         };
         cancel.cancel();
         assert!(!waiter.await.unwrap());
+    }
+
+    /// A saved proof says what to run next: the saved file on the run's workload, then the two
+    /// compared (9.11 B3).
+    #[test]
+    fn a_saved_proof_names_its_next_step() {
+        let mut o = output(4, ProveVerdict::Improved);
+        o.saved_to = Some("op.toml".into());
+        o.run_command = Some("oprobe run op.toml -c 16 -d 2s".into());
+        let text = o.render(false);
+        assert!(
+            text.contains("next: oprobe run op.toml -c 16 -d 2s")
+                && text.contains(&format!("oprobe show {} last", o.run_id)),
+            "{text}"
+        );
     }
 
     fn output(pairs: u64, verdict: ProveVerdict) -> ProveOutput {

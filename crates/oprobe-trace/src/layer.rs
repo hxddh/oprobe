@@ -659,7 +659,7 @@ impl Service for CacheObserveService {
         Ok(CacheObserveReader {
             inner: self.inner.read(ctx, path, args)?,
             fetches: self.fetches.clone(),
-            path: path.to_owned(),
+            key: crate::scope::cache_key(&self.inner.info(), path),
         })
     }
 
@@ -706,7 +706,8 @@ impl Service for CacheObserveService {
         };
         let t0 = Instant::now();
         let probe = Arc::new(AtomicU64::new(0));
-        let _waiting = self.fetches.register(path, scope.clone(), probe.clone());
+        let key = crate::scope::cache_key(&self.inner.info(), path);
+        let _waiting = self.fetches.register(key, scope.clone(), probe.clone());
         let r = crate::scope::with_cache_probe(probe.clone(), self.inner.stat(ctx, path, args))
             .await;
         if r.is_ok() {
@@ -742,7 +743,7 @@ impl Service for CacheObserveService {
 pub struct CacheObserveReader {
     inner: oio::Reader,
     fetches: Arc<crate::scope::CacheFetches>,
-    path: String,
+    key: String,
 }
 
 impl oio::Read for CacheObserveReader {
@@ -754,7 +755,7 @@ impl oio::Read for CacheObserveReader {
         let probe = Arc::new(AtomicU64::new(0));
         let waiting = self
             .fetches
-            .register(&self.path, scope.clone(), probe.clone());
+            .register(self.key.clone(), scope.clone(), probe.clone());
         let (rp, stream) =
             crate::scope::with_cache_probe(probe.clone(), self.inner.open(range)).await?;
         drop(waiting);
@@ -779,7 +780,7 @@ impl oio::Read for CacheObserveReader {
         let probe = Arc::new(AtomicU64::new(0));
         let waiting = self
             .fetches
-            .register(&self.path, scope.clone(), probe.clone());
+            .register(self.key.clone(), scope.clone(), probe.clone());
         let r = crate::scope::with_cache_probe(probe.clone(), self.inner.read(range)).await;
         drop(waiting);
         if let Ok((_, ref b)) = r {
@@ -901,11 +902,12 @@ impl std::fmt::Debug for CacheFetchService {
 
 impl CacheFetchService {
     /// The lookup a call on `path` fetches for, when it runs outside any operation.
-    fn adopt(&self, path: &str) -> Option<(Arc<OpScope>, Arc<AtomicU64>)> {
-        if OpScope::current().is_some() {
+    fn adopt(&self, path: &str) -> Option<Adopted> {
+        if self.fetches.idle() || OpScope::current().is_some() {
             return None;
         }
-        self.fetches.adopt(path)
+        self.fetches
+            .adopt(&crate::scope::cache_key(&self.inner.info(), path))
     }
 }
 
@@ -980,7 +982,7 @@ impl Service for CacheFetchService {
 
     async fn stat(&self, ctx: &OperationContext, path: &str, args: OpStat) -> Result<RpStat> {
         match self.adopt(path) {
-            Some((scope, probe)) => {
+            Some((scope, probe, _fetching)) => {
                 crate::scope::in_fetch(scope, probe, self.inner.stat(ctx, path, args)).await
             }
             None => self.inner.stat(ctx, path, args).await,
@@ -1005,14 +1007,21 @@ impl Service for CacheFetchService {
     }
 }
 
+/// An adopted fetch: the lookup's operation and probe, and the fetch held in flight.
+type Adopted = (
+    Arc<OpScope>,
+    Arc<AtomicU64>,
+    Arc<crate::scope::FetchInFlight>,
+);
+
 pub struct CacheFetchReader {
     inner: oio::Reader,
-    adopted: Option<(Arc<OpScope>, Arc<AtomicU64>)>,
+    adopted: Option<Adopted>,
 }
 
 impl oio::Read for CacheFetchReader {
     async fn open(&self, range: BytesRange) -> Result<(RpRead, Box<dyn oio::ReadStreamDyn>)> {
-        let Some((scope, probe)) = self.adopted.clone() else {
+        let Some((scope, probe, fetching)) = self.adopted.clone() else {
             return self.inner.open(range).await;
         };
         let (rp, stream) =
@@ -1023,13 +1032,14 @@ impl oio::Read for CacheFetchReader {
                 inner: stream,
                 scope,
                 probe,
+                _fetching: fetching,
             }) as Box<dyn oio::ReadStreamDyn>,
         ))
     }
 
     async fn read(&self, range: BytesRange) -> Result<(RpRead, Buffer)> {
         match self.adopted.clone() {
-            Some((scope, probe)) => {
+            Some((scope, probe, _fetching)) => {
                 crate::scope::in_fetch(scope, probe, self.inner.read(range)).await
             }
             None => self.inner.read(range).await,
@@ -1041,6 +1051,8 @@ pub struct CacheFetchStream {
     inner: Box<dyn oio::ReadStreamDyn>,
     scope: Arc<OpScope>,
     probe: Arc<AtomicU64>,
+    /// The fetch stays in flight while its body streams.
+    _fetching: Arc<crate::scope::FetchInFlight>,
 }
 
 impl oio::ReadStream for CacheFetchStream {

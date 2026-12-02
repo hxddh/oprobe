@@ -18,7 +18,7 @@ global, and oprobe-trace moves with OpenDAL (9.4.0 took 0.33, and 9.6 went back 
 
 ```toml
 [dependencies]
-oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v9.10.0" }
+oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v9.11.0" }
 ```
 
 `oprobe-trace` is not on crates.io yet: the git dependency above is the one that resolves today
@@ -326,7 +326,7 @@ oprobe binary and has no semver promise; do not enable it.
 `oprobe.trace/9` is one JSON document, readable without oprobe:
 
 ```text
-{ "format": "oprobe.trace/9", "oprobe_trace_version": "9.10.0", "created_at": "…",
+{ "format": "oprobe.trace/9", "oprobe_trace_version": "9.11.0", "created_at": "…",
   "service": { "scheme": "s3", "name": "my-bucket", "root": "/data/", "http_version": "auto", "keep_alive": true },
   "snapshot": { … }, "rows": { "ops": [ … ], "reqs": [ … ], "info": { … }, "sampling": { … } } }
 ```

@@ -45,7 +45,16 @@ pub fn note_backend_request() {
 pub struct CacheFetches {
     pending: std::sync::atomic::AtomicUsize,
     next: AtomicU64,
-    map: Mutex<std::collections::HashMap<String, Vec<Waiting>>>,
+    map: Mutex<std::collections::HashMap<String, Key>>,
+}
+
+/// One key's lookups and the fetches running for it.
+#[derive(Default)]
+struct Key {
+    waiting: Vec<Waiting>,
+    /// Fetches adopted and still reading: a lookup that registers meanwhile joins one (foyer's
+    /// herd waiter) and is a miss (9.11 A1: it counted as a hit).
+    fetching: usize,
 }
 
 impl std::fmt::Debug for CacheFetches {
@@ -57,62 +66,110 @@ impl std::fmt::Debug for CacheFetches {
 /// A lookup waiting on a fetch: its registration token, its operation and its probe.
 type Waiting = (u64, Arc<OpScope>, Arc<AtomicU64>);
 
+/// The key of a lookup: the service (its name and root) and the path. One `TraceLayer` may
+/// serve several operators (9.11 A1: a path alone let one operator's call join another's).
+pub fn cache_key(info: &opendal_core::raw::ServiceInfo, path: &str) -> String {
+    format!("{}\u{0}{}\u{0}{path}", info.name(), info.root())
+}
+
 /// A lookup's registration in [`CacheFetches`]: removed when dropped.
 pub struct CacheFetchGuard {
     fetches: Arc<CacheFetches>,
-    path: String,
+    key: String,
     token: u64,
 }
 
 impl Drop for CacheFetchGuard {
     fn drop(&mut self) {
         let mut map = self.fetches.map.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(v) = map.get_mut(&self.path) {
-            v.retain(|(t, _, _)| *t != self.token);
-            if v.is_empty() {
-                map.remove(&self.path);
+        if let Some(k) = map.get_mut(&self.key) {
+            k.waiting.retain(|(t, _, _)| *t != self.token);
+            if k.waiting.is_empty() && k.fetching == 0 {
+                map.remove(&self.key);
             }
         }
         self.fetches.pending.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
+/// A fetch adopted by a lookup, while it reads ([`CacheFetches::adopt`]): when it ends, every
+/// lookup still waiting on the key waited on it.
+pub struct FetchInFlight {
+    fetches: Arc<CacheFetches>,
+    key: String,
+}
+
+impl Drop for FetchInFlight {
+    fn drop(&mut self) {
+        let mut map = self.fetches.map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(k) = map.get_mut(&self.key) {
+            k.fetching = k.fetching.saturating_sub(1);
+            for (_, _, probe) in &k.waiting {
+                probe.fetch_add(1, Ordering::AcqRel);
+            }
+            if k.waiting.is_empty() && k.fetching == 0 {
+                map.remove(&self.key);
+            }
+        }
+    }
+}
+
 impl CacheFetches {
-    /// Register a lookup of `path` by `scope`, with its probe, until the guard drops.
+    /// No lookup waits: a call beneath the cache has nothing to adopt (the fast path).
+    pub fn idle(&self) -> bool {
+        self.pending.load(Ordering::Acquire) == 0
+    }
+
+    /// Register a lookup of `key` ([`cache_key`]) by `scope`, with its probe, until the guard
+    /// drops. A lookup that registers while a fetch of the key reads waits on that fetch: a miss.
     pub fn register(
         self: &Arc<Self>,
-        path: &str,
+        key: String,
         scope: Arc<OpScope>,
         probe: Arc<AtomicU64>,
     ) -> CacheFetchGuard {
         let token = self.next.fetch_add(1, Ordering::Relaxed);
         self.pending.fetch_add(1, Ordering::AcqRel);
-        self.map
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(path.to_owned())
-            .or_default()
-            .push((token, scope, probe));
+        {
+            let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+            let k = map.entry(key.clone()).or_default();
+            if k.fetching > 0 {
+                probe.fetch_add(1, Ordering::AcqRel);
+            }
+            k.waiting.push((token, scope, probe));
+        }
         CacheFetchGuard {
             fetches: self.clone(),
-            path: path.to_owned(),
+            key,
             token,
         }
     }
 
-    /// The lookup a call on `path` without a scope fetches for: the first that waits on it. Every
-    /// lookup waiting on `path` is a miss (the others wait on the same fetch), so each probe is
-    /// marked.
-    pub fn adopt(&self, path: &str) -> Option<(Arc<OpScope>, Arc<AtomicU64>)> {
+    /// The lookup a call on `key` without a scope fetches for: the first that waits on it, with
+    /// the fetch held in flight until the returned guard drops. Every lookup waiting on `key` is
+    /// a miss (the others wait on the same fetch), so each probe is marked.
+    pub fn adopt(
+        self: &Arc<Self>,
+        key: &str,
+    ) -> Option<(Arc<OpScope>, Arc<AtomicU64>, Arc<FetchInFlight>)> {
         if self.pending.load(Ordering::Acquire) == 0 {
             return None;
         }
-        let map = self.map.lock().unwrap_or_else(|e| e.into_inner());
-        let waiting = map.get(path)?;
-        for (_, _, probe) in waiting {
-            probe.fetch_add(1, Ordering::AcqRel);
+        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        let k = map.get_mut(key)?;
+        let (scope, probe) = k.waiting.first().map(|(_, s, p)| (s.clone(), p.clone()))?;
+        for (_, _, p) in &k.waiting {
+            p.fetch_add(1, Ordering::AcqRel);
         }
-        waiting.first().map(|(_, s, p)| (s.clone(), p.clone()))
+        k.fetching += 1;
+        Some((
+            scope,
+            probe,
+            Arc::new(FetchInFlight {
+                fetches: self.clone(),
+                key: key.to_owned(),
+            }),
+        ))
     }
 }
 

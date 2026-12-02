@@ -949,21 +949,20 @@ impl Recorder {
         self.endpoint.get().cloned()
     }
 
-    fn note_endpoint(&self, r: &RequestRecord) {
+    /// Note where requests are addressed, from the transport that sends them (the URL's own
+    /// scheme: 9.10 guessed it from a TLS handshake the request may not have made, and recorded
+    /// `https://h:9000` as `http://`, 9.11 A3). The first request's wins.
+    pub(crate) fn note_endpoint(&self, https: bool, host: &str, port: u16) {
         if self.endpoint.get().is_some() {
             return;
         }
-        let Some((host, port)) = &r.server else {
-            return;
-        };
-        let tls = r.tls.is_some() || *port == 443;
-        let scheme = if tls { "https" } else { "http" };
-        let host = if host.contains(':') {
+        let scheme = if https { "https" } else { "http" };
+        let host = if host.contains(':') && !host.starts_with('[') {
             format!("[{host}]")
         } else {
-            host.to_string()
+            host.to_owned()
         };
-        let e = match (tls, *port) {
+        let e = match (https, port) {
             (true, 443) | (false, 80) => format!("{scheme}://{host}"),
             (_, p) => format!("{scheme}://{host}:{p}"),
         };
@@ -1282,22 +1281,42 @@ impl Recorder {
     /// status and connection) as it is captured, the budget's bytes included; its operation
     /// counts it among its requests when it completes (9.10 T2).
     pub fn record_overflow_request(&self, r: &RequestRecord, measured: bool) {
-        self.note_endpoint(r);
         if let Some(g) = self.guard.get() {
             g.add(0, r.bytes_up + r.bytes_down);
         }
         if measured && self.is_measuring() {
-            let (mut a, _) = self.agg_at();
+            let (mut a, window_start) = self.agg_at();
             a.record_request(r);
+            // Its throttled answer and its dial in the interval they happened in (9.11 A5: the
+            // timeline missed them); its operation counts the request itself when it completes.
+            if r.is_throttle() || dialed(r) {
+                let now_us = window_start.elapsed().as_micros() as u64;
+                let frozen = self.frozen_elapsed_us.load(Ordering::Acquire);
+                let ended = event_bucket(now_us, frozen);
+                let sent = event_bucket(now_us.saturating_sub(r.timing.total_us), frozen);
+                self.ensure_bucket(&mut a, ended.max(sent), window_start);
+                if dialed(r) {
+                    a.bucket(sent).dials += 1;
+                }
+                if r.is_throttle() {
+                    a.bucket(ended).throttled += 1;
+                }
+            }
         }
     }
 
     pub fn record_unscoped_request(&self, r: &RequestRecord) {
         crate::scope::note_backend_request();
-        self.note_endpoint(r);
-        // The capture boundary: an error text never keeps a URL's credentials.
+        // The capture boundary: an error text never keeps a URL's credentials, nor a key (its
+        // paths and URLs hidden, as an operation's are: 9.11 A5, the in-process backend's
+        // `context: { path: … }` reached the file).
         let redacted;
-        let r = match r.error.as_deref().and_then(crate::util::redacted) {
+        let r = match r
+            .error
+            .as_deref()
+            .map(crate::record::unscoped_error)
+            .filter(|clean| Some(clean.as_str()) != r.error.as_deref())
+        {
             Some(error) => {
                 redacted = RequestRecord {
                     error: Some(error),
@@ -1456,11 +1475,6 @@ impl Recorder {
 
     fn complete_op_inner(&self, measured: bool, c: OpCompletion) {
         self.inflight_ops.fetch_sub(1, Ordering::Relaxed);
-        if self.endpoint.get().is_none()
-            && let Some(r) = c.data.requests.first()
-        {
-            self.note_endpoint(r);
-        }
         if let Some(e) = self.exporter.get() {
             let first = c.data.exported_requests.min(c.data.requests.len());
             for r in &c.data.requests[first..] {
@@ -3007,6 +3021,69 @@ mod tests {
         // The time on the network is the operation's: nothing is left as the client's.
         let w = snap.verbs.iter().find(|v| v.verb == "write").unwrap();
         assert!(w.breakdown.client_ms < 10.0, "{w:?}");
+    }
+
+    /// A request that belongs to no operation has its error's paths hidden, whoever records it
+    /// (9.11 A5: the in-process backend's kept OpenDAL's `path`).
+    #[test]
+    fn an_unscoped_requests_paths_are_hidden() {
+        let r = Recorder::always_on(8);
+        r.record_unscoped_request(&RequestRecord {
+            status: 0,
+            error: Some(
+                "NotFound (permanent) at read, context: { service: memory, path: tenant/secret.csv } => not found"
+                    .into(),
+            ),
+            ..req(0, 0, 1000)
+        });
+        let rows = r.take_trace();
+        let e = rows.reqs[0].error.clone().unwrap();
+        assert!(!e.contains("secret"), "{e}");
+    }
+
+    /// A throttled answer past the 512 requests an operation keeps is in the timeline too.
+    #[test]
+    fn throttles_past_the_kept_rows_are_in_the_timeline() {
+        let r = Recorder::always_on(8);
+        let started = Instant::now();
+        let s = crate::OpScope::new_at(true, started, Some(r.clone()));
+        r.op_started(s.id);
+        for i in 0..600u64 {
+            s.push_request(RequestRecord {
+                status: 503,
+                ..req(i * 10, 0, 10)
+            });
+        }
+        r.complete_op(
+            true,
+            OpCompletion {
+                verb: "read",
+                op_id: s.id,
+                started,
+                latency_us: 6_000,
+                logical_read: 0,
+                logical_write: 0,
+                error: None,
+                key: String::new(),
+                data: s.take(),
+                schedule_us: None,
+            },
+        );
+        let snap = r.snapshot();
+        let throttled: u64 = snap.timeline.iter().map(|p| p.throttled).sum();
+        assert_eq!(throttled, 600, "{:?}", snap.timeline);
+    }
+
+    /// The endpoint keeps the URL's scheme, whatever port it is on.
+    #[test]
+    fn the_endpoint_keeps_the_urls_scheme() {
+        let r = Recorder::always_on(8);
+        r.note_endpoint(true, "minio.example", 9000);
+        r.note_endpoint(false, "other", 80);
+        assert_eq!(r.endpoint().as_deref(), Some("https://minio.example:9000"));
+        let r = Recorder::always_on(8);
+        r.note_endpoint(true, "s3.example", 443);
+        assert_eq!(r.endpoint().as_deref(), Some("https://s3.example"));
     }
 
     /// A request answered on a connection nobody observed (a transport the layer only wraps:

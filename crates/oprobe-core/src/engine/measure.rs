@@ -549,13 +549,8 @@ pub async fn measure(req: Request) -> Result<Measured> {
         knobs: &knobs,
         snapshot: snap,
         trace: session.take_trace().unwrap_or_default(),
+        warnings: run_warnings(&session.warnings, &swept.billed, &cleanup),
         cleanup,
-        warnings: session
-            .warnings
-            .iter()
-            .chain(&swept.billed)
-            .cloned()
-            .collect(),
         started_at,
         ended_at: SystemTime::now(),
         spec: Some(spec),
@@ -588,24 +583,70 @@ pub async fn measure(req: Request) -> Result<Measured> {
     if let Some(p) = kept {
         p.finish();
     }
+    let mut warnings: Vec<String> = session
+        .warnings
+        .iter()
+        .chain(&swept.billed)
+        .chain(&swept.notes)
+        .cloned()
+        .collect();
+    warnings.extend(cleanup_warning(&run.report.cleanup));
     Ok(Measured {
         run,
         path,
         breach,
         cancelled,
-        warnings: session
-            .warnings
-            .iter()
-            .chain(&swept.billed)
-            .chain(&swept.notes)
-            .cloned()
-            .collect(),
+        warnings,
     })
+}
+
+/// What a run's own cleanup left, as a warning: the uploads it could not abort among it. A
+/// listing cannot see a multipart upload, so the prefix verifies and the text said "removed
+/// (verified)" while one stayed billed (9.11 A4: it was in the JSON's `cleanup.error` only).
+fn cleanup_warning(c: &crate::engine::cleanup::CleanupSummary) -> Option<String> {
+    c.error
+        .as_deref()
+        .filter(|e| !e.is_empty())
+        .map(|e| format!("cleanup: {e}"))
+}
+
+/// The run's warnings: the session's, the earlier runs' uploads still billed, and what this
+/// run's cleanup left.
+fn run_warnings(
+    session: &[String],
+    billed: &[String],
+    cleanup: &crate::engine::cleanup::CleanupSummary,
+) -> Vec<String> {
+    session
+        .iter()
+        .chain(billed)
+        .cloned()
+        .chain(cleanup_warning(cleanup))
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the run's own cleanup left (an upload it could not abort) is a warning of the
+    /// run, not only a JSON field (9.11 A4).
+    #[test]
+    fn a_cleanup_error_is_a_warning_of_the_run() {
+        let mut c = crate::engine::cleanup::CleanupSummary {
+            verified: true,
+            error: Some("1 multipart upload could not be aborted: oprobe-run-x/mp-0".into()),
+            ..Default::default()
+        };
+        let w = run_warnings(&["s".into()], &[], &c);
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert!(
+            w[1].contains("could not be aborted") && w[1].contains("mp-0"),
+            "{w:?}"
+        );
+        c.error = None;
+        assert_eq!(run_warnings(&[], &[], &c), Vec::<String>::new());
+    }
 
     fn quick(url: &str) -> Profile {
         let mut p = Profile::from_url(url);

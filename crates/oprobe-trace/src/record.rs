@@ -491,7 +491,7 @@ pub fn classify_http(method: &http::Method, path: &str, query: Option<&str>) -> 
 
 /// `text` as [`RequestRecord::hide_keys`] leaves it.
 /// [`RequestRecord::clean_unscoped`] on an error text.
-fn unscoped_error(text: &str) -> String {
+pub(crate) fn unscoped_error(text: &str) -> String {
     let clean = crate::util::redacted(text).unwrap_or_else(|| text.to_owned());
     without_keys(&clean, &[])
 }
@@ -557,7 +557,7 @@ fn hide_in_urls(text: &str, keys: &[&str]) -> String {
 }
 
 /// The query parameters that carry a key or a prefix (S3, GCS, Azure listings and uploads).
-const KEY_PARAMS: [&str; 12] = [
+const KEY_PARAMS: [&str; 13] = [
     "prefix",
     "name",
     "start-after",
@@ -571,6 +571,8 @@ const KEY_PARAMS: [&str; 12] = [
     "pageToken",
     "continuation-token",
     "continuationToken",
+    // S3's version and multipart-upload listings resume after a key.
+    "key-marker",
 ];
 
 /// `base` (a URL without its query, decoded) with its path, and each query value of `query`

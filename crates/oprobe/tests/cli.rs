@@ -1569,6 +1569,16 @@ fn show_compares_multiple_runs_and_prove_saves_when_improved() {
         )) && diffs.contains("this run observed"),
         "{v:#}"
     );
+    // In the other order too: the app's sidebar lists the newer run first (9.11 B1).
+    let v = json(&env.run(&["show", &saved_id, &lim_id, "-o", "json"]));
+    let diffs = v["comparison"]["differences"].to_string();
+    assert!(
+        diffs.contains(&format!(
+            "prove {} expected goodput",
+            pv["prove_id"].as_str().unwrap()
+        )),
+        "{v:#}"
+    );
     // Not improved (sixteen workers down to one operation at a time): nothing is written.
     let o_free = env.run(&[
         "run",

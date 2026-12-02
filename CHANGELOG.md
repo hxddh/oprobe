@@ -4,6 +4,52 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## v9.11.0 — 2026-12-02
+
+`docs/design/v9.11-plan.md`: the 9.11 brief checked claim by claim against 9.10.0. Each defect was
+reproduced by a failing test first; five claims were rejected with evidence. No command, flag,
+finding, preset, config key or file-format major was added.
+
+### Fixed
+
+- **Cache accounting.** A read that joined a cache fetch already streaming (foyer's herd waiter)
+  counted as a hit, its wait as cache time. One `TraceLayer` on two operators could charge one
+  operator's operation to the other's pending cache lookup of the same path. Lookups are now held
+  for the whole fetch and keyed by service and path.
+- **A `tail_cut` configured too loosely hid its stragglers** ("No finding", p99 unchanged), and
+  `prove` could not change it. The stragglers are now replayed against the layer's defaults, and
+  `prove` names the values that differ from them (`layers.tail_cut.min_deadline=50ms`).
+- **Compare no longer depends on the order of the runs.** `show NEW OLD`, the app's usual
+  selection order, lost the prove's "expected … observed" line, and a trace had to come first for
+  its reproduction line. A comparison with a trace no longer claims "the same workload", and two
+  traces no longer claim "the same operator". Two traces that started in the same second no longer
+  share an id.
+- **"Ran a different workload"** no longer appears for a warm-up raised by the run's own
+  `tail_cut`. Nested settings read field by field (`dataset.objects 64 vs 128`), not as JSON.
+- **Unaborted uploads.** An upload the run could not abort is a warning of the run, in text, JSON
+  and the app. Before, the terminal printed "removed (verified)".
+- **Reproduction:**
+  - range reads reproduce on objects that hold their ranges;
+  - the endpoint keeps the URL's scheme (`https://h:9000` was recorded as `http://`).
+- **Key hiding:** a request outside any operation hides its error's paths for every backend.
+  `key-marker` is hidden.
+- **The timeline** counts throttles and dials past an operation's 512th request.
+- **A rate nothing served could check is low confidence.**
+- **A sweep no longer removes the marker of a run that is still creating it.**
+- **App:**
+  - Reproduce takes its own duration and opens beside its trace in Compare, as Verify does;
+  - on an opened trace, Show in Files reveals the file and Delete is not offered;
+  - Findings and Details carry the "whole run" badge under a range;
+  - with no runs left, New Run opens on `lab://demo` again.
+
+### Added
+
+- `prove --save` ends with its next step: the saved file on the run's workload, then
+  `oprobe show RUN last`.
+- Tests:
+  - a convergence test that misses its finding says why;
+  - the parquet ceiling test reads the client's view of in-flight requests one-sided.
+
 ## v9.10.0 — 2026-12-01
 
 `docs/design/v9.10-plan.md`: a review of 9.9.0 in five parts (the trace layer, the engine and

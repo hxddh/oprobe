@@ -106,8 +106,13 @@ pub fn service_endpoint(scheme: &str, bucket: &str, endpoint: &str) -> Vec<(&'st
     if default || host.is_empty() {
         return Vec::new();
     }
-    let prefix = format!("{}.", bucket.to_ascii_lowercase());
-    match rest.strip_prefix(&prefix) {
+    // A host is case-insensitive (a kept transport records it as typed).
+    let prefix = format!("{bucket}.");
+    let without_bucket = rest
+        .get(..prefix.len())
+        .filter(|h| h.eq_ignore_ascii_case(&prefix))
+        .map(|_| &rest[prefix.len()..]);
+    match without_bucket {
         Some(rest) if scheme == "s3" && !bucket.is_empty() => vec![
             ("endpoint", format!("{proto}://{rest}")),
             ("enable_virtual_host_style", "true".into()),
@@ -220,6 +225,12 @@ pub fn reproduction(r: &Report) -> Option<(String, Vec<(&'static str, String)>)>
     {
         let size = crate::util::ByteSize(size.0.max(largest_range.unwrap_or(0)));
         sets.push(("object_size", size.to_string()));
+    } else if let (Some(p), Some(range)) = (preset, largest_range)
+        && let Ok(p) = crate::config::Preset::parse(p)
+        && range > p.defaults().0.object_size.0
+    {
+        // The preset's objects are smaller than the ranges read from them (9.11 A3).
+        sets.push(("object_size", crate::util::ByteSize(range).to_string()));
     }
     if !mix.is_empty()
         && let Ok(json) = serde_json::to_string(&mix)
@@ -637,7 +648,16 @@ pub fn trace_run(mut file: TraceFile, path: &Path) -> Result<Run, crate::errors:
         .ok()
         .and_then(|d| ended_at.checked_sub(d))
         .unwrap_or(ended_at);
-    let run_id = RunId::at(started_at, 0);
+    // Its tag from the file: two traces that started in the same second keep apart in Compare
+    // and the CLI's table (9.11 B1: both read `…-0000`).
+    let tag = path
+        .display()
+        .to_string()
+        .bytes()
+        .fold(0x811c_9dc5u32, |h, b| {
+            (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
+        }) as u16;
+    let run_id = RunId::at(started_at, tag);
     let mut warnings = Vec::new();
     if !has_rows {
         warnings.push(
@@ -769,6 +789,13 @@ mod tests {
             [("endpoint", "http://minio.example.com:9000".to_owned())]
         );
         assert_eq!(
+            service_endpoint("s3", "bkt", "https://BKT.s3.wasabisys.com"),
+            [
+                ("endpoint", "https://s3.wasabisys.com".to_owned()),
+                ("enable_virtual_host_style", "true".to_owned())
+            ]
+        );
+        assert_eq!(
             service_endpoint("s3", "bkt", "https://bkt.s3.wasabisys.com"),
             [
                 ("endpoint", "https://s3.wasabisys.com".to_owned()),
@@ -834,6 +861,30 @@ mod tests {
 
     /// 9.9 L1: the run a trace names reproduces its mix, range sizes and hot keys, with keys
     /// `--set` takes; a run of it applies them.
+    /// A trace of range reads only reproduces on objects that hold its ranges: the
+    /// `range-reads` preset's 16 MiB objects made its 32 MiB ranges whole-object reads (9.11 A3).
+    #[test]
+    fn range_reads_reproduce_on_objects_that_hold_their_ranges() {
+        let mut r = crate::report::fixture::report();
+        r.spec.operator_ref = "s3://bkt/data".into();
+        r.network.remotes.clear();
+        r.verbs = vec![crate::trace::VerbStats {
+            verb: "read.range".into(),
+            count: 100,
+            ops_per_s: 10.0,
+            bytes_per_op: 32.0 * 1024.0 * 1024.0,
+            ..Default::default()
+        }];
+        let (_, sets) = reproduction(&r).unwrap();
+        let get = |k: &str| sets.iter().find(|s| s.0 == k).map(|s| s.1.clone());
+        assert_eq!(get("preset").as_deref(), Some("range-reads"), "{sets:?}");
+        let size: crate::util::ByteSize = get("object_size")
+            .unwrap_or_else(|| panic!("{sets:?}"))
+            .parse()
+            .unwrap();
+        assert!(size.0 >= 32 << 20, "{size}");
+    }
+
     #[test]
     fn the_reproduction_keeps_the_mix_ranges_and_hot_keys() {
         let mut r = crate::report::fixture::report();

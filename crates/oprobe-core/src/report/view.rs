@@ -2094,13 +2094,25 @@ impl CompareView {
                 let workload = if first.is_trace() || r.is_trace() {
                     Vec::new()
                 } else {
-                    workload_differences(&first.spec.profile.workload, &r.spec.profile.workload)
+                    workload_differences(first, r)
                 };
                 if !workload.is_empty() {
                     differences.push(format!(
                         "{name}: ran a different workload ({})",
                         workload.join(", ")
                     ));
+                }
+                // Two traces: neither records the layers above its trace layer, so their operators
+                // are not "the same"; what each saw of its traffic is compared instead (9.11 B1).
+                if first.is_trace() && r.is_trace() {
+                    differences.push(if service.is_empty() {
+                        format!("{name}: a trace of the same service (the layers above each trace are not recorded)")
+                    } else {
+                        format!("{name}: a trace of another service ({})", service.join(", "))
+                    });
+                    differences
+                        .extend(traffic_differences(first, r).map(|t| format!("{name}: {t}")));
+                    continue;
                 }
                 differences.push(match (service.is_empty(), layers.is_empty()) {
                     (true, true) => format!("{name}: the same operator"),
@@ -2114,11 +2126,11 @@ impl CompareView {
                 });
             }
         }
-        if let Some((first, rest)) = reports.split_first()
-            && first.is_trace()
-        {
-            for r in rest.iter().filter(|r| !r.is_trace()) {
-                if let Some(line) = reproduced(first, r) {
+        // Each trace against each run, wherever it is in the comparison (9.11 B1: only a trace
+        // compared first was).
+        for t in reports.iter().filter(|r| r.is_trace()) {
+            for r in reports.iter().filter(|r| !r.is_trace()) {
+                if let Some(line) = reproduced(t, r) {
                     differences.push(line);
                 }
             }
@@ -2129,6 +2141,25 @@ impl CompareView {
             differences,
         }
     }
+}
+
+/// What two traces saw differently of their traffic: the operations in flight and the mix, as a
+/// reproduction would set them ([`crate::model::trace_file::reproduction`]).
+fn traffic_differences(a: &Report, b: &Report) -> Option<String> {
+    let sets = |r: &Report| crate::model::trace_file::reproduction(r).map(|(_, s)| s);
+    let (sa, sb) = (sets(a).unwrap_or_default(), sets(b).unwrap_or_default());
+    let get =
+        |s: &[(&'static str, String)], k: &str| s.iter().find(|x| x.0 == k).map(|x| x.1.clone());
+    let mut d = Vec::new();
+    if let (Some(x), Some(y)) = (get(&sa, "concurrency"), get(&sb, "concurrency"))
+        && x != y
+    {
+        d.push(format!("{y} operations in flight vs {x}"));
+    }
+    if get(&sa, "mix") != get(&sb, "mix") {
+        d.push("another mix of operations".into());
+    }
+    (!d.is_empty()).then(|| format!("saw {}", d.join(" and ")))
 }
 
 /// Whether run `r` reproduced what trace `t` found (9.10): `run: reproduces throttling ✓,
@@ -2165,24 +2196,56 @@ fn reproduced(t: &Report, r: &Report) -> Option<String> {
 
 /// The workload fields that differ between `a` and `b` (`concurrency 28 vs 16`); empty when
 /// they ran the same workload.
-fn workload_differences(
-    a: &crate::config::WorkloadSpec,
-    b: &crate::config::WorkloadSpec,
-) -> Vec<String> {
-    let (Ok(serde_json::Value::Object(a)), Ok(serde_json::Value::Object(b))) =
-        (serde_json::to_value(a), serde_json::to_value(b))
+fn workload_differences(a: &Report, b: &Report) -> Vec<String> {
+    let (wa, wb) = (&a.spec.profile.workload, &b.spec.profile.workload);
+    let (Ok(serde_json::Value::Object(ja)), Ok(serde_json::Value::Object(jb))) =
+        (serde_json::to_value(wa), serde_json::to_value(wb))
     else {
         return Vec::new();
     };
-    let keys: std::collections::BTreeSet<&String> = a.keys().chain(b.keys()).collect();
-    let show = |v: Option<&serde_json::Value>| match v {
+    // Nested values field by field (`dataset.objects 64 vs 128`), not as JSON (9.11 B3).
+    fn flat(
+        prefix: &str,
+        m: &serde_json::Map<String, serde_json::Value>,
+        out: &mut Vec<(String, serde_json::Value)>,
+    ) {
+        for (k, v) in m {
+            let key = if prefix.is_empty() {
+                k.clone()
+            } else {
+                format!("{prefix}.{k}")
+            };
+            match v {
+                serde_json::Value::Object(inner) => flat(&key, inner, out),
+                v => out.push((key, v.clone())),
+            }
+        }
+    }
+    let (mut fa, mut fb) = (Vec::new(), Vec::new());
+    flat("", &ja, &mut fa);
+    flat("", &jb, &mut fb);
+    let get = |f: &[(String, serde_json::Value)], k: &str| {
+        f.iter().find(|x| x.0 == k).map(|x| x.1.clone())
+    };
+    let keys: std::collections::BTreeSet<String> =
+        fa.iter().chain(&fb).map(|x| x.0.clone()).collect();
+    let show = |v: Option<serde_json::Value>| match v {
         None | Some(serde_json::Value::Null) => "unset".to_owned(),
-        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(serde_json::Value::String(s)) => s,
         Some(v) => v.to_string(),
     };
+    // A warm-up the run's own layers raised (`tail_cut`, 9.10 V1) is the same workload.
+    let raised = |r: &Report, w: &crate::config::WorkloadSpec| {
+        r.spec
+            .profile
+            .operator
+            .layer_warmup()
+            .is_some_and(|need| w.warmup.get() == need)
+    };
     keys.into_iter()
-        .filter(|k| a.get(*k) != b.get(*k))
-        .map(|k| format!("{k} {} vs {}", show(a.get(k)), show(b.get(k))))
+        .filter(|k| get(&fa, k) != get(&fb, k))
+        .filter(|k| !(k == "warmup" && (raised(a, wa) || raised(b, wb))))
+        .map(|k| format!("{k} {} vs {}", show(get(&fa, &k)), show(get(&fb, &k))))
         .collect()
 }
 
@@ -4212,6 +4275,30 @@ mod tests {
         }
     }
 
+    /// A warm-up the run's own `tail_cut` raised is not another workload, and a nested value
+    /// reads field by field, not as JSON (9.11 B3).
+    #[test]
+    fn workload_differences_read_as_settings() {
+        let a = crate::report::fixture::report();
+        let mut b = a.clone();
+        b.spec.profile.operator.layers.tail_cut = Some(Default::default());
+        b.spec.profile.workload.warmup =
+            crate::util::HumanDuration(crate::operator::TAIL_CUT_WARMUP);
+        assert!(
+            workload_differences(&a, &b).is_empty(),
+            "{:?}",
+            workload_differences(&a, &b)
+        );
+        let mut c = a.clone();
+        c.spec.profile.workload.concurrency += 1;
+        let mut ds = c.spec.profile.workload.effective_dataset();
+        ds.objects += 64;
+        c.spec.profile.workload.dataset = Some(ds);
+        let d = workload_differences(&a, &c);
+        assert!(d.iter().all(|x| !x.contains('{')), "{d:?}");
+        assert!(d.iter().any(|x| x.starts_with("dataset.")), "{d:?}");
+    }
+
     /// Compare of a trace and a run says what the run reproduced (9.10): proving a remedy on a
     /// reproduction that does not show the trace's problem proves nothing about it.
     #[test]
@@ -4239,6 +4326,24 @@ mod tests {
             !v.differences
                 .iter()
                 .any(|d| d.contains("different workload")),
+            "{:?}",
+            v.differences
+        );
+        // The run first and the trace after: the same line (9.11 B1).
+        let v = CompareView::of(&[&r, &t]);
+        assert!(
+            v.differences
+                .iter()
+                .any(|d| d.contains("throttling ✓") && d.contains("key_limit ✗")),
+            "{:?}",
+            v.differences
+        );
+        // Two traces do not claim the same operator: their layers are not recorded.
+        let v = CompareView::of(&[&t, &t]);
+        assert!(
+            !v.differences
+                .iter()
+                .any(|d| d.contains("the same operator")),
             "{:?}",
             v.differences
         );

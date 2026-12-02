@@ -1551,6 +1551,8 @@ fn a_trace_reproduces_its_workload_from_operator() {
     wait_long(&mut app, "id:run-plan-ready");
     app.press("id:run-start").unwrap();
     wait_for_runs(&cx, &mut app, 1);
+    // The reproduction opens beside its trace, as Verify does (9.11 B2).
+    wait_long(&mut app, "id:compare-table");
     let spec = &svc_specs(&cx)[0];
     let mix = &spec.profile.workload.mix;
     // 20 writes and 80 reads of 4 KiB: the trace's mix, not the preset's 60/30/10.

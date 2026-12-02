@@ -92,7 +92,7 @@ fn content(s: Store, m: Rc<ProfileModel>) -> View {
         .child(trust_notice(&m))
         .child(range_bar(&m, cx))
         .child(tiles(&m, cx))
-        .child(findings(s, &m))
+        .child(findings(s, &m, cx))
         .child(time_went(&m, cx))
         .child(verbs_section(&m, cx))
         .child(requests(&m, cx))
@@ -916,7 +916,8 @@ fn traffic(m: &ProfileModel, cx: Ctx) -> Option<View> {
 /// Bytes, and where the traffic went (the hot keys of the range when one is selected).
 fn details(m: &ProfileModel, cx: Ctx) -> View {
     let b = &m.bytes;
-    let mut v = view().test_id("details-body").child(
+    // Bytes, sizes and prefixes are the whole run's (9.11 B4).
+    let mut v = view().test_id("details-body").child(whole_run(cx)).child(
         view()
             .gap_1()
             .child(caption(tr("details.bytes")))
@@ -1315,8 +1316,9 @@ fn time_went(m: &ProfileModel, cx: Ctx) -> View {
     }))
 }
 
-fn findings(s: Store, m: &ProfileModel) -> View {
-    let sec = section(fill("profile.findings", &[&m.findings.len()]));
+fn findings(s: Store, m: &ProfileModel, cx: Ctx) -> View {
+    // The findings are the whole run's, under a range too (9.11 B4).
+    let sec = section(fill("profile.findings", &[&m.findings.len()])).child(whole_run(cx));
     if m.findings.is_empty() {
         return sec.child(small(tr("profile.no_findings")));
     }

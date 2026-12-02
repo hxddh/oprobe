@@ -62,6 +62,10 @@ impl HttpTransport for WrappedTransport {
             };
             (Arc::from(host), uri.port_u16().unwrap_or(default_port))
         });
+        if let Some((host, port)) = &server {
+            self.recorder
+                .note_endpoint(uri.scheme_str() == Some("https"), host, *port);
+        }
         let Entered {
             t_start,
             scope,
