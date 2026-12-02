@@ -1111,42 +1111,57 @@ fn tail_stragglers(c: &Ctx) -> Option<Finding> {
     }
     // T4: the requests themselves must wait for the first byte; a tail of retry backoff or
     // queueing has no stragglers to cut (the replay below only counts TTFB-bound requests).
+    // Every API with stragglers the tail cut would remove (largest gain first).
+    let affected_with = |setup: &simulate::TailCutSetup| {
+        let mut apis: Vec<crate::trace::Api> = run.reqs.iter().map(|q| q.api).collect();
+        apis.sort_by_key(|a| a.label());
+        apis.dedup();
+        let mut affected: Vec<(
+            f64,
+            crate::trace::Api,
+            Vec<&ReqRow>,
+            simulate::TailCutReplay,
+        )> = Vec::new();
+        for api in apis {
+            let Some(replay) = simulate::tail_cut(run, api, setup) else {
+                continue;
+            };
+            let Some(deadline) = replay.deadline_us else {
+                continue;
+            };
+            let over: Vec<&ReqRow> = run
+                .reqs
+                .iter()
+                .filter(|q| {
+                    q.api == api
+                        && !q.is_error()
+                        && q.total_us > deadline
+                        && q.t_us >= acting_from_us
+                })
+                .collect();
+            let ttfb_bound = over.iter().filter(|q| waits_for_first_byte(q)).count();
+            if over.len() < 3 || ttfb_bound * 2 < over.len() {
+                continue;
+            }
+            let p = &replay.prediction;
+            let gain = p.current - p.predicted;
+            if p.current <= 0.0 || gain < p.current / 3.0 {
+                continue;
+            }
+            affected.push((gain, api, over, replay));
+        }
+        affected
+    };
     let mut setup = remedy_setup(c.r);
     setup.blind_until_us = acting_from_us;
-    let mut apis: Vec<crate::trace::Api> = run.reqs.iter().map(|q| q.api).collect();
-    apis.sort_by_key(|a| a.label());
-    apis.dedup();
-    // Every API with stragglers the tail cut would remove (largest gain first).
-    let mut affected: Vec<(
-        f64,
-        crate::trace::Api,
-        Vec<&ReqRow>,
-        simulate::TailCutReplay,
-    )> = Vec::new();
-    for api in apis {
-        let Some(replay) = simulate::tail_cut(run, api, &setup) else {
-            continue;
-        };
-        let Some(deadline) = replay.deadline_us else {
-            continue;
-        };
-        let over: Vec<&ReqRow> = run
-            .reqs
-            .iter()
-            .filter(|q| {
-                q.api == api && !q.is_error() && q.total_us > deadline && q.t_us >= acting_from_us
-            })
-            .collect();
-        let ttfb_bound = over.iter().filter(|q| waits_for_first_byte(q)).count();
-        if over.len() < 3 || ttfb_bound * 2 < over.len() {
-            continue;
-        }
-        let p = &replay.prediction;
-        let gain = p.current - p.predicted;
-        if p.current <= 0.0 || gain < p.current / 3.0 {
-            continue;
-        }
-        affected.push((gain, api, over, replay));
+    let mut affected = affected_with(&setup);
+    // A configured deadline above the stragglers cuts none of them: the layer's defaults show
+    // what a tighter one would (9.11 A2: the configured one was replayed, and nothing found).
+    let mut too_loose = false;
+    if configured && affected.is_empty() {
+        setup.params = crate::operator::TailCut::default().params(c.spec().call_timeout());
+        affected = affected_with(&setup);
+        too_loose = !affected.is_empty();
     }
     if affected.is_empty() {
         return None;
@@ -1223,7 +1238,12 @@ fn tail_stragglers(c: &Ctx) -> Option<Finding> {
         } else {
             Confidence::Medium
         },
-        cause: if configured {
+        cause: if too_loose {
+            format!(
+                "{} requests wait far longer for the server's first byte than their peers (stragglers), below the deadline of the TailCutLayer configured, which cuts none of them.",
+                join_and(&shares)
+            )
+        } else if configured {
             format!(
                 "{} requests wait far longer for the server's first byte than their peers (stragglers), past the deadline of the TailCutLayer already configured.",
                 join_and(&shares)
@@ -2183,6 +2203,24 @@ pub(crate) mod tests {
         run.report.workload.warmup_s = 0.5;
         let f = derive(&run);
         assert!(!f.iter().any(|x| x.code == "tail_stragglers"), "{f:#?}");
+    }
+
+    /// A configured `TailCutLayer` whose deadline sits above the stragglers cuts none of them:
+    /// they are still a finding (9.10 replayed the configured deadline, cut nothing, and read
+    /// "No finding" with p99 unchanged, 9.11 A2).
+    #[test]
+    fn stragglers_under_a_too_loose_tail_cut_are_still_a_finding() {
+        let mut run = base();
+        let loose: crate::operator::TailCut =
+            toml::from_str("min_deadline = \"1h\"\nmax_deadline = \"2h\"").unwrap();
+        run.report.spec.profile.operator.layers.tail_cut = Some(loose);
+        run.report.workload.warmup_s = 11.5;
+        let f = derive(&run);
+        let t = f
+            .iter()
+            .find(|x| x.code == "tail_stragglers")
+            .unwrap_or_else(|| panic!("{f:#?}"));
+        assert!(t.cause.contains("TailCutLayer"), "{}", t.cause);
     }
 
     /// Through a transport the layer only wraps, an upload's slow "first byte" includes its
