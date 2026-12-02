@@ -217,6 +217,8 @@ pub struct Store {
     prove_run_id: Stored<Option<String>>,
     /// The run a verifying run (`verify_saved`) is compared with when it ends.
     verify_origin: Stored<Option<String>>,
+    /// The origin of the run going (`verify_origin`, taken when it started).
+    run_origin: Stored<Option<String>>,
     /// The request of the run `Run Again` repeats (`App::replaying`), behind the New Run form
     /// while the dialog is open: what the form has no field for comes from it.
     replay: Stored<Option<RunRequest>>,
@@ -319,6 +321,7 @@ impl Store {
             prove_job: stored(None),
             prove_run_id: stored(None),
             verify_origin: stored(None),
+            run_origin: stored(None),
             replay: stored(None),
             quit_since: stored(None),
             stop_grace: stored(l.stop_grace.unwrap_or(crate::app::STOP_GRACE)),
@@ -364,6 +367,8 @@ impl Store {
         effect(move || {
             if s.dialog.get() != Some(Dialog::NewRun) {
                 s.replay.replace(None);
+                // A New Run closed without running: the run it was for is gone with it.
+                s.verify_origin.replace(None);
             }
         });
         s
@@ -445,6 +450,11 @@ impl Store {
         match data::list(&self.app()) {
             Ok(mut runs) => {
                 runs.extend(self.opened.get_untracked());
+                // No run left: the empty state's "Profile the lab…" opens on the lab again,
+                // not on the operator of a run since deleted (9.11 B4).
+                if runs.is_empty() && !self.running() {
+                    self.form.operator.set("lab://demo".to_owned());
+                }
                 self.runs.set(runs);
             }
             Err(e) => self.say(format!("{e:#}"), Tone::Crit),
@@ -610,6 +620,10 @@ impl Store {
             });
         }
         let label = req.operators.join(" ");
+        // The run this one opens beside when it ends (Verify, Reproduce), if any.
+        let origin = self.verify_origin.with(|o| o.clone());
+        self.run_origin.replace(origin);
+        self.verify_origin.replace(None);
         let job = Job::run(self.app(), req);
         jobs::track(&job);
         self.dismiss();
@@ -703,6 +717,11 @@ impl Store {
             Vec::new()
         });
         self.load_run(path);
+    }
+
+    /// Whether sidebar row `id` is a file opened from outside the store (its id is its path).
+    pub fn is_opened(&self, id: &str) -> bool {
+        self.opened.with_untracked(|o| o.iter().any(|r| r.id == id))
     }
 
     /// List run file `path`, opened from outside the store, in the sidebar (9.9 L3); whether
@@ -1082,7 +1101,6 @@ impl Store {
     /// planned first on a real target, as every run of one is. A trace that does not name its
     /// service opens New Run on what it has.
     pub fn reproduce(&self) {
-        self.verify_origin.replace(None);
         let Some(cur) = self.current.get_untracked() else {
             return;
         };
@@ -1090,7 +1108,19 @@ impl Store {
         let report = &cur.rows.0.report;
         let request = self.app().reproducing(report);
         let shown = request.as_ref().map(RunForm::of);
+        // The run opens beside the trace when it ends, as Verify's does: Compare says what it
+        // reproduced (9.11 B2). The trace by its file: its id names no stored run.
+        self.verify_origin
+            .replace(Some(report.show_ref().to_owned()));
         batch(|| {
+            // The request's duration, not the form's last one (9.11 B2: an 800 ms left by an
+            // earlier run ran the reproduction for 800 ms).
+            f.duration.set(
+                shown
+                    .as_ref()
+                    .and_then(|s| s.duration.clone())
+                    .unwrap_or_default(),
+            );
             f.operator.set(
                 shown
                     .as_ref()
@@ -1683,8 +1713,8 @@ impl Store {
                     .to_owned(),
                     self.running_label.get_untracked(),
                 );
-                let origin = self.verify_origin.with(|o| o.clone());
-                self.verify_origin.replace(None);
+                let origin = self.run_origin.with(|o| o.clone());
+                self.run_origin.replace(None);
                 match o {
                     // A verifying run opens beside the run it verifies: Compare says what the
                     // prove expected and what this run observed.

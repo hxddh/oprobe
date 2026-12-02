@@ -477,7 +477,11 @@ pub fn run_context(s: Store, id: &str) {
         vec![id.to_owned()]
     };
     let one = ids.len() == 1;
+    // A file opened from outside the store is shown where it is, and is not the store's to
+    // delete (9.11 B2: Show in Files revealed `<path>.oprobe`, Delete ended in an error).
+    let outside = ids.iter().any(|i| s.is_opened(i));
     let reveal = ids[0].clone();
+    let reveal_outside = s.is_opened(&reveal);
     let (open, cmp, prove, copy, cmd, del) = (
         ids.clone(),
         ids.clone(),
@@ -512,13 +516,19 @@ pub fn run_context(s: Store, id: &str) {
         MenuItem::new(tr(reveal_key()))
             .disabled(!one || crate::ui::kit::in_terminal())
             .on_select(move || {
-                let file = s.run_file(&reveal);
+                let file = if reveal_outside {
+                    std::path::PathBuf::from(&reveal)
+                } else {
+                    s.run_file(&reveal)
+                };
                 s.task(async move {
                     let _ = reveal_path(file).await;
                 });
             }),
         MenuItem::separator(),
-        MenuItem::new(tr("menu.delete")).on_select(move || s.ask_delete(del.clone())),
+        MenuItem::new(tr("menu.delete"))
+            .disabled(outside)
+            .on_select(move || s.ask_delete(del.clone())),
     ];
     s.context_row.set(Some(id.to_owned()));
     let closed = popup_menu(items);
