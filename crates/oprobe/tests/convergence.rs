@@ -69,11 +69,19 @@ impl Env {
         let mut a = vec!["run"];
         a.extend_from_slice(args);
         let r = self.json(&a)["runs"][0]["report"].clone();
+        // What decides a finding, when it is missing: the operations and their stages, the
+        // bodies (rates per stream decide a bandwidth cap), the client's own load (9.11 R1: a
+        // macOS run found no limit at all, and the message did not say why).
         assert!(
             finding(&r, code).is_some(),
-            "{args:?}: no `{code}` finding: {:#}\n{:#}",
+            "{args:?}: no `{code}` finding: {:#}\n{:#}\nsummary {}\nstages {}\nbytes {}\nself {}\nwarnings {}",
             r["findings"],
-            r["capacity"]["hypotheses"]
+            r["capacity"]["hypotheses"],
+            r["summary"],
+            r["stages"],
+            r["bytes"],
+            r["self"],
+            r["warnings"]
         );
         r
     }

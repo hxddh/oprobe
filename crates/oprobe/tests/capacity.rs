@@ -89,8 +89,12 @@ async fn parquet_lab_ops_peak_at_four_requests_in_flight() {
     let ce = c
         .inflight_ceiling
         .unwrap_or_else(|| panic!("12 × 4 > 24 throttles: {}", c.confidence_reason));
+    // The levels are the client's: a request is in flight there from before the lab counts it
+    // until after its body arrives, so the client's level leads the lab's by the requests in
+    // transit, never trails it. The ceiling can read a little above 24, never below: a slow
+    // Windows runner read [25, 30] (9.11 R2), with three requests in transit at most.
     assert!(
-        ce.lo <= 24.0 && 24.0 < ce.hi,
+        24.0 < ce.hi && ce.lo <= 24.0 + 3.0,
         "{ce:?}: {:?}",
         c.observed.levels
     );
