@@ -432,6 +432,15 @@ fn concentration_ll(hot: u64, k: u64, share: f64) -> f64 {
 /// ([`sustained_rate`]), which a bucket bounds by its rate plus its burst over the run. 9.9 A1: the
 /// uncapped fit read high on runs too short or bursty for a stretch (5/s as 5.6/s, 100/s as
 /// 121–155/s).
+/// Whether [`bucket_rate`] has nothing to cap the fitted rate with: no stretch of served
+/// requests and nothing served at all. The rate is then the likelihood grid's, which reads high
+/// (9.9 said "report low confidence" here and did not, 9.11 A5).
+fn rate_uncapped(obs: &[Obs]) -> bool {
+    stretch_rate(obs).is_none()
+        && stretch_rate_over(obs, 0.0, 1).is_none()
+        && sustained_rate(obs) <= 0.0
+}
+
 fn bucket_rate(obs: &[Obs], fitted: f64) -> f64 {
     stretch_rate(obs).unwrap_or_else(|| {
         let cap = stretch_rate_over(obs, 0.0, 1).unwrap_or_else(|| sustained_rate(obs));
@@ -1581,6 +1590,15 @@ fn fit_rows(
     if thr >= MIN_THROTTLED {
         let (fits, cap) = throttle_family(&obs, &keys, &prefixes);
         let mut hs = rank(fits, n, thr >= 20);
+        if let Some(h) = hs.first_mut()
+            && h.kind == HypothesisKind::RateLimit
+            && rate_uncapped(&obs)
+        {
+            h.confidence = h.confidence.min(Confidence::Low);
+            h.evidence.push(
+                "nothing was served to check the fitted rate against: it can read high".into(),
+            );
+        }
         if let (Some(cap), Some(h)) = (cap, hs.first_mut())
             && h.kind == HypothesisKind::InflightLimit
         {
@@ -2431,6 +2449,20 @@ pub(crate) mod tests {
         let at = s.params.change_points_s[0];
         assert!((at - 2.0).abs() < 0.3, "{at}");
         assert!((s.params.requests_per_s.unwrap() - 150.0).abs() < 30.0);
+    }
+
+    /// A rate with nothing served to cap it is the grid's, which reads high: its confidence
+    /// says so (9.11 A5).
+    #[test]
+    fn a_rate_nothing_capped_is_low_confidence() {
+        let served = bucket_obs(100.0, 10.0, 2.0, |_| 300.0);
+        assert!(!rate_uncapped(&served));
+        let mut none_served = served.clone();
+        for o in &mut none_served {
+            o.thr = true;
+            o.ok = false;
+        }
+        assert!(rate_uncapped(&none_served));
     }
 
     /// Each side of a change point reads its own rate, not the top of its likelihood grid:

@@ -1285,16 +1285,38 @@ impl Recorder {
             g.add(0, r.bytes_up + r.bytes_down);
         }
         if measured && self.is_measuring() {
-            let (mut a, _) = self.agg_at();
+            let (mut a, window_start) = self.agg_at();
             a.record_request(r);
+            // Its throttled answer and its dial in the interval they happened in (9.11 A5: the
+            // timeline missed them); its operation counts the request itself when it completes.
+            if r.is_throttle() || dialed(r) {
+                let now_us = window_start.elapsed().as_micros() as u64;
+                let frozen = self.frozen_elapsed_us.load(Ordering::Acquire);
+                let ended = event_bucket(now_us, frozen);
+                let sent = event_bucket(now_us.saturating_sub(r.timing.total_us), frozen);
+                self.ensure_bucket(&mut a, ended.max(sent), window_start);
+                if dialed(r) {
+                    a.bucket(sent).dials += 1;
+                }
+                if r.is_throttle() {
+                    a.bucket(ended).throttled += 1;
+                }
+            }
         }
     }
 
     pub fn record_unscoped_request(&self, r: &RequestRecord) {
         crate::scope::note_backend_request();
-        // The capture boundary: an error text never keeps a URL's credentials.
+        // The capture boundary: an error text never keeps a URL's credentials, nor a key (its
+        // paths and URLs hidden, as an operation's are: 9.11 A5, the in-process backend's
+        // `context: { path: … }` reached the file).
         let redacted;
-        let r = match r.error.as_deref().and_then(crate::util::redacted) {
+        let r = match r
+            .error
+            .as_deref()
+            .map(crate::record::unscoped_error)
+            .filter(|clean| Some(clean.as_str()) != r.error.as_deref())
+        {
             Some(error) => {
                 redacted = RequestRecord {
                     error: Some(error),
@@ -2999,6 +3021,57 @@ mod tests {
         // The time on the network is the operation's: nothing is left as the client's.
         let w = snap.verbs.iter().find(|v| v.verb == "write").unwrap();
         assert!(w.breakdown.client_ms < 10.0, "{w:?}");
+    }
+
+    /// A request that belongs to no operation has its error's paths hidden, whoever records it
+    /// (9.11 A5: the in-process backend's kept OpenDAL's `path`).
+    #[test]
+    fn an_unscoped_requests_paths_are_hidden() {
+        let r = Recorder::always_on(8);
+        r.record_unscoped_request(&RequestRecord {
+            status: 0,
+            error: Some(
+                "NotFound (permanent) at read, context: { service: memory, path: tenant/secret.csv } => not found"
+                    .into(),
+            ),
+            ..req(0, 0, 1000)
+        });
+        let rows = r.take_trace();
+        let e = rows.reqs[0].error.clone().unwrap();
+        assert!(!e.contains("secret"), "{e}");
+    }
+
+    /// A throttled answer past the 512 requests an operation keeps is in the timeline too.
+    #[test]
+    fn throttles_past_the_kept_rows_are_in_the_timeline() {
+        let r = Recorder::always_on(8);
+        let started = Instant::now();
+        let s = crate::OpScope::new_at(true, started, Some(r.clone()));
+        r.op_started(s.id);
+        for i in 0..600u64 {
+            s.push_request(RequestRecord {
+                status: 503,
+                ..req(i * 10, 0, 10)
+            });
+        }
+        r.complete_op(
+            true,
+            OpCompletion {
+                verb: "read",
+                op_id: s.id,
+                started,
+                latency_us: 6_000,
+                logical_read: 0,
+                logical_write: 0,
+                error: None,
+                key: String::new(),
+                data: s.take(),
+                schedule_us: None,
+            },
+        );
+        let snap = r.snapshot();
+        let throttled: u64 = snap.timeline.iter().map(|p| p.throttled).sum();
+        assert_eq!(throttled, 600, "{:?}", snap.timeline);
     }
 
     /// The endpoint keeps the URL's scheme, whatever port it is on.

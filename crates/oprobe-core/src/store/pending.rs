@@ -265,6 +265,15 @@ impl Stale {
 /// each. A marker that does not parse, and that no run holds, is removed: it is only written
 /// once, before its run's first write, so its run died before writing anything (9.8 E5: it was
 /// skipped, and stayed for good).
+/// A marker modified in the last minute: one a run may be creating.
+fn young(file: &std::fs::File) -> bool {
+    file.metadata()
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age < std::time::Duration::from_secs(60))
+}
+
 pub fn stale(dir: &Path, target: &str, own: &str) -> Vec<Stale> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -294,6 +303,11 @@ pub fn stale(dir: &Path, target: &str, own: &str) -> Vec<Stale> {
             continue;
         }
         let Ok(mut marker) = serde_json::from_str::<Marker>(&text) else {
+            // Empty and young: a run creating it, between its creation and its lock (9.11, the
+            // 9.10 E4 race). Unlinking it left that run writing an inode no sweep would find.
+            if text.is_empty() && young(&file) {
+                continue;
+            }
             drop(file);
             let _ = std::fs::remove_file(uploads_path(&path));
             let _ = std::fs::remove_file(&path);
@@ -353,6 +367,17 @@ mod tests {
             s.finish();
         }
         assert!(!tmp.exists());
+    }
+
+    /// An empty marker just created belongs to a run about to lock it: a sweep leaves it (9.10
+    /// E4 unlinked it, and the run wrote an inode no later sweep could find).
+    #[test]
+    fn a_marker_being_created_is_not_swept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("20200101-000000-0e4a");
+        std::fs::write(&path, b"").unwrap();
+        assert!(stale(dir.path(), "x", "y").is_empty());
+        assert!(path.exists());
     }
 
     /// A marker name is one run's: a second create of the same id is refused, and the first
@@ -442,9 +467,21 @@ mod tests {
     #[test]
     fn a_marker_that_does_not_parse_is_removed() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("20200101-000000-0e5a"), "").unwrap();
+        let path = dir.path().join("20200101-000000-0e5a");
+        std::fs::write(&path, "").unwrap();
+        // An empty marker older than a minute: no run is creating it.
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(120))
+            .unwrap();
         assert!(stale(dir.path(), "fs:///tmp/x", "x").is_empty());
-        assert!(!dir.path().join("20200101-000000-0e5a").exists());
+        assert!(!path.exists());
+        // Garbage is removed whatever its age.
+        std::fs::write(&path, "{not json").unwrap();
+        assert!(stale(dir.path(), "fs:///tmp/x", "x").is_empty());
+        assert!(!path.exists());
     }
 
     fn marker(prefix: &str) -> Marker {
