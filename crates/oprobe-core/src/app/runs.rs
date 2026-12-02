@@ -605,7 +605,9 @@ impl CommandOutput for Comparison {
         let Some(cmp) = &self.set.comparison else {
             return self.set.text();
         };
-        let same_workload = cmp.differences.iter().all(|d| !d.contains("workload"));
+        // A trace has no workload to be the same as (9.11 B1: every comparison with one said so).
+        let same_workload = !self.set.runs.iter().any(|r| r.report.is_trace())
+            && cmp.differences.iter().all(|d| !d.contains("workload"));
         let mut o = format!(
             "{} {} runs{}\n",
             bold("compare"),
@@ -718,27 +720,41 @@ pub fn compare(app: &App, refs: &[RunRef], detail: bool) -> Result<Comparison> {
 /// expected of its objective and what this run observed. The line is what tells whether the
 /// proven gain held outside the trials.
 pub fn expectations(app: &App, reports: &[&crate::model::Report]) -> Vec<String> {
-    let Some((a, rest)) = reports.split_first() else {
+    if reports.len() < 2 {
         return Vec::new();
-    };
+    }
+    // Every improved prove of a compared run, newest first; in whatever order the runs come
+    // (9.11 B1: only the first run's were read, and `show NEW OLD` lost the line).
+    let ids: Vec<&str> = reports.iter().map(|r| r.run.id.as_str()).collect();
     let proves: Vec<super::prove::ProveOutput> = app
         .store()
         .proves()
         .unwrap_or_default()
         .into_iter()
-        .filter(|v| v["run_id"].as_str() == Some(a.run.id.as_str()))
+        .filter(|v| v["run_id"].as_str().is_some_and(|id| ids.contains(&id)))
         .filter_map(|v| serde_json::from_value(v).ok())
         .filter(|p: &super::prove::ProveOutput| p.verdict == super::prove::ProveVerdict::Improved)
         .collect();
     let mut out = Vec::new();
-    for b in rest {
+    for b in reports {
         let used = crate::model::spec::redact_operator(&b.spec.profile.operator);
-        let Some(p) = proves.iter().find(|p| {
-            crate::operator::diff::diff(&p.operator, &used)
-                .changes
-                .iter()
-                .all(|c| c.path == "url")
-        }) else {
+        let candidate = |p: &&super::prove::ProveOutput| {
+            p.run_id != b.run.id
+                && crate::operator::diff::diff(&p.operator, &used)
+                    .changes
+                    .iter()
+                    .all(|c| c.path == "url")
+        };
+        // The prove that saved the operator this run used, else the newest.
+        let Some(p) = proves
+            .iter()
+            .filter(candidate)
+            .find(|p| p.saved_to.is_some())
+            .or_else(|| proves.iter().find(candidate))
+        else {
+            continue;
+        };
+        let Some(a) = reports.iter().find(|r| r.run.id == p.run_id) else {
             continue;
         };
         let (na, nb) = (

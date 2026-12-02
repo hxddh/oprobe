@@ -648,7 +648,16 @@ pub fn trace_run(mut file: TraceFile, path: &Path) -> Result<Run, crate::errors:
         .ok()
         .and_then(|d| ended_at.checked_sub(d))
         .unwrap_or(ended_at);
-    let run_id = RunId::at(started_at, 0);
+    // Its tag from the file: two traces that started in the same second keep apart in Compare
+    // and the CLI's table (9.11 B1: both read `…-0000`).
+    let tag = path
+        .display()
+        .to_string()
+        .bytes()
+        .fold(0x811c_9dc5u32, |h, b| {
+            (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
+        }) as u16;
+    let run_id = RunId::at(started_at, tag);
     let mut warnings = Vec::new();
     if !has_rows {
         warnings.push(

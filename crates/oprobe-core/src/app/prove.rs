@@ -505,6 +505,14 @@ impl ProveOutput {
         }
         if let Some(dest) = &self.saved_to {
             o += &format!("{} {dest}\n", green("saved"));
+            // The loop's last step: the saved file on the run's workload, then the two compared
+            // (9.11 B3: only the JSON carried it).
+            if let Some(cmd) = &self.run_command {
+                o += &dim(&format!(
+                    "next: {cmd}, then `oprobe show {} last`\n",
+                    self.run_id
+                ));
+            }
         }
         o
     }
@@ -3398,6 +3406,21 @@ mod tests {
         };
         cancel.cancel();
         assert!(!waiter.await.unwrap());
+    }
+
+    /// A saved proof says what to run next: the saved file on the run's workload, then the two
+    /// compared (9.11 B3).
+    #[test]
+    fn a_saved_proof_names_its_next_step() {
+        let mut o = output(4, ProveVerdict::Improved);
+        o.saved_to = Some("op.toml".into());
+        o.run_command = Some("oprobe run op.toml -c 16 -d 2s".into());
+        let text = o.render(false);
+        assert!(
+            text.contains("next: oprobe run op.toml -c 16 -d 2s")
+                && text.contains(&format!("oprobe show {} last", o.run_id)),
+            "{text}"
+        );
     }
 
     fn output(pairs: u64, verdict: ProveVerdict) -> ProveOutput {
