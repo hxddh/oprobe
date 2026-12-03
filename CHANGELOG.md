@@ -4,6 +4,38 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## v9.12.0 — 2026-12-03
+
+`docs/design/v10-plan.md`: the evaluation of oprobe 10 and of what the dependencies now offer. 9.12
+takes what needs no break. No command, flag, finding, preset, config key or file-format major was
+added.
+
+### Fixed
+
+- **App: a logout or shutdown during a run or a prove** now asks "Stop and Quit" on Windows and
+  Linux too, so the run prefix is cleaned up. Before, only macOS asked. Cancel keeps the session
+  running.
+
+### Changed
+
+- **Dependencies:**
+  - nsh 0.8;
+  - rustls 0.23.47: a TLS 1.2 write past the cipher suite's limit is an error, not dropped;
+  - jsonschema 0.64 (dev);
+  - pin-project-lite 0.2.19, replacing a yanked release.
+
+### Evaluated and not taken
+
+- **`ReaderOptions::prefetch` with `read.concurrent`:** no measurable gain in the lab (581 MiB/s
+  either way).
+- **Telling a moving quota from an in-flight cap by the share of refusals at the high level:** the
+  shares overlap, so it stays for 10.0's adaptive remedy.
+
+### Tests
+
+- The parquet `small_ranges` convergence prove runs 2 s trials. One 1 s trial lost to a macOS
+  runner stall had left it inconclusive.
+
 ## v9.11.0 — 2026-12-02
 
 `docs/design/v9.11-plan.md`: the 9.11 brief checked claim by claim against 9.10.0. Each defect was

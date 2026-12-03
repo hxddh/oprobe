@@ -6,7 +6,7 @@
 //! opens where it was left, and files opened from the file manager or dropped on it open. On a
 //! terminal the same structure, one cell high.
 //!
-//! nsh 0.7's window model: the app root is an invisible host, so the app declares its one
+//! nsh's window model: the app root is an invisible host, so the app declares its one
 //! window, `window().id("main")` ([`main_window`]); its attributes, progress, close guard and
 //! placement (macOS and Windows) are the window's, and closing it quits the app.
 
@@ -42,6 +42,11 @@ pub fn install_app_effects(s: Store) {
         // Closing the window quits on every platform (macOS too: the app has one window).
         set_quit_mode(QuitMode::LastWindowClosed);
         on_quit_request(move || s.request_quit());
+        // A logout, restart or shutdown asks too (Windows and Linux since nsh 0.8, macOS
+        // before): a run or a prove going stops and removes its test data first (9.12).
+        nsh_core::element::desktop::set_quit_request_options(
+            nsh_core::desktop::QuitRequestOptions::default().system(true),
+        );
         // The Dock icon pressed, or the app launched again: its window comes to the front.
         on_reopen(move || s.focus_window());
         s.follow_open_files();

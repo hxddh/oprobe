@@ -203,7 +203,7 @@ pub struct Store {
     pub configured: Signal<Vec<String>>,
     /// The operator label of the active `run_job`, frozen when the run starts.
     pub running_label: Signal<String>,
-    /// The app's window (`window().id("main")`) once it opened (nsh 0.7's window model: the
+    /// The app's window (`window().id("main")`) once it opened (nsh's window model: the
     /// app root is an invisible host; its commands go to this window).
     pub window: Signal<Option<WindowRef>>,
     app: Stored<App>,
@@ -1618,6 +1618,9 @@ impl Store {
                 s.alert.set(false);
                 if chosen.as_deref() == Some("quit") {
                     s.stop_and_quit();
+                } else {
+                    // Kept running: a logout or shutdown that asked is cancelled.
+                    nsh_core::element::desktop::cancel_quit_request();
                 }
             })
         });

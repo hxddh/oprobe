@@ -441,7 +441,7 @@ fn a_context_menu_compares_and_deletes_runs() {
 }
 
 /// The alert has a Cancel button (the platform makes it the default) and a destructive one.
-fn assert_cancel_is_default(d: &nsh_core::element::Dialog) {
+fn assert_cancel_is_default(d: &nsh_core::element::AlertDialogRequest) {
     assert!(
         d.buttons
             .iter()
@@ -1129,7 +1129,7 @@ fn standalone_prove_json_opens_without_origin_run_and_fields_clear_without_snapb
         .unwrap();
 }
 
-/// nsh 0.7's window model: the app root is an invisible host, so an app that declared no
+/// nsh's window model: the app root is an invisible host, so an app that declared no
 /// window of its own would show nothing on a desktop. The app opens its one window, `main`,
 /// with its content in it; on macOS Settings is a window of its own beside it.
 #[test]
