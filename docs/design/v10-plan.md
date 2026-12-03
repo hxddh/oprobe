@@ -1,6 +1,6 @@
 # oprobe 10 — evaluation of the next major, and of what the dependencies now offer
 
-Status: decided 2026-12-03 (§6). 9.12 is in progress; 10.0 waits for OpenDAL 0.60.
+Status: decided 2026-12-03 (§6). 9.12 is done (§7); 10.0 waits for OpenDAL 0.60.
 
 ## 1. How this was evaluated
 
@@ -190,3 +190,33 @@ The breaks then arrive together, once: OpenDAL's, MSRV, the formats.
    - Theme B's "N reads N−1" promise for traces starts with 10's own format.
 3. **oprobe-trace is not published to crates.io for now.** Theme B keeps its own version line and
    the API pruning; publishing waits for a `CARGO_REGISTRY_TOKEN`.
+
+## 7. What 9.12 did
+
+1. **Dependencies: taken.**
+   - rustls 0.23.47, jsonschema 0.64.1, and pin-project-lite 0.2.19 (0.2.18 was yanked, and
+     `cargo deny` failed on it).
+   - nsh 0.8. A system quit request (logout, shutdown) now goes through "Stop and Quit" on every
+     platform, and Cancel cancels the request.
+2. **`ReaderOptions::prefetch`: rejected, with numbers.**
+   - Lab: `lab://stragglers`, the `large-objects` preset, `read.concurrent=8`, 1 MiB chunks.
+   - Prefetch 0 and prefetch 8 gave the same result: 581 MiB/s and 18.2 ops/s.
+   - A head-of-line chunk does not hold enough slots to matter at the sizes `prove` picks, so a
+     second knob would add surface with nothing to show for it. `read.concurrent` stays the only
+     remedy.
+3. **A3 (a `timevarying` quota read as an in-flight limit): still deferred.**
+   - The tried rule: a cap needs at least 70 % of refusals at the high in-flight level.
+   - It broke a real cap. With client skew (3 ms late, 40 ms backoff), a real cap shows only
+     11.7 % of its refusals at the high level.
+   - Measured:
+     - `lab://throttle`: 84–93 % at 8 in flight;
+     - `timevarying` misreads: 54–58 % at 4;
+     - the parquet case in CI: 0.777.
+   - The shares overlap, so no threshold separates the two. 10.0's `AimdLayer` remedy covers a
+     quota that moves either way.
+4. **R1 (macOS bandwidth): no new occurrence** since 9.10 added its diagnostic.
+5. **A new macOS flake, fixed without a retry.**
+   - `parquet_ranges_are_fetched_concurrently` failed on main once.
+   - One 1 s candidate trial lost 0.6 s to a runner stall (42 operations, against 156–162 in its
+     other trials).
+   - That prove now runs 2 s trials, as 9.9 did for R2.
