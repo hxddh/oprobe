@@ -1,6 +1,6 @@
 # oprobe 10 — evaluation of the next major, and of what the dependencies now offer
 
-Status: proposed, on 9.11.0 (`cabbf9a`). Nothing is implemented.
+Status: decided 2026-12-03 (§6). 9.12 is in progress; 10.0 waits for OpenDAL 0.60.
 
 ## 1. How this was evaluated
 
@@ -179,3 +179,14 @@ The breaks then arrive together, once: OpenDAL's, MSRV, the formats.
    later major.
 2. For Theme A: is "view 9.x runs with 9.x" acceptable, or should 10 read `report/7` once?
 3. For Theme B: publish oprobe-trace 1.0 to crates.io under a version line of its own.
+
+## 6. Owner decisions (2026-12-03)
+
+1. **10.0 waits for OpenDAL 0.60**, so that its breaks, MSRV and the formats change once. 9.12
+   goes first.
+2. **No compatibility with earlier versions or their data in 10.0.**
+   - 10 does not read `report/7`, `run/7`, `prove/9` or `trace/9`, and has no migration reader.
+   - Stored 9.x runs are viewed with 9.x.
+   - Theme B's "N reads N−1" promise for traces starts with 10's own format.
+3. **oprobe-trace is not published to crates.io for now.** Theme B keeps its own version line and
+   the API pruning; publishing waits for a `CARGO_REGISTRY_TOKEN`.
