@@ -97,7 +97,10 @@ impl Env {
 
     /// `oprobe prove RUN CODE ARGS` (short trials).
     fn prove(&self, run_id: &str, code: &str, extra: &[&str]) -> Value {
-        let mut a = vec!["prove", run_id, code, "--trial", "1s"];
+        let mut a = vec!["prove", run_id, code];
+        if !extra.contains(&"--trial") {
+            a.extend_from_slice(&["--trial", "1s"]);
+        }
         a.extend_from_slice(extra);
         self.json(&a)
     }
@@ -446,7 +449,14 @@ fn serial_reads_on_a_lossy_link_are_split() {
         "small_ranges",
     );
     check_finding(&r, "small_ranges", Some("read.concurrent"));
-    let p = env.prove(r["run"]["id"].as_str().unwrap(), "small_ranges", &[]);
+    // 2 s trials (9.12): on macOS CI one 1 s candidate trial lost 0.6 s to a stall of the
+    // runner (42 operations against 156–162 in its other trials), and that one trial spread
+    // the pairs' noise to ±95 %, too wide to decide in 6 pairs.
+    let p = env.prove(
+        r["run"]["id"].as_str().unwrap(),
+        "small_ranges",
+        &["--trial", "2s"],
+    );
     let n: u64 = sized(&p).parse().unwrap();
     assert!(n >= 2, "sized {n}");
     assert!(
