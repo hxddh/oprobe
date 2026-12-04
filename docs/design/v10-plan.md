@@ -1,6 +1,6 @@
 # oprobe 10 — evaluation of the next major, and of what the dependencies now offer
 
-Status: decided 2026-12-03 (§6). 9.12 is done (§7); 10.0 waits for OpenDAL 0.60.
+Status: decided 2026-12-03 (§6). 9.12 is done (§7). The plan for 10 is now [`v10.md`](v10.md), which supersedes §5.
 
 ## 1. How this was evaluated
 
