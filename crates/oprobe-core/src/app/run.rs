@@ -12,7 +12,7 @@ use super::{Ctx, live};
 use crate::config::Profile;
 use crate::engine::measure::Rails;
 use crate::engine::{Cancel, Progress, ProgressFn};
-use crate::errors::{ErrorCode, OprobeError, exit};
+use crate::errors::{ErrorCode, OprobeError};
 use crate::guard::{Budgets, Guard, Plan};
 use crate::model::{Report, Run};
 use crate::output::{CommandOutput, OutputFormat};
@@ -359,21 +359,6 @@ pub fn save_outputs(r: &Report, o: &OutputOptions) -> Result<()> {
         write_file(p, &serde_json::to_string_pretty(r)?)?;
     }
     Ok(())
-}
-
-/// `--fail-on`: exit 3 when the diagnosis has findings of this severity or worse. Returns
-/// whether the gate changed the exit code.
-pub fn fail_on_gate(r: &mut Report, level: FailOn) -> bool {
-    use crate::analysis::diagnosis::Severity;
-    let min = match level {
-        FailOn::Warning => Severity::Warning,
-        FailOn::Critical => Severity::Critical,
-    };
-    if r.worst_severity() >= min && r.verdict.exit_code == exit::OK {
-        r.verdict.exit_code = exit::GATE;
-        return true;
-    }
-    false
 }
 
 /// What [`measure`] produced.

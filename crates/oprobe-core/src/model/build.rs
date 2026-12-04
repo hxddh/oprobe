@@ -6,7 +6,7 @@ use std::time::SystemTime;
 use super::report::*;
 use super::{ReqRow, Run, RunId};
 use crate::analysis::censoring::StalledOpenLoop;
-use crate::analysis::diagnosis::{Severity, check_sla, diagnose};
+use crate::analysis::diagnosis::{Severity, diagnose, run_problems};
 use crate::analysis::hypothesis::HypothesisKind;
 use crate::config::{Knobs, OpKind, Profile};
 use crate::engine::CleanupSummary;
@@ -91,7 +91,8 @@ fn partial_warning(p: &PartialInfo, configured_s: f64, suppressed: bool) -> Stri
 
 /// Apply the run's validity to its findings, warnings, headline and verdict (after the
 /// findings are derived, and again when [`mark_partial`] learns more).
-pub(super) fn finish(run: &mut Run, breached: bool) {
+pub(super) fn finish(run: &mut Run) {
+    let breached = !run.report.verdict.problems.is_empty();
     let findings = std::mem::take(&mut run.report.findings);
     let (findings, validity) = crate::analysis::findings::validity(&run.report, findings);
     let r = &mut run.report;
@@ -116,11 +117,11 @@ pub(super) fn finish(run: &mut Run, breached: bool) {
     // numbers cover part of the window (docs/reading-the-profile.md).
     r.verdict.level = if r.is_partial() {
         VerdictLevel::Review
-    } else if (breached && r.verdict.sla.enforced) || worst == Severity::Critical {
+    } else if breached || worst == Severity::Critical {
         VerdictLevel::Critical
-    } else if worst == Severity::Warning || breached {
+    } else if worst == Severity::Warning {
         VerdictLevel::Attention
-    } else if r.is_partial() || !r.warnings.is_empty() {
+    } else if !r.warnings.is_empty() {
         VerdictLevel::Review
     } else {
         VerdictLevel::Ok
@@ -196,8 +197,7 @@ pub fn mark_partial(run: &mut Run, reason: PartialReason) {
         reason,
         measured_s: r.run.window_s,
     });
-    let breached = !r.verdict.sla.passed;
-    finish(run, breached);
+    finish(run);
 }
 
 fn request_p99(reqs: &[ReqRow], weights: &HashMap<u64, f64>) -> RequestStagesP99 {
@@ -430,8 +430,7 @@ pub fn build_run(i: ReportInput<'_>) -> Run {
     let t = &profile.target();
     let endpoint = t.endpoint();
     let diagnosis = diagnose(&snapshot, t.is_network());
-    let sla_verdict = check_sla(&snapshot, &profile.sla);
-    let breached = !sla_verdict.passed;
+    let problems = run_problems(&snapshot);
     let mut options = crate::util::redact_options(&t.options);
     options.remove("ca_cert_pem");
     let interrupted = snapshot.interrupted;
@@ -463,7 +462,7 @@ pub fn build_run(i: ReportInput<'_>) -> Run {
             ));
         }
     }
-    // A breached SLA is reported, not an exit code (design v6 §8: 3 is Prove's "refuted").
+    // A problem of the run is reported, not an exit code (design v6 §8: 3 is Prove's "refuted").
     let exit_code = if interrupted {
         exit::INTERRUPTED
     } else {
@@ -560,13 +559,12 @@ pub fn build_run(i: ReportInput<'_>) -> Run {
         },
         workload,
         effective_write: effective,
-        sla: (&profile.sla).into(),
         verdict: Verdict {
             level: VerdictLevel::Ok,
             headline: diagnosis.headline.clone(),
             exit_code,
             bottleneck: diagnosis.bottleneck,
-            sla: sla_verdict,
+            problems,
         },
         summary: snapshot.summary.clone(),
         stages,
@@ -604,7 +602,7 @@ pub fn build_run(i: ReportInput<'_>) -> Run {
     };
     // Findings read the finished report and the trace rows (stream B3: analysis::findings).
     run.report.findings = crate::analysis::findings::derive(&run);
-    finish(&mut run, breached);
+    finish(&mut run);
     run
 }
 
@@ -701,8 +699,8 @@ mod tests {
         };
         run.report.summary.latency.p99 = 1805.0;
         run.report.open_loop = Some(stalled(1808));
-        run.report.verdict.sla.enforced = true;
-        finish(&mut run, true);
+        run.report.verdict.problems = vec!["stalled".into()];
+        finish(&mut run);
         let h = &run.report.verdict.headline;
         assert!(
             h.starts_with(
@@ -718,7 +716,7 @@ mod tests {
             cause: "The client process set the pace.".into(),
             ..Default::default()
         }];
-        finish(&mut run, true);
+        finish(&mut run);
         let h = &run.report.verdict.headline;
         assert!(
             h.ends_with("has no upper bound. The client process set the pace."),
@@ -726,7 +724,8 @@ mod tests {
         );
         // Within 1 % of the arrivals the p99 is still bounded: the headline is the finding's.
         run.report.open_loop = Some(stalled(30));
-        finish(&mut run, false);
+        run.report.verdict.problems.clear();
+        finish(&mut run);
         assert_eq!(
             run.report.verdict.headline,
             "The client process set the pace."

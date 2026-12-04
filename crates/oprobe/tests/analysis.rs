@@ -251,9 +251,9 @@ fn an_overloaded_open_loop_is_stalled_and_not_blamed_on_the_workers() {
         ]);
         assert!(o.status.success(), "{}", err(&o));
         let r = &json(&o)["runs"][0]["report"];
-        // Stalled, with no limit set: the checks fail, the verdict is critical, and the
+        // Stalled, with no limit set: it is a problem of the run, the verdict is critical, and the
         // headline leads with the arithmetic and the run's own p99.
-        let breaches = r["verdict"]["sla"]["breaches"].as_array().unwrap();
+        let breaches = r["verdict"]["problems"].as_array().unwrap();
         assert_eq!(breaches.len(), 1, "{breaches:?}");
         let b = breaches[0].as_str().unwrap();
         assert!(b.contains("scheduled arrivals never completed"), "{b}");

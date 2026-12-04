@@ -573,11 +573,11 @@ fn render_with(r: &Report, run: Option<&Run>, detail: bool) -> String {
         let _ = writeln!(out, "  {}", dim(note));
     }
     // A corrupted object, too many failed operations, a stalled open loop (the run's checks).
-    if !r.verdict.sla.breaches.is_empty() {
+    if !r.verdict.problems.is_empty() {
         kv(
             &mut out,
             "checks",
-            &red(&format!("✖ {}", r.verdict.sla.breaches.join("; "))),
+            &red(&format!("✖ {}", r.verdict.problems.join("; "))),
         );
     }
     if let Some(ol) = &r.open_loop {

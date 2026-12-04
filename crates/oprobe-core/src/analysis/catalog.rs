@@ -159,7 +159,7 @@ const ENTRIES: &[Entry] = &[
         code: "invalid_run",
         title: "The run cannot be judged on performance",
         severity: Severity::Warning,
-        meaning: "No operation completed, more operations failed (for reasons other than throttling) than the SLA allows, or the window is shorter than the warmup. Performance findings are suppressed; throttling and errors are kept.",
+        meaning: "No operation completed, more operations failed (for reasons other than throttling) than 1 % of them, or the window is shorter than the warmup. Performance findings are suppressed; throttling and errors are kept.",
         causes: &[
             "wrong credentials or endpoint",
             "a window too short for the workload",

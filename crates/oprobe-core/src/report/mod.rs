@@ -112,7 +112,6 @@ pub mod fixture {
                 ..Default::default()
             },
             effective_write: Default::default(),
-            sla: Default::default(),
             verdict: Verdict {
                 level: VerdictLevel::Attention,
                 headline: "61% of operation time is server time to first byte".into(),

@@ -51,7 +51,6 @@ pub struct ProveDefaults {
 #[derive(Clone, Debug, PartialEq, Serialize, schemars::JsonSchema)]
 pub struct BuiltinDefaults {
     pub workload: WorkloadSpec,
-    pub sla: Sla,
     pub prove: ProveDefaults,
     /// The demo target (`oprobe demo`, the App's Demo button).
     pub demo_target: String,
@@ -64,7 +63,6 @@ pub fn defaults() -> BuiltinDefaults {
     let d = |s: &str| HumanDuration(crate::util::parse_duration(s).unwrap_or_default());
     BuiltinDefaults {
         workload: WorkloadSpec::default(),
-        sla: Sla::default(),
         prove: ProveDefaults {
             trial_duration: d(prove_defaults::TRIAL_DURATION),
             trial_warmup: d(prove_defaults::TRIAL_WARMUP),
@@ -78,7 +76,7 @@ pub fn defaults() -> BuiltinDefaults {
     }
 }
 
-/// Complete, round-trippable profile of a run: the operator, the workload and the SLA.
+/// Complete, round-trippable profile of a run: the operator and the workload.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
@@ -87,8 +85,6 @@ pub struct Profile {
     pub operator: crate::operator::OperatorSpec,
     #[serde(default)]
     pub workload: WorkloadSpec,
-    #[serde(default)]
-    pub sla: Sla,
 }
 
 /// The service an operator URL resolves to (`url` plus `options`, or explicit `scheme` +
@@ -758,25 +754,6 @@ impl Knobs {
     }
 }
 
-/// Service level objectives the run is checked against (`verdict.sla`). A breach is reported,
-/// never an exit code (oprobe is not a CI gate, design v6 §1), and the diagnosis grades
-/// findings against them.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Sla {
-    /// A breach makes the verdict critical (otherwise it calls for attention). Corrupted data
-    /// (CRC mismatch) is always a breach.
-    #[serde(default = "default_true")]
-    pub enforce: bool,
-    /// Max fraction of failed operations (default 0.01 = 1%).
-    #[serde(default = "default_error_rate")]
-    pub max_error_rate: f64,
-    /// Max fraction of operations that hit a 429/503 throttle. Unset: throttling that retries
-    /// absorb does not breach the SLA of a run (it is still a finding).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_throttle_rate: Option<f64>,
-}
-
 /// The lowest open-loop rate (operations per second): one arrival in under 17 minutes. Below
 /// it the gap between arrivals no longer fits a run (9.3.3 panicked on `--rate 1e-20`, after
 /// the dataset was uploaded, and left it on the target).
@@ -785,36 +762,6 @@ pub const MIN_RATE: f64 = 1e-3;
 /// what one client sends, and far from the nanosecond at which the arrival clock could no
 /// longer advance (9.3.3 spun for ever on `--rate 1e9`, deaf to Ctrl-C and SIGTERM).
 pub const MAX_RATE: f64 = 1e6;
-
-fn default_error_rate() -> f64 {
-    0.01
-}
-
-impl Default for Sla {
-    fn default() -> Self {
-        Self {
-            enforce: true,
-            max_error_rate: default_error_rate(),
-            max_throttle_rate: None,
-        }
-    }
-}
-
-impl Sla {
-    pub fn validate(&self) -> Result<()> {
-        if !(0.0..=1.0).contains(&self.max_error_rate) {
-            return Err(invalid(
-                "sla.max_error_rate must be within 0..1 (e.g. 0.01 = 1%)",
-            ));
-        }
-        if let Some(t) = self.max_throttle_rate
-            && !(0.0..=1.0).contains(&t)
-        {
-            return Err(invalid("sla.max_throttle_rate must be within 0..1"));
-        }
-        Ok(())
-    }
-}
 
 /// `path` with its `%XX` escapes decoded (invalid UTF-8 stays escaped: the path is kept as
 /// given). `+` is a plus sign in a path, not a space.
@@ -1498,7 +1445,6 @@ impl Profile {
             name: None,
             operator,
             workload: WorkloadSpec::default(),
-            sla: Sla::default(),
         };
         if let Some(sc) = scenario {
             sc.apply_defaults(&mut p);
@@ -1568,7 +1514,6 @@ impl Profile {
         {
             crate::input::endpoint(e)?;
         }
-        self.sla.validate()?;
         Ok(())
     }
 

@@ -2182,7 +2182,7 @@
     },
     "Profile": {
       "additionalProperties": false,
-      "description": "Complete, round-trippable profile of a run: the operator, the workload and the SLA.",
+      "description": "Complete, round-trippable profile of a run: the operator and the workload.",
       "properties": {
         "name": {
           "type": [
@@ -2192,13 +2192,6 @@
         },
         "operator": {
           "$ref": "#/$defs/OperatorSpec"
-        },
-        "sla": {
-          "$ref": "#/$defs/Sla",
-          "default": {
-            "enforce": true,
-            "max_error_rate": 0.01
-          }
         },
         "workload": {
           "$ref": "#/$defs/WorkloadSpec",
@@ -2216,8 +2209,7 @@
       },
       "required": [
         "operator",
-        "workload",
-        "sla"
+        "workload"
       ],
       "type": "object"
     },
@@ -2895,86 +2887,6 @@
     "SizeDist": {
       "description": "Object size distribution: dist:lognormal(MEDIAN,SIGMA) or file:PATH",
       "type": "string"
-    },
-    "Sla": {
-      "additionalProperties": false,
-      "description": "Service level objectives the run is checked against (`verdict.sla`). A breach is reported,\nnever an exit code (oprobe is not a CI gate, design v6 §1), and the diagnosis grades\nfindings against them.",
-      "properties": {
-        "enforce": {
-          "default": true,
-          "description": "A breach makes the verdict critical (otherwise it calls for attention). Corrupted data\n(CRC mismatch) is always a breach.",
-          "type": "boolean"
-        },
-        "max_error_rate": {
-          "default": 0.01,
-          "description": "Max fraction of failed operations (default 0.01 = 1%).",
-          "format": "double",
-          "type": "number"
-        },
-        "max_throttle_rate": {
-          "description": "Max fraction of operations that hit a 429/503 throttle. Unset: throttling that retries\nabsorb does not breach the SLA of a run (it is still a finding).",
-          "format": "double",
-          "type": [
-            "number",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "enforce",
-        "max_error_rate"
-      ],
-      "type": "object"
-    },
-    "SlaInfo": {
-      "description": "Service level objectives the run was checked against.",
-      "properties": {
-        "enforced": {
-          "description": "A breach makes the verdict critical (it is never an exit code).",
-          "type": "boolean"
-        },
-        "max_error_ratio": {
-          "format": "double",
-          "type": "number"
-        },
-        "max_throttled_request_ratio": {
-          "description": "Throttled responses / requests the run may have (`sla.max_throttle_rate`).",
-          "format": "double",
-          "type": [
-            "number",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "enforced",
-        "max_error_ratio"
-      ],
-      "type": "object"
-    },
-    "SlaVerdict": {
-      "description": "Outcome of checking a run against its [`Sla`].",
-      "properties": {
-        "breaches": {
-          "description": "One line per breached objective (empty when passed).",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "enforced": {
-          "description": "Whether a breach fails the command (exit code 3).",
-          "type": "boolean"
-        },
-        "passed": {
-          "type": "boolean"
-        }
-      },
-      "required": [
-        "enforced",
-        "passed"
-      ],
-      "type": "object"
     },
     "StageShares": {
       "properties": {
@@ -3897,7 +3809,7 @@
           "$ref": "#/$defs/Bottleneck"
         },
         "exit_code": {
-          "description": "What `oprobe run` exits with for this result (0; 130 interrupted; 4/5 when a safety rail\nstopped it). A breached SLA is reported, not an exit code: 3 is `prove`'s `worse`.",
+          "description": "What `oprobe run` exits with for this result (0; 130 interrupted; 4/5 when a safety rail\nstopped it). A problem of the run is reported, not an exit code: 3 is `prove`'s `worse`.",
           "format": "uint8",
           "maximum": 255,
           "minimum": 0,
@@ -3910,16 +3822,19 @@
         "level": {
           "$ref": "#/$defs/VerdictLevel"
         },
-        "sla": {
-          "$ref": "#/$defs/SlaVerdict"
+        "problems": {
+          "description": "The run's own problems, one line each (corrupted data, more than 1 % of operations\nfailed, no operation completed, a stalled open loop). Any problem makes the verdict\ncritical.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         }
       },
       "required": [
         "level",
         "headline",
         "exit_code",
-        "bottleneck",
-        "sla"
+        "bottleneck"
       ],
       "type": "object"
     },
@@ -4295,9 +4210,6 @@
       },
       "description": "The observer's own cost and the client's health (design v5 §3; `report.self`)."
     },
-    "sla": {
-      "$ref": "#/$defs/SlaInfo"
-    },
     "slowest": {
       "description": "Op ids of the slowest operations (slowest first); their rows are in the run file.",
       "items": {
@@ -4354,7 +4266,6 @@
     "target",
     "workload",
     "effective_write",
-    "sla",
     "verdict",
     "summary",
     "stages",

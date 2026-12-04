@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::analysis::diagnosis::{Bottleneck, Severity, SlaVerdict};
+use crate::analysis::diagnosis::{Bottleneck, Severity};
 use crate::engine::CleanupSummary;
 use crate::model::TraceInfo;
 use crate::trace::{
@@ -96,7 +96,6 @@ pub struct Report {
     /// service's part-size limits).
     #[serde(default)]
     pub effective_write: EffectiveKnobs,
-    pub sla: SlaInfo,
     pub verdict: Verdict,
     pub summary: Summary,
     pub stages: Stages,
@@ -524,31 +523,6 @@ pub struct MixEntry {
     pub metadata_entries_count: Option<u32>,
 }
 
-/// Service level objectives the run was checked against.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct SlaInfo {
-    /// A breach makes the verdict critical (it is never an exit code).
-    pub enforced: bool,
-    pub max_error_ratio: f64,
-    /// Throttled responses / requests the run may have (`sla.max_throttle_rate`).
-    #[serde(
-        default,
-        rename = "max_throttled_request_ratio",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub max_throttle_ratio: Option<f64>,
-}
-
-impl From<&crate::config::Sla> for SlaInfo {
-    fn from(s: &crate::config::Sla) -> Self {
-        Self {
-            enforced: s.enforce,
-            max_error_ratio: s.max_error_rate,
-            max_throttle_ratio: s.max_throttle_rate,
-        }
-    }
-}
-
 /// Overall judgement.
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
@@ -593,10 +567,14 @@ pub struct Verdict {
     /// One sentence: where the time went.
     pub headline: String,
     /// What `oprobe run` exits with for this result (0; 130 interrupted; 4/5 when a safety rail
-    /// stopped it). A breached SLA is reported, not an exit code: 3 is `prove`'s `worse`.
+    /// stopped it). A problem of the run is reported, not an exit code: 3 is `prove`'s `worse`.
     pub exit_code: u8,
     pub bottleneck: Bottleneck,
-    pub sla: SlaVerdict,
+    /// The run's own problems, one line each (corrupted data, more than 1 % of operations
+    /// failed, no operation completed, a stalled open loop). Any problem makes the verdict
+    /// critical.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub problems: Vec<String>,
 }
 
 /// Where operation time went.

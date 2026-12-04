@@ -3,17 +3,15 @@
 //! Used by `run` (each operator), `demo` and every trial of `prove`.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
 
 use anyhow::Result;
 
 use super::Ctx;
 use super::input::OutputOptions;
-use super::run::{fail_on_gate, progress_for, save_outputs};
+use super::run::{progress_for, save_outputs};
 use crate::config::Profile;
 use crate::engine::Cancel;
 use crate::engine::measure::{self as pipeline, Measured, Rails, Request, Stage};
-use crate::errors::exit;
 use crate::guard::Guard;
 use crate::report::style::dim;
 
@@ -84,9 +82,6 @@ pub async fn measure_to_breach(ctx: &Ctx, profile: Profile, o: Opts<'_>) -> Resu
         Stage::CleaningUp if announce_cleanup => out.info(dim("cleaning up…")),
         Stage::CleaningUp => {}
     });
-    let gate = Arc::new(AtomicU8::new(0));
-    let g2 = gate.clone();
-    let fail_on = o.output.fail_on;
     let profile_for_spec = profile.clone();
     let mut req = Request::new(profile, o.rails, o.cancel.clone(), progress);
     req.spec = o
@@ -101,13 +96,6 @@ pub async fn measure_to_breach(ctx: &Ctx, profile: Profile, o: Opts<'_>) -> Resu
     req.tail_cut = o.tail_cut;
     req.pending_dir = Some(crate::store::pending::dir(&ctx.paths.data_dir));
     req.on_stage = Some(on_stage);
-    req.finalize = Some(Box::new(move |run| {
-        if let Some(level) = fail_on
-            && fail_on_gate(&mut run.report, level)
-        {
-            g2.store(1, Ordering::Relaxed);
-        }
-    }));
     let res = pipeline::measure(req).await;
     if let Some(l) = &line {
         l.finish();
@@ -121,13 +109,6 @@ pub async fn measure_to_breach(ctx: &Ctx, profile: Profile, o: Opts<'_>) -> Resu
     }
     for w in &m.warnings {
         ctx.out.warn(w.clone());
-    }
-    if gate.load(Ordering::Relaxed) == 1 {
-        ctx.out.warn(format!(
-            "the findings gate: the diagnosis has {} findings (exit {})",
-            m.run.report.worst_severity().label(),
-            exit::GATE
-        ));
     }
     save_outputs(&m.run.report, o.output)?;
     if m.breach.is_some() {

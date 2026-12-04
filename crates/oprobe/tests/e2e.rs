@@ -1066,11 +1066,11 @@ fn run_cli_against(endpoint: &str, extra: &[&str]) -> std::process::Output {
         .unwrap()
 }
 
-/// Failed operations breach the run's default checks (≤ 1% failed, no corruption): the report
-/// says so (a breach is reported, not an exit code). The 5.x keys that relaxed them
-/// (`--set sla=none`, `max_error_rate`) are refused since 6.3: oprobe 6 has no SLA.
+/// Failed operations are a problem of the run (more than 1 % failed): the report says so (a
+/// problem is reported, not an exit code), and the 5.x keys that relaxed the limit are unknown
+/// (oprobe 10 has no SLA).
 #[test]
-fn failed_operations_breach_the_default_sla() {
+fn failed_operations_are_a_problem_of_the_run() {
     let (_rt, lab) = background_lab(LabConfig {
         throttle_every_n_requests: Some(3),
         ..Default::default()
@@ -1080,9 +1080,13 @@ fn failed_operations_breach_the_default_sla() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(0), "{err}");
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    let sla = &v["runs"][0]["report"]["verdict"]["sla"];
-    assert_eq!(sla["passed"], false, "{sla}");
-    assert!(!sla["breaches"].as_array().unwrap().is_empty());
+    let verdict = &v["runs"][0]["report"]["verdict"];
+    assert!(
+        !verdict["problems"].as_array().unwrap().is_empty(),
+        "{verdict}"
+    );
+    assert_eq!(verdict["level"], "critical", "{verdict}");
+    assert!(verdict.get("sla").is_none(), "{verdict}");
     for relaxed in [
         &["--set", "sla=none"][..],
         &["--set", "max_error_rate=100%"][..],
@@ -1092,12 +1096,13 @@ fn failed_operations_breach_the_default_sla() {
         assert_eq!(out.status.code(), Some(2), "{relaxed:?}: a usage error");
         let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert!(
-            v["error"]["message"].as_str().unwrap().contains("no SLA"),
+            v["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("unknown --set key"),
             "{relaxed:?}: {v}"
         );
     }
-    let bad = run_cli_against(&lab.endpoint_url, &["--set", "max_error_rate=150%"]);
-    assert_eq!(bad.status.code(), Some(2), "a usage error");
 }
 
 /// OpenDAL raises S3 write chunks to the 5 MiB minimum part size: the report says which chunk

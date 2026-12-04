@@ -658,7 +658,7 @@ fn errors(c: &Ctx, random_throttle: bool) -> Option<Finding> {
     };
     Some(Finding {
         code: "errors".into(),
-        severity: if error_ratio > r.sla.max_error_ratio {
+        severity: if error_ratio > crate::analysis::diagnosis::MAX_ERROR_RATIO {
             Severity::Critical
         } else {
             Severity::Warning
@@ -821,7 +821,11 @@ fn throttle_family(c: &Ctx) -> (Option<Finding>, bool) {
     (
         Some(Finding {
             code: code.into(),
-            severity: throttle_severity(failed_ratio, backoff_share, r.sla.max_error_ratio),
+            severity: throttle_severity(
+                failed_ratio,
+                backoff_share,
+                crate::analysis::diagnosis::MAX_ERROR_RATIO,
+            ),
             confidence,
             cause,
             evidence: Evidence {
@@ -1971,11 +1975,11 @@ pub fn run_validity(r: &Report) -> Validity {
     let error_ratio = failed as f64 / s.ops.max(1) as f64;
     let invalid = if s.ops == 0 {
         Some("no operation completed in the measurement window".to_owned())
-    } else if !r.is_trace() && error_ratio > r.sla.max_error_ratio {
+    } else if !r.is_trace() && error_ratio > crate::analysis::diagnosis::MAX_ERROR_RATIO {
         Some(format!(
             "{:.1}% of operations failed for reasons other than throttling (the SLA allows {}%), so latency and throughput describe failures",
             error_ratio * 100.0,
-            r.sla.max_error_ratio * 100.0
+            crate::analysis::diagnosis::MAX_ERROR_RATIO * 100.0
         ))
     } else if !r.is_trace()
         && r.workload.warmup_s > 0.0
@@ -2121,7 +2125,6 @@ pub(crate) mod tests {
                 ..Default::default()
             },
             effective_write: Default::default(),
-            sla: Default::default(),
             verdict: Default::default(),
             summary: Default::default(),
             stages: Default::default(),
@@ -2153,7 +2156,6 @@ pub(crate) mod tests {
         let mut run = straggler_run();
         run.report.run.id = "r1".into();
         run.report.run.window_s = 5.0;
-        run.report.sla.max_error_ratio = 0.01;
         run.report.connections.requests = 1000;
         run
     }

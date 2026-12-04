@@ -416,11 +416,10 @@ impl WorkloadKey {
 #[serde(rename_all = "snake_case")]
 pub enum Section {
     Workload,
-    Sla,
     Run,
 }
 
-/// One `--set` key of the workload, the SLA or the run (operator paths are
+/// One `--set` key of the workload or the run (operator paths are
 /// [`crate::operator::SET_PATHS`]).
 #[derive(Clone, Copy, Debug)]
 pub struct SetKey {
@@ -544,25 +543,6 @@ pub const SET_KEYS: &[SetKey] = &[
         &[],
         "operation mix as JSON ([{\"op\":\"read\",\"weight\":1}]), or empty for the preset's",
     ),
-    key(
-        "max_error_rate",
-        Section::Sla,
-        &[],
-        "SLA: max share of failed operations",
-    ),
-    key(
-        "max_throttle_rate",
-        Section::Sla,
-        &[],
-        "SLA: max share of throttled operations (none: unchecked)",
-    ),
-    key(
-        "p99_ms",
-        Section::Sla,
-        &[],
-        "removed: a p99 limit (a stalled open loop is judged without one)",
-    ),
-    key("sla", Section::Sla, &[], "enforce or none"),
     key("label", Section::Run, &[], "label stored with the run"),
 ];
 
@@ -738,20 +718,6 @@ fn apply_one(
                 mix
             }
         }
-        "max_error_rate" => p.sla.max_error_rate = input::share(&what, v)?,
-        "max_throttle_rate" => {
-            p.sla.max_throttle_rate = if none_word(v) {
-                None
-            } else {
-                Some(input::share(&what, v)?)
-            }
-        }
-        // The p99 limit is gone (9.3): no run stores the key (`--set` refuses it), and a
-        // stalled open loop is judged without one.
-        "p99_ms" => {}
-        "sla" => {
-            p.sla.enforce = input::choice("SLA mode", v, &[("enforce", true), ("none", false)])?
-        }
         "label" => *label = (!v.is_empty()).then(|| v.to_owned()),
         other => {
             return Err(OprobeError::new(
@@ -763,7 +729,7 @@ fn apply_one(
     Ok(())
 }
 
-/// A change to a run: operator paths, workload and SLA keys, and the label. Built with
+/// A change to a run: operator paths, workload keys, and the label. Built with
 /// [`Overrides::set`], which validates.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Overrides {
@@ -772,8 +738,6 @@ pub struct Overrides {
     pub operator: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub workload: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub sla: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
 }
@@ -783,7 +747,7 @@ impl Overrides {
         Self::default()
     }
 
-    /// Set `key` (an operator path, a workload/SLA key, or a short alias such as `tail_cut`)
+    /// Set `key` (an operator path, a workload key, or a short alias such as `tail_cut`)
     /// to `value`, validated.
     pub fn set(&mut self, key: &str, value: &str) -> Result<&mut Self, OprobeError> {
         let k = key.trim().to_ascii_lowercase().replace('-', "_");
@@ -799,23 +763,11 @@ impl Overrides {
             return Ok(self);
         }
         let sk = set_key(&k)?;
-        if sk.section == Section::Sla {
-            return Err(input::invalid(format!(
-                "`--set {}` was removed: oprobe 6 has no SLA",
-                sk.name
-            ))
-            .with_hint(
-                "drop it; findings judge a run, and prove's --max-throttle bounds the throttling a sized change may cause",
-            ));
-        }
         let mut p = Profile::from_url("memory://");
         apply_one(&mut p, &mut None, sk, &v)?;
         match sk.section {
             Section::Workload => {
                 self.workload.insert(sk.name.into(), v);
-            }
-            Section::Sla => {
-                self.sla.insert(sk.name.into(), v);
             }
             Section::Run => self.label = Some(v),
         }
@@ -874,9 +826,6 @@ impl Overrides {
         let mut ops: Vec<(&String, &String)> = self.operator.iter().collect();
         ops.sort_by_key(|(k, _)| (k.matches('.').count(), k.as_str().to_owned()));
         v.extend(ops.into_iter().map(|(k, val)| (k.clone(), val.clone())));
-        for (k, val) in &self.sla {
-            v.push((k.clone(), val.clone()));
-        }
         if let Some(l) = &self.label {
             v.push(("label".into(), l.clone()));
         }
@@ -1098,23 +1047,17 @@ mod tests {
         }
     }
 
-    /// The 5.x SLA keys are refused with a clear error, and a command never names them.
+    /// oprobe 10 has no SLA: its keys are unknown `--set` keys.
     #[test]
-    fn sla_keys_are_refused() {
-        for bad in [
-            "sla=none",
-            "max_error_rate=0.1",
-            "max_throttle_rate=0.01",
-            "p99_ms=50",
-        ] {
+    fn sla_keys_are_unknown() {
+        for bad in ["sla=none", "max_error_rate=0.1", "max_throttle_rate=0.01"] {
             let e = Overrides::parse(&[bad]).unwrap_err();
             assert_eq!(e.code, ErrorCode::UsageInvalidArgument, "{bad}");
-            assert!(e.message.contains("no SLA"), "{bad}: {}", e.message);
-            assert!(e.hint.is_some());
+            assert!(
+                e.message.contains("unknown --set key"),
+                "{bad}: {}",
+                e.message
+            );
         }
-        let mut p = Profile::from_url("memory://");
-        p.sla.enforce = false;
-        let cmd = RunSpec::new(&p, "memory://").command();
-        assert!(!cmd.contains("sla") && !cmd.contains("p99_ms"), "{cmd}");
     }
 }

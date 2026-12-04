@@ -1392,16 +1392,12 @@ mod tests {
         // Most arrivals never ran, and their latency is only known to be at least their wait:
         // the run fails its checks with no limit set (9.1 looked at the completed operations
         // alone and passed).
-        let sla = crate::config::Sla {
-            max_error_rate: 1.0,
-            ..Default::default()
-        };
-        let verdict = crate::analysis::diagnosis::check_sla(&snap, &sla);
-        assert_eq!(verdict.breaches.len(), 1, "{verdict:?}");
-        assert!(
-            verdict.breaches[0].contains("scheduled arrivals never completed"),
-            "{verdict:?}"
-        );
+        let problems = crate::analysis::diagnosis::run_problems(&snap);
+        let stalled: Vec<_> = problems
+            .iter()
+            .filter(|p| p.contains("scheduled arrivals never completed"))
+            .collect();
+        assert_eq!(stalled.len(), 1, "{problems:?}");
         let stalled = crate::analysis::censoring::StalledOpenLoop::of(
             snap.open_loop.as_ref(),
             snap.summary.latency.p99,

@@ -2615,7 +2615,6 @@ async fn prove_run(
     let defaults = crate::config::defaults().prove;
     let max_throttle = req
         .max_throttle_ratio
-        .or(run.report.spec.profile.sla.max_throttle_rate)
         .unwrap_or(defaults.max_throttle_ratio);
     let change = choose_change(run, &req)?;
     // A `--save` that cannot be written fails now, not after the trials.
@@ -2751,7 +2750,7 @@ async fn prove_run(
         warmed_candidate_tc: None,
         limits: Feasible {
             max_throttle: sizing_throttle_limit(run, change.finding.as_deref(), max_throttle),
-            max_error: run.report.sla.max_error_ratio,
+            max_error: crate::analysis::diagnosis::MAX_ERROR_RATIO,
             max_requests_per_s: change.max_requests_per_s,
         },
         out: Vec::new(),

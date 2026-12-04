@@ -114,25 +114,6 @@ pub fn apply_workload(p: &mut Profile, w: &WorkloadInput) -> Result<()> {
     Ok(())
 }
 
-/// A share given as `1%`, `0.5 %` or a fraction (`0.01`).
-fn parse_rate(flag: &str, v: &str) -> Result<f64> {
-    Ok(crate::input::share(flag, v)?)
-}
-
-/// Apply the error and throttle limits of a request to the profile.
-pub fn apply_sla(p: &mut Profile, a: &SlaInput) -> Result<()> {
-    if let Some(m) = a.sla {
-        p.sla.enforce = m == SlaMode::Enforce;
-    }
-    if let Some(v) = &a.max_error_rate {
-        p.sla.max_error_rate = parse_rate("max_error_rate", v)?;
-    }
-    if let Some(v) = &a.max_throttle_rate {
-        p.sla.max_throttle_rate = Some(parse_rate("max_throttle_rate", v)?);
-    }
-    p.sla.validate()
-}
-
 /// The workload settings given by a flag in `w`, as `p` has them: `(key, value)`.
 fn flag_values(p: &Profile, w: &WorkloadInput) -> Vec<(&'static str, String)> {
     let wl = &p.workload;
@@ -185,7 +166,6 @@ pub fn run_profile(ctx: &Ctx, a: &ProfileRequest) -> Result<(Profile, OperatorSo
     let mut w = a.workload.clone();
     apply_defaults(&mut w, &cfg.defaults);
     apply_workload(&mut p, &w)?;
-    apply_sla(&mut p, &a.sla)?;
     if a.label.is_some() {
         p.name = a.label.clone();
     }

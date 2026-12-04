@@ -46,8 +46,8 @@ pub struct VerdictView {
     pub window_s: f64,
     /// The run stopped early (budget, Ctrl-C).
     pub partial: Option<String>,
-    /// SLA breaches (reported, never an exit code).
-    pub sla_breaches: Vec<String>,
+    /// The run's own problems (reported, never an exit code).
+    pub problems: Vec<String>,
     pub warnings: Vec<String>,
     /// A clean run's one next step ([`Report::ceiling_spec`]), as a command.
     pub ceiling_command: Option<String>,
@@ -71,7 +71,7 @@ impl VerdictView {
                 .partial
                 .as_ref()
                 .map(|p| format!("{} after {:.1} s", p.reason.describe(), p.measured_s)),
-            sla_breaches: r.verdict.sla.breaches.clone(),
+            problems: r.verdict.problems.clone(),
             warnings: r.warnings.clone(),
             ceiling_command: ceiling_command(r),
         }
@@ -2915,7 +2915,7 @@ impl TrustView {
                 .map(|p| format!("{:?}", p.reason).to_lowercase()),
             verified_count: r.integrity.verified,
             corrupted_count: r.integrity.corrupted,
-            breaches: r.verdict.sla.breaches.clone(),
+            breaches: r.verdict.problems.clone(),
         }
     }
 

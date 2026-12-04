@@ -296,8 +296,7 @@ pub struct RunRequest {
     /// URLs, operator files or configured names (at least one)
     pub operators: Vec<String>,
     pub workload: WorkloadInput,
-    pub sla: SlaInput,
-    /// `--set PATH=VALUE` pairs (operator paths, workload and SLA keys), applied to every
+    /// `--set PATH=VALUE` pairs (operator paths and workload keys), applied to every
     /// operator
     pub set: Vec<String>,
     /// Label stored in the reports
@@ -397,7 +396,6 @@ impl RunRequest {
         ProfileRequest {
             operator: operator.to_owned(),
             workload: self.workload.clone(),
-            sla: self.sla.clone(),
             set: self.set.clone(),
             label: self.label.clone(),
         }

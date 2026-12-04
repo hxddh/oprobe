@@ -726,8 +726,7 @@ pub fn trace_run(mut file: TraceFile, path: &Path) -> Result<Run, crate::errors:
         f.remedy.next = Some(next_command(&file_ref, run_cmd.as_deref(), f));
     }
     run.report.findings = findings;
-    let breached = !run.report.verdict.sla.passed;
-    super::build::finish(&mut run, breached);
+    super::build::finish(&mut run);
     for f in &mut run.report.findings {
         if f.code == "invalid_run" {
             f.remedy.next = Some(format!("oprobe show {file_ref} --detail"));

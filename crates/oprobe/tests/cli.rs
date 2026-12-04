@@ -1064,7 +1064,7 @@ fn prove_has_one_budget_and_estimates_the_whole_proof() {
     assert_eq!(env.runs().len(), 1, "a dry run runs nothing");
 }
 
-/// 5.x vestiges are gone from the surface (6.3): `--set sla…` is refused, the run list has no
+/// 5.x vestiges are gone from the surface: `--set sla…` is an unknown key (10), the run list has no
 /// label column and names verdicts OK / Review / Attention / Critical, and `lab` lists the
 /// app's six scenarios.
 #[test]
@@ -1075,7 +1075,10 @@ fn five_x_vestiges_are_gone() {
         assert_eq!(code(&o), 2, "{bad}: {}", stdout(&o));
         let v = json(&o);
         assert!(
-            v["error"]["message"].as_str().unwrap().contains("no SLA"),
+            v["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("unknown --set key"),
             "{v}"
         );
     }
