@@ -39,7 +39,7 @@ pub async fn run(operators: Vec<String>, f: RunFlags, ctx: &Ctx) -> Result<u8> {
             concurrency: w.concurrency,
             seed: w.seed,
             duration: w.duration.clone(),
-            warmup: w.warmup.clone(),
+            warmup: None,
             rate: w.rate,
             existing: w.existing.clone(),
             objects: w.objects,

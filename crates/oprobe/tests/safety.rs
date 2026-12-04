@@ -476,7 +476,7 @@ mod binary {
         c.env("OPROBE_DATA_DIR", home.join("data"))
             .env("OPROBE_CONFIG", home.join("config.toml"))
             .env_remove("OPROBE_OUTPUT")
-            .args(["run", "s3://bkt/x", "-d", "120s", "--warmup", "0s"])
+            .args(["run", "s3://bkt/x", "-d", "120s", "--set", "warmup=0s"])
             .args(["--objects", "8", "--object-size", "64KiB"])
             .args(["--set", &format!("options.endpoint={}", lab.endpoint_url)])
             .args(["--set", "http.proxy=none"])

@@ -64,8 +64,8 @@ const SMALL: &[&str] = &[
     "2",
     "-d",
     "300ms",
-    "--warmup",
-    "0s",
+    "--set",
+    "warmup=0s",
 ];
 
 fn run_args<'a>(operators: &[&'a str], extra: &[&'a str]) -> Vec<&'a str> {
@@ -476,8 +476,8 @@ fn safety_rails_refuse_or_stop_runs() {
         "memory://",
         "-d",
         "5s",
-        "--warmup",
-        "0s",
+        "--set",
+        "warmup=0s",
         // The dataset's upload (about 260 requests) is charged too: the window gets the rest.
         "--max-requests",
         "400",
@@ -550,7 +550,7 @@ fn safety_rails_refuse_or_stop_runs() {
 #[test]
 fn demo_is_run_lab_demo() {
     let env = Env::new();
-    let o = env.run(&["demo", "-d", "1s", "--warmup", "0s", "-o", "json"]);
+    let o = env.run(&["demo", "-d", "1s", "--set", "warmup=0s", "-o", "json"]);
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     let r = &json(&o)["runs"][0]["report"];
     assert_eq!(r["spec"]["operator_ref"], "lab://demo");
@@ -577,8 +577,8 @@ fn prove_balances_the_ab_order_and_cools_down_after_throttling() {
         "lab://throttle",
         "-d",
         "1s",
-        "--warmup",
-        "0s",
+        "--set",
+        "warmup=0s",
         "--set",
         "layers.retry.min_delay=20ms",
         "--set",
@@ -648,8 +648,8 @@ fn prove_judges_a_change_and_hides_its_trials() {
         "lab://demo",
         "-d",
         "1s",
-        "--warmup",
-        "0s",
+        "--set",
+        "warmup=0s",
         "--preset",
         "small-files",
         "-q",
@@ -1259,8 +1259,8 @@ fn a_budget_stop_prints_the_runs_it_let_finish() {
         "memory://",
         "-d",
         "5s",
-        "--warmup",
-        "0s",
+        "--set",
+        "warmup=0s",
         // Enough for the first operator's dataset upload (about 260 requests) and a window.
         "--max-requests",
         "400",
@@ -1409,8 +1409,8 @@ fn reset_requests_show_under_no_connection() {
         "lab://flaky",
         "-d",
         "1s",
-        "--warmup",
-        "0s",
+        "--set",
+        "warmup=0s",
         "-q",
         "-o",
         "json",
@@ -1478,8 +1478,8 @@ fn show_compares_multiple_runs_and_prove_saves_when_improved() {
         "16",
         "-d",
         "800ms",
-        "--warmup",
-        "0s",
+        "--set",
+        "warmup=0s",
         "--set",
         "layers.concurrent_limit.operations=1",
         "-q",
@@ -1550,8 +1550,8 @@ fn show_compares_multiple_runs_and_prove_saves_when_improved() {
         "16",
         "-d",
         "800ms",
-        "--warmup",
-        "0s",
+        "--set",
+        "warmup=0s",
         "-q",
         "-o",
         "json",
@@ -1590,8 +1590,8 @@ fn show_compares_multiple_runs_and_prove_saves_when_improved() {
         "16",
         "-d",
         "800ms",
-        "--warmup",
-        "0s",
+        "--set",
+        "warmup=0s",
         "-q",
         "-o",
         "json",
@@ -1941,7 +1941,7 @@ fn a_run_with_tail_cut_warms_up_past_the_layers_blind_start() {
     let base = ["run", "lab://demo", "-d", "2s", "--dry-run", "-o", "json"];
     for extra in [
         &[][..],
-        &["--warmup", "500ms"][..],
+        &["--set", "warmup=500ms"][..],
         &["--set", "warmup=0s"][..],
     ] {
         let mut args = base.to_vec();

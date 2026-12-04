@@ -908,7 +908,7 @@ fn interrupted_run_exits_130() {
         .env("OPROBE_DATA_DIR", home.path().join("data"))
         .env("OPROBE_CONFIG", home.path().join("config.toml"))
         .env_remove("OPROBE_OUTPUT")
-        .args(["run", "memory://", "-d", "60s", "--warmup", "0s", "--quiet"])
+        .args(["run", "memory://", "-d", "60s", "--set", "warmup=0s", "--quiet"])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
@@ -953,7 +953,7 @@ fn an_interrupted_prove_leaves_no_trial_runs() {
         c
     };
     let o = cmd()
-        .args(["run", "memory://", "-d", "500ms", "--warmup", "0s", "-q"])
+        .args(["run", "memory://", "-d", "500ms", "--set", "warmup=0s", "-q"])
         .output()
         .unwrap();
     assert_eq!(
@@ -1059,7 +1059,7 @@ fn run_cli_against(endpoint: &str, extra: &[&str]) -> std::process::Output {
         ])
         .args(["--objects", "4", "--object-size", "16KiB", "-c", "2"])
         .args([
-            "-d", "400ms", "--warmup", "0s", "-q", "--color", "never", "-o", "json",
+            "-d", "400ms", "--set", "warmup=0s", "-q", "--color", "never", "-o", "json",
         ])
         .args(extra)
         .output()

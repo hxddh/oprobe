@@ -818,9 +818,6 @@ pub fn show(app: &App, r: &RunRef) -> Result<Profile> {
 pub struct RemovedRuns {
     /// The ids deleted: each run, and each prove followed by its trial runs (oldest first).
     pub removed: Vec<String>,
-    /// Always `false`: `show --rm` has no dry run. Reserved, and removed at the next major of
-    /// this result.
-    pub dry_run: bool,
 }
 
 impl CommandOutput for RemovedRuns {
@@ -832,14 +829,9 @@ impl CommandOutput for RemovedRuns {
         if self.removed.is_empty() {
             return "nothing to remove\n".into();
         }
-        let verb = if self.dry_run {
-            yellow("would remove")
-        } else {
-            "removed".into()
-        };
         self.removed
             .iter()
-            .map(|id| format!("  {verb} {id}\n"))
+            .map(|id| format!("  removed {id}\n"))
             .collect()
     }
 }
@@ -913,10 +905,7 @@ pub fn rm(app: &App, refs: &[RunRef]) -> Result<RemovedRuns> {
             }
         }
     }
-    Ok(RemovedRuns {
-        removed,
-        dry_run: false,
-    })
+    Ok(RemovedRuns { removed })
 }
 
 /// How long runs stay in the trash (`<data>/trash/`) before [`trash`] removes them for good.

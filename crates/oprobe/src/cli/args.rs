@@ -162,9 +162,6 @@ pub struct WorkloadArgs {
     /// Seed of the workload's random choices
     #[arg(long)]
     pub seed: Option<u64>,
-    /// Warmup before measuring
-    #[arg(long, value_parser = parse::duration, allow_hyphen_values = true, hide = true)]
-    pub warmup: Option<String>,
 }
 
 /// Safety rails of a run.

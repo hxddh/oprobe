@@ -87,8 +87,8 @@ fn lab_args(endpoint: &str) -> Vec<String> {
         "8",
         "--object-size",
         "16KiB",
-        "--warmup",
-        "0s",
+        "--set",
+        "warmup=0s",
     ]
     .iter()
     .map(|s| s.to_string())

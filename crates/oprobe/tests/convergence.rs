@@ -482,7 +482,7 @@ fn serial_reads_on_a_lossy_link_are_split() {
 fn parquet_ranges_are_fetched_concurrently() {
     let env = Env::new();
     let r = env.run_finding(
-        &["lab://parquet", "-d", "2s", "--warmup", "300ms"],
+        &["lab://parquet", "-d", "2s", "--set", "warmup=300ms"],
         "small_ranges",
     );
     check_finding(&r, "small_ranges", Some("read.concurrent"));
@@ -506,8 +506,8 @@ fn parquet_scans_over_the_inflight_limit_are_capped() {
             "lab://parquet",
             "-d",
             "2s",
-            "--warmup",
-            "300ms",
+            "--set",
+            "warmup=300ms",
             "-c",
             "24",
             "--set",
