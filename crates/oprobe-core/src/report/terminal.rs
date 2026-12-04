@@ -340,9 +340,9 @@ pub fn apis_table(r: &Report, detail: bool) -> String {
     // No share of warm requests where the connections were not observed (the operator's own
     // HTTP client): unknown is not 0 %.
     let observed = r.connections.observed();
-    let warm = |pct: f64| {
+    let warm = |ratio: f64| {
         if observed {
-            format!("{pct:.0}%")
+            format!("{:.0}%", ratio * 100.0)
         } else {
             "-".to_owned()
         }
@@ -361,7 +361,7 @@ pub fn apis_table(r: &Report, detail: bool) -> String {
                 vec![
                     a.api.label().to_owned(),
                     a.count.to_string(),
-                    warm(a.reused_pct),
+                    warm(a.reused_ratio),
                     q(&st.queue),
                     if st.connect.count > 0 {
                         q(&st.connect)
@@ -393,7 +393,7 @@ pub fn apis_table(r: &Report, detail: bool) -> String {
             vec![
                 a.api.clone(),
                 a.requests_count.to_string(),
-                warm(a.reused_ratio * 100.0),
+                warm(a.reused_ratio),
                 p50_p99(a.ttfb_p50_ms, a.ttfb_p99_ms),
                 p50_p99(a.total_p50_ms, a.total_p99_ms),
                 format!("{}/{}", fmt_bytes(a.down_bytes), fmt_bytes(a.up_bytes)),
@@ -1041,11 +1041,11 @@ pub fn timeline_section(t: &super::view::TimelineView) -> String {
                 cell_u64(&rows_v.retries_count, i),
                 cell_u64(&rows_v.new_connections_count, i),
                 rows_v
-                    .cpu_pct
+                    .cpu_ratio
                     .get(i)
                     .copied()
                     .flatten()
-                    .map_or("-".to_owned(), |c| format!("{:.0}%", c)),
+                    .map_or("-".to_owned(), |c| format!("{:.0}%", c * 100.0)),
             ]
         })
         .collect();
@@ -1560,7 +1560,7 @@ mod tests {
         r.apis = vec![crate::trace::ApiStats {
             api: crate::trace::Api::GetObject,
             count: 1100,
-            reused_pct: 99.0,
+            reused_ratio: 0.99,
             bytes_down: 64 << 20,
             status: [(200, 1088), (503, 12)].into_iter().collect(),
             stages: crate::trace::StageStats {

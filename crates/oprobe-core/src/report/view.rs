@@ -100,8 +100,8 @@ fn ceiling_command(r: &Report) -> Option<String> {
 fn shown(values: &std::collections::BTreeMap<String, f64>, key: &str, v: f64) -> bool {
     match key {
         crate::analysis::findings::COST_KEY => values
-            .get("retry_pct")
-            .is_none_or(|pct| (pct / 100.0 - v).abs() > 0.005),
+            .get("retry_ratio")
+            .is_none_or(|r| (r - v).abs() > 0.005),
         "rate_limited_failures_count" => v > 0.0,
         _ => true,
     }
@@ -116,7 +116,7 @@ pub struct EvidenceItem {
     pub label: String,
     /// Formatted value with its unit (`4.7%`), in the terminal's format.
     pub value: String,
-    /// The number, in [`EvidenceItem::unit`] (a share is 0–1, also for `_pct` keys), for a
+    /// The number, in [`EvidenceItem::unit`] (a share is 0–1), for a
     /// front end that formats numbers its own way.
     pub amount: f64,
     pub unit: EvidenceUnit,
@@ -129,7 +129,7 @@ pub enum EvidenceUnit {
     Ms,
     /// Seconds (`_s`).
     Seconds,
-    /// A share, 0–1 (`_ratio`, and `_pct` divided by 100).
+    /// A share, 0–1 (`_ratio`).
     Share,
     /// A multiple (`p99_to_p50_ratio`, `overread_ratio`): `3.20×`.
     Times,
@@ -140,7 +140,6 @@ pub enum EvidenceUnit {
     OpsPerS,
     /// A whole count (`_count`, and counts per 1 000 operations).
     Count,
-    Usd,
     /// A plain number (`_mean`).
     Number,
 }
@@ -155,8 +154,6 @@ impl EvidenceUnit {
             } else {
                 (Self::Share, v)
             }
-        } else if key.ends_with("_pct") {
-            (Self::Share, v / 100.0)
         } else if key.ends_with("_ms") {
             (Self::Ms, v)
         } else if key.ends_with("_us") {
@@ -178,8 +175,6 @@ impl EvidenceUnit {
             (Self::Seconds, v)
         } else if key.ends_with("_bytes") {
             (Self::Bytes, v)
-        } else if key.ends_with("_usd") {
-            (Self::Usd, v)
         } else if key.ends_with("_count") || key.contains("_per_1k_") {
             (Self::Count, v)
         } else {
@@ -407,20 +402,20 @@ impl TimeView {
         } else {
             "backend"
         };
-        let s = |key: &str, title: &str, pct: f64| StageShare {
+        let s = |key: &str, title: &str, ratio: f64| StageShare {
             key: key.to_owned(),
             title: title.to_owned(),
-            ratio: pct / 100.0,
+            ratio,
         };
         let stages = vec![
-            s("queue", "queue", sh.queue_pct),
-            s("cache", "cache", sh.cache_pct),
-            s("connect", "connect", sh.connect_pct),
-            s("upload", "upload", sh.upload_pct),
-            s("server", server, sh.server_pct),
-            s("download", "download", sh.download_pct),
-            s("retry", "retry backoff", sh.retry_pct),
-            s("client", "client", sh.client_pct),
+            s("queue", "queue", sh.queue_ratio),
+            s("cache", "cache", sh.cache_ratio),
+            s("connect", "connect", sh.connect_ratio),
+            s("upload", "upload", sh.upload_ratio),
+            s("server", server, sh.server_ratio),
+            s("download", "download", sh.download_ratio),
+            s("retry", "retry backoff", sh.retry_ratio),
+            s("client", "client", sh.client_ratio),
         ];
         let tail = tail_shares(
             run.map(crate::analysis::findings::tail_split)
@@ -751,8 +746,8 @@ pub struct TimelineView {
     pub inflight_peak_count: Vec<u64>,
     /// Connections dialed in each interval (connection churn behind a latency spike).
     pub new_connections_count: Vec<u64>,
-    /// The client's CPU in percent of one core (350: 3.5 cores busy), where it was sampled.
-    pub cpu_pct: Vec<Option<f64>>,
+    /// The client's CPU as a multiple of one core (3.5: 3.5 cores busy), where it was sampled.
+    pub cpu_ratio: Vec<Option<f64>>,
     /// Open-loop arrivals due in each interval that never started.
     pub missed_arrivals_count: Vec<u64>,
     /// The verb the series are filtered to ([`TimelineView::for_verb`]); `None`: every verb.
@@ -785,7 +780,7 @@ impl TimelineView {
             v.retries_count.push(p.retries_count);
             v.inflight_peak_count.push(p.inflight_peak);
             v.new_connections_count.push(p.new_connections);
-            v.cpu_pct.push(p.cpu_pct);
+            v.cpu_ratio.push(p.cpu_ratio);
             v.missed_arrivals_count.push(p.missed_arrivals);
         }
         v
@@ -794,12 +789,10 @@ impl TimelineView {
     /// The client's CPU in cores busy per interval (0 where it was not sampled); `None` when
     /// no interval sampled it.
     pub fn cpu_cores(&self) -> Option<Vec<f64>> {
-        self.cpu_pct.iter().any(Option::is_some).then(|| {
-            self.cpu_pct
-                .iter()
-                .map(|c| c.unwrap_or(0.0) / 100.0)
-                .collect()
-        })
+        self.cpu_ratio
+            .iter()
+            .any(Option::is_some)
+            .then(|| self.cpu_ratio.iter().map(|c| c.unwrap_or(0.0)).collect())
     }
 
     pub fn len(&self) -> usize {
@@ -878,14 +871,14 @@ impl TimelineView {
             }
             sum(&self.new_connections_count, &mut v.new_connections_count);
             sum(&self.missed_arrivals_count, &mut v.missed_arrivals_count);
-            if self.cpu_pct.len() == n {
+            if self.cpu_ratio.len() == n {
                 // Averaged over the sampled intervals' time.
-                let (busy, t) = self.cpu_pct[r.clone()]
+                let (busy, t) = self.cpu_ratio[r.clone()]
                     .iter()
                     .zip(&self.len_s[r.clone()])
                     .filter_map(|(c, l)| c.map(|c| (c * l, *l)))
                     .fold((0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1));
-                v.cpu_pct.push((t > 0.0).then(|| busy / t));
+                v.cpu_ratio.push((t > 0.0).then(|| busy / t));
             }
             i = j;
         }
@@ -1370,7 +1363,7 @@ impl ConnectionView {
                         .count() as u64
                 })
                 .max(c.cold_start.as_ref().map_or(0, |s| s.connections_count)),
-            reuse_ratio: c.reuse_pct / 100.0,
+            reuse_ratio: c.reuse_ratio,
             peak_inflight_count: c.peak_inflight_requests,
             proxy: c.proxy.clone(),
             phases: super::dial_phases(c),
@@ -2977,7 +2970,7 @@ pub fn apis(r: &Report) -> Vec<ApiRow> {
                 errors_count: a.errors,
                 throttled_count: a.throttled,
                 status,
-                reused_ratio: a.reused_pct / 100.0,
+                reused_ratio: a.reused_ratio,
                 up_bytes: a.bytes_up,
                 down_bytes: a.bytes_down,
                 ttfb_p50_ms: a.stages.ttfb.p50,
@@ -4047,7 +4040,7 @@ mod tests {
 
         // The instrumented client's connections: numbers.
         let c = &mut r.connections;
-        (c.reused_requests, c.reuse_pct, c.dialed) = (99, 99.0, 1);
+        (c.reused_requests, c.reuse_ratio, c.dialed) = (99, 0.99, 1);
         let v = ConnectionView::of(&r, None);
         assert!(v.observed);
         assert_eq!(v.dials_line(), "1 dialed in the window");
@@ -4097,7 +4090,7 @@ mod tests {
     fn evidence_says_each_fact_once() {
         let mut f = crate::model::Finding::default();
         f.evidence.values = [
-            ("retry_pct".to_owned(), 91.0),
+            ("retry_ratio".to_owned(), 0.91),
             (crate::analysis::findings::COST_KEY.to_owned(), 0.91),
             ("rate_limited_failures_count".to_owned(), 0.0),
             ("throttled_request_ratio".to_owned(), 0.13),
@@ -4109,7 +4102,7 @@ mod tests {
             .into_iter()
             .map(|i| i.key)
             .collect();
-        assert_eq!(keys, ["retry_pct", "throttled_request_ratio"]);
+        assert_eq!(keys, ["retry_ratio", "throttled_request_ratio"]);
         f.evidence
             .values
             .insert("rate_limited_failures_count".into(), 3.0);
@@ -4152,18 +4145,18 @@ mod tests {
         let t = TimelineView {
             t_s: vec![0.0, 1.0, 2.0, 3.0],
             len_s: vec![1.0; 4],
-            cpu_pct: vec![Some(100.0), Some(300.0), None, Some(50.0)],
+            cpu_ratio: vec![Some(1.0), Some(3.0), None, Some(0.5)],
             ..Default::default()
         };
         assert_eq!(t.cpu_cores(), Some(vec![1.0, 3.0, 0.0, 0.5]));
         let (d, k) = t.downsample(2);
         assert_eq!(k, 2);
-        assert_eq!(d.cpu_pct, vec![Some(200.0), Some(50.0)]);
+        assert_eq!(d.cpu_ratio, vec![Some(2.0), Some(0.5)]);
         assert_eq!(TimelineView::default().cpu_cores(), None);
         let r = crate::report::fixture::report();
         let mut r2 = r.clone();
-        r2.timeline[0].cpu_pct = Some(120.0);
-        assert_eq!(TimelineView::of(&r2).cpu_pct[0], Some(120.0));
+        r2.timeline[0].cpu_ratio = Some(1.2);
+        assert_eq!(TimelineView::of(&r2).cpu_ratio[0], Some(1.2));
     }
 
     #[test]
@@ -4407,7 +4400,7 @@ mod tests {
     #[test]
     fn evidence_values_carry_their_unit() {
         assert_eq!(EvidenceUnit::of("p50_ms", 9.9), (EvidenceUnit::Ms, 9.9));
-        let (u, a) = EvidenceUnit::of("straggler_pct", 2.6);
+        let (u, a) = EvidenceUnit::of("straggler_ratio", 0.026);
         assert_eq!(u, EvidenceUnit::Share);
         assert!((a - 0.026).abs() < 1e-12);
         assert_eq!(
@@ -4490,7 +4483,7 @@ mod tests {
             goodput_ops_per_s: rows.iter().map(|r| r.0).collect(),
             requests_per_s: rows.iter().map(|r| r.1).collect(),
             mib_per_s: rows.iter().map(|r| r.2).collect(),
-            cpu_pct: vec![Some(80.0); n],
+            cpu_ratio: vec![Some(0.8); n],
             ..TimelineView::default()
         }
     }

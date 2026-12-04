@@ -23,10 +23,6 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "The result of `oprobe show --rm RUN -o json`: the deleted run ids",
   "properties": {
-    "dry_run": {
-      "description": "Always `false`: `show --rm` has no dry run. Reserved, and removed at the next major of\nthis result.",
-      "type": "boolean"
-    },
     "next": {
       "description": "Suggested next steps.",
       "items": {
@@ -51,7 +47,6 @@
   },
   "required": [
     "removed",
-    "dry_run",
     "next",
     "warnings"
   ],

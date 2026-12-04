@@ -533,10 +533,6 @@ pub fn now_rfc3339() -> String {
     fmt_rfc3339(std::time::SystemTime::now())
 }
 
-pub fn pct(num: f64, den: f64) -> f64 {
-    if den > 0.0 { num / den * 100.0 } else { 0.0 }
-}
-
 pub fn ratio(num: f64, den: f64) -> f64 {
     if den > 0.0 { num / den } else { 0.0 }
 }

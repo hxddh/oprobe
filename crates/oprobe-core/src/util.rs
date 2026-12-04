@@ -8,7 +8,7 @@ use anyhow::Result;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 pub use oprobe_trace::util::{
-    civil_from_days, days_from_civil, fmt_rfc3339, now_rfc3339, pct, ratio, strip_url_credentials,
+    civil_from_days, days_from_civil, fmt_rfc3339, now_rfc3339, ratio, strip_url_credentials,
     utc_time,
 };
 
@@ -219,17 +219,6 @@ pub fn fmt_ms(ms: f64) -> String {
         format!("{ms:.1}ms")
     } else {
         format!("{ms:.2}ms")
-    }
-}
-
-/// Format USD amounts.
-pub fn fmt_usd(v: f64) -> String {
-    if v.abs() >= 1000.0 {
-        format!("${v:.0}")
-    } else if v.abs() >= 1.0 {
-        format!("${v:.2}")
-    } else {
-        format!("${v:.4}")
     }
 }
 

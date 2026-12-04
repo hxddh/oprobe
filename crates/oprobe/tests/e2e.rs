@@ -175,9 +175,9 @@ async fn http1_requests_are_attributed_stage_by_stage_with() {
     assert!(get.stages.total.p50 >= get.stages.ttfb.p50);
     // connections were dialed during warmup and reused in the window
     assert!(
-        s.connections.reuse_pct > 95.0,
+        s.connections.reuse_ratio > 0.95,
         "reuse {}",
-        s.connections.reuse_pct
+        s.connections.reuse_ratio
     );
     let put = api(&s, Api::PutObject);
     assert!(put.bytes_up > 0);
@@ -257,9 +257,9 @@ async fn keep_alive_off_dials_for_every_request_with() {
     let (s, _, _) = run_once(p, 500).await;
     assert!(s.connections.requests > 10);
     assert!(
-        s.connections.reuse_pct < 1.0,
+        s.connections.reuse_ratio < 0.01,
         "reuse {}",
-        s.connections.reuse_pct
+        s.connections.reuse_ratio
     );
     assert_eq!(s.connections.dialed, s.connections.requests);
     assert!(s.apis.iter().all(|a| a.stages.connect.count == a.count));
@@ -288,7 +288,7 @@ async fn throttling_is_detected_and_diagnosed() {
     // ≥ 50 ms; the lab answers in well under a millisecond).
     let sh = &r.stages.shares;
     assert!(
-        sh.retry_pct > 20.0 && sh.retry_pct > sh.client_pct,
+        sh.retry_ratio > 0.2 && sh.retry_ratio > sh.client_ratio,
         "retry backoff must be its own share: {sh:?}"
     );
     let retry_ms: f64 = r
@@ -908,7 +908,15 @@ fn interrupted_run_exits_130() {
         .env("OPROBE_DATA_DIR", home.path().join("data"))
         .env("OPROBE_CONFIG", home.path().join("config.toml"))
         .env_remove("OPROBE_OUTPUT")
-        .args(["run", "memory://", "-d", "60s", "--set", "warmup=0s", "--quiet"])
+        .args([
+            "run",
+            "memory://",
+            "-d",
+            "60s",
+            "--set",
+            "warmup=0s",
+            "--quiet",
+        ])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
@@ -953,7 +961,15 @@ fn an_interrupted_prove_leaves_no_trial_runs() {
         c
     };
     let o = cmd()
-        .args(["run", "memory://", "-d", "500ms", "--set", "warmup=0s", "-q"])
+        .args([
+            "run",
+            "memory://",
+            "-d",
+            "500ms",
+            "--set",
+            "warmup=0s",
+            "-q",
+        ])
         .output()
         .unwrap();
     assert_eq!(
@@ -1059,7 +1075,15 @@ fn run_cli_against(endpoint: &str, extra: &[&str]) -> std::process::Output {
         ])
         .args(["--objects", "4", "--object-size", "16KiB", "-c", "2"])
         .args([
-            "-d", "400ms", "--set", "warmup=0s", "-q", "--color", "never", "-o", "json",
+            "-d",
+            "400ms",
+            "--set",
+            "warmup=0s",
+            "-q",
+            "--color",
+            "never",
+            "-o",
+            "json",
         ])
         .args(extra)
         .output()

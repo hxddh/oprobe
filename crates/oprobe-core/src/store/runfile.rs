@@ -192,7 +192,7 @@ pub struct IntervalBlock {
     #[serde(default)]
     pub new_connections_count: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cpu_pct: Option<f64>,
+    pub cpu_ratio: Option<f64>,
     /// Operations per heatmap latency row (the interval's latency sketch).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub latency_rows_count: Vec<u64>,
@@ -229,7 +229,7 @@ impl IntervalBlock {
             max_ms: p.max_ms,
             missed_arrivals_count: p.missed_arrivals,
             new_connections_count: p.new_connections,
-            cpu_pct: p.cpu_pct,
+            cpu_ratio: p.cpu_ratio,
             latency_rows_count: p.latency_rows_count.clone(),
             ok_ops_count: p.ok_ops_count,
             throttled_ops_count: p.throttled_ops,

@@ -182,9 +182,9 @@ pub mod fixture {
         r.summary.ops = 1000;
         r.summary.ops_per_s = 100.0;
         r.summary.latency = q(8.0, 120.0);
-        r.stages.shares.server_pct = 61.0;
-        r.stages.shares.queue_pct = 20.0;
-        r.stages.shares.download_pct = 19.0;
+        r.stages.shares.server_ratio = 0.61;
+        r.stages.shares.queue_ratio = 0.2;
+        r.stages.shares.download_ratio = 0.19;
         r.resilience.throttled_responses = 12;
         r
     }

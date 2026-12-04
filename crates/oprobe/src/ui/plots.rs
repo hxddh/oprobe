@@ -847,7 +847,7 @@ mod tests {
             retries_count: rows.iter().map(|r| r.2).collect(),
             inflight_peak_count: vec![4; n],
             new_connections_count: vec![0; n],
-            cpu_pct: Vec::new(),
+            cpu_ratio: Vec::new(),
             missed_arrivals_count: vec![0; n],
             verb: None,
         }
@@ -934,7 +934,7 @@ mod tests {
         assert_eq!(inflight(&t).unwrap().lines.len(), 1, "nothing dialed");
         assert!(cpu(&t).is_none());
         t.new_connections_count = vec![16, 0];
-        t.cpu_pct = vec![Some(250.0), None];
+        t.cpu_ratio = vec![Some(2.5), None];
         let p = inflight(&t).unwrap();
         assert_eq!(p.lines.len(), 2, "CPU is not drawn on the in-flight axis");
         let conns = &p.lines[1];

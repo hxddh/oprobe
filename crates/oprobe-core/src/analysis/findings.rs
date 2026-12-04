@@ -466,7 +466,7 @@ pub fn client_busy_ratio(r: &Report) -> f64 {
     let p = &r.self_stats.process;
     r.self_stats
         .cpu_ratio
-        .unwrap_or(p.cpu_pct / 100.0 / p.cpu_cores.max(1) as f64)
+        .unwrap_or(p.cpu_ratio / p.cpu_cores.max(1) as f64)
 }
 
 /// Operations that failed as `rate_limited` in a run where the service throttled nothing.
@@ -494,13 +494,13 @@ fn throttled_out_of_retries(r: &Report) -> u64 {
     rate_limited_failures(r) - refused_by_client(r)
 }
 
-/// The share of operation time (%) in the retry backoff that followed a throttled response
+/// The share of operation time (0–1) in the retry backoff that followed a throttled response
 /// (429/503). The retries are split by the status of the attempt they followed: a throttled
 /// response was retried unless its operation then failed out of retries. 9.3.3 charged the
 /// throttling with all the backoff, the backoff after 5xx included: `lab://noisy` reported 7
 /// throttled responses as 87% of operation time, the same 87% its `errors` finding claimed
 /// for 16 server errors.
-fn throttle_backoff_pct(r: &Report) -> f64 {
+fn throttle_backoff_ratio(r: &Report) -> f64 {
     let retries = r.resilience.retries;
     if retries == 0 {
         return 0.0;
@@ -510,7 +510,7 @@ fn throttle_backoff_pct(r: &Report) -> f64 {
         .throttled_responses
         .saturating_sub(throttled_out_of_retries(r))
         .min(retries);
-    r.stages.shares.retry_pct * after_throttle as f64 / retries as f64
+    r.stages.shares.retry_ratio * after_throttle as f64 / retries as f64
 }
 
 /// Failed operations by error class, most common first, without those the service's
@@ -616,14 +616,14 @@ fn errors(c: &Ctx, random_throttle: bool) -> Option<Finding> {
         // The backoff after the throttled responses is the throttling finding's, unless the
         // throttling is random and reported here.
         let own = if random_throttle {
-            r.stages.shares.retry_pct
+            r.stages.shares.retry_ratio
         } else {
-            r.stages.shares.retry_pct - throttle_backoff_pct(r)
+            r.stages.shares.retry_ratio - throttle_backoff_ratio(r)
         };
-        text += &format!("; {own:.0}% of operation time in retry backoff");
+        text += &format!("; {:.0}% of operation time in retry backoff", own * 100.0);
     }
     let error_ratio = failed as f64 / r.summary.ops.max(1) as f64;
-    let retried_pct = retried as f64 * 100.0 / requests as f64;
+    let retried_ratio = retried as f64 / requests as f64;
     let cause = if burst {
         format!(
             "{:.2}% of operations failed: OpenDAL's ThrottleLayer refused {refused} writes larger than `layers.throttle.burst` (it sends none of them; the service throttled nothing).",
@@ -631,11 +631,13 @@ fn errors(c: &Ctx, random_throttle: bool) -> Option<Finding> {
         )
     } else if failed == 0 {
         format!(
-            "{retried_pct:.2}% of requests failed with a server error or a lost connection and were retried: the time goes to the retry backoff."
+            "{:.2}% of requests failed with a server error or a lost connection and were retried: the time goes to the retry backoff.",
+            retried_ratio * 100.0
         )
     } else if recovered {
         format!(
-            "{retried_pct:.2}% of requests failed with a server error or a lost connection and were retried: the time goes to the retry backoff, and {failed} {} out of retries.",
+            "{:.2}% of requests failed with a server error or a lost connection and were retried: the time goes to the retry backoff, and {failed} {} out of retries.",
+            retried_ratio * 100.0,
             if failed == 1 {
                 "operation ran"
             } else {
@@ -734,10 +736,11 @@ fn throttle_family(c: &Ctx) -> (Option<Finding>, bool) {
         confidence = Confidence::Low;
     }
     let out_of_retries = throttled_out_of_retries(r);
-    let backoff_pct = throttle_backoff_pct(r);
+    let backoff_ratio = throttle_backoff_ratio(r);
     let mut text = format!(
-        "{thr} throttled responses (429/503) in {requests} requests ({:.2}%); {backoff_pct:.0}% of operation time in retry backoff after them",
+        "{thr} throttled responses (429/503) in {requests} requests ({:.2}%); {:.0}% of operation time in retry backoff after them",
         req_ratio * 100.0,
+        backoff_ratio * 100.0,
     );
     if out_of_retries > 0 {
         text += &format!("; {out_of_retries} operations failed when their retries ran out");
@@ -759,12 +762,12 @@ fn throttle_family(c: &Ctx) -> (Option<Finding>, bool) {
             h.explains_ratio * 100.0
         );
     }
-    let backoff_share = backoff_pct / 100.0;
+    let backoff_share = backoff_ratio;
     let failed_ratio = out_of_retries as f64 / r.summary.ops.max(1) as f64;
     let mut vals = vec![
         ("throttled_responses_count", thr as f64),
         ("throttled_request_ratio", req_ratio),
-        ("retry_pct", backoff_pct),
+        ("retry_ratio", backoff_ratio),
         ("rate_limited_failures_count", out_of_retries as f64),
         (COST_KEY, backoff_share),
     ];
@@ -802,9 +805,10 @@ fn throttle_family(c: &Ctx) -> (Option<Finding>, bool) {
         1 => "; 1 operation failed when its retries ran out".to_owned(),
         n => format!("; {n} operations failed when their retries ran out"),
     };
-    let cause = if backoff_pct >= 0.5 {
+    let cause = if backoff_ratio >= 0.005 {
         format!(
-            "{backoff_pct:.0}% of operation time is spent in retry backoff after 429/503: {what}{failed}."
+            "{:.0}% of operation time is spent in retry backoff after 429/503: {what}{failed}.",
+            backoff_ratio * 100.0
         )
     } else {
         let mut s = what;
@@ -1261,7 +1265,7 @@ fn tail_stragglers(c: &Ctx) -> Option<Finding> {
         evidence: Evidence {
             text,
             values: values(&[
-                ("straggler_pct", share),
+                ("straggler_ratio", share / 100.0),
                 ("straggler_ttfb_ms", wait),
                 ("typical_ttfb_ms", typ),
                 ("p50_ms", p50),
@@ -1451,7 +1455,7 @@ fn small_ranges(c: &Ctx, have_cap: bool) -> Option<Finding> {
                 values: values(&[
                     ("requests_per_op_mean", per_op),
                     ("mean_request_bytes", mean),
-                    ("ttfb_pct", ttfb * 100.0 / total),
+                    ("ttfb_ratio", ttfb / total),
                 ]),
                 ..Default::default()
             },
@@ -1479,7 +1483,7 @@ fn small_ranges(c: &Ctx, have_cap: bool) -> Option<Finding> {
                 values: values(&[
                     ("requests_per_op_mean", per_op),
                     ("mean_request_bytes", mean),
-                    ("ttfb_pct", ttfb * 100.0 / total),
+                    ("ttfb_ratio", ttfb / total),
                 ]),
                 ..Default::default()
             },
@@ -1507,7 +1511,7 @@ fn small_ranges(c: &Ctx, have_cap: bool) -> Option<Finding> {
                 values: values(&[
                     ("requests_per_op_mean", per_op),
                     ("mean_request_bytes", mean),
-                    ("ttfb_pct", ttfb * 100.0 / total),
+                    ("ttfb_ratio", ttfb / total),
                 ]),
                 ..Default::default()
             },
@@ -1537,7 +1541,7 @@ fn small_ranges(c: &Ctx, have_cap: bool) -> Option<Finding> {
                 ),
                 values: values(&[
                     ("mean_request_bytes", mean),
-                    ("body_pct", body * 100.0 / total),
+                    ("body_time_ratio", body / total),
                     ("stream_bytes_per_s", per_stream),
                 ]),
                 ..Default::default()
@@ -1596,7 +1600,7 @@ fn slow_multipart(c: &Ctx) -> Option<Finding> {
             ),
             values: values(&[
                 ("parts_per_op_mean", per_op),
-                ("upload_pct", up * 100.0 / total),
+                ("upload_time_ratio", up / total),
             ]),
             op_ids: slowest_ops(c.run, writes.iter().map(|o| o.op_id)),
             windows: Vec::new(),
@@ -1716,9 +1720,12 @@ fn cold_connections(c: &Ctx) -> Option<Finding> {
                 fmt_ms(tls)
             ),
             values: values(&[
-                ("connect_pct", share),
+                ("connect_ratio", connect / total.max(1.0)),
                 ("cold_requests_count", cold.len() as f64),
-                ("reuse_pct", reuse),
+                (
+                    "reuse_ratio",
+                    (reqs.len() - cold.len()) as f64 / reqs.len() as f64,
+                ),
                 ("dns_p50_ms", dns),
                 ("tcp_p50_ms", tcp),
                 ("tls_p50_ms", tls),
@@ -2385,7 +2392,7 @@ pub(crate) mod tests {
         // Every throttled response was retried.
         run.report.resilience.retries = 100;
         // Throttling that costs: most of the operation time is retry backoff (critical).
-        run.report.stages.shares.retry_pct = 60.0;
+        run.report.stages.shares.retry_ratio = 0.6;
         run.report.capacity.hypotheses = vec![Hypothesis {
             kind,
             explains_ratio: explains,
@@ -2423,11 +2430,11 @@ pub(crate) mod tests {
         let mut run = throttled(HypothesisKind::InflightLimit, 0.95, Confidence::High);
         run.report.resilience.throttled_responses = 7;
         run.report.resilience.retries = 23;
-        run.report.stages.shares.retry_pct = 87.0;
+        run.report.stages.shares.retry_ratio = 0.87;
         let f = derive(&run);
         let t = f.iter().find(|x| x.code == "throttling").unwrap();
-        let own = 87.0 * 7.0 / 23.0;
-        assert!((t.evidence.values["retry_pct"] - own).abs() < 1e-9);
+        let own = 0.87 * 7.0 / 23.0;
+        assert!((t.evidence.values["retry_ratio"] - own).abs() < 1e-9);
         assert!(
             t.cause
                 .starts_with("26% of operation time is spent in retry backoff after 429/503"),
@@ -2454,7 +2461,7 @@ pub(crate) mod tests {
             f[0].cause
         );
         // Absorbed at no cost: said so.
-        run.report.stages.shares.retry_pct = 0.1;
+        run.report.stages.shares.retry_ratio = 0.001;
         let f = derive(&run);
         let t = f.iter().find(|x| x.code == "throttling").unwrap();
         assert_eq!(
@@ -2735,7 +2742,15 @@ pub(crate) mod tests {
             .find(|x| x.code == "bandwidth_cap")
             .unwrap_or_else(|| panic!("{f:#?}\n{:#?}", run.report.capacity.hypotheses));
         assert!(cap.evidence.values["body_time_ratio"] > 0.5, "{cap:#?}");
-        assert!(!cap.evidence.values.contains_key("body_pct"));
+        assert_eq!(
+            cap.evidence
+                .values
+                .keys()
+                .filter(|k| k.starts_with("body"))
+                .count(),
+            1,
+            "{cap:#?}"
+        );
         assert!(!f.iter().any(|x| x.code == "hung_requests"), "{f:#?}");
         // The response bodies are capped: ThrottleLayer (writes only) is no remedy, also
         // when the workload writes beside its reads (9.3.2 offered it then).

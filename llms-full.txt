@@ -1486,7 +1486,7 @@ failure is a failed operation) and `retries_count` stays 0. A trace says so:
 
 What was not observed is not reported as a number. With `keep_http_transport(true)`:
 - `Snapshot::connections` counts the requests by protocol, and nothing else:
-  `connections.observed()` is false, and `dialed`, `reused_requests` and `reuse_pct` say nothing
+  `connections.observed()` is false, and `dialed`, `reused_requests` and `reuse_ratio` say nothing
   (until 9.2 every answered request counted as reused: "100 %"). `oprobe show FILE` prints
   `dials not observed · reuse not observed`.
 - The file's `service` says `"http_transport": "installed"` and leaves out `http_version` and

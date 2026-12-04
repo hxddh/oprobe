@@ -3,7 +3,7 @@
 //! estimate (`capacity`).
 //!
 //! Rules: every numeric field name carries its unit (`_us`, `_ms`, `_s`, `_bytes`, `_per_s`,
-//! `_pct`, `_ratio` for dimensionless fractions, `_usd`, `_count`); no human-formatted strings
+//! `_ratio` for dimensionless fractions and multipliers, `_count`); no human-formatted strings
 //! in machine fields; enums are lowercase `snake_case`. The JSON Schema is generated from these
 //! types (`schemars`). Aggregates shared with the live engine (`trace::Snapshot` parts) carry
 //! their unit names through `serde` renames, so their Rust field names may be shorter.
@@ -26,14 +26,14 @@ pub const REPORT_SCHEMA: &str = "oprobe.report/7";
 
 /// Unit suffixes a numeric report field name ends with (design §6). Each names its unit:
 /// `_us` / `_ms` / `_s` time; `_bytes`, `_mib`, `_gib` sizes (`_mib`/`_gib` only where the
-/// value is naturally fractional: `client.rss_mib`, `cost.stored_gib`); `_bps` bits per second;
-/// `_per_s` rates (`ops_per_s`, `mib_per_s`, `requests_per_s`); `_pct` percent (0–100);
-/// `_ratio` dimensionless fractions and multipliers; `_usd` money; `_count` counts (also a
+/// value is naturally fractional: `client.rss_mib`); `_bps` bits per second;
+/// `_per_s` rates (`ops_per_s`, `mib_per_s`, `requests_per_s`); `_ratio` dimensionless
+/// fractions (0–1, shown as a percentage) and multipliers; `_count` counts (also a
 /// count per something, e.g. `peak_inflight_per_op_count`, and maps of counts like
 /// `status_count`); `_mean` fractional means of counts (`inflight_mean`, v4 §4).
 pub const UNIT_SUFFIXES: &[&str] = &[
-    "_us", "_ms", "_s", "_bytes", "_mib", "_gib", "_bps", "_per_s", "_pct", "_pp", "_ratio",
-    "_usd", "_count", "_mean", "_days",
+    "_us", "_ms", "_s", "_bytes", "_mib", "_gib", "_bps", "_per_s", "_pp", "_ratio", "_count",
+    "_mean", "_days",
 ];
 
 /// Numeric report fields that are not quantities and so carry no unit: identifiers
@@ -365,7 +365,7 @@ pub enum PartialReason {
     /// Ctrl-C, Stop or a cancelled job.
     #[default]
     Interrupted,
-    /// A safety budget (`--max-requests`, `--max-bytes`, `--max-duration`, `--max-cost-usd`).
+    /// A safety budget (`--max-requests`, `--max-bytes`, `--max-duration`).
     Budget,
     /// A fatal error ended the measurement.
     Error,
@@ -581,7 +581,7 @@ pub struct Verdict {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Stages {
     pub bottleneck: Bottleneck,
-    /// Share of total operation time per layer (sums to ~100).
+    /// Share of total operation time per layer, 0–1 each (sums to ~1).
     pub shares: StageShares,
     /// Mean breakdown per verb.
     pub per_verb: Vec<VerbBreakdown>,
@@ -591,43 +591,43 @@ pub struct Stages {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct StageShares {
-    pub queue_pct: f64,
-    pub cache_pct: f64,
-    pub connect_pct: f64,
-    pub upload_pct: f64,
-    pub server_pct: f64,
-    pub download_pct: f64,
-    pub retry_pct: f64,
-    pub client_pct: f64,
+    pub queue_ratio: f64,
+    pub cache_ratio: f64,
+    pub connect_ratio: f64,
+    pub upload_ratio: f64,
+    pub server_ratio: f64,
+    pub download_ratio: f64,
+    pub retry_ratio: f64,
+    pub client_ratio: f64,
 }
 
 impl From<&crate::analysis::diagnosis::TimeShares> for StageShares {
     fn from(s: &crate::analysis::diagnosis::TimeShares) -> Self {
         Self {
-            queue_pct: s.queue * 100.0,
-            cache_pct: s.cache * 100.0,
-            connect_pct: s.connect * 100.0,
-            upload_pct: s.upload * 100.0,
-            server_pct: s.server * 100.0,
-            download_pct: s.download * 100.0,
-            retry_pct: s.retry * 100.0,
-            client_pct: s.client * 100.0,
+            queue_ratio: s.queue,
+            cache_ratio: s.cache,
+            connect_ratio: s.connect,
+            upload_ratio: s.upload,
+            server_ratio: s.server,
+            download_ratio: s.download,
+            retry_ratio: s.retry,
+            client_ratio: s.client,
         }
     }
 }
 
 impl StageShares {
-    /// `(name, pct)` in display order.
+    /// `(name, ratio)` in display order.
     pub fn parts(&self) -> [(&'static str, f64); 8] {
         [
-            ("queue", self.queue_pct),
-            ("cache", self.cache_pct),
-            ("connect", self.connect_pct),
-            ("upload", self.upload_pct),
-            ("server", self.server_pct),
-            ("download", self.download_pct),
-            ("retry", self.retry_pct),
-            ("client", self.client_pct),
+            ("queue", self.queue_ratio),
+            ("cache", self.cache_ratio),
+            ("connect", self.connect_ratio),
+            ("upload", self.upload_ratio),
+            ("server", self.server_ratio),
+            ("download", self.download_ratio),
+            ("retry", self.retry_ratio),
+            ("client", self.client_ratio),
         ]
     }
 }
@@ -832,8 +832,8 @@ impl Remedy {
 pub struct Evidence {
     /// The evidence in words, with numbers.
     pub text: String,
-    /// Named measurements (unit-suffixed keys). A `_ratio` is 0–1 and a `_pct` 0–100 (the
-    /// older keys; they keep their names until the next report major).
+    /// Named measurements (unit-suffixed keys). A `_ratio` is 0–1 (a multiplier where its key
+    /// says `_to_`, and `overread_ratio`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub values: BTreeMap<String, f64>,
     /// Operations that show the problem.
@@ -858,20 +858,20 @@ impl Evidence {
 
 /// `throttled_request_ratio` = 0.047 → (`Throttled requests`, `4.7%`).
 pub fn evidence_label(key: &str, v: f64) -> (String, String) {
-    use crate::util::{fmt_bytes, fmt_ms, fmt_usd};
+    use crate::util::{fmt_bytes, fmt_ms};
     let known: Option<&str> = match key {
         "throttled_request_ratio" => Some("Throttled requests"),
         "throttled_op_ratio" => Some("Throttled operations"),
         "error_ratio" => Some("Failed operations"),
         "p99_to_p50_ratio" => Some("p99 / p50"),
         "overread_ratio" => Some("Over-read"),
-        "ttfb_pct" => Some("Time waiting for the first byte"),
-        "retry_pct" => Some("Time in retry backoff"),
+        "ttfb_ratio" => Some("Time waiting for the first byte"),
+        "retry_ratio" => Some("Time in retry backoff"),
         "time_cost_ratio" => Some("Share of the time it costs"),
-        "queue_pct" => Some("Time queued"),
-        "connect_pct" => Some("Time connecting"),
-        "reuse_pct" => Some("Connection reuse"),
-        "straggler_pct" => Some("Stragglers"),
+        "queue_ratio" => Some("Time queued"),
+        "connect_ratio" => Some("Time connecting"),
+        "reuse_ratio" => Some("Connection reuse"),
+        "straggler_ratio" => Some("Stragglers"),
         "straggler_ttfb_ms" => Some("Straggler wait (p50)"),
         "ceiling_lo_inflight_count" => Some("Clean up to (in flight)"),
         "ceiling_hi_inflight_count" => Some("Throttled from (in flight)"),
@@ -882,7 +882,6 @@ pub fn evidence_label(key: &str, v: f64) -> (String, String) {
         "tail_cut_deadline_ms" => Some("Tail-cut deadline"),
         "tail_cut_blind_s" => Some("Tail-cut blind for"),
         "accepted_requests_per_s" => Some("Accepted while throttled"),
-        "monthly_usd" => Some("Projected monthly bill"),
         "affected_apis_count" => Some("APIs affected"),
         "p50_ms" => Some("Operation p50"),
         "p99_ms" => Some("Operation p99"),
@@ -890,8 +889,8 @@ pub fn evidence_label(key: &str, v: f64) -> (String, String) {
         "typical_ttfb_ms" => Some("Typical time to first byte"),
         "median_request_ms" => Some("Median request"),
         "slowest_request_ms" => Some("Slowest request"),
-        "body_pct" | "body_time_ratio" => Some("Time receiving the body"),
-        "upload_pct" | "upload_time_ratio" => Some("Time uploading"),
+        "body_time_ratio" => Some("Time receiving the body"),
+        "upload_time_ratio" => Some("Time uploading"),
         "busiest_inflight_count" => Some("Busiest level (in flight)"),
         "busiest_queue_wait_ms" => Some("Wait in the queue there"),
         "busiest_ttfb_ms" => Some("Time to first byte there"),
@@ -940,8 +939,6 @@ pub fn evidence_label(key: &str, v: f64) -> (String, String) {
         format!("{v:.2}×")
     } else if key.ends_with("_ratio") {
         pct(v * 100.0)
-    } else if key.ends_with("_pct") {
-        pct(v)
     } else if key.ends_with("_ms") {
         fmt_ms(v)
     } else if key.ends_with("_us") {
@@ -950,8 +947,6 @@ pub fn evidence_label(key: &str, v: f64) -> (String, String) {
         format!("{v:.1} s")
     } else if key.ends_with("_bytes") {
         fmt_bytes(v.max(0.0) as u64)
-    } else if key.ends_with("_usd") {
-        fmt_usd(v)
     } else if key.ends_with("_per_s") && key.contains("bytes") {
         format!("{}/s", fmt_bytes(v.max(0.0) as u64))
     } else if key.ends_with("_per_s") {
@@ -1084,7 +1079,7 @@ mod tests {
             values: [
                 ("throttled_request_ratio", 0.0468),
                 ("p99_ms", 262.918),
-                ("retry_pct", 12.0),
+                ("retry_ratio", 0.12),
                 ("ceiling_lo_inflight_count", 20.0),
                 ("mean_request_bytes", 65536.0),
                 ("p99_to_p50_ratio", 30.0),

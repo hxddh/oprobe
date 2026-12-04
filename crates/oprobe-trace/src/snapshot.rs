@@ -128,7 +128,7 @@ pub struct ApiStats {
     pub throttled: u64,
     #[serde(rename = "status_count")]
     pub status: BTreeMap<u16, u64>,
-    pub reused_pct: f64,
+    pub reused_ratio: f64,
     #[serde(rename = "up_bytes")]
     pub bytes_up: u64,
     #[serde(rename = "down_bytes")]
@@ -148,7 +148,7 @@ pub struct ConnStats {
     pub requests: u64,
     #[serde(rename = "reused_requests_count")]
     pub reused_requests: u64,
-    pub reuse_pct: f64,
+    pub reuse_ratio: f64,
     #[serde(rename = "http1_requests_count")]
     pub http1_requests: u64,
     #[serde(rename = "http2_requests_count")]
@@ -176,7 +176,7 @@ impl ConnStats {
     /// layer keeps the transport installed on the operator
     /// (`Config::keep_http_transport`): the requests were answered (`http1_requests`,
     /// `http2_requests`) on connections only the application's client saw. `dialed`,
-    /// `reused_requests`, `reuse_pct` and the dial phases then say nothing, which is not
+    /// `reused_requests`, `reuse_ratio` and the dial phases then say nothing, which is not
     /// "none dialed, 0 % reused", and every request's time to first byte includes its dial and
     /// the sending of its body (a slow upload is not a slow server).
     ///
@@ -367,9 +367,9 @@ pub struct TimelinePoint {
     /// Connections dialed during the interval.
     #[serde(rename = "new_connections_count", default)]
     pub new_connections: u64,
-    /// Client CPU in percent of one core (350 = 3.5 cores busy), when sampled in the interval.
+    /// Client CPU as a multiple of one core (3.5 = 3.5 cores busy), when sampled in the interval.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cpu_pct: Option<f64>,
+    pub cpu_ratio: Option<f64>,
     /// Operations started in the interval per latency row of the heatmap
     /// (`heatmap.latency_buckets_ms`): the heatmap is built from these, not from sampled rows.
     #[serde(
@@ -562,10 +562,11 @@ pub struct SlowOp {
 pub struct ClientStats {
     #[serde(rename = "cpu_cores_count")]
     pub cpu_cores: usize,
-    /// Process CPU usage in percent of ONE core (e.g. 350% = 3.5 cores busy).
-    pub cpu_pct: f64,
-    #[serde(rename = "peak_cpu_pct")]
-    pub cpu_pct_peak: f64,
+    /// Process CPU usage as a multiple of ONE core (e.g. 3.5 = 3.5 cores busy).
+    pub cpu_ratio: f64,
+    /// The peak of `cpu_ratio` while measuring.
+    #[serde(rename = "peak_cpu_ratio")]
+    pub cpu_ratio_peak: f64,
     pub rss_mib: f64,
 }
 

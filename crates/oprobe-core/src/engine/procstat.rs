@@ -89,7 +89,7 @@ impl CpuMeter {
         }
     }
 
-    /// `(cpu_pct, rss_mib)` since the previous call.
+    /// `(cpu_ratio, rss_mib)` since the previous call: CPU as a multiple of one core.
     pub fn sample(&mut self) -> Option<(f64, f64)> {
         let u = usage()?;
         let now = Instant::now();
@@ -99,8 +99,8 @@ impl CpuMeter {
         if wall <= 0.0 {
             return None;
         }
-        let pct = u.cpu.saturating_sub(c0).as_secs_f64() / wall * 100.0;
-        Some((pct, u.rss_bytes as f64 / 1_048_576.0))
+        let cpu_ratio = u.cpu.saturating_sub(c0).as_secs_f64() / wall;
+        Some((cpu_ratio, u.rss_bytes as f64 / 1_048_576.0))
     }
 }
 
@@ -131,14 +131,14 @@ mod tests {
         }
         std::hint::black_box(x);
         let wall = t.elapsed().as_secs_f64();
-        let (pct, rss) = m.sample().expect("sample");
+        let (cpu_ratio, rss) = m.sample().expect("sample");
         // The meter reports at least the CPU this thread spent over the wall time it took (other
         // tests in the process may add to it), and never beyond every core busy.
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
-        let spent_pct = 0.15 / wall * 100.0;
+        let spent_ratio = 0.15 / wall;
         assert!(
-            pct >= spent_pct * 0.9 && pct <= 100.0 * cores * 1.05,
-            "cpu {pct} (spent ≥ {spent_pct}) on {cores} cores over {wall} s"
+            cpu_ratio >= spent_ratio * 0.9 && cpu_ratio <= cores * 1.05,
+            "cpu {cpu_ratio} (spent ≥ {spent_ratio}) on {cores} cores over {wall} s"
         );
         assert!(rss > 1.0);
         assert!(usage().unwrap().cpu > before.cpu);

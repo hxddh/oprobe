@@ -492,9 +492,9 @@ impl Session {
                     rec.sample_trees(rec.current_p90_us().max(2_000));
                     rec.sample_series();
                     if n.is_multiple_of(50)
-                        && let Some((pct, rss)) = cpu.sample()
+                        && let Some((cpu_ratio, rss)) = cpu.sample()
                     {
-                        rec.update_client(pct, rss);
+                        rec.update_client(cpu_ratio, rss);
                     }
                     if n.is_multiple_of(12)
                         && let Some(cb) = &progress

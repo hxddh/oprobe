@@ -284,7 +284,7 @@ impl ByTable {
                 vec![
                     g.key.clone(),
                     g.requests_count.to_string(),
-                    format!("{:.1}%", g.time_pct),
+                    format!("{:.1}%", g.time_ratio * 100.0),
                     fmt_ms(g.p50_ms),
                     fmt_ms(g.p99_ms),
                     g.errors_count.to_string(),

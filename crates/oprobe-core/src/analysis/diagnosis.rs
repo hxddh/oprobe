@@ -180,7 +180,7 @@ pub fn diagnose(s: &Snapshot, network: bool) -> Diagnosis {
         bottleneck = Bottleneck::Throttling;
     }
     let cores = s.client.cpu_cores.max(1) as f64;
-    let cpu_busy = s.client.cpu_pct / 100.0;
+    let cpu_busy = s.client.cpu_ratio;
     // A saturated load generator overrides any stage share (A9).
     if cpu_busy >= crate::analysis::limits::CLIENT_BOUND_RATIO * cores
         && !matches!(bottleneck, Bottleneck::Throttling | Bottleneck::None)

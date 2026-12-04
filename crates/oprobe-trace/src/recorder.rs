@@ -276,7 +276,7 @@ impl Archived {
         x.missed += y.missed;
         x.dials += y.dials;
         x.inflight_peak = x.inflight_peak.max(y.inflight_peak);
-        x.cpu_pct = match (x.cpu_pct, y.cpu_pct) {
+        x.cpu_ratio = match (x.cpu_ratio, y.cpu_ratio) {
             (Some(a), Some(b)) => Some((a + b) / 2.0),
             (a, b) => a.or(b),
         };
@@ -348,8 +348,8 @@ struct Bucket {
     inflight_peak: u64,
     /// Connections dialed during the interval.
     dials: u64,
-    /// Client CPU (percent of one core) sampled in the interval.
-    cpu_pct: Option<f64>,
+    /// Client CPU (a multiple of one core: 1.0 = one core busy) sampled in the interval.
+    cpu_ratio: Option<f64>,
 }
 
 impl Bucket {
@@ -371,7 +371,7 @@ impl Bucket {
             heat: [0; 20],
             inflight_peak: 0,
             dials: 0,
-            cpu_pct: None,
+            cpu_ratio: None,
         }
     }
 
@@ -1883,15 +1883,15 @@ impl Recorder {
         }
     }
 
-    pub fn update_client(&self, cpu_pct: f64, rss_mib: f64) {
+    pub fn update_client(&self, cpu_ratio: f64, rss_mib: f64) {
         let mut c = self.client.lock().unwrap_or_else(|e| e.into_inner());
-        c.cpu_pct = if c.cpu_pct == 0.0 {
-            cpu_pct
+        c.cpu_ratio = if c.cpu_ratio == 0.0 {
+            cpu_ratio
         } else {
-            c.cpu_pct * 0.7 + cpu_pct * 0.3
+            c.cpu_ratio * 0.7 + cpu_ratio * 0.3
         };
         if self.is_measuring() {
-            c.cpu_pct_peak = c.cpu_pct_peak.max(cpu_pct);
+            c.cpu_ratio_peak = c.cpu_ratio_peak.max(cpu_ratio);
         }
         c.rss_mib = rss_mib;
         drop(c);
@@ -1899,7 +1899,7 @@ impl Recorder {
             let (mut a, window_start) = self.agg_at();
             let idx = bucket_index(window_start.elapsed().as_secs());
             self.ensure_bucket(&mut a, idx, window_start);
-            a.bucket(idx).cpu_pct = Some(cpu_pct);
+            a.bucket(idx).cpu_ratio = Some(cpu_ratio);
         }
     }
 
@@ -1976,7 +1976,7 @@ impl Recorder {
                 errors: s.errors,
                 throttled: s.throttled,
                 status: s.status.clone(),
-                reused_pct: crate::util::pct(s.reused as f64, s.connected as f64),
+                reused_ratio: crate::util::ratio(s.reused as f64, s.connected as f64),
                 bytes_up: s.bytes_up,
                 bytes_down: s.bytes_down,
                 stages: StageStats {
@@ -1996,7 +1996,7 @@ impl Recorder {
             dial_failures: a.conn.failures,
             requests: a.requests,
             reused_requests: a.reused_requests,
-            reuse_pct: crate::util::pct(
+            reuse_ratio: crate::util::ratio(
                 a.reused_requests as f64,
                 (a.h1_requests + a.h2_requests) as f64,
             ),
@@ -2084,7 +2084,7 @@ impl Recorder {
                     max_ms: ms(q[4]),
                     inflight_peak: b.inflight_peak,
                     new_connections: b.dials,
-                    cpu_pct: b.cpu_pct,
+                    cpu_ratio: b.cpu_ratio,
                     latency_rows_count: if b.ops > 0 {
                         b.heat.iter().map(|c| u64::from(*c)).collect()
                     } else {
@@ -3104,9 +3104,9 @@ mod tests {
         let s = kept.snapshot();
         let c = &s.connections;
         assert_eq!((c.requests, c.http1_requests), (3, 3), "{c:?}");
-        assert_eq!((c.reused_requests, c.reuse_pct, c.dialed), (0, 0.0, 0), "{c:?}");
+        assert_eq!((c.reused_requests, c.reuse_ratio, c.dialed), (0, 0.0, 0), "{c:?}");
         assert!(!c.observed(), "{c:?}");
-        assert_eq!(s.apis[0].reused_pct, 0.0);
+        assert_eq!(s.apis[0].reused_ratio, 0.0);
 
         let own = Recorder::always_on(8);
         own.record_unscoped_request(&RequestRecord {
@@ -3118,9 +3118,9 @@ mod tests {
         }
         let s = own.snapshot();
         let c = &s.connections;
-        assert_eq!((c.reused_requests, c.reuse_pct, c.dialed), (3, 75.0, 1), "{c:?}");
+        assert_eq!((c.reused_requests, c.reuse_ratio, c.dialed), (3, 0.75, 1), "{c:?}");
         assert!(c.observed(), "{c:?}");
-        assert_eq!(s.apis[0].reused_pct, 75.0);
+        assert_eq!(s.apis[0].reused_ratio, 0.75);
         // Nothing over HTTP: nothing to observe.
         assert!(Recorder::always_on(8).snapshot().connections.observed());
     }

@@ -76,8 +76,8 @@ pub struct GroupRow {
     pub bytes_down: u64,
     #[serde(rename = "up_bytes")]
     pub bytes_up: u64,
-    /// Share of the filtered requests' total time spent in this group (0–100).
-    pub time_pct: f64,
+    /// Share of the filtered requests' total time spent in this group (0–1).
+    pub time_ratio: f64,
 }
 
 /// Group `reqs` by `by` (seconds in time order; other keys by request count, descending).
@@ -129,7 +129,7 @@ pub fn group_weighted(
                 max_ms: v.iter().map(|r| r.total_us).max().unwrap_or(0) as f64 / 1000.0,
                 bytes_down: down_w.round() as u64,
                 bytes_up: up_w.round() as u64,
-                time_pct: if all > 0.0 { sum_w * 100.0 / all } else { 0.0 },
+                time_ratio: if all > 0.0 { sum_w / all } else { 0.0 },
             }
         })
         .collect();

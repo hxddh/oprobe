@@ -589,14 +589,14 @@ mod host_transport {
         // request as warm: "100 % reused").
         let c = &snap.connections;
         assert_eq!(
-            (c.dialed, c.reused_requests, c.reuse_pct),
+            (c.dialed, c.reused_requests, c.reuse_ratio),
             (0, 0, 0.0),
             "{c:?}"
         );
         assert_eq!(c.http1_requests + c.http2_requests, requests, "{c:?}");
         assert!(!c.observed(), "{c:?}");
         assert!(
-            snap.apis.iter().all(|a| a.reused_pct == 0.0),
+            snap.apis.iter().all(|a| a.reused_ratio == 0.0),
             "{:?}",
             snap.apis
         );

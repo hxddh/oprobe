@@ -122,7 +122,7 @@ fn stragglers_are_found_explained_and_attributed() {
     // The injected stragglers wait 300 ms on top of a few ms, and a replay of the requests
     // through TailCutLayer's rule takes most of the p99 away — even on OpenDAL's default
     // retry (the remedy re-issues with a short backoff).
-    assert!(vals["straggler_pct"].as_f64().unwrap() > 0.0, "{tail}");
+    assert!(vals["straggler_ratio"].as_f64().unwrap() > 0.0, "{tail}");
     assert!(
         vals["straggler_ttfb_ms"].as_f64().unwrap() >= 250.0,
         "{tail}"

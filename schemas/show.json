@@ -118,7 +118,7 @@
           "minimum": 0,
           "type": "integer"
         },
-        "reused_pct": {
+        "reused_ratio": {
           "format": "double",
           "type": "number"
         },
@@ -153,7 +153,7 @@
         "errors_count",
         "throttled_count",
         "status_count",
-        "reused_pct",
+        "reused_ratio",
         "up_bytes",
         "down_bytes",
         "stages"
@@ -588,12 +588,13 @@
           "minimum": 0,
           "type": "integer"
         },
-        "cpu_pct": {
-          "description": "Process CPU usage in percent of ONE core (e.g. 350% = 3.5 cores busy).",
+        "cpu_ratio": {
+          "description": "Process CPU usage as a multiple of ONE core (e.g. 3.5 = 3.5 cores busy).",
           "format": "double",
           "type": "number"
         },
-        "peak_cpu_pct": {
+        "peak_cpu_ratio": {
+          "description": "The peak of `cpu_ratio` while measuring.",
           "format": "double",
           "type": "number"
         },
@@ -604,8 +605,8 @@
       },
       "required": [
         "cpu_cores_count",
-        "cpu_pct",
-        "peak_cpu_pct",
+        "cpu_ratio",
+        "peak_cpu_ratio",
         "rss_mib"
       ],
       "type": "object"
@@ -735,7 +736,7 @@
           "minimum": 0,
           "type": "integer"
         },
-        "reuse_pct": {
+        "reuse_ratio": {
           "format": "double",
           "type": "number"
         },
@@ -759,7 +760,7 @@
         "dial_failures_count",
         "requests_count",
         "reused_requests_count",
-        "reuse_pct",
+        "reuse_ratio",
         "http1_requests_count",
         "http2_requests_count",
         "alpn",
@@ -1067,7 +1068,7 @@
             "format": "double",
             "type": "number"
           },
-          "description": "Named measurements (unit-suffixed keys). A `_ratio` is 0–1 and a `_pct` 0–100 (the\nolder keys; they keep their names until the next report major).",
+          "description": "Named measurements (unit-suffixed keys). A `_ratio` is 0–1 (a multiplier where its key\nsays `_to_`, and `overread_ratio`).",
           "type": "object"
         },
         "windows": {
@@ -1171,8 +1172,8 @@
           "minimum": 0,
           "type": "integer"
         },
-        "time_pct": {
-          "description": "Share of the filtered requests' total time spent in this group (0–100).",
+        "time_ratio": {
+          "description": "Share of the filtered requests' total time spent in this group (0–1).",
           "format": "double",
           "type": "number"
         },
@@ -1195,7 +1196,7 @@
         "max_ms",
         "down_bytes",
         "up_bytes",
-        "time_pct"
+        "time_ratio"
       ],
       "type": "object"
     },
@@ -2390,7 +2391,7 @@
         },
         {
           "const": "budget",
-          "description": "A safety budget (`--max-requests`, `--max-bytes`, `--max-duration`, `--max-cost-usd`).",
+          "description": "A safety budget (`--max-requests`, `--max-bytes`, `--max-duration`).",
           "type": "string"
         },
         {
@@ -2946,8 +2947,8 @@
             "client_saturated": false,
             "process": {
               "cpu_cores_count": 0,
-              "cpu_pct": 0.0,
-              "peak_cpu_pct": 0.0,
+              "cpu_ratio": 0.0,
+              "peak_cpu_ratio": 0.0,
               "rss_mib": 0.0
             }
           },
@@ -3683,48 +3684,48 @@
     },
     "StageShares": {
       "properties": {
-        "cache_pct": {
+        "cache_ratio": {
           "format": "double",
           "type": "number"
         },
-        "client_pct": {
+        "client_ratio": {
           "format": "double",
           "type": "number"
         },
-        "connect_pct": {
+        "connect_ratio": {
           "format": "double",
           "type": "number"
         },
-        "download_pct": {
+        "download_ratio": {
           "format": "double",
           "type": "number"
         },
-        "queue_pct": {
+        "queue_ratio": {
           "format": "double",
           "type": "number"
         },
-        "retry_pct": {
+        "retry_ratio": {
           "format": "double",
           "type": "number"
         },
-        "server_pct": {
+        "server_ratio": {
           "format": "double",
           "type": "number"
         },
-        "upload_pct": {
+        "upload_ratio": {
           "format": "double",
           "type": "number"
         }
       },
       "required": [
-        "queue_pct",
-        "cache_pct",
-        "connect_pct",
-        "upload_pct",
-        "server_pct",
-        "download_pct",
-        "retry_pct",
-        "client_pct"
+        "queue_ratio",
+        "cache_ratio",
+        "connect_ratio",
+        "upload_ratio",
+        "server_ratio",
+        "download_ratio",
+        "retry_ratio",
+        "client_ratio"
       ],
       "type": "object"
     },
@@ -3784,7 +3785,7 @@
         },
         "shares": {
           "$ref": "#/$defs/StageShares",
-          "description": "Share of total operation time per layer (sums to ~100)."
+          "description": "Share of total operation time per layer, 0–1 each (sums to ~1)."
         }
       },
       "required": [
@@ -4121,8 +4122,8 @@
     "TimelinePoint": {
       "description": "One interval of the measurement window.\n\n**When things count.** Operation counts (`ops_*`, `ok_ops_count`, `throttled_ops_count`),\nbytes, the latency quantiles and `latency_rows_count` belong to the interval the operation\n**started** in (they describe the same operations). Events count in the interval they\n**happened** in: a request when it was sent (`requests_count`), a throttled response when\nit arrived (`throttled_count`), a retry when it was issued (`retries_count`) and a failure\nwhen the operation ended (`errors_count`) — a 503 at +7 s is drawn at +7 s, not at the\nsecond its operation began.",
       "properties": {
-        "cpu_pct": {
-          "description": "Client CPU in percent of one core (350 = 3.5 cores busy), when sampled in the interval.",
+        "cpu_ratio": {
+          "description": "Client CPU as a multiple of one core (3.5 = 3.5 cores busy), when sampled in the interval.",
           "format": "double",
           "type": [
             "number",

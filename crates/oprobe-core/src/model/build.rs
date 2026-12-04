@@ -514,7 +514,7 @@ pub fn build_run(i: ReportInput<'_>) -> Run {
         crate::analysis::capacity::Window::measured(snapshot.elapsed_s),
         &crate::analysis::capacity::FitInputs {
             client_cpu_busy_ratio: Some(
-                snapshot.client.cpu_pct / 100.0 / snapshot.client.cpu_cores.max(1) as f64,
+                snapshot.client.cpu_ratio / snapshot.client.cpu_cores.max(1) as f64,
             ),
             client_saturated: snapshot
                 .self_obs
