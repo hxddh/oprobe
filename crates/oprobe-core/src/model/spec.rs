@@ -420,7 +420,7 @@ pub enum Section {
 }
 
 /// One `--set` key of the workload or the run (operator paths are
-/// [`crate::operator::SET_PATHS`]).
+/// [`crate::operator::fields::set_paths`]).
 #[derive(Clone, Copy, Debug)]
 pub struct SetKey {
     pub name: &'static str,
@@ -610,7 +610,7 @@ pub fn set_key(name: &str) -> Result<&'static SetKey, OprobeError> {
     let names: Vec<&str> = SET_KEYS
         .iter()
         .map(|k| k.name)
-        .chain(crate::operator::SET_PATHS.iter().copied())
+        .chain(crate::operator::fields::set_paths())
         .collect();
     let hint = match input::suggest(&n, names.iter().copied()) {
         Some(s) => format!("did you mean `{s}`?"),

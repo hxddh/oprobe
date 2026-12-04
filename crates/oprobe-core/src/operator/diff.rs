@@ -79,7 +79,7 @@ fn flatten(prefix: &str, v: &toml::Value, out: &mut BTreeMap<String, String>) {
 }
 
 /// Every set value of `s` as `path → toml`, the default layers materialized.
-fn values(s: &OperatorSpec) -> BTreeMap<String, String> {
+pub(super) fn values(s: &OperatorSpec) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     let doc = |v: &dyn erased::Ser| v.toml();
     out.insert("url".into(), toml::Value::String(s.url.clone()).to_string());
@@ -135,7 +135,7 @@ pub fn diff(a: &OperatorSpec, b: &OperatorSpec) -> OperatorDiff {
             continue;
         }
         // A whole layer added or removed is one change, not one per field.
-        if let Some(layer) = layer_of(k)
+        if let Some(layer) = super::fields::layer_path(k)
             && k.as_str() != layer
             && va.contains_key(layer) != vb.contains_key(layer)
         {
@@ -178,13 +178,6 @@ fn redact_value(path: &str, v: &str) -> String {
     } else {
         value.to_owned()
     }
-}
-
-/// `layers.retry` of `layers.retry.max_times`.
-fn layer_of(path: &str) -> Option<&str> {
-    let rest = path.strip_prefix("layers.")?;
-    let name = rest.split('.').next()?;
-    Some(&path[..7 + name.len()])
 }
 
 fn rust_duration(d: Duration) -> String {

@@ -37,6 +37,7 @@
 
 pub mod build;
 pub mod diff;
+pub mod fields;
 pub mod resolve;
 
 use std::collections::BTreeMap;
@@ -451,46 +452,6 @@ fn invalid(msg: impl Into<String>) -> OprobeError {
     OprobeError::new(ErrorCode::UsageInvalidArgument, msg)
 }
 
-/// The paths `--set` accepts (`options.KEY` takes any key of the service).
-pub const SET_PATHS: &[&str] = &[
-    "url",
-    "options.KEY",
-    "layers.concurrent_limit",
-    "layers.concurrent_limit.http",
-    "layers.concurrent_limit.operations",
-    "layers.retry",
-    "layers.retry.max_times",
-    "layers.retry.jitter",
-    "layers.retry.min_delay",
-    "layers.retry.max_delay",
-    "layers.retry.factor",
-    "layers.timeout",
-    "layers.timeout.op",
-    "layers.timeout.io",
-    "layers.tail_cut",
-    "layers.tail_cut.percentile",
-    "layers.tail_cut.safety_factor",
-    "layers.tail_cut.min_samples",
-    "layers.tail_cut.min_deadline",
-    "layers.tail_cut.max_deadline",
-    "layers.tail_cut.window",
-    "layers.throttle",
-    "layers.throttle.bandwidth",
-    "layers.throttle.burst",
-    "layers.cache",
-    "layers.cache.memory",
-    "read.chunk",
-    "read.concurrent",
-    "read.gap",
-    "write.chunk",
-    "write.concurrent",
-    "http.version",
-    "http.keep_alive",
-    "http.proxy",
-    "http.ca_cert",
-    "http.insecure",
-];
-
 impl OperatorSpec {
     /// The default operator of a service URL.
     pub fn from_url(url: impl Into<String>) -> Self {
@@ -717,9 +678,9 @@ impl OperatorSpec {
             .map_err(|e| OprobeError::new(ErrorCode::Internal, e.to_string()))?;
         let parts: Vec<&str> = path.split('.').collect();
         let known = parts[0] == "options" && parts.len() == 2 && !parts[1].is_empty()
-            || SET_PATHS.contains(&path);
+            || fields::field(path).is_some();
         if !known {
-            let hint = match crate::input::suggest(path, SET_PATHS.iter().copied()) {
+            let hint = match crate::input::suggest(path, fields::set_paths()) {
                 Some(s) => format!("did you mean `{s}`?"),
                 None => "paths: url, options.KEY, layers.NAME[.FIELD], read.*, write.*, http.*"
                     .to_owned(),

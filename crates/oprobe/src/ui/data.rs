@@ -1021,14 +1021,14 @@ mod tests {
             .iter()
             .flat_map(|(_, fs)| fs.iter().map(|f| f.path))
             .collect();
-        for p in oprobe_core::operator::SET_PATHS {
+        for p in oprobe_core::operator::fields::set_paths() {
             if matches!(
-                *p,
+                p,
                 "url" | "options.KEY" | "http.proxy" | "http.ca_cert" | "http.insecure"
             ) {
                 continue;
             }
-            assert!(shown.contains(p), "{p} is not in the Operator view");
+            assert!(shown.contains(&p), "{p} is not in the Operator view");
         }
     }
 
