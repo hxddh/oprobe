@@ -159,7 +159,9 @@ pub fn value_of(s: &OperatorSpec, path: &str) -> String {
         (Some(Layer), r) => on(r.is_some()),
         (Some(Switch), r) => on(r.is_some_and(|v| v == "true")),
         (_, None) => String::new(),
-        (Some(Number), Some(v)) => v.parse::<f64>().map_or_else(|_| v.clone(), |n| n.to_string()),
+        (Some(Number), Some(v)) => v
+            .parse::<f64>()
+            .map_or_else(|_| v.clone(), |n| n.to_string()),
         (_, Some(v)) => v.trim_matches('"').to_owned(),
     }
 }
@@ -185,9 +187,11 @@ mod tests {
             let mut s = OperatorSpec::from_url("memory://");
             let v = match f.kind {
                 Layer | Switch => "on",
+                Count if f.path == "layers.tail_cut.percentile" => "95",
                 Count => "7",
                 Number => "1.5",
                 Size => "8MiB",
+                Duration if f.path == "layers.retry.max_delay" => "30s",
                 Duration => "250ms",
                 Choice(c) => c[c.len() - 1],
                 Text if f.path == "http.proxy" => "http://127.0.0.1:3128",

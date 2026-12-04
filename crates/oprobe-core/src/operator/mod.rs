@@ -678,6 +678,7 @@ impl OperatorSpec {
             .map_err(|e| OprobeError::new(ErrorCode::Internal, e.to_string()))?;
         let parts: Vec<&str> = path.split('.').collect();
         let known = parts[0] == "options" && parts.len() == 2 && !parts[1].is_empty()
+            || path == "url"
             || fields::field(path).is_some();
         if !known {
             let hint = match crate::input::suggest(path, fields::set_paths()) {

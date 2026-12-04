@@ -14,7 +14,7 @@ use nsh_core::prelude::*;
 use super::shell::{fill, page};
 use crate::app::{ProveObjective, ProveVerdict};
 use crate::ui::chart::chart;
-use crate::ui::data::{self, Field, FieldKind, ProfileModel, SECTIONS};
+use crate::ui::data::{self, Field, FieldKind, ProfileModel};
 use crate::ui::fmt;
 use crate::ui::i18n::{finding_title, tr, tr_dyn};
 use crate::ui::jobs::Outcome;
@@ -50,7 +50,7 @@ fn content(s: Store, m: Rc<ProfileModel>) -> View {
     let base = m.operator.clone();
     let edited = computed(move || data::apply(&base, &s.edits.get()));
     let mut v = view().test_id("operator").child(remedy_list(s, &m));
-    for (name, fields) in SECTIONS {
+    for (name, fields) in data::sections() {
         v = v.child(section_of(s, name, fields, &m, &remedies, edited));
     }
     let has_file = m.operator_file.is_some();
@@ -117,7 +117,7 @@ type Edited = Memo<(crate::operator::OperatorSpec, Option<(String, String)>)>;
 fn section_of(
     s: Store,
     name: &'static str,
-    fields: &'static [Field],
+    fields: Vec<&'static Field>,
     m: &ProfileModel,
     remedies: &[(String, String)],
     edited: Edited,
@@ -141,11 +141,12 @@ fn section_of(
     };
     let sec = section(tr_dyn(&format!("operator.section.{name}")).unwrap_or(name));
     if name != "layers" {
-        return sec.child(group().children(fields.iter().enumerate().map(|(i, f)| row(f, i == 0))));
+        return sec
+            .child(group().children(fields.into_iter().enumerate().map(|(i, f)| row(f, i == 0))));
     }
     // Each layer is a group: the layer with its switch, then its parameters.
     let mut groups: Vec<Vec<&Field>> = Vec::new();
-    for f in fields.iter() {
+    for f in fields {
         if data::layer_of(f.path).is_none() {
             groups.push(vec![f]);
         } else if let Some(g) = groups.last_mut() {
@@ -201,7 +202,11 @@ fn field_row(
             move |o| s.edit(path, o),
         )
         .into_element(),
-        FieldKind::Count | FieldKind::Number | FieldKind::Size | FieldKind::Duration => field(
+        FieldKind::Count
+        | FieldKind::Number
+        | FieldKind::Size
+        | FieldKind::Duration
+        | FieldKind::Text => field(
             path,
             path,
             if base.is_empty() {
