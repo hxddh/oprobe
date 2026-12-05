@@ -66,6 +66,9 @@ pub async fn run(operators: Vec<String>, f: RunFlags, ctx: &Ctx) -> Result<u8> {
     match ctx.app().run(req, ctx.out.clone(), cancel.clone()).await? {
         RunOutcome::Plan(p) => ctx.out.finish(p.as_ref()),
         RunOutcome::Run(mut r) => {
+            if f.detail {
+                r.runs.iter_mut().for_each(|o| o.with_detail());
+            }
             // An interrupted run is not proved.
             let provable = r.provable().filter(|_| !cancel.is_cancelled());
             if f.prove && provable.is_none() && r.error.is_none() {

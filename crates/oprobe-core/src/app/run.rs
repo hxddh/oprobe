@@ -27,6 +27,14 @@ pub struct RunOutput {
     /// The saved run file (absent with `--no-save`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// What the run found, in a few fields: the verdict, the key numbers, the findings.
+    pub brief: RunBrief,
+    /// The full report (`--detail`; `oprobe show RUN -o json` has it too).
+    #[serde(rename = "report", skip_serializing_if = "Option::is_none")]
+    pub detail: Option<Box<Report>>,
+    /// The report (serialized as `report` with `--detail`).
+    #[serde(skip)]
+    #[schemars(skip)]
     pub report: Report,
     /// The run used an operator a stored prove proved: where it landed against the proof.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -40,6 +48,144 @@ pub struct RunOutput {
     #[serde(skip)]
     #[schemars(skip)]
     pub breach: Option<crate::guard::BudgetBreach>,
+}
+
+impl RunOutput {
+    pub(crate) fn new(
+        run: Run,
+        path: Option<String>,
+        breach: Option<crate::guard::BudgetBreach>,
+    ) -> Self {
+        Self {
+            run_id: run.id().to_owned(),
+            path,
+            brief: RunBrief::of(&run.report),
+            detail: None,
+            report: run.report.clone(),
+            verified: None,
+            full: Some(Box::new(run)),
+            breach,
+        }
+    }
+
+    /// Serialize the full report too (`--detail`).
+    pub fn with_detail(&mut self) {
+        self.detail = Some(Box::new(self.report.clone()));
+    }
+}
+
+/// The brief of a run (`run -o json`): what an agent acts on. The full report is `--detail`.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct RunBrief {
+    /// The target as displayed (credentials removed).
+    pub target: String,
+    pub preset: String,
+    /// Length of the measurement window.
+    pub window_s: f64,
+    /// Why the run stopped early (absent for a complete run).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub partial: Option<crate::model::PartialInfo>,
+    pub verdict: BriefVerdict,
+    pub numbers: BriefNumbers,
+    /// Every finding, most important first.
+    pub findings: Vec<BriefFinding>,
+}
+
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct BriefVerdict {
+    pub level: crate::model::VerdictLevel,
+    /// One sentence: where the time went.
+    pub headline: String,
+    /// The run's own problems (corrupted data, more than 1 % failed, …).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub problems: Vec<String>,
+}
+
+/// The key numbers.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct BriefNumbers {
+    pub goodput_ops_per_s: f64,
+    pub mib_per_s: f64,
+    pub p50_ms: f64,
+    pub p99_ms: f64,
+    pub ops_count: u64,
+    pub error_ratio: f64,
+    pub throttled_request_ratio: f64,
+}
+
+/// One finding: the cause, and its one remedy.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct BriefFinding {
+    pub code: String,
+    pub severity: crate::analysis::diagnosis::Severity,
+    pub confidence: crate::analysis::capacity::Confidence,
+    /// One sentence: what is wrong.
+    pub cause: String,
+    pub remedy: BriefRemedy,
+    /// The next step (`oprobe prove RUN CODE`, or where to look), with its argv.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next: Option<crate::output::NextStep>,
+}
+
+/// A finding's remedy. Its value is not here: `oprobe prove` sizes it (`settings`).
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct BriefRemedy {
+    /// The operator path (absent when the remedy is not a layer).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Paths changed with it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub with: Vec<String>,
+    /// The remedy in words.
+    pub text: String,
+}
+
+impl RunBrief {
+    pub(crate) fn of(r: &Report) -> Self {
+        let n = crate::report::view::NumbersView::of(r);
+        Self {
+            target: r.target.display.clone(),
+            preset: r.workload.preset.clone(),
+            window_s: r.run.window_s,
+            partial: r.run.partial.clone(),
+            verdict: BriefVerdict {
+                level: r.verdict.level,
+                headline: r.verdict.headline.clone(),
+                problems: r.verdict.problems.clone(),
+            },
+            numbers: BriefNumbers {
+                goodput_ops_per_s: n.goodput_ops_per_s,
+                mib_per_s: n.mib_per_s,
+                p50_ms: n.p50_ms,
+                p99_ms: n.p99_ms,
+                ops_count: n.ops_count,
+                error_ratio: n.error_ratio,
+                throttled_request_ratio: n.throttled_request_ratio,
+            },
+            findings: crate::report::view::findings(r)
+                .into_iter()
+                .map(|f| BriefFinding {
+                    next: f.next.map(|cli| {
+                        let title = if cli.starts_with("oprobe prove") {
+                            "prove the remedy"
+                        } else {
+                            "look closer"
+                        };
+                        crate::output::NextStep::new(title, cli)
+                    }),
+                    code: f.code,
+                    severity: f.severity,
+                    confidence: f.confidence,
+                    cause: f.cause,
+                    remedy: BriefRemedy {
+                        path: f.remedy_path,
+                        with: f.remedy_with,
+                        text: f.remedy,
+                    },
+                })
+                .collect(),
+        }
+    }
 }
 
 impl CommandOutput for RunOutput {
@@ -57,7 +203,11 @@ impl CommandOutput for RunOutput {
     }
 
     fn text(&self) -> String {
-        let mut o = brief::render(&self.report);
+        let mut o = match (&self.detail, &self.full) {
+            // `--detail`: the whole profile, as `show RUN --detail`.
+            (Some(_), Some(run)) => crate::report::terminal::render_run_with(run, true),
+            _ => brief::render(&self.report),
+        };
         if let Some(v) = &self.verified {
             let line = v.line();
             o += &format!(
@@ -559,15 +709,11 @@ pub(crate) async fn measure_guarded(
         },
     )
     .await?;
-    let run = m.run;
-    Ok(RunOutput {
-        verified: None,
-        run_id: run.id().to_owned(),
-        path: m.path.map(|p| p.display().to_string()),
-        report: run.report.clone(),
-        full: Some(Box::new(run)),
-        breach: m.breach,
-    })
+    Ok(RunOutput::new(
+        m.run,
+        m.path.map(|p| p.display().to_string()),
+        m.breach,
+    ))
 }
 
 #[cfg(test)]

@@ -33,7 +33,18 @@ fn json(o: &Output) -> Value {
 
 fn validate(name: &str, v: &Value) {
     let schema = oprobe::cli::schema::schema(name).unwrap();
-    let validator = jsonschema::validator_for(&schema).unwrap();
+    // A schema that carries a report refers to `report.json`: resolved here, offline.
+    let report = oprobe::cli::schema::schema("report").unwrap();
+    let registry = jsonschema::Registry::new()
+        .add(oprobe::cli::schema::id_of("report"), report)
+        .unwrap()
+        .prepare()
+        .unwrap();
+    let validator = jsonschema::options()
+        .offline()
+        .with_registry(&registry)
+        .build(&schema)
+        .unwrap();
     let errors: Vec<String> = validator.iter_errors(v).map(|e| e.to_string()).collect();
     assert!(errors.is_empty(), "{name}: {errors:#?}");
 }

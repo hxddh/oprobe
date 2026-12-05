@@ -264,12 +264,15 @@ impl Report {
                     .filter_map(|r| r.get("run_id").and_then(|i| i.as_str()))
                     .collect();
                 let hint = match ids.as_slice() {
-                    [] => "pass one run's report: `.runs[0].report` of this document".to_owned(),
+                    [] => {
+                        "pass one run's report: `.runs[0].report` of `oprobe run --detail -o json`"
+                            .to_owned()
+                    }
                     [id] => format!(
-                        "pass the run it holds, `{id}`, or its report: `.runs[0].report` of this document"
+                        "pass the run it holds, `{id}`, or its report: `.runs[0].report` of `oprobe run --detail -o json`"
                     ),
                     ids => format!(
-                        "pass one of the runs it holds ({}), or one's report: `.runs[N].report` of this document",
+                        "pass one of the runs it holds ({}), or one's report: `.runs[N].report` of `oprobe run --detail -o json`",
                         ids.join(", ")
                     ),
                 };

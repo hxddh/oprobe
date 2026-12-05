@@ -56,7 +56,9 @@ use crate::store::{ConfigFile, Paths};
 pub use input::*;
 pub use lab::LabOutput;
 pub use prove::{ProveObjective, ProveOutcome, ProveOutput, ProveRequest, ProveVerdict};
-pub use run::{PlanOutput, RunPlan, RunSet};
+pub use run::{
+    BriefFinding, BriefNumbers, BriefRemedy, BriefVerdict, PlanOutput, RunBrief, RunPlan, RunSet,
+};
 pub(crate) use runs::Comparison;
 pub use runs::{Profile, RemovedRuns, RunList, TrashedRuns};
 

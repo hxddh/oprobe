@@ -698,14 +698,11 @@ pub(crate) fn compare(app: &App, refs: &[RunRef], detail: bool) -> Result<Compar
     for r in refs {
         let path = app.store().resolve(&r.0)?;
         let run = crate::store::runs::load_path(&path)?;
-        runs.push(super::run::RunOutput {
-            verified: None,
-            run_id: run.report.run.id.clone(),
-            path: Some(path.display().to_string()),
-            report: run.report.clone(),
-            full: Some(Box::new(run)),
-            breach: None,
-        });
+        let mut o = super::run::RunOutput::new(run, Some(path.display().to_string()), None);
+        if detail {
+            o.with_detail();
+        }
+        runs.push(o);
     }
     let mut set = super::run::RunSet::new(runs);
     let reports: Vec<&crate::model::Report> = set.runs.iter().map(|r| &r.report).collect();

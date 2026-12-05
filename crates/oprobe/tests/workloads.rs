@@ -530,6 +530,7 @@ fn a_streamed_run_keeps_memory_flat() {
             "8",
             "-o",
             "json",
+            "--detail",
         ])
         .env("OPROBE_DATA_DIR", dir.path())
         .env("OPROBE_CONFIG", dir.path().join("config.toml"))

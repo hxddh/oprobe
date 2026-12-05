@@ -179,7 +179,7 @@ shared storage varies from run to run, so gate on one with care. Two patterns:
 ```sh
 # Stop when a profile is critical.
 oprobe run s3://bucket/bench --existing data/ --max-requests 20000 -o json \
-  | jq -e '.runs[0].report.verdict.level != "critical"'
+  | jq -e '.runs[0].brief.verdict.level != "critical"'
 # Stop when a change makes the operator worse: prove exits 3.
 oprobe prove last --with layers.retry.max_times=5 --max-duration 5m -o json > prove.json
 ```
@@ -899,8 +899,10 @@ oprobe lab   [SCENARIO]    # a local S3 with faults
 Profile one or more operators on the same workload. Several operators run one after another on
 the same workload and form one comparison. Prints the brief: the verdict, at most three findings
 with their remedy, and the next command. The run is saved; `-o json` prints the runs, each
-with its report, and the comparison when there are several (`schemas/run.json`; the report alone
-is `schemas/report.json`).
+with its `brief`, and the comparison when there are several (`schemas/run.json`). The brief holds
+the target, the verdict, the key numbers and every finding: its cause, its remedy's operator path
+(`remedy.path`, `remedy.with`; prove sizes the value) and its next step (`next.cli`,
+`next.argv`). `--detail` adds each run's full `report` (`schemas/report.json`, as `show -o json`).
 
 `OPERATOR` is a URL (`s3://bucket/prefix`, `lab://demo`, `fs:///tmp/x`, `memory://`) or an
 operator file ([`op.toml`](operator.md), the recommended way to describe your operator). A name
@@ -911,6 +913,7 @@ from the config file's `[operators.NAME]` also works. A URL's path is the root, 
 
 | Flag | Meaning |
 |---|---|
+| `--detail` | the whole profile instead of the brief, as `show RUN --detail` (`-o json`: each run's full `report` beside its brief) |
 | `--prove` | after the run, prove the remedy of its first provable finding (the finding its `next` names) with the defaults of [`prove`](#oprobe-prove-run-finding), and print the proof and the diff; one operator only (exit 2 for several). The exit code is the proof's. With nothing to prove, a warning says so and the run stands alone. `-o json` prints one document: the run set with the proof as its `prove` |
 
 In a terminal, a plain `run` whose run has a provable finding asks "prove it now? [Y/n]" after
@@ -1112,7 +1115,7 @@ Print a profile: a stored run, or a file (`.oprobe` from `run` or from
 [`oprobe-trace`](embedding.md), or a report `.json`). Without an argument, the last run.
 Pass two or more runs or files to compare them side by side on goodput, bandwidth, latency,
 retries, throttling and stage split (`-o json`: the `run` document, `schemas/run.json`, `--detail` adds the per-API
-comparison table). The differences say what a stored prove of one of the runs expected of
+comparison table and each run's full `report`). The differences say what a stored prove of one of the runs expected of
 another that runs its proven operator, and what that run observed (`prove … expected goodput
 +30.5 % [+18.1, +44.2]; this run observed +27.0 %`): `prove --save op.toml` ends with the command
 that runs the file on the run's workload, then `show RUN last`. A trace and its reproduction: which

@@ -197,6 +197,9 @@ pub struct RunFlags {
     /// Then prove the top finding's remedy with an A/B test and print the diff (one operator)
     #[arg(long)]
     pub prove: bool,
+    /// The whole profile instead of the brief (-o json: the full report beside it, `report`)
+    #[arg(long)]
+    pub detail: bool,
     #[command(flatten)]
     pub safety: SafetyArgs,
 }

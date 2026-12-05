@@ -111,7 +111,18 @@ fn bless() -> bool {
 /// Validate `v` against the registered schema `name` (`sub`: a JSON pointer into `v`).
 fn validate(name: &str, v: &Value) {
     let schema = oprobe::cli::schema::schema(name).unwrap();
-    let validator = jsonschema::validator_for(&schema).unwrap();
+    // A schema that carries a report refers to `report.json`: resolved here, offline.
+    let report = oprobe::cli::schema::schema("report").unwrap();
+    let registry = jsonschema::Registry::new()
+        .add(oprobe::cli::schema::id_of("report"), report)
+        .unwrap()
+        .prepare()
+        .unwrap();
+    let validator = jsonschema::options()
+        .offline()
+        .with_registry(&registry)
+        .build(&schema)
+        .unwrap();
     let errors: Vec<String> = validator.iter_errors(v).map(|e| e.to_string()).collect();
     assert!(errors.is_empty(), "{name}: {errors:#?}\n{v:#}");
 }
@@ -181,6 +192,20 @@ fn run_saves_the_run_and_prints_one_json_document() {
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     let v = json(&o);
     validate("run", &v);
+    // The brief by default (10.0 P2.5): the verdict, the key numbers, every finding with its
+    // remedy path and next step as argv. The full report is `--detail`.
+    let brief = &v["runs"][0]["brief"];
+    assert_eq!(brief["target"], "memory://", "{brief:#}");
+    assert_eq!(brief["preset"], "small-files");
+    assert!(brief["verdict"]["headline"].is_string(), "{brief:#}");
+    assert!(brief["numbers"]["goodput_ops_per_s"].as_f64().unwrap() > 0.0);
+    assert!(brief["findings"].is_array());
+    assert!(v["runs"][0].get("report").is_none(), "{v:#}");
+    assert!(stdout(&o).len() < 16 * 1024, "{} bytes", stdout(&o).len());
+    let o = env.run(&run_args(&["memory://"], &["-o", "json", "--detail"]));
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let v = json(&o);
+    validate("run", &v);
     let run = &v["runs"][0];
     let report = &run["report"];
     validate("report", report);
@@ -189,7 +214,7 @@ fn run_saves_the_run_and_prints_one_json_document() {
     assert_eq!(report["spec"]["profile"]["operator"]["url"], "memory://");
     assert_eq!(report["workload"]["preset"], "small-files");
     assert!(v["next"].is_array() && v["warnings"].is_array());
-    assert_eq!(env.runs().len(), 1);
+    assert_eq!(env.runs().len(), 2);
     // The run file is oprobe.run/7 and opens with `show`.
     let id = run["run_id"].as_str().unwrap();
     let o = env.run(&["show", id, "-o", "json"]);
@@ -226,7 +251,10 @@ fn run_saves_the_run_and_prints_one_json_document() {
 #[test]
 fn several_operators_run_one_after_another_on_the_same_workload() {
     let env = Env::new();
-    let o = env.run(&run_args(&["memory://", "lab://clean"], &["-o", "json"]));
+    let o = env.run(&run_args(
+        &["memory://", "lab://clean"],
+        &["-o", "json", "--detail"],
+    ));
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     let v = json(&o);
     let runs = v["runs"].as_array().unwrap();
@@ -287,7 +315,13 @@ fn operators_come_from_urls_files_and_the_config() {
     .unwrap();
     let o = env.run(&run_args(
         &[op.to_str().unwrap()],
-        &["--set", "layers.retry.max_times=5", "-o", "json"],
+        &[
+            "--set",
+            "layers.retry.max_times=5",
+            "-o",
+            "json",
+            "--detail",
+        ],
     ));
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     let spec = &json(&o)["runs"][0]["report"]["spec"]["profile"]["operator"];
@@ -300,7 +334,7 @@ fn operators_come_from_urls_files_and_the_config() {
         "[operators.mem]\nurl = \"memory://\"\n[operators.mem.layers]\ncache = { memory = \"8MiB\" }\n",
     )
     .unwrap();
-    let o = env.run(&run_args(&["mem"], &["-o", "json"]));
+    let o = env.run(&run_args(&["mem"], &["-o", "json", "--detail"]));
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     let r = &json(&o)["runs"][0]["report"];
     assert_eq!(r["spec"]["operator_ref"], "mem");
@@ -550,7 +584,16 @@ fn safety_rails_refuse_or_stop_runs() {
 #[test]
 fn demo_is_run_lab_demo() {
     let env = Env::new();
-    let o = env.run(&["demo", "-d", "1s", "--set", "warmup=0s", "-o", "json"]);
+    let o = env.run(&[
+        "demo",
+        "-d",
+        "1s",
+        "--set",
+        "warmup=0s",
+        "-o",
+        "json",
+        "--detail",
+    ]);
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     let r = &json(&o)["runs"][0]["report"];
     assert_eq!(r["spec"]["operator_ref"], "lab://demo");
@@ -711,14 +754,15 @@ fn run_prove_profiles_then_proves_the_remedy() {
     assert_eq!(p["run_id"], run_id, "{p:#}");
     // The run's first finding whose `next` is a prove (on a slow runner the throttling lab
     // can read as `rate_limit`: macOS CI).
-    let first = v["runs"][0]["report"]["findings"]
+    let first = v["runs"][0]["brief"]["findings"]
         .as_array()
         .unwrap()
         .iter()
         .find(|f| {
-            f["remedy"]["next"]
-                .as_str()
-                .is_some_and(|n| n.starts_with("oprobe prove"))
+            f["next"]["argv"][1] == "prove"
+                && f["next"]["cli"]
+                    .as_str()
+                    .is_some_and(|n| n.starts_with("oprobe prove"))
         })
         .unwrap_or_else(|| panic!("{v:#}"));
     assert_eq!(p["finding"], first["code"], "{p:#}");
@@ -1485,7 +1529,7 @@ fn a_budget_stop_prints_the_runs_it_let_finish() {
     assert_eq!(error_code(&o), "safety.budget_exceeded");
     let runs = v["runs"].as_array().unwrap();
     assert_eq!(runs.len(), 1, "the second operator does not run: {v:#}");
-    assert!(runs[0]["report"]["run"]["partial"].is_object(), "{v:#}");
+    assert!(runs[0]["brief"]["partial"].is_object(), "{v:#}");
 }
 
 /// `show PROVE_ID` shows the stored result as `prove` printed it (K11), also once its run is
@@ -1617,6 +1661,7 @@ fn reset_requests_show_under_no_connection() {
         "-q",
         "-o",
         "json",
+        "--detail",
     ]);
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     let r = json(&o)["runs"][0]["report"].clone();
@@ -2061,7 +2106,7 @@ fn a_refused_prove_hints_a_command_that_changes_the_outcome() {
 #[test]
 fn an_unset_warmup_fits_a_short_window() {
     let env = Env::new();
-    let o = env.run(&["run", "memory://", "-d", "1s", "-o", "json"]);
+    let o = env.run(&["run", "memory://", "-d", "1s", "-o", "json", "--detail"]);
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     assert!(!stderr(&o).contains("warmup"), "{}", stderr(&o));
     assert_eq!(json(&o)["runs"][0]["report"]["workload"]["warmup_s"], 0.5);
@@ -2074,6 +2119,7 @@ fn an_unset_warmup_fits_a_short_window() {
         "warmup=0s",
         "-o",
         "json",
+        "--detail",
     ]);
     assert_eq!(json(&o)["runs"][0]["report"]["workload"]["warmup_s"], 0.0);
 }

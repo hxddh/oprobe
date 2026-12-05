@@ -53,6 +53,8 @@ impl Env {
             .args(["--color", "never", "-q"])
             .args(args)
             .args(["-o", "json"])
+            // A run's full report (the brief is the default).
+            .args(matches!(args.first(), Some(&("run" | "demo"))).then_some("--detail"))
             .output()
             .unwrap();
         let stderr = String::from_utf8_lossy(&o.stderr);

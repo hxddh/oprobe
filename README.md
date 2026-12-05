@@ -172,7 +172,7 @@ shared storage varies from run to run, so gate on one with care. Two patterns:
 ```sh
 # Stop when a profile is critical.
 oprobe run s3://bucket/bench --existing data/ --max-requests 20000 -o json \
-  | jq -e '.runs[0].report.verdict.level != "critical"'
+  | jq -e '.runs[0].brief.verdict.level != "critical"'
 # Stop when a change makes the operator worse: prove exits 3.
 oprobe prove last --with layers.retry.max_times=5 --max-duration 5m -o json > prove.json
 ```

@@ -108,7 +108,7 @@ fn stragglers_are_found_explained_and_attributed() {
         .cmd()
         .arg("run")
         .args(lab_args(&lab.endpoint_url))
-        .args(["-c", "8", "-d", "3s", "-o", "json"])
+        .args(["-c", "8", "-d", "3s", "-o", "json", "--detail"])
         .output()
         .unwrap();
     assert!(o.status.success(), "{}", err(&o));
@@ -202,7 +202,7 @@ fn a_503_service_unavailable_is_counted_as_throttling() {
         .cmd()
         .arg("run")
         .args(lab_args(&lab.endpoint_url))
-        .args(["-c", "8", "-d", "2s", "-o", "json"])
+        .args(["-c", "8", "-d", "2s", "-o", "json", "--detail"])
         .output()
         .unwrap();
     assert!(o.status.success(), "{}", err(&o));
@@ -248,6 +248,7 @@ fn an_overloaded_open_loop_is_stalled_and_not_blamed_on_the_workers() {
             "2s",
             "-o",
             "json",
+            "--detail",
         ]);
         assert!(o.status.success(), "{}", err(&o));
         let r = &json(&o)["runs"][0]["report"];

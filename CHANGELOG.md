@@ -29,6 +29,13 @@ accumulate here.
   A proof whose objective decides while the other metric still leans worse, undecided, runs on
   until it can tell.
 
+- **`run -o json` prints the brief.** Each run carries `brief` (the target, the verdict, the key
+  numbers, every finding with its remedy path and its next step as argv) instead of the whole
+  report; `--detail` adds the report (`run --detail` is new; in text it prints the whole profile).
+  The report of a stored run is `oprobe show RUN -o json`. The schemas that carry a report
+  (`run`, `show`, `events`) refer to `report.json` (`{"$ref": "report.json"}`, against their
+  `$id`) instead of embedding it: `schemas/` shrinks from 612 KB to 270 KB.
+
 ### Added
 
 - **`run --prove`: the loop in one command.** The run, then the proof of its first provable

@@ -4072,7 +4072,7 @@
   },
   "$id": "https://github.com/hxddh/oprobe/schemas/9/report.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "Report v7 (oprobe.report/7): the profile of one run, as `run -o json` and `show -o json` carry it",
+  "description": "Report v7 (oprobe.report/7): the profile of one run, as `show -o json` and `run --detail -o json` carry it (the other schemas refer to it)",
   "properties": {
     "apis": {
       "items": {

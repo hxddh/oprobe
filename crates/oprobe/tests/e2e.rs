@@ -1105,7 +1105,7 @@ fn failed_operations_are_a_problem_of_the_run() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(0), "{err}");
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    let verdict = &v["runs"][0]["report"]["verdict"];
+    let verdict = &v["runs"][0]["brief"]["verdict"];
     assert!(
         !verdict["problems"].as_array().unwrap().is_empty(),
         "{verdict}"
@@ -1210,10 +1210,7 @@ fn a_prove_shares_one_dataset_and_leaves_nothing() {
             .output()
             .unwrap(),
     );
-    let run_id = run["runs"][0]["report"]["run"]["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let run_id = run["runs"][0]["run_id"].as_str().unwrap().to_owned();
     assert_eq!(lab.stored_object_count(), 0, "{:?}", lab.stored_keys());
     let prove = json(
         cmd()

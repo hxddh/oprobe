@@ -26,6 +26,8 @@ repository's `schemas/` (`run`, `plan`, `report`, `prove`, `prove-plan`, `show`,
    is the wall-time budget of the whole proof. Without one, a first run on a target gets only
    a time budget (twice the plan's ETA).
 4. **Parse JSON, not text**: `-o json`. Branch on exit codes and `error.code`, never on prose.
+   A run prints `runs[].brief`: `verdict`, `numbers`, and `findings[]` with `remedy.path` and
+   `next.argv` (run it as is). `--detail` adds the full `report`.
 5. Never pass credentials in arguments: they come from the environment (`AWS_*`,
    `GOOGLE_APPLICATION_CREDENTIALS`, `AZURE_STORAGE_*`) or from `[options]` in an operator file
    that references `${ENV_VARS}`.
@@ -95,7 +97,7 @@ shared storage varies from run to run, so gate on it only with care. Two pattern
 ```sh
 # Stop when the profile is critical.
 oprobe run s3://bucket/bench --existing data/ --max-requests 20000 -o json \
-  | jq -e '.runs[0].report.verdict.level != "critical"'
+  | jq -e '.runs[0].brief.verdict.level != "critical"'
 # Stop when the change is worse: prove exits 3 (inconclusive and improved exit 0).
 oprobe prove last --with layers.retry.max_times=5 --max-duration 5m -o json > prove.json
 ```
