@@ -241,10 +241,10 @@ pub struct ProveArgs {
     /// Share of throttled requests a sized value may cause, e.g. 0.1% or 0.001 (default 0.1%)
     #[arg(long, value_name = "RATIO", value_parser = parse::share, allow_hyphen_values = true)]
     pub max_throttle: Option<String>,
-    /// Measurement window of one trial (default 2s, at most the run's own window)
+    /// Measurement window of one trial (default 1s, at most the run's own window)
     #[arg(long, value_name = "DURATION", value_parser = parse::positive_duration, allow_hyphen_values = true)]
     pub trial: Option<String>,
-    /// A/B pairs at most, 3 to 12 (default 6; 3 are the fewest that can decide)
+    /// A/B pairs at most, 3 to 12 (default 12; 3 are the fewest that can decide)
     #[arg(long, value_name = "N", value_parser = pairs)]
     pub pairs: Option<usize>,
     /// Save the proven operator to an op.toml file or [operators.NAME] when improved

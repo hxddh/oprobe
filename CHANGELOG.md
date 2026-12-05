@@ -32,6 +32,9 @@ accumulate here.
 - **One dataset per prove:** the first trial generates it under the prove's own prefix and every
   later trial reads it; the prove deletes it when it ends (a killed prove's is swept by the next
   run against the target).
+- **1 s trials, up to 12 pairs:** `prove` defaults to `--trial 1s` and `--pairs 12` (were 2 s and
+  6). A trial now costs about its window plus 0.5 s, so the same budget buys twice the pairs, and
+  a close call decides instead of ending `inconclusive`.
 - **Sizing tolerates chance:** a trial is over `--max-throttle` only beyond chance (z > 2), as
   the verdict judges it: 3 throttled answers in 1 300 no longer refuse a cap at the limit.
 - **Fit-first sizing:** a fitted in-flight, rate or bandwidth limit is tested with one step above

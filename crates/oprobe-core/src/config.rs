@@ -20,13 +20,13 @@ fn invalid(msg: impl Into<String>) -> anyhow::Error {
 /// Defaults of `oprobe prove` (design v6 §8 "Prove").
 pub mod prove_defaults {
     /// Measurement window of one trial (sizing and A/B).
-    pub(crate) const TRIAL_DURATION: &str = "2s";
+    pub(crate) const TRIAL_DURATION: &str = "1s";
     /// Warmup of one trial.
     pub(crate) const TRIAL_WARMUP: &str = "300ms";
     /// Share of throttled requests a sized value may cause (`--max-throttle`).
     pub(crate) const MAX_THROTTLE_RATIO: f64 = 0.001;
     /// A/B pairs at most (the sequential test usually stops earlier).
-    pub const MAX_PAIRS: usize = 6;
+    pub const MAX_PAIRS: usize = 12;
     /// A/B pairs at least before a decision (fewer give `inconclusive`).
     pub(crate) const MIN_PAIRS: usize = 3;
     /// Sizing trials at most (the bracket search).
