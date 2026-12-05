@@ -1083,6 +1083,118 @@ fn tail_cut_back_to_defaults(tc: &crate::operator::TailCut) -> Vec<(String, Stri
         .collect()
 }
 
+/// A remedy that is a fixed change, with at most one value to size from a fixed start: what the
+/// finding catalog says for it, as data. Remedies whose start or domain comes from the run's
+/// evidence (a fitted limit, a median request, a sized cache) stay in [`remedy_change`].
+struct RemedyTemplate {
+    code: &'static str,
+    /// The finding's remedy path this entry is for (`None`: any).
+    remedy_path: Option<&'static str>,
+    /// A RetryLayer is switched on first when the operator has none.
+    needs_retry: bool,
+    fixed: &'static [(&'static str, &'static str)],
+    sized: Option<SizedTemplate>,
+}
+
+/// The value a [`RemedyTemplate`] sizes.
+struct SizedTemplate {
+    path: &'static str,
+    domain: Domain,
+    start: u64,
+    start_why: &'static str,
+}
+
+const REMEDY_TEMPLATES: &[RemedyTemplate] = &[
+    RemedyTemplate {
+        code: "small_ranges",
+        remedy_path: Some("read.concurrent"),
+        needs_retry: false,
+        fixed: &[],
+        sized: Some(SizedTemplate {
+            path: "read.concurrent",
+            domain: Domain::Count { min: 2, max: 32 },
+            start: 4,
+            start_why: "four concurrent requests per read",
+        }),
+    },
+    RemedyTemplate {
+        code: "small_ranges",
+        remedy_path: None,
+        needs_retry: false,
+        fixed: &[],
+        sized: Some(SizedTemplate {
+            path: "read.gap",
+            domain: Domain::Bytes {
+                min: 4 << 10,
+                max: 32 << 20,
+            },
+            start: 2 << 20,
+            start_why: "twice OpenDAL's 1 MiB default coalescing gap",
+        }),
+    },
+    RemedyTemplate {
+        code: "slow_multipart",
+        remedy_path: None,
+        needs_retry: false,
+        fixed: &[],
+        sized: Some(SizedTemplate {
+            path: "write.concurrent",
+            domain: Domain::Count { min: 2, max: 32 },
+            start: 4,
+            start_why: "four parts in flight per write",
+        }),
+    },
+    RemedyTemplate {
+        code: "cold_connections",
+        remedy_path: Some("http.keep_alive"),
+        needs_retry: false,
+        fixed: &[("http.keep_alive", "on")],
+        sized: None,
+    },
+    RemedyTemplate {
+        code: "cold_connections",
+        remedy_path: None,
+        needs_retry: false,
+        fixed: &[("http.version", "h2")],
+        sized: None,
+    },
+    // Transient failures that retries recovered (K1): their cost is the retry backoff
+    // (OpenDAL waits 1 s first). Size the first backoff from short to long, with jitter: the
+    // search climbs only while a longer backoff does better (a service that needs room to
+    // recover), and the knee is the shortest as good as the best.
+    RemedyTemplate {
+        code: "errors",
+        remedy_path: Some("layers.retry.min_delay"),
+        needs_retry: true,
+        fixed: &[("layers.retry.jitter", "on")],
+        sized: Some(SizedTemplate {
+            path: "layers.retry.min_delay",
+            domain: Domain::Millis {
+                min: RETRY_MIN_DELAY_MS.0,
+                max: RETRY_MIN_DELAY_MS.1,
+            },
+            start: RETRY_MIN_DELAY_MS.0,
+            start_why: "a short first backoff: the failures do not follow the load",
+        }),
+    },
+    // A 7.0 run's remedy for retried 5xx.
+    RemedyTemplate {
+        code: "errors",
+        remedy_path: Some("layers.retry.jitter"),
+        needs_retry: false,
+        fixed: &[("layers.retry.jitter", "on")],
+        sized: None,
+    },
+];
+
+/// The template of finding `f`'s remedy, if it is one.
+fn remedy_template(f: &Finding) -> Option<&'static RemedyTemplate> {
+    let path = f.remedy.path.as_deref();
+    REMEDY_TEMPLATES
+        .iter()
+        .find(|t| t.code == f.code && t.remedy_path.is_none_or(|p| Some(p) == path))
+}
+
 fn remedy_change(run: &Run, f: &Finding) -> Result<Change> {
     // A remedy that is not a layer (the key layout, a cap on reads, the client, a failing
     // request) has nothing to prove: say where to look instead, as the finding's `next` does.
@@ -1125,6 +1237,33 @@ fn remedy_change(run: &Run, f: &Finding) -> Result<Change> {
         unmeasured: None,
         fitted,
     };
+    if let Some(t) = remedy_template(f) {
+        if t.needs_retry && !retry_on {
+            c.fixed.push(("layers.retry".into(), "on".into()));
+        }
+        c.fixed.extend(
+            t.fixed
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned())),
+        );
+        c.sized = t.sized.as_ref().map(|z| SizedPath {
+            path: z.path.into(),
+            domain: z.domain,
+            start: z.start,
+            start_why: z.start_why.into(),
+            // A large serial stream is split in chunks; separate ranges are not.
+            follow: if z.path == "read.concurrent"
+                && f.remedy.with.iter().any(|w| w == "read.chunk")
+            {
+                read_chunk_follow
+            } else {
+                no_follow
+            },
+            unmeasured: None,
+            fitted: false,
+        });
+        return Ok(c);
+    }
     match f.code.as_str() {
         "throttling" => {
             c.fixed.push(("layers.retry.jitter".into(), "on".into()));
@@ -1234,47 +1373,6 @@ fn remedy_change(run: &Run, f: &Finding) -> Result<Change> {
                 fitted: false,
             });
         }
-        "small_ranges" if f.remedy.path.as_deref() == Some("read.concurrent") => {
-            c.sized = Some(SizedPath {
-                path: "read.concurrent".into(),
-                domain: Domain::Count { min: 2, max: 32 },
-                start: 4,
-                start_why: "four concurrent requests per read".into(),
-                // A large serial stream is split in chunks; separate ranges are not.
-                follow: if f.remedy.with.iter().any(|w| w == "read.chunk") {
-                    read_chunk_follow
-                } else {
-                    no_follow
-                },
-                unmeasured: None,
-                fitted: false,
-            });
-        }
-        "small_ranges" => {
-            c.sized = Some(SizedPath {
-                path: "read.gap".into(),
-                domain: Domain::Bytes {
-                    min: 4 << 10,
-                    max: 32 << 20,
-                },
-                start: 2 << 20,
-                start_why: "twice OpenDAL's 1 MiB default coalescing gap".into(),
-                follow: no_follow,
-                unmeasured: None,
-                fitted: false,
-            });
-        }
-        "slow_multipart" => {
-            c.sized = Some(SizedPath {
-                path: "write.concurrent".into(),
-                domain: Domain::Count { min: 2, max: 32 },
-                start: 4,
-                start_why: "four parts in flight per write".into(),
-                follow: no_follow,
-                unmeasured: None,
-                fitted: false,
-            });
-        }
         "repeated_reads" => {
             // A whole-object cache that would fetch more than the run read, or hold an
             // object above the ceiling, is advice against itself (K3-7): nothing is sized.
@@ -1292,36 +1390,6 @@ fn remedy_change(run: &Run, f: &Finding) -> Result<Change> {
                 })?;
             c.fixed
                 .push(("layers.cache.memory".into(), cache.memory.to_string()));
-        }
-        "cold_connections" => match f.remedy.path.as_deref() {
-            Some("http.keep_alive") => c.fixed.push(("http.keep_alive".into(), "on".into())),
-            _ => c.fixed.push(("http.version".into(), "h2".into())),
-        },
-        // Transient failures that retries recovered (K1): their cost is the retry backoff
-        // (OpenDAL waits 1 s first). Size the first backoff from short to long, with jitter:
-        // the search climbs only while a longer backoff does better (a service that needs
-        // room to recover), and the knee is the shortest as good as the best.
-        "errors" if f.remedy.path.as_deref() == Some("layers.retry.min_delay") => {
-            if !retry_on {
-                c.fixed.push(("layers.retry".into(), "on".into()));
-            }
-            c.fixed.push(("layers.retry.jitter".into(), "on".into()));
-            c.sized = Some(SizedPath {
-                path: "layers.retry.min_delay".into(),
-                domain: Domain::Millis {
-                    min: RETRY_MIN_DELAY_MS.0,
-                    max: RETRY_MIN_DELAY_MS.1,
-                },
-                start: RETRY_MIN_DELAY_MS.0,
-                start_why: "a short first backoff: the failures do not follow the load".into(),
-                follow: no_follow,
-                unmeasured: None,
-                fitted: false,
-            });
-        }
-        // A 7.0 run's remedy for retried 5xx.
-        "errors" if f.remedy.path.as_deref() == Some("layers.retry.jitter") => {
-            c.fixed.push(("layers.retry.jitter".into(), "on".into()));
         }
         code => {
             return Err(OprobeError::new(
