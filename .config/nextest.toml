@@ -1,7 +1,7 @@
 # The lab tests measure: each asserts what a run found (the top finding, a capacity bracket, a
 # proved change). nextest runs every test in its own process, so they would share the runner's
 # few cores and measure each other — on a 3-core macOS runner, the demo's client then reads as
-# saturated (`client_bound` first). They run one at a time; everything else stays parallel.
+# saturated (`client_bound` first). Each runs alone; everything else stays parallel.
 #
 # The app's tests (`ui`) are lab tests too: each profiles a lab and waits for what the run found
 # to show (the throttling finding and its evidence, the stragglers' finding, the capacity, no
@@ -13,3 +13,7 @@ lab-measurements = { max-threads = 1 }
 [[profile.default.overrides]]
 filter = 'binary(convergence) | binary(capacity) | binary(ui)'
 test-group = 'lab-measurements'
+# Alone, not only one at a time: a CPU-heavy unit test beside a lab test (oprobe-trace's
+# month-long timeline, a runner test with 64 workers) lagged its scheduler on the 3-core macOS
+# runner, and `lab://parquet` read as `client_bound` instead of `small_ranges`.
+threads-required = 'num-test-threads'
