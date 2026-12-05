@@ -1463,6 +1463,7 @@ fn small_ranges(c: &Ctx, have_cap: bool) -> Option<Finding> {
                     ("requests_per_op_mean", per_op),
                     ("mean_request_bytes", mean),
                     ("ttfb_ratio", ttfb / total),
+                    ("mean_ttfb_ms", ttfb / reads.len() as f64 / 1000.0),
                 ]),
                 ..Default::default()
             },
@@ -1491,6 +1492,7 @@ fn small_ranges(c: &Ctx, have_cap: bool) -> Option<Finding> {
                     ("requests_per_op_mean", per_op),
                     ("mean_request_bytes", mean),
                     ("ttfb_ratio", ttfb / total),
+                    ("mean_ttfb_ms", ttfb / reads.len() as f64 / 1000.0),
                 ]),
                 ..Default::default()
             },
@@ -1519,6 +1521,7 @@ fn small_ranges(c: &Ctx, have_cap: bool) -> Option<Finding> {
                     ("requests_per_op_mean", per_op),
                     ("mean_request_bytes", mean),
                     ("ttfb_ratio", ttfb / total),
+                    ("mean_ttfb_ms", ttfb / reads.len() as f64 / 1000.0),
                 ]),
                 ..Default::default()
             },
@@ -1873,6 +1876,28 @@ fn excess_latency_ms(f: &Finding) -> Option<f64> {
     }
 }
 
+/// Whether finding `f` stands beside a saturated client whose scheduling lag (p99) is
+/// `lag_ms`: rejections and failures do not read timing; a timing finding stands when the
+/// delay it reports dwarfs the lag. `small_ranges` needs only that the first byte take half of
+/// each range request's time: a lag below half the mean time to first byte cannot have made it
+/// (macOS CI: a lag of 5.38 ms at 9 % CPU dropped ranges whose first byte took ~20 ms).
+fn survives_saturated_client(f: &Finding, lag_ms: f64) -> bool {
+    if matches!(
+        f.code.as_str(),
+        "errors" | "throttling" | "rate_limit" | "key_limit"
+    ) {
+        return true;
+    }
+    if f.code == "small_ranges" {
+        return f
+            .evidence
+            .values
+            .get("mean_ttfb_ms")
+            .is_some_and(|ttfb| *ttfb > 2.0 * lag_ms.max(1.0));
+    }
+    excess_latency_ms(f).is_some_and(|ms| ms > LAG_DWARF_FACTOR * lag_ms.max(1.0))
+}
+
 /// All findings of a run, one per code, most severe first, with each remedy's next command.
 pub(crate) fn derive(run: &Run) -> Vec<Finding> {
     let r = &run.report;
@@ -1915,12 +1940,7 @@ pub(crate) fn derive(run: &Run) -> Vec<Finding> {
     // client's own scheduling lag can add (a 300 ms straggler is not a 7 ms poll delay).
     if let Some(cb) = client {
         let lag_ms = r.self_stats.sched_lag_p99_ms.unwrap_or(0.0);
-        out.retain(|f| {
-            matches!(
-                f.code.as_str(),
-                "errors" | "throttling" | "rate_limit" | "key_limit"
-            ) || excess_latency_ms(f).is_some_and(|ms| ms > LAG_DWARF_FACTOR * lag_ms.max(1.0))
-        });
+        out.retain(|f| survives_saturated_client(f, lag_ms));
         out.insert(0, cb);
     }
     rank(&mut out);
@@ -3032,6 +3052,28 @@ pub(crate) mod tests {
         assert_eq!(f[0].code, "client_bound", "{f:#?}");
         assert!(f[0].remedy.path.is_none());
         assert!(!f.iter().any(|x| x.code == "tail_stragglers"));
+    }
+
+    /// Serial ranges whose first byte takes ~20 ms are not the client's doing at a 5.38 ms
+    /// scheduling lag (macOS CI dropped them as `client_bound` at 9 % CPU); at a lag of half
+    /// their first-byte time or more, they could be, and are dropped.
+    #[test]
+    fn serial_ranges_far_slower_than_the_lag_survive_a_saturated_client() {
+        let mut f = Finding {
+            code: "small_ranges".into(),
+            ..Default::default()
+        };
+        f.evidence.values.insert("mean_ttfb_ms".into(), 19.0);
+        assert!(survives_saturated_client(&f, 5.38));
+        assert!(!survives_saturated_client(&f, 10.0));
+        f.evidence.values.clear();
+        assert!(!survives_saturated_client(&f, 5.38));
+        // The rest as before: rejections stand, a straggler must dwarf the lag.
+        let t = Finding {
+            code: "throttling".into(),
+            ..Default::default()
+        };
+        assert!(survives_saturated_client(&t, 50.0));
     }
 
     /// Streams sharing a cap take a quarter second each: a scheduling lag just over the

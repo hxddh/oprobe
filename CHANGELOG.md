@@ -77,6 +77,12 @@ accumulate here.
 - **Internals:** one field registry for `--set`, the app's editor and the diff; one stats kernel
   for every quantile; oprobe-core's public surface cut from 1444 to 543 items.
 
+### Fixed
+
+- **Serial ranges beside a lagging client:** a scheduling lag just over the saturation threshold
+  (5.38 ms at 9 % CPU on macOS CI) dropped `small_ranges` whose first bytes took about 20 ms. It
+  stands now while the lag is below half its mean time to first byte.
+
 ## v9.12.0 — 2026-12-03
 
 `docs/design/v10-plan.md`: the evaluation of oprobe 10 and of what the dependencies now offer. 9.12
