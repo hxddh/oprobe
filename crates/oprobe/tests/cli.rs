@@ -1044,7 +1044,7 @@ fn prove_has_one_budget_and_estimates_the_whole_proof() {
     let p = &json(&o)["proof"];
     assert_eq!(p["budget_s"], 90.0, "{p}");
     assert_eq!(p["pairs_min_count"], 3, "{p}");
-    assert_eq!(p["trials_max_count"], 12, "{p}");
+    assert_eq!(p["trials_max_count"], 24, "{p}");
     let (lo, hi) = (
         p["eta_min_s"].as_f64().unwrap(),
         p["eta_max_s"].as_f64().unwrap(),
@@ -1062,7 +1062,7 @@ fn prove_has_one_budget_and_estimates_the_whole_proof() {
     let o = env.run(&["prove", "last", "--with", "read.gap=1MiB", "--dry-run"]);
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     let t = stdout(&o);
-    assert!(t.contains("6–12 trials") && t.contains("ETA"), "{t}");
+    assert!(t.contains("6–24 trials") && t.contains("ETA"), "{t}");
     assert!(!t.contains("--warmup"), "{t}");
     assert_eq!(env.runs().len(), 1, "a dry run runs nothing");
 }
