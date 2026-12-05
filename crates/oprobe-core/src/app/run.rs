@@ -28,6 +28,9 @@ pub struct RunOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     pub report: Report,
+    /// The run used an operator a stored prove proved: where it landed against the proof.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verified: Option<super::runs::Verification>,
     /// The run with its trace rows (not serialized).
     #[serde(skip)]
     #[schemars(skip)]
@@ -41,11 +44,32 @@ pub struct RunOutput {
 
 impl CommandOutput for RunOutput {
     fn next(&self) -> Vec<crate::output::NextStep> {
-        crate::app::next::after_run(&self.report)
+        let mut v = crate::app::next::after_run(&self.report);
+        // A verified run ends the loop: nothing more to prove.
+        if self
+            .verified
+            .as_ref()
+            .is_some_and(|x| x.held != super::runs::Held::Short)
+        {
+            v.retain(|n| !n.cli.starts_with("oprobe prove"));
+        }
+        v
     }
 
     fn text(&self) -> String {
-        brief::render(&self.report)
+        let mut o = brief::render(&self.report);
+        if let Some(v) = &self.verified {
+            let line = v.line();
+            o += &format!(
+                "  {}\n",
+                if v.held == super::runs::Held::Short {
+                    crate::report::style::yellow(&line)
+                } else {
+                    crate::report::style::green(&line)
+                }
+            );
+        }
+        o
     }
     fn exit_code(&self) -> u8 {
         self.report.verdict.exit_code
@@ -324,6 +348,41 @@ pub(crate) fn operator_summary(o: &crate::operator::OperatorSpec) -> String {
 }
 
 /// Parse the safety flags into budgets; unset ones come from `[defaults.budgets]`.
+/// A duration budget that cannot hold `profile`'s warmup and a second of its window (or the
+/// whole window, when shorter) is refused before anything is sent: the run it stops could not
+/// be judged (10.0 P2.2).
+pub(crate) fn refuse_unjudgeable_duration(profile: &Profile, b: &Budgets) -> Result<()> {
+    let Some(max) = b.max_duration_s else {
+        return Ok(());
+    };
+    let w = &profile.workload;
+    let needs = w.warmup.get().as_secs_f64() + w.duration.get().as_secs_f64().min(1.0);
+    if max >= needs {
+        return Ok(());
+    }
+    let s = |v: f64| {
+        if v.fract().abs() < 1e-9 {
+            format!("{v:.0}s")
+        } else {
+            format!("{v:.1}s")
+        }
+    };
+    Err(OprobeError::new(
+        ErrorCode::SafetyBudgetExceeded,
+        format!(
+            "the duration budget ({}) is too short: a run that can be judged needs at least {} (its {} warmup and a second of its window)",
+            s(max),
+            s(needs),
+            s(w.warmup.get().as_secs_f64()),
+        ),
+    )
+    .with_hint(format!(
+        "raise --max-duration to well over {} (`--dry-run` estimates the whole run), or shorten the warmup with --set warmup=…",
+        s(needs)
+    ))
+    .into())
+}
+
 pub(crate) fn budgets(ctx: &Ctx, s: &Safety) -> Result<Budgets> {
     let bad = |flag: &str, e: anyhow::Error| -> anyhow::Error {
         OprobeError::new(
@@ -448,6 +507,7 @@ pub(crate) async fn measure_guarded(
     .await?;
     let run = m.run;
     Ok(RunOutput {
+        verified: None,
         run_id: run.id().to_owned(),
         path: m.path.map(|p| p.display().to_string()),
         report: run.report.clone(),

@@ -36,8 +36,23 @@ accumulate here.
   run set's new `prove`). The exit code is the proof's. In a terminal, a plain `run` with a
   provable finding asks "prove it now? [Y/n]" after the brief.
 
+- **The loop has an end.** A run of a proven operator, on the proof's workload, says "verified:
+  matches the proof" (or how far short it fell) and suggests no further prove; `-o json` gives the
+  run's `verified`.
+
 ### Changed
 
+- **Plain words first.** A prove leads with one sentence: "Set `layers.concurrent_limit.http = 8`:
+  p99 ≥ 252ms → 64.0ms, goodput unchanged, high confidence." The interval, pairs, noise, sizing,
+  secondary metrics and notes moved behind the new `prove --detail` (and `show PROVE_ID`).
+- **Ctrl-C keeps what the run is sure of.** An interrupted run with a second or more of its window
+  keeps its medium- and high-confidence findings, and `prove` takes it, as a budget-stopped run
+  already did. 9.x discarded a 4.8 s run of 4 818 operations as `invalid_run`. A partial run of
+  either kind drops its low-confidence leads, which needed the rest of the window. A shorter run,
+  or one a fatal error ended, still leads with `invalid_run`.
+- **A budget too small is refused upfront**, with the size it needs: a `--max-duration` shorter
+  than the warmup and a second of the window, or a dataset whose upload alone would spend
+  `--max-requests`. 9.x started the run and saved a partial one too short to judge.
 - **One dataset per prove:** the first trial generates it under the prove's own prefix and every
   later trial reads it; the prove deletes it when it ends (a killed prove's is swept by the next
   run against the target).

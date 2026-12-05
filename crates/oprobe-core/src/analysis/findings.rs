@@ -1962,6 +1962,9 @@ pub(crate) struct Validity {
     pub invalid: Option<String>,
     /// Performance findings are suppressed.
     pub suppress: bool,
+    /// A partial run long enough to judge: it keeps the findings it is sure of (medium or
+    /// high confidence) and drops the low-confidence leads, which needed the rest of the window.
+    pub confident_only: bool,
 }
 
 impl Validity {
@@ -2011,12 +2014,16 @@ pub(crate) fn run_validity(r: &Report) -> Validity {
         None
     };
     let too_short = window < r.workload.warmup_s.max(1.0);
+    // A budget or Ctrl-C cuts a window that was measuring fine: a second or more of it is
+    // judged (10.0 P2.2). A fatal error is not.
+    let partial = r.run.partial.as_ref();
     let suppress = invalid.is_some()
-        || r.run
-            .partial
-            .as_ref()
-            .is_some_and(|p| p.reason != crate::model::PartialReason::Budget || too_short);
-    Validity { invalid, suppress }
+        || partial.is_some_and(|p| p.reason == crate::model::PartialReason::Error || too_short);
+    Validity {
+        invalid,
+        suppress,
+        confident_only: partial.is_some() && !suppress,
+    }
 }
 
 /// Apply the run's [`Validity`] to `findings`: performance findings are dropped when the run
@@ -2029,6 +2036,11 @@ pub(crate) fn validity(r: &Report, findings: Vec<Finding>) -> (Vec<Finding>, Val
         .into_iter()
         .filter(|f| f.code != "invalid_run")
         .filter(|f| !v.suppress || VALID_ON_BROKEN_RUNS.contains(&f.code.as_str()))
+        .filter(|f| {
+            !v.confident_only
+                || f.confidence != Confidence::Low
+                || VALID_ON_BROKEN_RUNS.contains(&f.code.as_str())
+        })
         .collect();
     rank(&mut out);
     let Some(why) = v.unjudged(r) else {
@@ -2909,8 +2921,13 @@ pub(crate) mod tests {
     #[test]
     fn an_unjudged_run_leads_with_invalid_run_and_suggests_no_prove() {
         use crate::model::PartialReason;
-        for reason in [PartialReason::Interrupted, PartialReason::Error] {
+        // A fatal error, or Ctrl-C before a second of the window (10.0 judges a longer one).
+        for (reason, window_s) in [
+            (PartialReason::Error, 5.0),
+            (PartialReason::Interrupted, 0.8),
+        ] {
             let mut run = throttled(HypothesisKind::InflightLimit, 0.9, Confidence::High);
+            run.report.run.window_s = window_s;
             run.report.findings = derive(&run);
             assert!(
                 run.report.findings[0]
@@ -2952,6 +2969,43 @@ pub(crate) mod tests {
                 .unwrap_or_default()
                 .starts_with("oprobe prove")
         }));
+    }
+
+    /// 10.0 P2.2: Ctrl-C after 4.8 s and 4 818 operations discarded the run as `invalid_run`.
+    /// An interrupted run with a window of a second or more keeps the findings it is sure of
+    /// (medium or high confidence), and its remedy can be proved; a low-confidence lead is
+    /// dropped (it needed the rest of the window).
+    #[test]
+    fn an_interrupted_run_keeps_its_confident_findings() {
+        use crate::model::PartialReason;
+        let mut run = throttled(HypothesisKind::InflightLimit, 0.9, Confidence::High);
+        run.report.findings = derive(&run);
+        let mut lead = run.report.findings[0].clone();
+        lead.code = "tail_stragglers".into();
+        lead.confidence = Confidence::Low;
+        lead.cause = "a low-confidence lead".into();
+        lead.remedy.next = None;
+        run.report.findings.push(lead);
+        crate::model::build::mark_partial(&mut run, PartialReason::Interrupted);
+        let f = &run.report.findings;
+        assert_eq!(f[0].code, "throttling", "{f:#?}");
+        assert!(!f.iter().any(|x| x.code == "invalid_run"), "{f:#?}");
+        assert!(
+            !f.iter().any(|x| x.cause == "a low-confidence lead"),
+            "{f:#?}"
+        );
+        let next = f[0].remedy.next.as_deref().unwrap_or_default();
+        assert!(next.starts_with("oprobe prove"), "{next}");
+        let w = run
+            .report
+            .warnings
+            .iter()
+            .find(|w| w.starts_with("partial run: "));
+        assert!(
+            w.is_some_and(|w| w.contains("low-confidence findings are dropped")),
+            "{:?}",
+            run.report.warnings
+        );
     }
 
     /// 6.3.0: `--max-requests 500` gave `[Critical] Run invalid`; the docs say a partial run is

@@ -47,6 +47,13 @@ from the config file's `[operators.NAME]` also works. A URL's path is the root, 
 In a terminal, a plain `run` whose run has a provable finding asks "prove it now? [Y/n]" after
 the brief (not with `--non-interactive`, `-q` or `-o json`).
 
+**The loop's end.** A run of an operator that a stored prove proved (`improved` or `trade_off`),
+on the workload of the prove's baseline run, is checked against the proof: "verified: matches the
+proof" (inside the proven interval) or "better than the proof", and no further prove is
+suggested; "short of the proof by N points" otherwise. `-o json`: the run's `verified`
+(`prove_id`, `baseline_run_id`, `objective`, `expected`, `observed_ratio`, `held`: `within`,
+`beyond` or `short`, and `short_by_ratio`).
+
 **Workload** ([concepts](concepts.md#workload))
 
 | Flag | Meaning |
@@ -70,6 +77,10 @@ the brief (not with `--non-interactive`, `-q` or `-o json`).
 | `--max-requests N` | send at most this many HTTP requests to the target (calls, for `fs://` and `memory://`), retries and the dataset upload included; the next one is not sent (exit 4) |
 | `--max-bytes SIZE` | transfer at most this many body bytes, up and down, e.g. `10GiB`; a request body that does not fit is not sent, a download is cut where it crosses the budget, and a dataset larger than the budget is refused before it is uploaded (exit 4) |
 | `--max-duration DURATION` | stop after this much wall time, e.g. `5m` (exit 4) |
+
+A budget too small for the run is refused before anything is sent (exit 4), with the size it
+needs: a duration budget shorter than the warmup and a second of the window, a dataset upload
+that alone would spend the request budget, or a dataset larger than the byte budget.
 
 A budget that stops a run cuts what is in flight, aborts the multipart uploads it interrupted,
 saves the partial run and cleans up. Budgets cover the whole command: every operator of the
@@ -96,9 +107,13 @@ the top finding's remedy in about a minute.
 A/B-test a change of a run's operator. The change is the remedy of `FINDING` (default: the top
 finding), or `--with`. When the remedy has a size, short trials pick it first. Then the current
 operator and the changed one run interleaved until a sequential test decides on the objective, or
-the budget ends. Prints the verdict with its evidence and, when it is `improved`, the proven layer
-diff (Rust and TOML); otherwise it prints `change not proven: …` and no code to paste (the JSON
-keeps the diff). `-o json` prints the prove result (`schemas/prove.json`). Exit 3 when the change
+the budget ends. One sentence leads, in plain words: the change, the objective from A to B, the
+other metric and how sure ("Set `layers.concurrent_limit.http = 8`: p99 ≥ 252ms → 64.0ms, goodput
+unchanged, high confidence."), or why the operator stays as it is. `--detail` adds the statistics
+after it: the verdict with its 95 % interval, the pairs and the noise, the sizing, the secondary
+metrics and every note (`oprobe show PROVE_ID` prints them too). Then, when the change is proven
+(`improved`, `trade_off`), the layer diff (Rust and TOML); otherwise `change not proven: …` and no
+code to paste (the JSON keeps the diff). `-o json` prints the prove result (`schemas/prove.json`). Exit 3 when the change
 is worse on the objective.
 
 The proof is made of **trials**: short runs of the current operator (A) and the changed one (B),
@@ -205,6 +220,7 @@ the service at its limit). The objective's change prints with its 95 % interval
 | `--pairs N` | A/B pairs at most, 3 to 12 (default 12); a value outside that range is a usage error (exit 2) |
 | `--max-duration DURATION` | wall-time budget of the whole proof, e.g. `5m` |
 | `--save FILE\|OPERATOR` | when the verdict is `improved`, write the proven change to an `op.toml` file or to `[operators.OPERATOR]` in the config file. A new file gets the operator with its `${ENV}` references and without secret values; the run's own `op.toml` (or another of the same service) is patched in place; the config file's path saves to the run's `[operators.NAME]`. Any other existing file is refused before a trial runs. The proof is saved first: a save that fails is a note |
+| `--detail` | after the lead sentence, the statistics: the verdict's interval, the pairs and the noise, the sizing, the secondary metrics, every note. "high confidence" in the lead means the whole interval is at least half the estimate; "moderate" that it is beyond chance only |
 | `--dry-run` | print the number of trials and the ETA of the whole proof, and exit (`-o json`: `schemas/prove-plan.json`) |
 | `--read-only` | refuse every write and delete (exit 5) |
 | `--max-requests N`, `--max-bytes SIZE` | send at most this many HTTP requests or body bytes, over every trial (exit 4) |

@@ -30,7 +30,7 @@ a `hint:` line. `--dry-run` shows the plan without sending a request.
 | `client_bound` on a remote store | the profiling process is the bottleneck (CPU, tiny objects); the profile's `self` section says why. Larger objects or fewer workers |
 | `client_bound`: "cannot tell too few workers from a service at its capacity" | an open loop (`--rate`) fell behind with every worker busy: a steady overload shows one level of requests in flight. Vary the load (`--set shape=ramp:FROM..TO/D`): a service that queues is then `throttling`, one with room leaves the workers as the bound |
 | "N of M scheduled arrivals never completed" and a Critical verdict | the open loop stalled: more than 1 % of its arrivals never completed, so its p99 has no upper bound. Lower `--rate`, or see the finding beside it for who fell behind |
-| `oprobe` asks nothing in a script | it never prompts: pass an operator, and use `--non-interactive` to rule out redraws |
+| `oprobe` asks nothing in a script | it prompts only in a terminal (a `run` with a provable finding asks "prove it now? [Y/n]"): pass an operator, and use `--non-interactive` to rule out prompts and redraws |
 | `cannot open a window` | no display (SSH, a server): the app opens in the terminal; Linux packages built with `--features gui` need GTK 4 |
 | `oprobe show FILE` fails on a file from `oprobe-trace` | the file is from a newer major version, or was cut short; write it again with `Handle::save` |
 | macOS "cannot be opened because the developer cannot be verified" / Windows SmartScreen | the packages are unsigned: [first open](install.md#first-open-of-unsigned-packages) |
@@ -165,7 +165,10 @@ nothing is left on the target: the preflight's probe object is deleted outside t
 `--max-bytes` is smaller than one request body (a multipart part, an object): raise it above
 that size. "the dataset alone (…) does not fit the byte budget" means the objects to upload are
 larger than `--max-bytes`: nothing was uploaded. Lower `--objects` or `--object-size`, or raise
-the budget. Raise the budget or shorten the run; `--dry-run` shows the estimates.
+the budget. "the dataset upload alone needs N requests" is the same for `--max-requests`. "the
+duration budget (…) is too short" means `--max-duration` cannot hold the warmup and a second of
+the window, the least a run needs to be judged: nothing was sent. Raise the budget or shorten the
+run; `--dry-run` shows the estimates.
 
 <a id="safety-read_only"></a>
 ### `safety.read_only` (exit 5)
@@ -186,7 +189,9 @@ Ctrl-C, SIGTERM, SIGHUP, a closed stderr (the terminal or SSH session went away,
 `2>&1 | head` read enough) or Stop ended the command, at any point: while it opened the target,
 uploaded its dataset or measured. The requests in flight were cut, the multipart uploads they
 belonged to aborted, and the test data cleaned up, unless a second signal ended the cleanup too.
-A run that was measuring is saved as a partial run. Run it again.
+A run that was measuring is saved as a partial run. With a second or more of its window, it
+keeps the findings it is sure of (medium or high confidence), and `prove` takes it; a shorter one
+leads with `invalid_run`. Run it again for the rest.
 
 "N multipart uploads could not be aborted and may still hold parts (…)" in the message or in the
 cleanup error names uploads the stop could not remove: an abort the service refused or did not

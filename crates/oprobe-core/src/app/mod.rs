@@ -584,13 +584,17 @@ impl App {
         }
         let resolved = self.resolve(&req)?;
         let ctx = self.ctx(&sink);
-        let guard = crate::engine::measure::guard_for(&run::budgets(&ctx, &req.safety)?);
+        let budgets = run::budgets(&ctx, &req.safety)?;
+        if let Some(first) = resolved.first() {
+            run::refuse_unjudgeable_duration(&first.profile, &budgets)?;
+        }
+        let guard = crate::engine::measure::guard_for(&budgets);
         let mut runs = Vec::new();
         for r in resolved {
             if cancel.is_cancelled() {
                 break;
             }
-            let o = run::measure_guarded(
+            let mut o = run::measure_guarded(
                 &ctx,
                 r.profile,
                 r.target_name,
@@ -601,6 +605,7 @@ impl App {
                 &cancel,
             )
             .await?;
+            o.verified = runs::verification(self, &o.report);
             // A spent budget covers the whole command: the operators after it do not run
             // (K10: what ran is printed, then the error, exit 4).
             let stop = o.breach.is_some();

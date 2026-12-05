@@ -564,6 +564,124 @@ fn demo_is_run_lab_demo() {
     assert!(slowest_ttfb >= 250.0, "{r}");
 }
 
+/// 10.0 P2.2: a duration budget that cannot hold the warmup and a second of the window is
+/// refused before anything is sent, with the size it needs (9.x ran, and saved a run too short
+/// to judge).
+#[test]
+fn a_duration_budget_too_small_to_judge_is_refused_upfront() {
+    let env = Env::new();
+    let o = env.run(&[
+        "run",
+        "lab://clean",
+        "--set",
+        "warmup=2s",
+        "--max-duration",
+        "2s",
+        "-o",
+        "json",
+    ]);
+    assert_eq!(code(&o), 4, "{}\n{}", stdout(&o), stderr(&o));
+    assert_eq!(error_code(&o), "safety.budget_exceeded");
+    let e = json(&o);
+    let msg = e["error"]["message"].as_str().unwrap();
+    assert!(msg.contains("needs at least 3s"), "{msg}");
+    assert!(
+        e["error"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("--max-duration"),
+        "{e}"
+    );
+    // Nothing ran: no run was saved.
+    let o = env.run(&["show", "--list", "-o", "json"]);
+    assert_eq!(
+        json(&o)["runs"].as_array().map_or(0, |r| r.len()),
+        0,
+        "{}",
+        stdout(&o)
+    );
+}
+
+/// 10.0 P2.3: the loop has an end. A run of the operator a prove proved, on the same workload,
+/// is checked against the proof: `verified` names the prove, its interval and what this run
+/// observed against the prove's baseline run. Inside (or beyond) the interval it is verified
+/// and suggests no prove of the same remedy; short of it, it says by how much.
+#[test]
+fn a_run_of_the_proven_operator_is_verified_against_the_proof() {
+    let env = Env::new();
+    let base = [
+        "lab://throttle",
+        "-d",
+        "1s",
+        "--set",
+        "warmup=0s",
+        "--set",
+        "layers.retry.min_delay=20ms",
+        "--set",
+        "layers.retry.jitter=on",
+    ];
+    let mut args = vec!["run"];
+    args.extend_from_slice(&base);
+    args.extend_from_slice(&["-q", "-o", "json"]);
+    let o = env.run(&args);
+    assert!(matches!(code(&o), 0 | 3), "{}", stderr(&o));
+    // A run with no proof behind it is not verified.
+    assert!(
+        json(&o)["runs"][0].get("verified").is_none(),
+        "{}",
+        stdout(&o)
+    );
+    let o = env.run(&[
+        "prove",
+        "last",
+        "--with",
+        "layers.concurrent_limit.http=8",
+        "--objective",
+        "p99",
+        "-q",
+        "-o",
+        "json",
+    ]);
+    let p = json(&o);
+    let verdict = p["verdict"].as_str().unwrap().to_owned();
+    assert!(
+        ["improved", "trade_off"].contains(&verdict.as_str()),
+        "{p:#}"
+    );
+    let mut args = vec!["run"];
+    args.extend_from_slice(&base);
+    args.extend_from_slice(&[
+        "--set",
+        "layers.concurrent_limit.http=8",
+        "-q",
+        "-o",
+        "json",
+    ]);
+    let o = env.run(&args);
+    assert!(matches!(code(&o), 0 | 3), "{}", stderr(&o));
+    let v = json(&o);
+    validate("run", &v);
+    let run = &v["runs"][0];
+    let ver = &run["verified"];
+    assert_eq!(ver["prove_id"], p["prove_id"], "{ver:#}");
+    assert_eq!(ver["objective"], "p99", "{ver:#}");
+    assert_eq!(ver["expected"], p["objective_delta"], "{ver:#}");
+    let observed = ver["observed_ratio"].as_f64().unwrap();
+    // The cap ends the throttling: the p99 falls by far, as the proof said.
+    assert!(observed < -0.3, "{ver:#}");
+    let held = ver["held"].as_str().unwrap();
+    assert!(["within", "beyond", "short"].contains(&held), "{ver:#}");
+    if held != "short" {
+        let nexts = v["next"].as_array().unwrap();
+        assert!(
+            nexts
+                .iter()
+                .all(|n| !n["cli"].as_str().unwrap().starts_with("oprobe prove")),
+            "{v:#}"
+        );
+    }
+}
+
 /// 10.0 P2.1: `run --prove` is the whole loop in one command. The run, then the proof of its
 /// top provable remedy: in JSON one document, the run set with the proof beside its runs.
 #[test]

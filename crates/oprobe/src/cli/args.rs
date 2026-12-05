@@ -253,6 +253,9 @@ pub struct ProveArgs {
     /// Save the proven operator to an op.toml file or [operators.NAME] when improved
     #[arg(long, value_name = "FILE|OPERATOR")]
     pub save: Option<String>,
+    /// After the lead sentence, the statistics: interval, pairs, noise, sizing, secondary metrics, notes
+    #[arg(long)]
+    pub detail: bool,
     #[command(flatten)]
     pub safety: ProveSafetyArgs,
 }

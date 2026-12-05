@@ -134,6 +134,11 @@ impl Guard {
         self.budgets.max_bytes
     }
 
+    /// The request budget, if any.
+    pub(crate) fn max_requests(&self) -> Option<u64> {
+        self.budgets.max_requests_count
+    }
+
     pub(crate) fn new(budgets: Budgets) -> Arc<Self> {
         Arc::new(Self {
             budgets,

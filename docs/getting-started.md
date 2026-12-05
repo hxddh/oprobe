@@ -79,13 +79,12 @@ prove tail_stragglers · goodput · run 20261205-030601-72eb · prove 20261205-0
 
 The verdict is `improved`, `trade_off` (improved at a cost a note names), `worse` (exit 3) or
 `inconclusive`, on the finding's objective (p99
-for `throttling` and `rate_limit`, goodput otherwise; `--objective` overrides it). Only an
-`improved` result ends with the diff:
+for `throttling` and `rate_limit`, goodput otherwise; `--objective` overrides it). One sentence
+leads, and only a proven change (`improved`, `trade_off`) ends with the diff; `--detail` adds the
+interval, the pairs, the noise and the notes between them:
 
 ```text
-improved on goodput: +31.8 %, 95 % interval [+15.3, +50.6] (3 pairs of trials, noise ±2.0 %) · lab://demo (local lab)
-secondary (not decisive; 95 % intervals): p99 -68.6 % [-70.1, -67.0] · requests/op +1.8 % [-3.1, +7.0] · bytes moved/byte +0.8 % [-4.1, +5.9] · throttled 0.00 % → 0.00 % · errors 0.00 % → 0.00 %
-note: TailCutLayer re-issues through RetryLayer: its first backoff is shortened so a cut request is retried at once; trials warm up 11.5 s because the layer ignores its first 10 s
+Set `layers.tail_cut = on`, `layers.retry.min_delay = 20ms`: goodput 1007 ops/s → 1296 ops/s, p99 -68.4 %, moderate confidence.
 + TailCutLayer::builder().safety_factor(1.5).min_samples(32).min_deadline(Duration::from_millis(50)).max_deadline(Duration::from_secs(10)).build()
 ~ RetryLayer::new().with_min_delay(Duration::from_millis(20))
 op.toml:
@@ -96,7 +95,7 @@ tail_cut = true
 
 The diff is Rust you can paste into your operator, and the same change as `op.toml`. TailCutLayer
 ignores its first 10 seconds, so the first candidate trial warms it up for 11.5 s and the later
-ones reuse it: this proof took 21 seconds. To prove a change of your own: `oprobe prove last --with layers.retry.jitter=on`.
+ones reuse it: this proof took 22 seconds. To prove a change of your own: `oprobe prove last --with layers.retry.jitter=on`.
 
 ## 4. Open the app
 

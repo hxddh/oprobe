@@ -353,6 +353,42 @@ impl Session {
                 .into());
             }
         }
+        // So is a dataset whose upload alone would spend the request budget: the run would
+        // stop before its window (10.0 P2.2). One request per object, or its parts of ~8 MiB
+        // with the multipart upload's create and complete.
+        if needs_objects
+            && spec.existing_prefix.is_none()
+            && !spec.persist
+            && let Some(g) = opts.guard.as_ref()
+            && let Some(max) = g.max_requests()
+        {
+            let part = 8u64 << 20;
+            let needs: u64 = (0..spec.objects.max(1))
+                .map(|i| {
+                    let size = match &spec.size_dist {
+                        Some(d) => d.size_of(profile.workload.seed, i),
+                        None => spec.object_size.0,
+                    };
+                    match size.div_ceil(part).max(1) {
+                        1 => 1,
+                        parts => parts + 2,
+                    }
+                })
+                .fold(0u64, u64::saturating_add);
+            let left = max.saturating_sub(g.usage().0);
+            if needs >= left {
+                return Err(crate::errors::OprobeError::new(
+                    crate::errors::ErrorCode::SafetyBudgetExceeded,
+                    format!(
+                        "the dataset upload alone needs {needs} requests, and the request budget leaves {left} of {max}"
+                    ),
+                )
+                .with_hint(format!(
+                    "raise --max-requests well above {needs} (`--dry-run` estimates the whole run), or lower --objects"
+                ))
+                .into());
+            }
+        }
         let p2 = progress.clone();
         let dataset = Dataset::prepare(
             super::dataset::Via {

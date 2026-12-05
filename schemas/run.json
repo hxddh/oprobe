@@ -1260,6 +1260,26 @@
       ],
       "type": "object"
     },
+    "Held": {
+      "description": "Where a run of a proven operator landed against the proof's interval.",
+      "oneOf": [
+        {
+          "const": "within",
+          "description": "Inside the proven interval: the proof holds here.",
+          "type": "string"
+        },
+        {
+          "const": "beyond",
+          "description": "Better than the whole interval.",
+          "type": "string"
+        },
+        {
+          "const": "short",
+          "description": "Short of the interval: another load, or the gain did not hold here.",
+          "type": "string"
+        }
+      ]
+    },
     "HostInfo": {
       "properties": {
         "arch": {
@@ -3482,6 +3502,17 @@
         },
         "run_id": {
           "type": "string"
+        },
+        "verified": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Verification"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The run used an operator a stored prove proved: where it landed against the proof."
         }
       },
       "required": [
@@ -4799,6 +4830,50 @@
           "type": "string"
         }
       ]
+    },
+    "Verification": {
+      "description": "`run`: this run used the operator a stored prove proved (improved or a trade-off), on the\nsame workload, so it is checked against the proof (10.0 P2.3: the loop has an end).",
+      "properties": {
+        "baseline_run_id": {
+          "description": "The prove's baseline run, which `observed_ratio` is relative to.",
+          "type": "string"
+        },
+        "expected": {
+          "$ref": "#/$defs/Interval",
+          "description": "The proven change of the objective (as the prove's `objective_delta`)."
+        },
+        "held": {
+          "$ref": "#/$defs/Held"
+        },
+        "objective": {
+          "$ref": "#/$defs/ProveObjective"
+        },
+        "observed_ratio": {
+          "description": "This run's objective against the baseline run's: 0.1 is 10 % higher.",
+          "format": "double",
+          "type": "number"
+        },
+        "prove_id": {
+          "type": "string"
+        },
+        "short_by_ratio": {
+          "description": "Short of the interval: how far from its nearer edge (a ratio, as `observed_ratio`).",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "prove_id",
+        "baseline_run_id",
+        "objective",
+        "expected",
+        "observed_ratio",
+        "held"
+      ],
+      "type": "object"
     },
     "WorkloadInfo": {
       "description": "The workload, resolved (preset defaults applied).",

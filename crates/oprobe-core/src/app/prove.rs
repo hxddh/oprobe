@@ -343,6 +343,10 @@ pub struct ProveOutput {
     pub run_command: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+    /// Print the statistics after the lead sentence (`--detail`; not serialized).
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub detail: bool,
 }
 
 impl ProveOutput {
@@ -402,9 +406,110 @@ fn pct(x: f64) -> String {
 
 impl ProveOutput {
     /// The proof as text; with `method`, the note on the proof's method too (`show PROVE`).
-    pub(crate) fn render(&self, method: bool) -> String {
+    /// The objective's mean over the judged A trials and over the B trials, each with whether
+    /// any of its trials was censored (its p99 is then a lower bound).
+    fn arm_means(&self) -> Option<((f64, bool), (f64, bool))> {
+        let arm = |k: TrialKind| {
+            let v: Vec<&ProveTrial> = self
+                .trials
+                .iter()
+                .filter(|t| t.kind == k && t.pair.is_some())
+                .collect();
+            (!v.is_empty()).then(|| {
+                let mean = v.iter().map(|t| self.objective.value(t)).sum::<f64>() / v.len() as f64;
+                (mean, v.iter().any(|t| t.censored_ops_count > 0))
+            })
+        };
+        Some((arm(TrialKind::Baseline)?, arm(TrialKind::Candidate)?))
+    }
+
+    /// The one sentence that leads the result (10.0 P2.4): the change, the objective from A to
+    /// B, the other performance metric, and how sure; or why the operator stays as it is.
+    pub fn lead(&self) -> String {
+        let change = self
+            .change
+            .iter()
+            .map(|c| format!("`{}`", c.replacen('=', " = ", 1)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let obj = self.objective.label();
+        if self.pairs_count == 0 {
+            return format!(
+                "Not measured: {change} was not tested (no pair of trials was judged)."
+            );
+        }
+        let value = |(v, censored): (f64, bool)| match self.objective {
+            ProveObjective::P99 => {
+                format!(
+                    "{}{}",
+                    if censored { "≥ " } else { "" },
+                    crate::util::fmt_ms(v)
+                )
+            }
+            ProveObjective::Goodput => format!("{v:.0} ops/s"),
+        };
+        let moved = match self.arm_means() {
+            Some((a, b)) => format!("{obj} {} → {}", value(a), value(b)),
+            None => format!("{obj} {} %", pct(self.objective_delta.estimate)),
+        };
+        // The other performance metric: unchanged while its interval holds 0.
+        let (other, other_label) = match self.objective {
+            ProveObjective::P99 => ("goodput_ops_per_s", "goodput"),
+            ProveObjective::Goodput => ("p99_ms", "p99"),
+        };
+        let other = self.secondary.iter().find(|m| m.metric == other).map(|m| {
+            let c = &m.change;
+            if c.low <= 0.0 && c.high >= 0.0 {
+                format!("{other_label} unchanged")
+            } else {
+                format!("{other_label} {} %", pct(c.estimate))
+            }
+        });
+        let d = &self.objective_delta;
+        // High: the whole interval is at least half the estimate (the effect is not just
+        // beyond chance, it is about the size shown).
+        let near = d.low.abs().min(d.high.abs());
+        let sure = if d.low.signum() == d.high.signum() && near >= d.estimate.abs() / 2.0 {
+            "high"
+        } else {
+            "moderate"
+        };
+        match self.verdict {
+            ProveVerdict::Improved => match other {
+                Some(other) => format!("Set {change}: {moved}, {other}, {sure} confidence."),
+                None => format!("Set {change}: {moved}, {sure} confidence."),
+            },
+            ProveVerdict::TradeOff => format!(
+                "Set {change} if {obj} matters more: {moved}, but {}.",
+                other.unwrap_or_else(|| format!("{other_label} worse"))
+            ),
+            ProveVerdict::Worse => {
+                format!("Keep the current operator: {change} makes {obj} worse ({moved}).")
+            }
+            ProveVerdict::Inconclusive => format!(
+                "Not proven: with {change}, {moved} is within the noise of {} pairs; keep the current operator.",
+                self.pairs_count
+            ),
+        }
+    }
+
+    /// The result as text: the lead sentence, then with `detail` the statistics (the
+    /// interval, the pairs and noise, the sizing, the secondary metrics, every note), then the
+    /// diff of a proven change.
+    pub(crate) fn render(&self, detail: bool) -> String {
         let d = &self.objective_delta;
         let measured = self.pairs_count > 0;
+        let lead = format!("{}\n", bold(&self.lead()));
+        if !detail {
+            let mut o = lead;
+            // Nothing was compared: the notes say why.
+            if !measured {
+                for n in self.notes.iter().filter(|n| !n.starts_with(METHOD_NOTE)) {
+                    o += &dim(&format!("note: {n}\n"));
+                }
+            }
+            return o + &self.change_text(measured);
+        }
         let verdict = match self.verdict {
             ProveVerdict::Improved => green("improved"),
             ProveVerdict::TradeOff => yellow("trade-off"),
@@ -412,7 +517,8 @@ impl ProveOutput {
             ProveVerdict::Inconclusive if !measured => yellow("not measured"),
             ProveVerdict::Inconclusive => yellow("inconclusive"),
         };
-        let mut o = if measured {
+        let mut o = lead;
+        o += &if measured {
             format!(
                 "{} on {}: {} %, 95 % interval [{}, {}] ({} pair{} of trials, noise ±{:.1} %) · {}\n",
                 bold(&verdict),
@@ -490,13 +596,15 @@ impl ProveOutput {
                 sec.join(" · ")
             ));
         }
-        for n in self
-            .notes
-            .iter()
-            .filter(|n| method || !n.starts_with(METHOD_NOTE))
-        {
+        for n in &self.notes {
             o += &dim(&format!("note: {n}\n"));
         }
+        o + &self.change_text(measured)
+    }
+
+    /// The change: not tested, not proven, or the proven diff (and where it was saved).
+    fn change_text(&self, measured: bool) -> String {
+        let mut o = String::new();
         if !measured {
             // Nothing was compared: a diff here would read as a finished proof.
             o += &dim(&format!("change not tested: {}\n", self.change.join(" ")));
@@ -533,7 +641,7 @@ impl ProveOutput {
 
 impl CommandOutput for ProveOutput {
     fn text(&self) -> String {
-        self.render(false)
+        self.render(self.detail)
     }
 
     fn exit_code(&self) -> u8 {
@@ -3540,6 +3648,7 @@ async fn prove_run(
     }
     let run_command = Some(profile_command(&r.spec, &sets));
     let mut out = ProveOutput {
+        detail: false,
         schema: PROVE_SCHEMA.to_owned(),
         prove_id: prove_id.clone(),
         run_id: run.id().to_owned(),
@@ -4025,6 +4134,7 @@ mod tests {
         let mut b = a.clone();
         b.set("layers.concurrent_limit.http", "24").unwrap();
         ProveOutput {
+            detail: false,
             schema: PROVE_SCHEMA.to_owned(),
             prove_id: "p".into(),
             run_id: "r".into(),
@@ -4055,13 +4165,16 @@ mod tests {
         }
     }
 
-    /// 6.3.0 proved a run interrupted after 4 s. A run that cannot be judged is refused.
+    /// 6.3.0 proved a run interrupted after 4 s while it suppressed its findings. A run that
+    /// cannot be judged (here: Ctrl-C before a second of the window) is refused.
     #[test]
     fn prove_refuses_a_run_that_cannot_be_judged() {
         let mut run = crate::analysis::simulate::tests::straggler_run();
         run.report.run.window_s = 5.0;
         run.report.spec.operator_ref = "lab://demo".into();
         refuse_unjudged(&run).unwrap();
+        // Ctrl-C before a second of the window (a longer one is judged).
+        run.report.run.window_s = 0.8;
         crate::model::build::mark_partial(&mut run, crate::model::PartialReason::Interrupted);
         let e = refuse_unjudged(&run).unwrap_err();
         let b = crate::errors::classify(&e, "s3");
@@ -4090,7 +4203,7 @@ mod tests {
     #[test]
     fn the_hint_after_an_unjudged_run_keeps_its_endpoint() {
         let mut run = crate::analysis::simulate::tests::straggler_run();
-        run.report.run.window_s = 5.0;
+        run.report.run.window_s = 0.8;
         let mut profile = run.report.spec.resolved_profile();
         profile.operator = OperatorSpec::from_url("s3://bench/x");
         profile
@@ -4245,24 +4358,135 @@ mod tests {
         assert_eq!(o.next()[0].cli, "oprobe run op.toml");
     }
 
+    /// A judged trial of a pair: `kind` with `goodput` ops/s and a `p99` (ms), censored or not.
+    fn pair_trial(
+        kind: TrialKind,
+        pair: u64,
+        goodput: f64,
+        p99: f64,
+        censored: bool,
+    ) -> ProveTrial {
+        ProveTrial {
+            kind,
+            pair: Some(pair),
+            value: None,
+            run_id: format!("t{pair}{kind:?}"),
+            goodput_ops_per_s: goodput,
+            p99_ms: p99,
+            ops_count: 1000,
+            censored_ops_count: u64::from(censored),
+            requests_count: 1000,
+            throttled_count: 0,
+            throttled_request_ratio: 0.0,
+            error_ratio: 0.0,
+            feasible: true,
+            p99_spread_ratio: 0.0,
+            backend_bytes: 0,
+            logical_bytes: 0,
+        }
+    }
+
+    /// 10.0 P2.4: plain words first. One sentence leads the result: the change, the objective
+    /// from A to B, the other metric, and how sure; the statistics (interval, pairs, noise,
+    /// sizing, secondary metrics, notes) are the `--detail`.
+    #[test]
+    fn one_plain_sentence_leads_the_proof() {
+        crate::report::style::set(false);
+        let mut o = output(3, ProveVerdict::Improved);
+        o.objective = ProveObjective::P99;
+        o.change = vec!["layers.concurrent_limit.http=8".into()];
+        o.objective_delta = Interval {
+            estimate: -0.75,
+            low: -0.81,
+            high: -0.68,
+        };
+        o.trials = (0..3)
+            .flat_map(|p| {
+                [
+                    pair_trial(TrialKind::Baseline, p, 1180.0, 252.0, true),
+                    pair_trial(TrialKind::Candidate, p, 1110.0, 64.0, false),
+                ]
+            })
+            .collect();
+        o.secondary = vec![SecondaryMetric {
+            metric: "goodput_ops_per_s".into(),
+            baseline: 1180.0,
+            candidate: 1110.0,
+            change: Interval {
+                estimate: -0.02,
+                low: -0.06,
+                high: 0.01,
+            },
+        }];
+        o.notes = vec!["a note of the method".into()];
+        let text = o.text();
+        let lead = text.lines().next().unwrap();
+        assert_eq!(
+            lead,
+            "Set `layers.concurrent_limit.http = 8`: p99 ≥ 252ms → 64.0ms, goodput unchanged, high confidence.",
+            "{text}"
+        );
+        // The statistics are the detail.
+        assert!(!text.contains("95 % interval"), "{text}");
+        assert!(!text.contains("a note of the method"), "{text}");
+        assert!(text.contains("ConcurrentLimitLayer"), "{text}");
+        let detail = o.render(true);
+        assert!(detail.starts_with(lead), "{detail}");
+        assert!(detail.contains("95 % interval [-81.0, -68.0]"), "{detail}");
+        assert!(detail.contains("a note of the method"), "{detail}");
+
+        // A trade-off names its cost; a worse or inconclusive change keeps the operator.
+        o.verdict = ProveVerdict::TradeOff;
+        o.secondary[0].change = Interval {
+            estimate: -0.054,
+            low: -0.10,
+            high: -0.006,
+        };
+        let lead = o.lead();
+        assert!(
+            lead.starts_with("Set `layers.concurrent_limit.http = 8` if p99 matters more: p99 ≥ 252ms → 64.0ms, but goodput -5.4 %"),
+            "{lead}"
+        );
+        o.verdict = ProveVerdict::Worse;
+        assert!(
+            o.lead().starts_with("Keep the current operator: "),
+            "{}",
+            o.lead()
+        );
+        o.verdict = ProveVerdict::Inconclusive;
+        assert!(o.lead().starts_with("Not proven: "), "{}", o.lead());
+        assert!(
+            output(0, ProveVerdict::Inconclusive)
+                .lead()
+                .starts_with("Not measured: ")
+        );
+    }
+
     #[test]
     fn a_proof_with_no_pair_says_not_measured_and_prints_no_diff() {
         crate::report::style::set(false);
         let none = output(0, ProveVerdict::Inconclusive).text();
-        assert!(none.starts_with("not measured on goodput"), "{none}");
+        assert!(none.starts_with("Not measured: "), "{none}");
+        let second = |t: &str| t.lines().nth(1).unwrap_or_default().to_owned();
+        let detail = output(0, ProveVerdict::Inconclusive).render(true);
+        assert!(
+            second(&detail).starts_with("not measured on goodput"),
+            "{detail}"
+        );
         assert!(!none.contains("ConcurrentLimitLayer"), "{none}");
         assert!(!none.contains("op.toml"), "{none}");
         assert!(none.contains("change not tested: layers.concurrent_limit.http=24"));
-        let done = output(4, ProveVerdict::Improved).text();
-        assert!(done.starts_with("improved on goodput: +30.0 %"), "{done}");
+        let done = output(4, ProveVerdict::Improved).render(true);
+        assert!(
+            second(&done).starts_with("improved on goodput: +30.0 %"),
+            "{done}"
+        );
         assert!(done.contains("4 pairs of trials"), "{done}");
         // The interval says what it is (U5).
         assert!(done.contains("+30.0 %, 95 % interval ["), "{done}");
         assert!(done.contains("ConcurrentLimitLayer"), "{done}");
         assert!(
-            output(4, ProveVerdict::Worse)
-                .text()
-                .starts_with("worse on goodput")
+            second(&output(4, ProveVerdict::Worse).render(true)).starts_with("worse on goodput")
         );
     }
 

@@ -77,14 +77,20 @@ fn exact_latency(snapshot: &mut Snapshot, ops: &[super::OpRow], sampled: bool) {
 }
 
 /// The warning a partial run carries in `report.warnings`.
-fn partial_warning(p: &PartialInfo, configured_s: f64, suppressed: bool) -> String {
+fn partial_warning(
+    p: &PartialInfo,
+    configured_s: f64,
+    v: &crate::analysis::findings::Validity,
+) -> String {
     format!(
         "partial run: {} after {:.1} s of the {:.1} s window{}",
         p.reason.describe(),
         p.measured_s,
         configured_s,
-        if suppressed {
+        if v.suppress {
             "; performance findings are suppressed"
+        } else if v.confident_only {
+            "; low-confidence findings are dropped"
         } else {
             ""
         }
@@ -101,7 +107,7 @@ pub(super) fn finish(run: &mut Run) {
     r.findings = findings;
     r.warnings.retain(|w| !w.starts_with("partial run: "));
     if let Some(p) = &r.run.partial {
-        let w = partial_warning(p, r.workload.duration_s, validity.suppress);
+        let w = partial_warning(p, r.workload.duration_s, &validity);
         r.warnings.push(w);
     }
     r.verdict.headline = headline(r);

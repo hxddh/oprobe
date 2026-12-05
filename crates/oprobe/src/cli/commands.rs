@@ -236,7 +236,10 @@ pub async fn prove(a: ProveArgs, ctx: &Ctx) -> Result<u8> {
     };
     match ctx.app().prove(req, ctx.out.clone(), ctrl_c()).await? {
         ProveOutcome::Plan(p) => ctx.out.finish(p.as_ref()),
-        ProveOutcome::Proved(p) => ctx.out.finish(p.as_ref()),
+        ProveOutcome::Proved(mut p) => {
+            p.detail = a.detail;
+            ctx.out.finish(p.as_ref())
+        }
     }
 }
 
