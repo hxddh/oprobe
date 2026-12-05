@@ -2413,6 +2413,60 @@ fn error_gate(
 /// The note of a p99 proof whose trials' p99 sits on a cliff (K3-9): the latencies around it
 /// differ by more than [`P99_CLIFF_RATIO`] within one trial, so which side a trial's p99 lands
 /// on is chance and the noise floor is wide. `None` when no trial's does.
+/// What the run showed that its baseline trials cannot: its tail and the errors past a trial's
+/// window.
+#[derive(Clone, Copy, Debug)]
+struct RunTail {
+    p99_ms: f64,
+    max_ms: f64,
+    error_ratio: f64,
+    /// Operations that failed when their retries ran out.
+    out_of_retries: u64,
+}
+
+/// One baseline (v10 P1.6): the A arm is the run's own operator and workload, but a trial cuts
+/// at its window what the run let run on. When the run's slowest operations outlived a trial,
+/// its A trials cannot show the run's tail, nor the errors that came only after it; the prove
+/// says so instead of disagreeing silently (9.12 showed p99 1.01 s and 0.55 % errors for the
+/// run, 7.01 s and 0.00 % for its A trials).
+fn baseline_note(run: RunTail, window_ms: f64, a: &[&ProveTrial]) -> Option<String> {
+    if a.is_empty() || run.max_ms < window_ms {
+        return None;
+    }
+    let a_error = a.iter().map(|t| t.error_ratio).sum::<f64>() / a.len() as f64;
+    let window = crate::util::fmt_ms(window_ms);
+    let mut what = Vec::new();
+    if run.p99_ms >= window_ms {
+        what.push(format!(
+            "its p99 ({}) shows there only as ≥ {window}",
+            crate::util::fmt_ms(run.p99_ms)
+        ));
+    }
+    if run.error_ratio > 0.0 && a_error < run.error_ratio / 2.0 {
+        let retries = if run.out_of_retries > 0 {
+            format!(
+                ", {} of them when their retries ran out",
+                run.out_of_retries
+            )
+        } else {
+            String::new()
+        };
+        what.push(format!(
+            "its errors ({:.2} %{retries}) came after operations a trial cuts first, so the A trials show {:.2} %",
+            run.error_ratio * 100.0,
+            a_error * 100.0
+        ));
+    }
+    if what.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "the A trials run the run's own operator, but the run's slowest operations took up to {} and a trial ends at {window}: {}; a longer --trial shows them, at the cost of slower trials",
+        crate::util::fmt_ms(run.max_ms),
+        what.join("; ")
+    ))
+}
+
 fn cliff_note(trials: &[&ProveTrial]) -> Option<String> {
     let on: Vec<f64> = trials
         .iter()
@@ -3206,6 +3260,17 @@ async fn prove_run(
         let judged: Vec<&ProveTrial> = a_trials.iter().chain(&b_trials).copied().collect();
         notes.extend(cliff_note(&judged));
     }
+    let lat = &run.report.summary.latency;
+    notes.extend(baseline_note(
+        RunTail {
+            p99_ms: lat.p99,
+            max_ms: lat.max,
+            error_ratio: run.report.summary.error_rate,
+            out_of_retries: crate::analysis::findings::throttled_out_of_retries(&run.report),
+        },
+        trial_window.as_secs_f64() * 1000.0,
+        &a_trials,
+    ));
     // The gates read every complete pair that ran, the unjudged one too: it is the changed
     // operator failing every operation that leaves a pair with nothing to compare.
     let (a_ran, b_ran) = (
@@ -3423,6 +3488,51 @@ mod tests {
             backend_bytes: 0,
             logical_bytes: 0,
         }
+    }
+
+    /// v10 P1.6: when the run's slowest operations outlive a trial, the prove says why its A
+    /// trials show a shorter tail and fewer errors than the run; when they do not, it is quiet.
+    #[test]
+    fn a_baseline_that_cannot_reproduce_the_run_says_why() {
+        let mut a = trial(1180.0, 999.4, true);
+        a.kind = TrialKind::Baseline;
+        a.censored_ops_count = 60;
+        let a = [&a, &a, &a];
+        // lab://throttle: p99 1.01 s, up to 7 s, 0.55 % errors when retries ran out.
+        let run = RunTail {
+            p99_ms: 1009.4,
+            max_ms: 7015.3,
+            error_ratio: 0.0055,
+            out_of_retries: 66,
+        };
+        let note = baseline_note(run, 1000.0, &a).expect("a note");
+        assert!(note.contains("7.02s") || note.contains("7.0s"), "{note}");
+        assert!(note.contains("p99"), "{note}");
+        assert!(note.contains("0.55 %") && note.contains("66"), "{note}");
+        assert!(note.contains("--trial"), "{note}");
+        // The tail only: no word on errors.
+        let tail_only = RunTail {
+            error_ratio: 0.0,
+            out_of_retries: 0,
+            ..run
+        };
+        let note = baseline_note(tail_only, 1000.0, &a).expect("a note");
+        assert!(!note.contains("error"), "{note}");
+        // Every operation fits in a trial: nothing to say.
+        let short = RunTail {
+            p99_ms: 50.0,
+            max_ms: 400.0,
+            ..run
+        };
+        assert_eq!(baseline_note(short, 1000.0, &a), None);
+        // Long operations, but the trials show the run's errors and its p99 fits: nothing.
+        let fits = RunTail {
+            p99_ms: 50.0,
+            error_ratio: 0.0,
+            out_of_retries: 0,
+            ..run
+        };
+        assert_eq!(baseline_note(fits, 1000.0, &a), None);
     }
 
     /// B2: a sizing that ran no trial is unmeasured, never "no value met --max-throttle".

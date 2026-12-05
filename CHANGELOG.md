@@ -35,6 +35,10 @@ accumulate here.
 - **1 s trials, up to 12 pairs:** `prove` defaults to `--trial 1s` and `--pairs 12` (were 2 s and
   6). A trial now costs about its window plus 0.5 s, so the same budget buys twice the pairs, and
   a close call decides instead of ending `inconclusive`.
+- **One baseline:** when the run's slowest operations outlived a trial, the prove says why its A
+  trials show a shorter tail and fewer errors than the run (a note names the run's p99, its
+  longest operation and the errors that came after a trial's window), instead of disagreeing
+  silently.
 - **Sizing tolerates chance:** a trial is over `--max-throttle` only beyond chance (z > 2), as
   the verdict judges it: 3 throttled answers in 1 300 no longer refuse a cap at the limit.
 - **Fit-first sizing:** a fitted in-flight, rate or bandwidth limit is tested with one step above

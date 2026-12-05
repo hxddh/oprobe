@@ -493,7 +493,7 @@ fn rate_limited_failures(r: &Report) -> u64 {
 }
 
 /// Operations that failed when their retries ran out against the service's throttling.
-fn throttled_out_of_retries(r: &Report) -> u64 {
+pub(crate) fn throttled_out_of_retries(r: &Report) -> u64 {
     rate_limited_failures(r) - refused_by_client(r)
 }
 
