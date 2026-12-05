@@ -1099,22 +1099,12 @@ fn interval_width(r: &Report, p: &crate::trace::TimelinePoint, last: bool) -> f6
 /// the upper bound of the row that reaches it (twice the lower bound for the open last row);
 /// 0 without counts.
 fn row_quantile_ms(rows: &[u64], bounds: &[f64], q: f64) -> f64 {
-    let total: u64 = rows.iter().sum();
-    if total == 0 {
-        return 0.0;
-    }
-    let rank = ((total as f64 * q.clamp(0.0, 1.0)).ceil() as u64).max(1);
-    let mut acc = 0u64;
-    for (i, c) in rows.iter().enumerate() {
-        acc += c;
-        if acc >= rank {
-            return bounds
-                .get(i + 1)
-                .copied()
-                .unwrap_or_else(|| bounds.get(i).map_or(0.0, |b| b * 2.0));
-        }
-    }
-    0.0
+    crate::analysis::stats::bucket_index(rows, q).map_or(0.0, |i| {
+        bounds
+            .get(i + 1)
+            .copied()
+            .unwrap_or_else(|| bounds.get(i).map_or(0.0, |b| b * 2.0))
+    })
 }
 
 /// One phase of dialing a connection (`dns`, `tcp`, `proxy` — the proxy's CONNECT —, `tls`),

@@ -232,15 +232,6 @@ fn sweep(iv: &[(i64, i64)]) -> (u64, i64, i64) {
     (peak.max(0) as u64, single, busy)
 }
 
-fn quantile(v: &mut [f64], q: f64) -> f64 {
-    if v.is_empty() {
-        return 0.0;
-    }
-    v.sort_by(f64::total_cmp);
-    let i = ((v.len() as f64 * q).ceil() as usize).clamp(1, v.len()) - 1;
-    v[i]
-}
-
 /// The per-operation request concurrency of the rows.
 fn op_shape(reqs: &[&ReqRow], ops: &[&OpRow]) -> OpShape {
     // Ordered: the float sums below come out the same on every run (U9).
@@ -648,7 +639,7 @@ fn rate_ceiling(reqs: &[&ReqRow]) -> Option<f64> {
         .filter(|e| e.0 > 0)
         .map(|e| e.1 as f64)
         .collect();
-    (!rates.is_empty()).then(|| quantile(&mut rates, 0.5))
+    (!rates.is_empty()).then(|| super::stats::quantile_f64(&mut rates, 0.5))
 }
 
 impl Capacity {

@@ -157,18 +157,8 @@ impl Weighted {
     /// [`crate::analysis::stats::weighted_quantile_us_ms`] defines it: the smallest value
     /// whose cumulative weight reaches `q` of the total. 0 for no weight.
     pub(crate) fn quantile_ms(&self, q: f64) -> f64 {
-        if self.sorted.is_empty() || self.total <= 0.0 {
-            return 0.0;
-        }
-        let target = self.total * q.clamp(0.0, 1.0);
-        let mut acc = 0.0;
-        for (us, w) in &self.sorted {
-            acc += w.max(0.0);
-            if acc + 1e-9 * self.total >= target && acc > 0.0 {
-                return *us as f64 / 1000.0;
-            }
-        }
-        self.sorted.last().map_or(0.0, |x| x.0 as f64 / 1000.0)
+        crate::analysis::stats::weighted_value(&self.sorted, self.total, q)
+            .map_or(0.0, |us| us as f64 / 1000.0)
     }
 
     /// The weighted distribution, at most [`LatencyCdf::MAX_POINTS`] points.

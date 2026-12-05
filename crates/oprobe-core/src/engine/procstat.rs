@@ -38,7 +38,7 @@ pub fn usage() -> Option<Usage> {
 }
 
 #[cfg(windows)]
-pub(crate) fn usage() -> Option<Usage> {
+pub fn usage() -> Option<Usage> {
     use windows_sys::Win32::Foundation::FILETIME;
     use windows_sys::Win32::System::ProcessStatus::{
         GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
@@ -73,7 +73,7 @@ pub(crate) fn usage() -> Option<Usage> {
 }
 
 #[cfg(not(any(unix, windows)))]
-pub(crate) fn usage() -> Option<Usage> {
+pub fn usage() -> Option<Usage> {
     None
 }
 

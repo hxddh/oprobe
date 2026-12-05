@@ -142,19 +142,7 @@ impl TailCutHistogram {
 
     /// The layer's quantile: the upper bound of the bucket holding the `q`-th sample.
     pub(crate) fn quantile(&self, q: f64) -> Option<Duration> {
-        let total = self.total();
-        if total == 0 {
-            return None;
-        }
-        let target = (total as f64 * q).ceil() as u64;
-        let mut cum = 0;
-        for (b, n) in self.counts.iter().enumerate() {
-            cum += n;
-            if cum >= target {
-                return Some(Self::bucket_latency(b));
-            }
-        }
-        Some(Self::bucket_latency(TAIL_CUT_BUCKETS - 1))
+        crate::analysis::stats::bucket_index(&self.counts, q).map(Self::bucket_latency)
     }
 }
 

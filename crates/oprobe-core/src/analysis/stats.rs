@@ -4,35 +4,71 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+/// The 0-based nearest-rank index of quantile `q` among `n > 0` sorted samples: the one
+/// rank rule every quantile of oprobe uses (exact samples, weighted samples, histograms).
+pub(crate) fn rank_index(n: usize, q: f64) -> usize {
+    ((n as f64 * q.clamp(0.0, 1.0)).ceil() as usize).clamp(1, n) - 1
+}
+
+/// The index of the bucket of `counts` that holds quantile `q` (the first whose cumulative
+/// count reaches the nearest rank); `None` without counts.
+pub(crate) fn bucket_index(counts: &[u64], q: f64) -> Option<usize> {
+    let total: u64 = counts.iter().sum();
+    if total == 0 {
+        return None;
+    }
+    let rank = ((total as f64 * q.clamp(0.0, 1.0)).ceil() as u64).max(1);
+    let mut acc = 0u64;
+    let i = counts.iter().position(|c| {
+        acc += c;
+        acc >= rank
+    });
+    Some(i.unwrap_or(counts.len() - 1))
+}
+
+/// The weighted nearest-rank value of `sorted` (ascending `(value, weight)`, `total` its
+/// weight): the smallest value whose cumulative weight reaches `q` of the total. `None` for
+/// no weight.
+pub(crate) fn weighted_value(sorted: &[(u64, f64)], total: f64, q: f64) -> Option<u64> {
+    if sorted.is_empty() || total <= 0.0 {
+        return None;
+    }
+    let target = total * q.clamp(0.0, 1.0);
+    let mut acc = 0.0;
+    for (v, w) in sorted {
+        acc += w.max(0.0);
+        if acc + 1e-9 * total >= target && acc > 0.0 {
+            return Some(*v);
+        }
+    }
+    sorted.last().map(|x| x.0)
+}
+
 /// Nearest-rank quantile of integer samples (µs) in ms.
 pub(crate) fn quantile_us_ms(v: &mut [u64], q: f64) -> f64 {
     if v.is_empty() {
         return 0.0;
     }
-    let i = ((v.len() as f64 * q.clamp(0.0, 1.0)).ceil() as usize).clamp(1, v.len()) - 1;
-    let (_, x, _) = v.select_nth_unstable(i);
+    let (_, x, _) = v.select_nth_unstable(rank_index(v.len(), q));
     *x as f64 / 1000.0
 }
 
-/// Nearest-rank quantile of weighted integer samples `(µs, weight)` in ms: the smallest value
-/// whose cumulative weight reaches `q` of the total (with every weight 1, the same as
-/// [`quantile_us_ms`]). Sampled rows carry the number of operations they stand for
-/// ([`crate::model::Run::op_weights`]). 0 for no weight. Reorders `v`.
+/// Nearest-rank quantile of weighted integer samples `(µs, weight)` in ms (with every weight
+/// 1, the same as [`quantile_us_ms`]). Sampled rows carry the number of operations they
+/// stand for ([`crate::model::Run::op_weights`]). 0 for no weight. Reorders `v`.
 pub(crate) fn weighted_quantile_us_ms(v: &mut [(u64, f64)], q: f64) -> f64 {
     let total: f64 = v.iter().map(|x| x.1.max(0.0)).sum();
-    if v.is_empty() || total <= 0.0 {
+    v.sort_unstable_by_key(|x| x.0);
+    weighted_value(v, total, q).map_or(0.0, |us| us as f64 / 1000.0)
+}
+
+/// Nearest-rank quantile of `v`; 0 when empty. Reorders `v`.
+pub(crate) fn quantile_f64(v: &mut [f64], q: f64) -> f64 {
+    if v.is_empty() {
         return 0.0;
     }
-    v.sort_unstable_by_key(|x| x.0);
-    let target = total * q.clamp(0.0, 1.0);
-    let mut acc = 0.0;
-    for (us, w) in v.iter() {
-        acc += w.max(0.0);
-        if acc + 1e-9 * total >= target && acc > 0.0 {
-            return *us as f64 / 1000.0;
-        }
-    }
-    v.last().map_or(0.0, |x| x.0 as f64 / 1000.0)
+    v.sort_by(f64::total_cmp);
+    v[rank_index(v.len(), q)]
 }
 
 /// The latency distribution of `us` (µs samples) with the one percentile estimator of
@@ -44,10 +80,7 @@ pub(crate) fn exact_quantiles(us: &mut [u64]) -> Option<crate::trace::Quantiles>
     }
     us.sort_unstable();
     let n = us.len();
-    let at = |q: f64| {
-        let i = ((n as f64 * q).ceil() as usize).clamp(1, n) - 1;
-        us[i] as f64 / 1000.0
-    };
+    let at = |q: f64| us[rank_index(n, q)] as f64 / 1000.0;
     Some(crate::trace::Quantiles {
         count: n as u64,
         mean: us.iter().map(|v| *v as f64).sum::<f64>() / n as f64 / 1000.0,
@@ -105,6 +138,32 @@ pub struct Interval {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_rank_rule_for_samples_buckets_and_weights() {
+        // Nearest rank: q=0.5 of 4 samples is the 2nd, q=0.9 the 4th, q=0 the 1st.
+        assert_eq!(rank_index(4, 0.5), 1);
+        assert_eq!(rank_index(4, 0.9), 3);
+        assert_eq!(rank_index(4, 0.0), 0);
+        assert_eq!(rank_index(1, 2.0), 0);
+        // The same rule over buckets of counts: empty leading buckets are skipped at q=0.
+        assert_eq!(bucket_index(&[0, 2, 0, 2], 0.0), Some(1));
+        assert_eq!(bucket_index(&[0, 2, 0, 2], 0.5), Some(1));
+        assert_eq!(bucket_index(&[0, 2, 0, 2], 0.51), Some(3));
+        assert_eq!(bucket_index(&[0, 0], 0.5), None);
+        // And over weights: unit weights agree with the exact samples.
+        let mut v = vec![40u64, 10, 30, 20];
+        let mut w: Vec<(u64, f64)> = v.iter().map(|x| (*x, 1.0)).collect();
+        for q in [0.0, 0.25, 0.5, 0.75, 0.9, 1.0] {
+            assert_eq!(
+                quantile_us_ms(&mut v, q),
+                weighted_quantile_us_ms(&mut w, q),
+                "q={q}"
+            );
+        }
+        assert_eq!(weighted_value(&[], 0.0, 0.5), None);
+        assert_eq!(quantile_f64(&mut [3.0, 1.0, 2.0], 0.5), 2.0);
+    }
 
     #[test]
     fn weighted_quantiles_match_nearest_rank_and_follow_the_weights() {
