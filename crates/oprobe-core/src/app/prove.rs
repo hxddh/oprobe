@@ -2934,6 +2934,297 @@ pub(crate) async fn prove(ctx: &Ctx, req: ProveRequest, cancel: Cancel) -> Resul
     res.map_err(|e| explain_unstored_secrets(e, &scheme, &unstored))
 }
 
+/// Step 2 of a prove: size the remedy's value, when it has one (a note when no value met
+/// `--max-throttle`). Returns what the result shows of it and the value itself.
+async fn size_step(
+    t: &mut Trials<'_>,
+    change: &Change,
+    obj: ProveObjective,
+    (max_sizing_trials, max_throttle): (usize, f64),
+    notes: &mut Vec<String>,
+) -> Result<(Option<Sizing>, Option<u64>)> {
+    let mut sizing: Option<Sizing> = None;
+    let mut value: Option<u64> = None;
+    if let Some(s) = &change.sized {
+        let (v, feasible, unmeasured) = match &s.unmeasured {
+            Some(why) => (s.domain.clamp(s.start), true, Some(why.clone())),
+            None => {
+                let sizing_trials =
+                    |t: &Trials<'_>| t.out.iter().filter(|x| x.kind == TrialKind::Sizing).count();
+                let before = sizing_trials(t);
+                let searched = size(t, change, s, obj, max_sizing_trials).await?;
+                let ran = sizing_trials(t) - before;
+                sizing_outcome(searched, ran, s.domain.clamp(s.start))
+            }
+        };
+        if !feasible {
+            notes.push(match change.max_requests_per_s {
+                Some(rps) => format!(
+                    "no value met --max-throttle {:.2} % under the fitted rate limit ({rps:.0} requests/s): the least throttled one is tested",
+                    max_throttle * 100.0
+                ),
+                None => format!(
+                    "no value met --max-throttle {:.2} %: the least throttled one is tested",
+                    max_throttle * 100.0
+                ),
+            });
+        }
+        value = Some(v);
+        sizing = Some(Sizing {
+            path: s.path.clone(),
+            value: s.domain.fmt(v),
+            start: format!(
+                "{} ({})",
+                s.domain.fmt(s.domain.clamp(s.start)),
+                s.start_why
+            ),
+            feasible,
+            unmeasured,
+        });
+    }
+    Ok((sizing, value))
+}
+
+/// What step 4 of a prove decided: the verdict after its gates, the objective's interval and
+/// noise floor, and the secondary metrics.
+struct Decided {
+    verdict: ProveVerdict,
+    delta: Interval,
+    floor: f64,
+    secondary: Vec<SecondaryMetric>,
+}
+
+/// Step 4 of a prove: the sequential test's verdict at the look it stopped at, whatever
+/// stopped it, then the gates (throttling, errors, trade-off), with a note for each.
+#[allow(clippy::too_many_arguments)]
+fn decide(
+    ab: AbRun,
+    trials: &[ProveTrial],
+    (pairs, ran, max_pairs): (u64, u64, usize),
+    obj: ProveObjective,
+    run: &Run,
+    trial_window: Duration,
+    (max_throttle, max_error): (f64, f64),
+    notes: &mut Vec<String>,
+) -> Decided {
+    let floor = ab.test.noise_floor();
+    let delta = ab.test.interval();
+    let verdict = match ab.test.verdict() {
+        AbVerdict::Improved => ProveVerdict::Improved,
+        AbVerdict::Worse => ProveVerdict::Worse,
+        AbVerdict::Inconclusive => ProveVerdict::Inconclusive,
+    };
+    let few = (pairs as usize) < MIN_DECISIVE_PAIRS;
+    if let Some(why) = ab.unjudged {
+        notes.push(why);
+        if few {
+            notes.push(format!(
+                "only {pairs} pair{} of trials could be judged: at least {MIN_DECISIVE_PAIRS} are needed to decide",
+                if pairs == 1 { "" } else { "s" }
+            ));
+        }
+    } else if few {
+        notes.push(format!(
+            "the budget allowed only {pairs} pair{} of trials: at least {MIN_DECISIVE_PAIRS} are needed to decide",
+            if pairs == 1 { "" } else { "s" }
+        ));
+    } else if ab.decision == AbDecision::Futile {
+        // A futility stop says what it gave up on (K3-4).
+        notes.push(format!(
+            "the proof stopped after {pairs} of at most {max_pairs} pairs: at the noise it measured (±{:.1} % a pair), {max_pairs} pairs could not show a change smaller than about {:.0} %, and the pairs so far rule out one that large",
+            floor * 100.0,
+            ab.test.resolvable_change().unwrap_or_default() * 100.0
+        ));
+    } else if verdict == ProveVerdict::Inconclusive {
+        notes.push(format!(
+            "the sequential test did not decide within {pairs} pairs: the interval still includes no change"
+        ));
+    }
+    let a_trials = paired(trials, TrialKind::Baseline, pairs);
+    let b_trials = paired(trials, TrialKind::Candidate, pairs);
+    if obj == ProveObjective::P99 {
+        let judged: Vec<&ProveTrial> = a_trials.iter().chain(&b_trials).copied().collect();
+        notes.extend(cliff_note(&judged));
+    }
+    let lat = &run.report.summary.latency;
+    notes.extend(baseline_note(
+        RunTail {
+            p99_ms: lat.p99,
+            max_ms: lat.max,
+            error_ratio: run.report.summary.error_rate,
+            out_of_retries: crate::analysis::findings::throttled_out_of_retries(&run.report),
+        },
+        trial_window.as_secs_f64() * 1000.0,
+        &a_trials,
+    ));
+    // The gates read every complete pair that ran, the unjudged one too: it is the changed
+    // operator failing every operation that leaves a pair with nothing to compare.
+    let (a_ran, b_ran) = (
+        paired(trials, TrialKind::Baseline, ran),
+        paired(trials, TrialKind::Candidate, ran),
+    );
+    let (verdict, throttle_note) = throttle_gate(verdict, &a_ran, &b_ran, max_throttle);
+    notes.extend(throttle_note);
+    let (verdict, error_note) = error_gate(verdict, &a_ran, &b_ran, max_error);
+    notes.extend(error_note);
+    let secondary = secondary(obj, &a_trials, &b_trials, &pair_orders(trials, pairs));
+    let (verdict, trade_off_note) = trade_off_gate(verdict, obj, &secondary);
+    notes.extend(trade_off_note);
+    if ab.ran_on {
+        let (what, _) = counterpart(obj);
+        notes.push(format!(
+            "the objective decided before {}: the proof ran on to {pairs} pairs so that a cost to it could show",
+            if what == "p99_ms" { "the p99" } else { "goodput" }
+        ));
+    }
+    Decided {
+        verdict,
+        delta,
+        floor,
+        secondary,
+    }
+}
+
+/// What the A/B step leaves: the sequential test at the look it stopped at, why it stopped,
+/// the pair it could not judge, and whether it ran on past its objective's decision.
+struct AbRun {
+    test: AbTest,
+    decision: AbDecision,
+    unjudged: Option<String>,
+    ran_on: bool,
+}
+
+/// Step 3 of a prove: interleaved A/B pairs under the sequential test, until it decides, the
+/// pairs run out, or the budget does.
+#[allow(clippy::too_many_arguments)]
+async fn ab_step(
+    ctx: &Ctx,
+    t: &mut Trials<'_>,
+    obj: ProveObjective,
+    sets: &[(String, String)],
+    candidate_value: Option<String>,
+    (min_pairs, max_pairs): (usize, usize),
+    seed: u64,
+    long_warmup: bool,
+    notes: &mut Vec<String>,
+) -> Result<AbRun> {
+    let mut test = AbTest::new(obj.higher_is_better(), min_pairs, max_pairs);
+    let mut decision = AbDecision::Continue;
+    let mut method = format!(
+        "{METHOD_NOTE} balanced in blocks of two (one AB, one BA), the order within a block drawn from the run's seed ({seed}); the interval is the sequential, order-adjusted 95 % interval of a prove of at most {max_pairs} pairs, and the verdict is whether it excludes no change"
+    );
+    if long_warmup {
+        method += "; the changed operator's TailCutLayer keeps its warmed state from one of its trials to the next, as a long-lived operator's does";
+    }
+    notes.push(method);
+    // A pair that ran but cannot be compared (a trial without the objective): why. It ends
+    // the proof, and is judged by nothing but the gates.
+    let mut unjudged: Option<String> = None;
+    // Whether the proof ran on after its objective decided ([`counterpart_open`]).
+    let mut ran_on = false;
+    while decision == AbDecision::Continue {
+        // Balanced in blocks of one AB and one BA (W11, 9.2): a drift or a carryover that
+        // favours whichever trial runs first or second falls on both arms alike, and the
+        // test's estimate cancels it.
+        let first = candidate_first(seed, test.pairs() as u64);
+        let order = if first {
+            [TrialKind::Candidate, TrialKind::Baseline]
+        } else {
+            [TrialKind::Baseline, TrialKind::Candidate]
+        };
+        let expected_pair = t.expected_pair(order, sets);
+        if !t.has_time_for(expected_pair) {
+            break;
+        }
+        let pair_started = Instant::now();
+        let (mut a, mut b) = (None, None);
+        for (i, kind) in order.into_iter().enumerate() {
+            // The pair's time was reserved for both halves before the first started, with the
+            // cool-down the first was expected to leave. What it did leave is reserved again
+            // now, with the second half after it (K3-3): a pair whose second half would end
+            // past the budget is left incomplete, and its first trial out of every metric.
+            let second_sets: &[(String, String)] = if kind == TrialKind::Baseline {
+                &[]
+            } else {
+                sets
+            };
+            if i == 1 && !t.time_left_for_sets(second_sets, kind) {
+                break;
+            }
+            let trial = if kind == TrialKind::Baseline {
+                t.try_trial(&[], kind, Some(test.pairs() as u64), None)
+                    .await?
+            } else {
+                t.try_trial(
+                    sets,
+                    kind,
+                    Some(test.pairs() as u64),
+                    candidate_value.clone(),
+                )
+                .await?
+            };
+            let Some(trial) = trial else { break };
+            if kind == TrialKind::Baseline {
+                a = Some(trial);
+            } else {
+                b = Some(trial);
+            }
+        }
+        let (Some(a), Some(b)) = (a, b) else {
+            break;
+        };
+        let pair = ab_pair(obj, &a, &b, first);
+        if !pair.comparable() {
+            // Never clamped into a ratio (K3-1: a candidate with no latency at all was
+            // "improved by 100 %" on p99).
+            let (who, value) = if obj.value(&b).is_finite() && obj.value(&b) > 0.0 {
+                ("current", obj.value(&a))
+            } else {
+                ("changed", obj.value(&b))
+            };
+            unjudged = Some(format!(
+                "pair {} was not judged: the {who} operator's trial has no {} to compare (it measured {value}); the proof stops at the pairs before it",
+                test.pairs() + 1,
+                obj.label()
+            ));
+            break;
+        }
+        decision = test.push(pair);
+        // The objective decided, but the other metric still leans worse undecided: the
+        // trade-off gate needs it decided too, so the proof runs on (to its last pair).
+        if decision == AbDecision::Decided && test.pairs() < max_pairs {
+            let n = test.pairs() as u64;
+            let (a_so_far, b_so_far) = (
+                paired(&t.out, TrialKind::Baseline, n),
+                paired(&t.out, TrialKind::Candidate, n),
+            );
+            let so_far = secondary(obj, &a_so_far, &b_so_far, &pair_orders(&t.out, n));
+            if counterpart_open(obj, &so_far) {
+                decision = AbDecision::Continue;
+                ran_on = true;
+            }
+        }
+        // The first pair corrects the upfront ETA when it was off (K3-2).
+        if test.pairs() == 1
+            && decision == AbDecision::Continue
+            && let Some(line) = corrected_eta(
+                expected_pair.as_secs_f64(),
+                pair_started.elapsed().as_secs_f64(),
+                (max_pairs - 1) as u64,
+                t.pace.left().map(|d| d.as_secs_f64()),
+            )
+        {
+            ctx.out.info(dim(&line));
+        }
+    }
+    Ok(AbRun {
+        test,
+        decision,
+        unjudged,
+        ran_on,
+    })
+}
+
 async fn prove_run(
     ctx: &Ctx,
     run: &Run,
@@ -3135,162 +3426,31 @@ async fn prove_run(
     ctx.out.info(dim(&estimate.line()));
     // Step 2: size.
     let mut notes = change.notes.clone();
-    let mut sizing: Option<Sizing> = None;
-    let mut value: Option<u64> = None;
-    if let Some(s) = &change.sized {
-        let (v, feasible, unmeasured) = match &s.unmeasured {
-            Some(why) => (s.domain.clamp(s.start), true, Some(why.clone())),
-            None => {
-                let sizing_trials =
-                    |t: &Trials<'_>| t.out.iter().filter(|x| x.kind == TrialKind::Sizing).count();
-                let before = sizing_trials(&t);
-                let searched = size(&mut t, &change, s, obj, defaults.max_sizing_trials).await?;
-                let ran = sizing_trials(&t) - before;
-                sizing_outcome(searched, ran, s.domain.clamp(s.start))
-            }
-        };
-        if !feasible {
-            notes.push(match change.max_requests_per_s {
-                Some(rps) => format!(
-                    "no value met --max-throttle {:.2} % under the fitted rate limit ({rps:.0} requests/s): the least throttled one is tested",
-                    max_throttle * 100.0
-                ),
-                None => format!(
-                    "no value met --max-throttle {:.2} %: the least throttled one is tested",
-                    max_throttle * 100.0
-                ),
-            });
-        }
-        value = Some(v);
-        sizing = Some(Sizing {
-            path: s.path.clone(),
-            value: s.domain.fmt(v),
-            start: format!(
-                "{} ({})",
-                s.domain.fmt(s.domain.clamp(s.start)),
-                s.start_why
-            ),
-            feasible,
-            unmeasured,
-        });
-    }
+    let (sizing, value) = size_step(
+        &mut t,
+        &change,
+        obj,
+        (defaults.max_sizing_trials, max_throttle),
+        &mut notes,
+    )
+    .await?;
     let sets = sets_at(&change, value, run);
     // Step 3: interleaved A/B with the sequential test.
-    let min_pairs = defaults.min_pairs.max(MIN_DECISIVE_PAIRS);
-    let mut test = AbTest::new(obj.higher_is_better(), min_pairs, max_pairs);
-    let mut decision = AbDecision::Continue;
-    let candidate_value = sizing.as_ref().map(|s| s.value.clone());
-    let seed = run.report.spec.seed;
-    let mut method = format!(
-        "{METHOD_NOTE} balanced in blocks of two (one AB, one BA), the order within a block drawn from the run's seed ({seed}); the interval is the sequential, order-adjusted 95 % interval of a prove of at most {max_pairs} pairs, and the verdict is whether it excludes no change"
-    );
-    if change.long_warmup {
-        method += "; the changed operator's TailCutLayer keeps its warmed state from one of its trials to the next, as a long-lived operator's does";
-    }
-    notes.push(method);
-    // A pair that ran but cannot be compared (a trial without the objective): why. It ends
-    // the proof, and is judged by nothing but the gates.
-    let mut unjudged: Option<String> = None;
-    // Whether the proof ran on after its objective decided ([`counterpart_open`]).
-    let mut ran_on = false;
-    while decision == AbDecision::Continue {
-        // Balanced in blocks of one AB and one BA (W11, 9.2): a drift or a carryover that
-        // favours whichever trial runs first or second falls on both arms alike, and the
-        // test's estimate cancels it.
-        let first = candidate_first(seed, test.pairs() as u64);
-        let order = if first {
-            [TrialKind::Candidate, TrialKind::Baseline]
-        } else {
-            [TrialKind::Baseline, TrialKind::Candidate]
-        };
-        let expected_pair = t.expected_pair(order, &sets);
-        if !t.has_time_for(expected_pair) {
-            break;
-        }
-        let pair_started = Instant::now();
-        let (mut a, mut b) = (None, None);
-        for (i, kind) in order.into_iter().enumerate() {
-            // The pair's time was reserved for both halves before the first started, with the
-            // cool-down the first was expected to leave. What it did leave is reserved again
-            // now, with the second half after it (K3-3): a pair whose second half would end
-            // past the budget is left incomplete, and its first trial out of every metric.
-            let second_sets: &[(String, String)] = if kind == TrialKind::Baseline {
-                &[]
-            } else {
-                &sets
-            };
-            if i == 1 && !t.time_left_for_sets(second_sets, kind) {
-                break;
-            }
-            let trial = if kind == TrialKind::Baseline {
-                t.try_trial(&[], kind, Some(test.pairs() as u64), None)
-                    .await?
-            } else {
-                t.try_trial(
-                    &sets,
-                    kind,
-                    Some(test.pairs() as u64),
-                    candidate_value.clone(),
-                )
-                .await?
-            };
-            let Some(trial) = trial else { break };
-            if kind == TrialKind::Baseline {
-                a = Some(trial);
-            } else {
-                b = Some(trial);
-            }
-        }
-        let (Some(a), Some(b)) = (a, b) else {
-            break;
-        };
-        let pair = ab_pair(obj, &a, &b, first);
-        if !pair.comparable() {
-            // Never clamped into a ratio (K3-1: a candidate with no latency at all was
-            // "improved by 100 %" on p99).
-            let (who, value) = if obj.value(&b).is_finite() && obj.value(&b) > 0.0 {
-                ("current", obj.value(&a))
-            } else {
-                ("changed", obj.value(&b))
-            };
-            unjudged = Some(format!(
-                "pair {} was not judged: the {who} operator's trial has no {} to compare (it measured {value}); the proof stops at the pairs before it",
-                test.pairs() + 1,
-                obj.label()
-            ));
-            break;
-        }
-        decision = test.push(pair);
-        // The objective decided, but the other metric still leans worse undecided: the
-        // trade-off gate needs it decided too, so the proof runs on (to its last pair).
-        if decision == AbDecision::Decided && test.pairs() < max_pairs {
-            let n = test.pairs() as u64;
-            let (a_so_far, b_so_far) = (
-                paired(&t.out, TrialKind::Baseline, n),
-                paired(&t.out, TrialKind::Candidate, n),
-            );
-            let so_far = secondary(obj, &a_so_far, &b_so_far, &pair_orders(&t.out, n));
-            if counterpart_open(obj, &so_far) {
-                decision = AbDecision::Continue;
-                ran_on = true;
-            }
-        }
-        // The first pair corrects the upfront ETA when it was off (K3-2).
-        if test.pairs() == 1
-            && decision == AbDecision::Continue
-            && let Some(line) = corrected_eta(
-                expected_pair.as_secs_f64(),
-                pair_started.elapsed().as_secs_f64(),
-                (max_pairs - 1) as u64,
-                t.pace.left().map(|d| d.as_secs_f64()),
-            )
-        {
-            ctx.out.info(dim(&line));
-        }
-    }
-    let pairs = test.pairs() as u64;
+    let ab = ab_step(
+        ctx,
+        &mut t,
+        obj,
+        &sets,
+        sizing.as_ref().map(|s| s.value.clone()),
+        (defaults.min_pairs.max(MIN_DECISIVE_PAIRS), max_pairs),
+        run.report.spec.seed,
+        change.long_warmup,
+        &mut notes,
+    )
+    .await?;
+    let pairs = ab.test.pairs() as u64;
     // Complete pairs that ran, judged or not: what the gates read.
-    let ran = pairs + u64::from(unjudged.is_some());
+    let ran = pairs + u64::from(ab.unjudged.is_some());
     // Ctrl-C between two trials stops the loop like one during a trial: the prove is
     // interrupted (exit 130, its trials deleted), not a result of the pairs that happened to run.
     if cancel.is_cancelled() && t.breach.is_none() {
@@ -3328,78 +3488,22 @@ async fn prove_run(
             crate::util::fmt_ms(cooled.1.as_secs_f64() * 1000.0)
         ));
     }
-    // Step 4: decide. The verdict is the test's own: whether the interval of the look the
-    // prove stopped at excludes no change, whatever stopped it.
-    let floor = test.noise_floor();
-    let delta = test.interval();
-    let verdict = match test.verdict() {
-        AbVerdict::Improved => ProveVerdict::Improved,
-        AbVerdict::Worse => ProveVerdict::Worse,
-        AbVerdict::Inconclusive => ProveVerdict::Inconclusive,
-    };
-    let few = (pairs as usize) < MIN_DECISIVE_PAIRS;
-    if let Some(why) = unjudged {
-        notes.push(why);
-        if few {
-            notes.push(format!(
-                "only {pairs} pair{} of trials could be judged: at least {MIN_DECISIVE_PAIRS} are needed to decide",
-                if pairs == 1 { "" } else { "s" }
-            ));
-        }
-    } else if few {
-        notes.push(format!(
-            "the budget allowed only {pairs} pair{} of trials: at least {MIN_DECISIVE_PAIRS} are needed to decide",
-            if pairs == 1 { "" } else { "s" }
-        ));
-    } else if decision == AbDecision::Futile {
-        // A futility stop says what it gave up on (K3-4).
-        notes.push(format!(
-            "the proof stopped after {pairs} of at most {max_pairs} pairs: at the noise it measured (±{:.1} % a pair), {max_pairs} pairs could not show a change smaller than about {:.0} %, and the pairs so far rule out one that large",
-            floor * 100.0,
-            test.resolvable_change().unwrap_or_default() * 100.0
-        ));
-    } else if verdict == ProveVerdict::Inconclusive {
-        notes.push(format!(
-            "the sequential test did not decide within {pairs} pairs: the interval still includes no change"
-        ));
-    }
-    let a_trials = paired(&t.out, TrialKind::Baseline, pairs);
-    let b_trials = paired(&t.out, TrialKind::Candidate, pairs);
-    if obj == ProveObjective::P99 {
-        let judged: Vec<&ProveTrial> = a_trials.iter().chain(&b_trials).copied().collect();
-        notes.extend(cliff_note(&judged));
-    }
-    let lat = &run.report.summary.latency;
-    notes.extend(baseline_note(
-        RunTail {
-            p99_ms: lat.p99,
-            max_ms: lat.max,
-            error_ratio: run.report.summary.error_rate,
-            out_of_retries: crate::analysis::findings::throttled_out_of_retries(&run.report),
-        },
-        trial_window.as_secs_f64() * 1000.0,
-        &a_trials,
-    ));
-    // The gates read every complete pair that ran, the unjudged one too: it is the changed
-    // operator failing every operation that leaves a pair with nothing to compare.
-    let (a_ran, b_ran) = (
-        paired(&t.out, TrialKind::Baseline, ran),
-        paired(&t.out, TrialKind::Candidate, ran),
+    // Step 4: decide.
+    let Decided {
+        verdict,
+        delta,
+        floor,
+        secondary,
+    } = decide(
+        ab,
+        &t.out,
+        (pairs, ran, max_pairs),
+        obj,
+        run,
+        trial_window,
+        (max_throttle, t.limits.max_error),
+        &mut notes,
     );
-    let (verdict, throttle_note) = throttle_gate(verdict, &a_ran, &b_ran, max_throttle);
-    notes.extend(throttle_note);
-    let (verdict, error_note) = error_gate(verdict, &a_ran, &b_ran, t.limits.max_error);
-    notes.extend(error_note);
-    let secondary = secondary(obj, &a_trials, &b_trials, &pair_orders(&t.out, pairs));
-    let (verdict, trade_off_note) = trade_off_gate(verdict, obj, &secondary);
-    notes.extend(trade_off_note);
-    if ran_on {
-        let (what, _) = counterpart(obj);
-        notes.push(format!(
-            "the objective decided before {}: the proof ran on to {pairs} pairs so that a cost to it could show",
-            if what == "p99_ms" { "the p99" } else { "goodput" }
-        ));
-    }
     let base_spec: &OperatorSpec = &run.report.spec.profile.operator;
     // What the result shows and stores: the operator as its file gives it (a relative
     // `http.ca_cert` stays relative, not this machine's absolute path).
