@@ -564,6 +564,52 @@ fn demo_is_run_lab_demo() {
     assert!(slowest_ttfb >= 250.0, "{r}");
 }
 
+/// 10.0 P2.1: `run --prove` is the whole loop in one command. The run, then the proof of its
+/// top provable remedy: in JSON one document, the run set with the proof beside its runs.
+#[test]
+fn run_prove_profiles_then_proves_the_remedy() {
+    let env = Env::new();
+    let o = env.run(&[
+        "run",
+        "lab://throttle",
+        "-d",
+        "1s",
+        "--set",
+        "warmup=0s",
+        "--set",
+        "layers.retry.min_delay=20ms",
+        "--set",
+        "layers.retry.jitter=on",
+        "--prove",
+        "-q",
+        "-o",
+        "json",
+    ]);
+    assert!(matches!(code(&o), 0 | 3), "{}\n{}", stdout(&o), stderr(&o));
+    let v = json(&o);
+    validate("run", &v);
+    let run_id = v["runs"][0]["run_id"].as_str().unwrap();
+    let p = &v["prove"];
+    assert_eq!(p["run_id"], run_id, "{p:#}");
+    assert_eq!(p["finding"], "throttling", "{p:#}");
+    assert!(p["verdict"].is_string(), "{p:#}");
+    // The exit code is the proof's: the loop ends on its verdict.
+    assert_eq!(code(&o) == 3, p["verdict"] == "worse", "{p:#}");
+
+    // A clean run has nothing to prove: the run alone, and a warning that says so.
+    let o = env.run(&run_args(&["lab://clean"], &["--prove", "-o", "json"]));
+    assert!(matches!(code(&o), 0 | 3), "{}", stderr(&o));
+    let v = json(&o);
+    validate("run", &v);
+    assert!(v.get("prove").is_none(), "{v:#}");
+    assert!(stderr(&o).contains("nothing to prove"), "{}", stderr(&o));
+
+    // One operator only: the proof changes one run's operator.
+    let o = env.run(&run_args(&["memory://", "lab://clean"], &["--prove"]));
+    assert_eq!(code(&o), 2, "{}", stderr(&o));
+    assert!(stderr(&o).contains("--prove"), "{}", stderr(&o));
+}
+
 /// 9.2: the A/B pairs run in a balanced order (9.1 drew each pair's order alone), the result
 /// names the plan its sequential interval belongs to, and a trial that ended throttled is
 /// followed by a cool-down before the next one (the uncapped baseline of `lab://throttle`

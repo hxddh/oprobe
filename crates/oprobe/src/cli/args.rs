@@ -194,6 +194,9 @@ pub struct RunFlags {
     /// --set layers.retry.max_times=5, --set read.gap=1MiB, --set layers.cache=off
     #[arg(long = "set", value_name = "PATH=VALUE", value_parser = parse::key_value)]
     pub set: Vec<String>,
+    /// Then prove the top finding's remedy with an A/B test and print the diff (one operator)
+    #[arg(long)]
+    pub prove: bool,
     #[command(flatten)]
     pub safety: SafetyArgs,
 }

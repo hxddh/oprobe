@@ -42,6 +42,7 @@ oprobe show last --by stage -o json                   # where the time went, per
 oprobe show last --since 3s --until 8s -o json        # one time range (`range`), from the rows
 oprobe prove last throttling --objective p99 --max-duration 5m -o json   # findings[].remedy.next
 oprobe prove last --with layers.tail_cut=on --objective p99 -o json   # a change of your own
+oprobe run lab://throttle --prove -o json              # run, then prove its remedy: `prove` beside `runs`
 oprobe show --list -o json                            # history (prove trials hidden)
 oprobe show prod.oprobe -o json                       # a profile written by oprobe-trace
 ```

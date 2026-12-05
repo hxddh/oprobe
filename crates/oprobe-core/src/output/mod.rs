@@ -197,7 +197,7 @@ impl Output {
     }
 
     /// A warning: stderr (even with `-q`) and a `log` event.
-    pub(crate) fn warn(&self, msg: impl Into<String>) {
+    pub fn warn(&self, msg: impl Into<String>) {
         let msg = crate::util::strip_url_credentials(&msg.into());
         if let Ok(mut w) = self.warned.lock() {
             w.push(crate::report::style::strip_ansi(&msg));

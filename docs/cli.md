@@ -38,6 +38,15 @@ operator file ([`op.toml`](operator.md), the recommended way to describe your op
 from the config file's `[operators.NAME]` also works. A URL's path is the root, percent-decoded
 (`s3://bucket/my%20data` is the prefix `my data`); a `?root=` beside a path is refused.
 
+**The loop in one command**
+
+| Flag | Meaning |
+|---|---|
+| `--prove` | after the run, prove the remedy of its first provable finding (the finding its `next` names) with the defaults of [`prove`](#oprobe-prove-run-finding), and print the proof and the diff; one operator only (exit 2 for several). The exit code is the proof's. With nothing to prove, a warning says so and the run stands alone. `-o json` prints one document: the run set with the proof as its `prove` |
+
+In a terminal, a plain `run` whose run has a provable finding asks "prove it now? [Y/n]" after
+the brief (not with `--non-interactive`, `-q` or `-o json`).
+
 **Workload** ([concepts](concepts.md#workload))
 
 | Flag | Meaning |
@@ -69,6 +78,7 @@ config file sets defaults. Ctrl-C, SIGTERM and SIGHUP stop a run the same way (e
 
 ```bash
 oprobe run s3://bucket/oprobe
+oprobe run lab://throttle --prove
 oprobe run op.toml --preset range-reads -c 16 -d 1m
 oprobe run s3://a/x 'r2://b/x?account_id=ACCOUNT_ID' --set layers.concurrent_limit.http=32
 oprobe run prod --existing data/2026/ --max-requests 50000

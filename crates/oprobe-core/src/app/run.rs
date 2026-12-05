@@ -64,9 +64,34 @@ pub struct RunSet {
     /// what finished and the partial run it cut short, all saved.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<crate::errors::ErrorBody>,
+    /// `run --prove`: the proof of the run's top provable remedy (absent when there was none).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prove: Option<Box<super::prove::ProveOutput>>,
 }
 
 impl RunSet {
+    /// What `run --prove` proves: the run's id and its first finding whose remedy a prove
+    /// can A/B test (the one the run's `next` names). `None` for several runs, a run a
+    /// budget cut short, or a run with no such finding.
+    pub fn provable(&self) -> Option<(String, String)> {
+        let [one] = self.runs.as_slice() else {
+            return None;
+        };
+        if self.error.is_some() || one.breach.is_some() {
+            return None;
+        }
+        one.report
+            .findings
+            .iter()
+            .find(|f| {
+                f.remedy
+                    .next
+                    .as_deref()
+                    .is_some_and(|n| n.starts_with("oprobe prove"))
+            })
+            .map(|f| (one.run_id.clone(), f.code.to_string()))
+    }
+
     /// The runs, with the comparison when there are several.
     pub(crate) fn new(runs: Vec<RunOutput>) -> Self {
         let comparison = (runs.len() > 1).then(|| {
@@ -81,12 +106,16 @@ impl RunSet {
             runs,
             comparison,
             error,
+            prove: None,
         }
     }
 }
 
 impl CommandOutput for RunSet {
     fn next(&self) -> Vec<crate::output::NextStep> {
+        if let Some(p) = &self.prove {
+            return p.next();
+        }
         match self.runs.as_slice() {
             [one] => one.next(),
             _ => vec![crate::app::next::list_runs()],
@@ -95,7 +124,11 @@ impl CommandOutput for RunSet {
 
     fn text(&self) -> String {
         let Some(cmp) = &self.comparison else {
-            return self.runs.iter().map(|r| r.text()).collect();
+            let mut o: String = self.runs.iter().map(|r| r.text()).collect();
+            if let Some(p) = &self.prove {
+                o += &p.text();
+            }
+            return o;
         };
         // Side by side: one row per operator, then each operator's top finding.
         let rows: Vec<Vec<String>> = cmp
@@ -160,6 +193,10 @@ impl CommandOutput for RunSet {
     fn exit_code(&self) -> u8 {
         if let Some(e) = &self.error {
             return e.exit_code();
+        }
+        // The loop ends on the proof's verdict.
+        if let Some(p) = &self.prove {
+            return p.exit_code();
         }
         self.runs.iter().map(|r| r.exit_code()).max().unwrap_or(0)
     }

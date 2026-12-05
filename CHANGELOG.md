@@ -29,6 +29,13 @@ accumulate here.
   A proof whose objective decides while the other metric still leans worse, undecided, runs on
   until it can tell.
 
+### Added
+
+- **`run --prove`: the loop in one command.** The run, then the proof of its first provable
+  finding's remedy and the diff: in a terminal one after the other, in JSON one document (the
+  run set's new `prove`). The exit code is the proof's. In a terminal, a plain `run` with a
+  provable finding asks "prove it now? [Y/n]" after the brief.
+
 ### Changed
 
 - **One dataset per prove:** the first trial generates it under the prove's own prefix and every
