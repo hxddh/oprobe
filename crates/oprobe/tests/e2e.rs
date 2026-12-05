@@ -1183,7 +1183,9 @@ fn a_prove_shares_one_dataset_and_leaves_nothing() {
     let json = |o: std::process::Output| -> serde_json::Value {
         assert!(
             o.status.code().is_some_and(|c| c == 0 || c == 3),
-            "{}",
+            "exit {:?}\nstdout: {}\nstderr: {}",
+            o.status.code(),
+            String::from_utf8_lossy(&o.stdout),
             String::from_utf8_lossy(&o.stderr)
         );
         serde_json::from_slice(&o.stdout).unwrap()
