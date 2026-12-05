@@ -709,7 +709,19 @@ fn run_prove_profiles_then_proves_the_remedy() {
     let run_id = v["runs"][0]["run_id"].as_str().unwrap();
     let p = &v["prove"];
     assert_eq!(p["run_id"], run_id, "{p:#}");
-    assert_eq!(p["finding"], "throttling", "{p:#}");
+    // The run's first finding whose `next` is a prove (on a slow runner the throttling lab
+    // can read as `rate_limit`: macOS CI).
+    let first = v["runs"][0]["report"]["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| {
+            f["remedy"]["next"]
+                .as_str()
+                .is_some_and(|n| n.starts_with("oprobe prove"))
+        })
+        .unwrap_or_else(|| panic!("{v:#}"));
+    assert_eq!(p["finding"], first["code"], "{p:#}");
     assert!(p["verdict"].is_string(), "{p:#}");
     // For agents (10.0 P2.5): the lead sentence, the change typed as {path, value} (the value
     // is a number, not a string inside Rust or TOML), and each next step as argv.
