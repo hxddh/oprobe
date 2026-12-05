@@ -23,7 +23,7 @@ use crate::guard::Guard;
 use crate::trace::{OpCompletion, OpScope, OpenLoopStats, Phase, Recorder, Snapshot, TraceRows};
 
 /// Cooperative cancellation shared with signal handlers, the app and the budget guard.
-/// Cancelling stops new work, and the [`super::gate`] cuts the requests in flight.
+/// Cancelling stops new work, and the `super::gate` cuts the requests in flight.
 #[derive(Clone, Debug, Default)]
 pub struct Cancel(Arc<CancelState>);
 
@@ -48,11 +48,11 @@ impl Cancel {
         self.0.cancelled.load(Ordering::Acquire)
     }
     /// When the run was cancelled (`None`: it was not).
-    pub fn cancelled_at(&self) -> Option<Instant> {
+    pub(crate) fn cancelled_at(&self) -> Option<Instant> {
         self.0.at.get().copied()
     }
     /// Resolves once [`Cancel::cancel`] has been called (at once: every waiter is woken).
-    pub async fn cancelled(&self) {
+    pub(crate) async fn cancelled(&self) {
         let woken = self.0.wake.notified();
         tokio::pin!(woken);
         // Registered before the flag is read: a cancellation in between still wakes it.
@@ -135,16 +135,21 @@ pub struct RunOptions {
     pub rate: Option<f64>,
     /// Capture await-tree call stacks of slow operations.
     pub trace_slow_ops: bool,
+    /// End each window at its deadline: an operation still in flight there is dropped (in the
+    /// measured window its latency is recorded as censored at the deadline, a lower bound)
+    /// instead of the window draining it. A prove trial ends this way; a profile drains.
+    pub censor_at_end: bool,
 }
 
 impl RunOptions {
-    pub fn from_profile(p: &Profile) -> Self {
+    pub(crate) fn from_profile(p: &Profile) -> Self {
         Self {
             duration: p.workload.duration.get(),
             warmup: p.workload.warmup.get(),
             max_ops: p.workload.max_ops,
             rate: p.workload.rate,
             trace_slow_ops: true,
+            censor_at_end: false,
         }
     }
 }
@@ -160,7 +165,7 @@ pub type ProgressFn = Arc<dyn Fn(Progress) + Send + Sync>;
 
 /// How a [`Session`] is opened (safety rails and trace settings).
 #[derive(Clone, Debug)]
-pub struct SessionOptions {
+pub(crate) struct SessionOptions {
     /// Object prefix the run writes under (default: `oprobe-run-<new run id>/`).
     pub run_prefix: Option<String>,
     /// Budgets enforced live (requests, bytes, cost, duration).
@@ -171,6 +176,9 @@ pub struct SessionOptions {
     pub preflight: bool,
     /// Warmed [`opendal::layers::TailCutLayer`] reused across candidate trials of one prove.
     pub tail_cut: Option<opendal::layers::TailCutLayer>,
+    /// Where a generated dataset is kept for reuse by the next session (one prove's trials
+    /// share theirs); its owner deletes it. `None`: under the run prefix, deleted with it.
+    pub dataset_root: Option<String>,
 }
 
 impl Default for SessionOptions {
@@ -181,6 +189,7 @@ impl Default for SessionOptions {
             trace_max_requests: crate::trace::DEFAULT_MAX_REQUESTS,
             preflight: true,
             tail_cut: None,
+            dataset_root: None,
         }
     }
 }
@@ -228,7 +237,7 @@ impl Session {
     /// A run that is stopped while it opens (Ctrl-C, a signal, Stop) fails as
     /// `run.interrupted`, whatever the request the gate cut made of it: 9.2 reported the cut
     /// preflight probe, "cannot list the target", with a hint to check the credentials.
-    pub async fn open_with(
+    pub(crate) async fn open_with(
         profile: Profile,
         cancel: Cancel,
         progress: ProgressFn,
@@ -344,6 +353,42 @@ impl Session {
                 .into());
             }
         }
+        // So is a dataset whose upload alone would spend the request budget: the run would
+        // stop before its window (10.0 P2.2). One request per object, or its parts of ~8 MiB
+        // with the multipart upload's create and complete.
+        if needs_objects
+            && spec.existing_prefix.is_none()
+            && !spec.persist
+            && let Some(g) = opts.guard.as_ref()
+            && let Some(max) = g.max_requests()
+        {
+            let part = 8u64 << 20;
+            let needs: u64 = (0..spec.objects.max(1))
+                .map(|i| {
+                    let size = match &spec.size_dist {
+                        Some(d) => d.size_of(profile.workload.seed, i),
+                        None => spec.object_size.0,
+                    };
+                    match size.div_ceil(part).max(1) {
+                        1 => 1,
+                        parts => parts + 2,
+                    }
+                })
+                .fold(0u64, u64::saturating_add);
+            let left = max.saturating_sub(g.usage().0);
+            if needs >= left {
+                return Err(crate::errors::OprobeError::new(
+                    crate::errors::ErrorCode::SafetyBudgetExceeded,
+                    format!(
+                        "the dataset upload alone needs {needs} requests, and the request budget leaves {left} of {max}"
+                    ),
+                )
+                .with_hint(format!(
+                    "raise --max-requests well above {needs} (`--dry-run` estimates the whole run), or lower --objects"
+                ))
+                .into());
+            }
+        }
         let p2 = progress.clone();
         let dataset = Dataset::prepare(
             super::dataset::Via {
@@ -353,7 +398,7 @@ impl Session {
             },
             &spec,
             profile.workload.seed,
-            &run_prefix,
+            (&run_prefix, opts.dataset_root.as_deref()),
             needs_objects,
             &cancel,
             &move |m| p2(Progress::Message(m)),
@@ -406,12 +451,12 @@ impl Session {
     /// Stream every row of the next [`Session::run`] window to `sink` (the run file, written
     /// while the run is in progress); the in-memory sample then keeps at most
     /// [`crate::store::runfile::STREAM_MEMORY_ROWS`] rows.
-    pub fn stream_rows(&self, sink: Arc<dyn crate::trace::RowSink>) {
+    pub(crate) fn stream_rows(&self, sink: Arc<dyn crate::trace::RowSink>) {
         *self.row_sink.lock().unwrap_or_else(|e| e.into_inner()) = Some(sink);
     }
 
     /// The budget guard, when the session has one.
-    pub fn guard(&self) -> Option<&Arc<Guard>> {
+    pub(crate) fn guard(&self) -> Option<&Arc<Guard>> {
         self.guard.as_ref()
     }
 
@@ -470,6 +515,7 @@ impl Session {
             state: super::workloads::WorkloadState::new(self.capability, &self.mix),
             aborts: self.aborts.clone(),
             cancel: self.cancel.clone(),
+            service: Default::default(),
         });
 
         // Background sampler: slow-op call stacks, client CPU/RSS, live snapshots.
@@ -492,9 +538,9 @@ impl Session {
                     rec.sample_trees(rec.current_p90_us().max(2_000));
                     rec.sample_series();
                     if n.is_multiple_of(50)
-                        && let Some((pct, rss)) = cpu.sample()
+                        && let Some((cpu_ratio, rss)) = cpu.sample()
                     {
-                        rec.update_client(pct, rss);
+                        rec.update_client(cpu_ratio, rss);
                     }
                     if n.is_multiple_of(12)
                         && let Some(cb) = &progress
@@ -520,6 +566,19 @@ impl Session {
                     tree.as_ref(),
                 )
                 .await?;
+                // A warmup cut at its deadline dropped its operations, and their uploads abort
+                // on their own tasks: they finish before the measured window starts.
+                // A warmup cut at its deadline dropped its operations, and their uploads abort
+                // on their own tasks: they finish before the measured window starts.
+                self.aborts.settle(&self.cancel).await;
+                // The service is still serving the requests the cut dropped.
+                let wait = ctx.service.wait_after_cut();
+                if !wait.is_zero() {
+                    tokio::select! {
+                        _ = tokio::time::sleep(wait) => {}
+                        _ = self.cancel.cancelled() => {}
+                    }
+                }
             }
             recorder.set_phase(Phase::Measure);
             let probe = super::selfobs::SelfProbe::start();
@@ -638,6 +697,9 @@ impl Session {
             }
         };
         let seed = self.profile.workload.seed ^ (trial << 32) ^ if measured { 0x5eed } else { 0 };
+        // A window that ends at its deadline cuts what is still in flight there: the measured
+        // window censors it, and the warmup's operations, never measured, are just dropped.
+        let cutoff = (opts.censor_at_end && max_ops.is_none()).then_some(deadline);
 
         let rate = opts.rate.or_else(|| {
             self.profile
@@ -682,6 +744,7 @@ impl Session {
                                 &mut rng,
                                 slot,
                                 Instant::now(),
+                                cutoff,
                                 false,
                                 in_window,
                                 &rec,
@@ -859,6 +922,7 @@ impl Session {
                             &mut op_rng,
                             lease.1,
                             intended,
+                            cutoff,
                             true,
                             in_window,
                             &rec,
@@ -960,7 +1024,7 @@ impl Session {
     /// ([`super::upload::SETTLE_GRACE`]); the uploads that could not be aborted, or could not
     /// be waited for, are named in the summary's error.
     /// The paths of the uploads that could not be aborted (named in [`Self::close`]'s error).
-    pub fn unaborted_uploads(&self) -> Vec<String> {
+    pub(crate) fn unaborted_uploads(&self) -> Vec<String> {
         self.aborts.unaborted()
     }
 
@@ -1010,6 +1074,7 @@ async fn run_one(
     rng: &mut SmallRng,
     slot: u64,
     intended: Instant,
+    cutoff: Option<Instant>,
     open_loop: bool,
     measured: bool,
     rec: &Arc<Recorder>,
@@ -1037,11 +1102,27 @@ async fn run_one(
             Job::Mix(kind) => execute(ctx, kind, rng, slot, &mut key).await,
         }
     });
-    let res = match tree {
-        Some(reg) => {
-            scope.set_tree_registry(reg.clone());
-            reg.register(scope.id, name).instrument(fut).await
+    let fut = async {
+        match tree {
+            Some(reg) => {
+                scope.set_tree_registry(reg.clone());
+                reg.register(scope.id, name).instrument(fut).await
+            }
+            None => fut.await,
         }
+    };
+    // Cut at `cutoff`: the operation is dropped where it is (its requests are cancelled as a
+    // timeout cancels them) and its latency is censored there, a lower bound.
+    let res = match cutoff {
+        Some(at) => match tokio::time::timeout_at(at.into(), fut).await {
+            Ok(r) => r,
+            Err(_) => {
+                let lower_us = at.saturating_duration_since(intended).as_micros() as u64;
+                rec.censor_op(measured, scope.id, lower_us, &scope.take());
+                ctx.service.note_cut();
+                return Outcome::Censored;
+            }
+        },
         None => fut.await,
     };
     let latency_us = intended.elapsed().as_micros() as u64;
@@ -1062,6 +1143,7 @@ async fn run_one(
         }
     };
     let data = scope.take();
+    ctx.service.served(&data.requests);
     let name = if name == "write"
         && data.requests.iter().any(|r| {
             matches!(
@@ -1100,6 +1182,8 @@ enum Outcome {
     Ended,
     /// The run's cancellation stopped it.
     Stopped,
+    /// The window ended first ([`RunOptions::censor_at_end`]): its latency is censored.
+    Censored,
 }
 
 /// What one arrival runs: an operation of the mix.
@@ -1254,7 +1338,86 @@ mod tests {
             max_ops: None,
             rate,
             trace_slow_ops: false,
+            censor_at_end: false,
         }
+    }
+
+    /// v10 P1.1: a prove trial ends at its window. An operation still in flight at the deadline
+    /// is cut and censored there (a lower bound), and the window does not wait for it.
+    #[tokio::test]
+    async fn a_window_that_censors_at_its_end_does_not_wait_for_stragglers() {
+        let lab = crate::lab::LabServer::spawn("127.0.0.1:0", crate::lab::LabConfig::default())
+            .await
+            .unwrap();
+        let mut p = lab.profile("b");
+        p.workload = profile("memory://").workload;
+        p.workload.concurrency = 4;
+        p.operator.set("layers.retry", "off").unwrap();
+        let s = Session::open(p, Cancel::new(), quiet()).await.unwrap();
+        // Every 2nd request answers after 5 s, once the dataset is in place.
+        lab.update_faults(crate::lab::LabConfig {
+            straggler_every_n: 2,
+            straggler_delay: Duration::from_secs(5),
+            ..Default::default()
+        });
+        let knobs = Knobs::of(&s.profile);
+        let mut o = opts(400, None);
+        // The warmup ends at its deadline too: its operations are not measured, and draining
+        // them (a 1 s retry backoff doubling) took most of a 1 s trial's 3 s overhead.
+        o.warmup = Duration::from_millis(300);
+        o.censor_at_end = true;
+        let t = Instant::now();
+        let snap = s.run(&knobs, &o, None).await.unwrap();
+        let took = t.elapsed();
+        lab.update_faults(crate::lab::LabConfig::default());
+        s.close().await;
+        assert!(took < Duration::from_secs(3), "the window waited: {took:?}");
+        assert!(snap.summary.censored_ops >= 1, "{:?}", snap.summary);
+        assert_eq!(snap.summary.inflight_ops, 0, "{:?}", snap.summary);
+        // A censored latency is the time to the deadline: the tail is a lower bound near it.
+        assert!(
+            snap.summary.latency.max >= 250.0,
+            "{:?}",
+            snap.summary.latency
+        );
+        assert!(
+            snap.summary.latency.max < 2_000.0,
+            "{:?}",
+            snap.summary.latency
+        );
+    }
+
+    /// v10 P1.1: a cut warmup does not throttle the measured window. What the warmup cut at
+    /// its deadline goes on at the service: the writes abort their uploads on tasks of their
+    /// own, and the requests the client dropped are still being served. A measured window that
+    /// started at once met both past the operator's in-flight cap, and a cap at
+    /// `lab://throttle`'s limit of 8 was throttled in some trials (up to 5 % of a 1 s trial's
+    /// requests), so a prove sized the cap one below the limit.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_cut_warmup_leaves_the_service_settled_for_the_window() {
+        let lab =
+            crate::lab::LabServer::spawn("127.0.0.1:0", crate::lab::Scenario::Throttle.config())
+                .await
+                .unwrap();
+        let mut p = lab.profile("b");
+        p.workload = profile("memory://").workload;
+        // Writes: a cut write aborts its upload on a task of its own.
+        p.workload.preset = crate::config::Preset::SmallFiles;
+        p.workload.concurrency = 64;
+        p.operator.set("layers.retry", "off").unwrap();
+        p.operator.set("layers.concurrent_limit.http", "8").unwrap();
+        let s = Session::open(p, Cancel::new(), quiet()).await.unwrap();
+        let knobs = Knobs::of(&s.profile);
+        let mut o = opts(1000, None);
+        o.warmup = Duration::from_millis(300);
+        o.censor_at_end = true;
+        let mut ratios = Vec::new();
+        for _ in 0..6 {
+            let snap = s.run(&knobs, &o, None).await.unwrap();
+            ratios.push(snap.summary.throttled_request_ratio);
+        }
+        s.close().await;
+        assert!(ratios.iter().all(|r| *r == 0.0), "throttled: {ratios:?}");
     }
 
     /// 9.5 C1: a write the client timed out but the server stored is not `corrupted`. Writes
@@ -1317,25 +1480,32 @@ mod tests {
         assert!(!sched.open_loop);
     }
 
-    /// 9.5 C6: an open loop that is stopped misses no arrival that was due after the stop:
-    /// its samples are its operations. The window ended when the loop noticed the stop, and
-    /// the next arrival counted as missed, at 1 µs.
+    /// 9.5 C6: an open loop that is stopped misses no arrival that was due after the stop.
+    /// The window ended when the loop noticed the stop, and the next arrival counted as missed,
+    /// at 1 µs. Arrivals due before the stop that a late timer had not started yet are missed
+    /// rightly (macOS CI: the timer woke 86 ms late, and 2 of the 14 were): the arrivals counted
+    /// are at most those due by the stop, and each is an operation or a missed arrival.
     #[tokio::test]
     async fn a_stopped_open_loop_misses_no_arrival_after_the_stop() {
         let p = profile("memory://");
         let cancel = Cancel::new();
         let s = Session::open(p, cancel.clone(), quiet()).await.unwrap();
         let knobs = Knobs::of(&s.profile);
+        let (stop_ms, rate) = (330u64, 40.0);
         let stop = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(330)).await;
+            tokio::time::sleep(Duration::from_millis(stop_ms)).await;
             cancel.cancel();
         });
-        let snap = s.run(&knobs, &opts(5_000, Some(40.0)), None).await.unwrap();
+        let snap = s.run(&knobs, &opts(5_000, Some(rate)), None).await.unwrap();
         stop.await.unwrap();
         let ol = snap.open_loop.clone().expect("open-loop stats");
-        assert_eq!(ol.missed, 0, "{ol:?}");
+        // Arrivals at 0, 25, …, 325 ms are due by the stop (the window starts after the timer).
+        let due_by_stop = (stop_ms as f64 * rate / 1000.0).floor() as u64 + 1;
+        assert!(ol.intended_count <= due_by_stop, "{ol:?}");
+        assert_eq!(ol.intended_count, snap.summary.ops + ol.missed, "{ol:?}");
         assert_eq!(
-            snap.summary.latency.count, snap.summary.ops,
+            snap.summary.latency.count,
+            snap.summary.ops + ol.missed,
             "{:?}",
             snap.summary
         );
@@ -1392,16 +1562,12 @@ mod tests {
         // Most arrivals never ran, and their latency is only known to be at least their wait:
         // the run fails its checks with no limit set (9.1 looked at the completed operations
         // alone and passed).
-        let sla = crate::config::Sla {
-            max_error_rate: 1.0,
-            ..Default::default()
-        };
-        let verdict = crate::analysis::diagnosis::check_sla(&snap, &sla);
-        assert_eq!(verdict.breaches.len(), 1, "{verdict:?}");
-        assert!(
-            verdict.breaches[0].contains("scheduled arrivals never completed"),
-            "{verdict:?}"
-        );
+        let problems = crate::analysis::diagnosis::run_problems(&snap);
+        let stalled: Vec<_> = problems
+            .iter()
+            .filter(|p| p.contains("scheduled arrivals never completed"))
+            .collect();
+        assert_eq!(stalled.len(), 1, "{problems:?}");
         let stalled = crate::analysis::censoring::StalledOpenLoop::of(
             snap.open_loop.as_ref(),
             snap.summary.latency.p99,

@@ -4,6 +4,85 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## Unreleased — 10.0
+
+The plan is `docs/design/v10.md`. 10.0 is released with OpenDAL 0.60; until then the milestones
+accumulate here.
+
+### Changed (breaking)
+
+- **The SLA is gone.** `verdict.problems` (fixed checks: corrupted data, errors over 1 %, no
+  operation, a stalled open loop) replaces `report.sla`, `verdict.sla`, the `sla.*` keys and
+  `--fail-on`.
+- **Shares are ratios (0–1):** every `*_pct` field is now `*_ratio`; the cost-model leftovers
+  (`monthly_usd`) are removed.
+- **A prove trial ends at its window.** An operation still in flight at the deadline is cut and
+  its latency is censored there (a lower bound), in both arms, instead of the trial waiting for
+  it. `summary.censored_ops_count` and `trials[].censored_ops_count` count them; a censored p99
+  prints as "≥". The requests a cut operation made still count. The warmup ends at its deadline
+  too (draining its retry backoffs took most of a trial's overhead); the measured window then
+  waits for the cut writes' aborts and about one service time, so what the cut left at the
+  service does not throttle it.
+- **`trade_off` verdict:** an improvement whose other performance metric (goodput on a p99
+  objective, the p99 on a goodput one) regresses beyond its own interval is a `trade_off`, with a
+  note naming the cost. 9.12 called a rate cap "improved on p99 −78 %" while goodput fell 22 %.
+  A proof whose objective decides while the other metric still leans worse, undecided, runs on
+  until it can tell.
+
+### Added
+
+- **`run --prove`: the loop in one command.** The run, then the proof of its first provable
+  finding's remedy and the diff: in a terminal one after the other, in JSON one document (the
+  run set's new `prove`). The exit code is the proof's. In a terminal, a plain `run` with a
+  provable finding asks "prove it now? [Y/n]" after the brief.
+
+- **The loop has an end.** A run of a proven operator, on the proof's workload, says "verified:
+  matches the proof" (or how far short it fell) and suggests no further prove; `-o json` gives the
+  run's `verified`.
+
+- **Typed output for agents:** a prove's JSON carries its `lead` sentence and the change as
+  `settings` (`[{path, value}]`, numbers and booleans typed; until now the value lived only in
+  strings of Rust and TOML), and every `next` step carries its `argv`.
+
+### Changed
+
+- **Plain words first.** A prove leads with one sentence: "Set `layers.concurrent_limit.http = 8`:
+  p99 ≥ 252ms → 64.0ms, goodput unchanged, high confidence." The interval, pairs, noise, sizing,
+  secondary metrics and notes moved behind the new `prove --detail` (and `show PROVE_ID`). A
+  companion setting the operator already has (`layers.retry.jitter` when it is on) is no longer
+  part of the change.
+- **Ctrl-C keeps what the run is sure of.** An interrupted run with a second or more of its window
+  keeps its medium- and high-confidence findings, and `prove` takes it, as a budget-stopped run
+  already did. 9.x discarded a 4.8 s run of 4 818 operations as `invalid_run`. A partial run of
+  either kind drops its low-confidence leads, which needed the rest of the window. A shorter run,
+  or one a fatal error ended, still leads with `invalid_run`.
+- **A budget too small is refused upfront**, with the size it needs: a `--max-duration` shorter
+  than the warmup and a second of the window, or a dataset whose upload alone would spend
+  `--max-requests`. 9.x started the run and saved a partial one too short to judge.
+- **One dataset per prove:** the first trial generates it under the prove's own prefix and every
+  later trial reads it; the prove deletes it when it ends (a killed prove's is swept by the next
+  run against the target).
+- **1 s trials, up to 12 pairs:** `prove` defaults to `--trial 1s` and `--pairs 12` (were 2 s and
+  6). A trial now costs about its window plus 0.5 s, so the same budget buys twice the pairs, and
+  a close call decides instead of ending `inconclusive`.
+- **One baseline:** when the run's slowest operations outlived a trial, the prove says why its A
+  trials show a shorter tail and fewer errors than the run (a note names the run's p99, its
+  longest operation and the errors that came after a trial's window), instead of disagreeing
+  silently.
+- **Sizing tolerates chance:** a trial is over `--max-throttle` only beyond chance (z > 2), as
+  the verdict judges it: 3 throttled answers in 1 300 no longer refuse a cap at the limit.
+- **Fit-first sizing:** a fitted in-flight, rate or bandwidth limit is tested with one step above
+  it (2 trials) instead of a bracket search (5–6); a fit that proves too high falls back to the
+  search.
+- **Internals:** one field registry for `--set`, the app's editor and the diff; one stats kernel
+  for every quantile; oprobe-core's public surface cut from 1444 to 543 items.
+
+### Fixed
+
+- **Serial ranges beside a lagging client:** a scheduling lag just over the saturation threshold
+  (5.38 ms at 9 % CPU on macOS CI) dropped `small_ranges` whose first bytes took about 20 ms. It
+  stands now while the lag is below half its mean time to first byte.
+
 ## v9.12.0 — 2026-12-03
 
 `docs/design/v10-plan.md`: the evaluation of oprobe 10 and of what the dependencies now offer. 9.12

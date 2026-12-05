@@ -7,20 +7,20 @@
 //! `CreateMultipartUpload` loses the upload id. A `select!`, a timeout around an operation, a
 //! `try_join` whose sibling failed or an aborted task all drop futures.
 //!
-//! So every writer the engine opens is owned by an [`Upload`], and **no call of the writer is
+//! So every writer the engine opens is owned by an `Upload`, and **no call of the writer is
 //! ever dropped**: each one runs on a task of its own (OpenDAL's executor, so its requests
 //! stay attributed to the operation), which
 //!
 //! - aborts the upload itself when the call fails (an error, a timeout, a tail cut, a request
-//!   the budget or a cancellation stopped at the [`super::gate`]), before the caller hears of
+//!   the budget or a cancellation stopped at the `super::gate`), before the caller hears of
 //!   the failure;
 //! - aborts the upload when the caller is gone by the time the call returns (its future was
 //!   dropped): nobody is left to complete it.
 //!
 //! An `Upload` dropped between two calls aborts on a task as well. The session awaits all of
-//! these tasks ([`Aborts::settle`]) before it cleans up. Once the run is cancelled that wait is
-//! bounded ([`SETTLE_GRACE`]): the gate has cut every request by then, so a task that still
-//! runs is stuck, and the uploads of such tasks are reported ([`Aborts::failure`]) instead of
+//! these tasks (`Aborts::settle`) before it cleans up. Once the run is cancelled that wait is
+//! bounded (`SETTLE_GRACE`): the gate has cut every request by then, so a task that still
+//! runs is stuck, and the uploads of such tasks are reported (`Aborts::failure`) instead of
 //! being waited for with the cleanup never starting.
 
 use std::collections::BTreeMap;
@@ -41,7 +41,7 @@ const ABORT_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a cancelled run waits for its upload tasks: what the slowest of them may take
 /// once the gate has stopped its requests (an upload being created has its grace period, then
 /// the abort its timeout), and a margin.
-pub const SETTLE_GRACE: Duration =
+pub(crate) const SETTLE_GRACE: Duration =
     Duration::from_secs(super::gate::CREATE_GRACE.as_secs() + ABORT_TIMEOUT.as_secs() + 5);
 
 /// How many uploads [`Aborts::failure`] names.
@@ -50,7 +50,7 @@ const NAMED_FAILURES: usize = 3;
 /// The upload tasks of one session: those still running, and the uploads that could not be
 /// aborted.
 #[derive(Clone, Default)]
-pub struct Aborts(Arc<State>);
+pub(crate) struct Aborts(Arc<State>);
 
 #[derive(Default)]
 struct State {
@@ -102,7 +102,7 @@ pub fn open_uploads() -> Vec<String> {
 /// Record the writes still open for the next run, from the first stop signal until the process
 /// ends, each time they change ([`crate::store::pending::note_open_uploads`]). A supervisor
 /// kills with no second signal (`docker stop` after 10 s, Kubernetes after 30 s, both inside
-/// [`SETTLE_GRACE`]): 9.7 recorded them only on a second one (9.8 E1).
+/// `SETTLE_GRACE`): 9.7 recorded them only on a second one (9.8 E1).
 pub async fn keep_open_uploads_noted() {
     loop {
         crate::store::pending::note_open_uploads(&open_uploads());
@@ -111,7 +111,7 @@ pub async fn keep_open_uploads_noted() {
 }
 
 impl Aborts {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let a = Self::default();
         let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
         live.retain(|w| w.strong_count() > 0);
@@ -121,7 +121,7 @@ impl Aborts {
 
     /// The layer to put beneath the measured layers of every operator whose writers these
     /// uploads own ([`super::shield`]).
-    pub fn shield_layer(&self) -> super::shield::AbortShieldLayer {
+    pub(crate) fn shield_layer(&self) -> super::shield::AbortShieldLayer {
         super::shield::AbortShieldLayer::new(self.0.shields.clone())
     }
 
@@ -198,7 +198,7 @@ impl Aborts {
     /// of the tasks still running then are reported by [`Aborts::failure`] and no longer waited
     /// for (by this call or a later one). 9.2 waited without a bound: a task stuck after Ctrl-C
     /// kept the run from ever reaching its cleanup.
-    pub async fn settle(&self, cancel: &Cancel) {
+    pub(crate) async fn settle(&self, cancel: &Cancel) {
         let idle = async {
             loop {
                 let idle = self.0.idle.notified();
@@ -256,7 +256,7 @@ impl Aborts {
     }
 
     /// The paths of the uploads that could not be aborted so far.
-    pub fn unaborted(&self) -> Vec<String> {
+    pub(crate) fn unaborted(&self) -> Vec<String> {
         self.0
             .unaborted
             .lock()
@@ -267,7 +267,7 @@ impl Aborts {
     /// What is wrong with the uploads that could not be aborted so far (`None`: every abort
     /// went through), naming them: their parts stay on the target, billed, until the upload is
     /// aborted, and deleting objects does not remove them.
-    pub fn failure(&self) -> Option<String> {
+    pub(crate) fn failure(&self) -> Option<String> {
         let failed = self.0.failed.lock().unwrap_or_else(|e| e.into_inner());
         if failed.is_empty() {
             return None;
@@ -284,7 +284,7 @@ impl Aborts {
 }
 
 /// A [`Writer`] whose multipart upload is aborted unless [`Upload::close`] succeeds.
-pub struct Upload {
+pub(crate) struct Upload {
     /// `None` while a call runs, and once the upload has ended.
     writer: Option<Writer>,
     path: String,
@@ -308,7 +308,7 @@ fn ended() -> opendal::Error {
 
 impl Upload {
     /// Own `writer`, a writer of `op` for `path`.
-    pub fn new(op: &Operator, writer: Writer, path: &str, aborts: &Aborts) -> Self {
+    pub(crate) fn new(op: &Operator, writer: Writer, path: &str, aborts: &Aborts) -> Self {
         Self {
             writer: Some(writer),
             path: path.to_owned(),
@@ -344,12 +344,12 @@ impl Upload {
     }
 
     /// Write `data`; a failure aborts the upload.
-    pub async fn write(&mut self, data: impl Into<Buffer>) -> opendal::Result<()> {
+    pub(crate) async fn write(&mut self, data: impl Into<Buffer>) -> opendal::Result<()> {
         self.call(Call::Write(data.into())).await.map(|_| ())
     }
 
     /// Write `data` in pieces of `piece` bytes (what a streaming application hands a writer).
-    pub async fn write_in_pieces(
+    pub(crate) async fn write_in_pieces(
         &mut self,
         data: bytes::Bytes,
         piece: usize,
@@ -365,7 +365,7 @@ impl Upload {
     }
 
     /// Complete the upload; a failure aborts it.
-    pub async fn close(mut self) -> opendal::Result<Metadata> {
+    pub(crate) async fn close(mut self) -> opendal::Result<Metadata> {
         self.call(Call::Close).await?.ok_or_else(ended)
     }
 }

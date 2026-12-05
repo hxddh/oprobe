@@ -42,6 +42,7 @@ oprobe show last --by stage -o json                   # where the time went, per
 oprobe show last --since 3s --until 8s -o json        # one time range (`range`), from the rows
 oprobe prove last throttling --objective p99 --max-duration 5m -o json   # findings[].remedy.next
 oprobe prove last --with layers.tail_cut=on --objective p99 -o json   # a change of your own
+oprobe run lab://throttle --prove -o json              # run, then prove its remedy: `prove` beside `runs`
 oprobe show --list -o json                            # history (prove trials hidden)
 oprobe show prod.oprobe -o json                       # a profile written by oprobe-trace
 ```
@@ -72,9 +73,11 @@ race on the same workload. Workload: `--preset small-files|large-objects|range-r
   the bottleneck); also `errors` (→ `layers.retry.min_delay` + `layers.retry.jitter` when retries
   recovered the failures, raise `layers.throttle.burst` when ThrottleLayer refused writes larger
   than it, else none) and `invalid_run`.
-- `prove` (`oprobe.prove/9`): `verdict` (`improved`, `worse`, `inconclusive`), `objective`,
+- `prove` (`oprobe.prove/9`): `verdict` (`improved`, `trade_off`, `worse`, `inconclusive`), `objective`,
   `objective_delta` (estimate with interval), `pairs_count`, `secondary[]` (shown, never
-  decisive) and `diff` with the change as `rust` and `toml`. Hand the user the diff only when
+  decisive), `lead` (the result in one sentence), `settings` (the change typed:
+  `[{path, value}]`) and `diff` with the change as `rust` and `toml`. Every result's `next[]`
+  gives each step as `cli` and as `argv`. Hand the user the diff only when
   `verdict` is `improved`: otherwise the change is not proven (the text says so, and the JSON
   keeps the diff for reference). `--objective` defaults to the finding's own (p99 for
   `throttling` and `rate_limit`, goodput otherwise).

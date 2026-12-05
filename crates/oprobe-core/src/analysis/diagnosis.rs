@@ -4,7 +4,6 @@
 use serde::{Deserialize, Serialize};
 
 use super::censoring::StalledOpenLoop;
-use crate::config::Sla;
 use crate::trace::Snapshot;
 use crate::util::fmt_ms;
 
@@ -68,7 +67,7 @@ pub enum Bottleneck {
 }
 
 impl Bottleneck {
-    pub fn label(&self) -> &'static str {
+    pub(crate) fn label(&self) -> &'static str {
         match self {
             Bottleneck::None => "none",
             Bottleneck::ClientQueue => "client queue",
@@ -101,7 +100,7 @@ pub struct TimeShares {
 
 /// Where a run's operation time went: the dominant layer and a one-line headline.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct Diagnosis {
+pub(crate) struct Diagnosis {
     pub bottleneck: Bottleneck,
     pub headline: String,
     pub shares: TimeShares,
@@ -149,7 +148,7 @@ pub fn time_shares(s: &Snapshot) -> TimeShares {
 /// The bottleneck of a snapshot: the layer with the largest share of operation time
 /// (throttling when more than 1 % of requests were throttled, the client when its CPU is
 /// saturated) and a headline saying so.
-pub fn diagnose(s: &Snapshot, network: bool) -> Diagnosis {
+pub(crate) fn diagnose(s: &Snapshot, network: bool) -> Diagnosis {
     let shares = time_shares(s);
     let requests = s.connections.requests.max(1) as f64;
     let thr = s.resilience.throttled_responses;
@@ -181,7 +180,7 @@ pub fn diagnose(s: &Snapshot, network: bool) -> Diagnosis {
         bottleneck = Bottleneck::Throttling;
     }
     let cores = s.client.cpu_cores.max(1) as f64;
-    let cpu_busy = s.client.cpu_pct / 100.0;
+    let cpu_busy = s.client.cpu_ratio;
     // A saturated load generator overrides any stage share (A9).
     if cpu_busy >= crate::analysis::limits::CLIENT_BOUND_RATIO * cores
         && !matches!(bottleneck, Bottleneck::Throttling | Bottleneck::None)
@@ -220,78 +219,44 @@ fn capitalize(s: &str) -> String {
     }
 }
 
-/// Outcome of checking a run against its [`Sla`].
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct SlaVerdict {
-    /// Whether a breach fails the command (exit code 3).
-    pub enforced: bool,
-    pub passed: bool,
-    /// One line per breached objective (empty when passed).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub breaches: Vec<String>,
-}
+/// The most operations a run may fail before the run itself is a problem (1 %).
+pub(crate) const MAX_ERROR_RATIO: f64 = 0.01;
 
-/// Throttled responses (429/503) per request of a snapshot.
-pub fn throttled_request_ratio(s: &Snapshot) -> f64 {
-    if s.summary.throttled_request_ratio > 0.0 {
-        return s.summary.throttled_request_ratio;
-    }
-    crate::util::ratio(
-        s.resilience.throttled_responses as f64,
-        s.connections.requests as f64,
-    )
-}
-
-/// Check the measured result: error rate, data integrity and a stalled open loop (always),
-/// and throttled requests (when a limit is set).
+/// The run's own problems, one line each: corrupted data, more than [`MAX_ERROR_RATIO`] of the
+/// operations failed, no operation completed, or a stalled open loop. Any problem makes the
+/// verdict critical. They are fixed checks, not objectives a user sets (oprobe 10 has no SLA).
 ///
 /// A stalled open loop needs no limit to be judged ([`StalledOpenLoop`]): when more than 1 %
 /// of the scheduled arrivals never completed, the p99 of the arrivals has no upper bound,
-/// however fast the operations that did complete were. (9.2 checked it against a p99 limit
-/// that no flag could set.)
-pub fn check_sla(s: &Snapshot, sla: &Sla) -> SlaVerdict {
-    let mut breaches = Vec::new();
+/// however fast the operations that did complete were.
+pub(crate) fn run_problems(s: &Snapshot) -> Vec<String> {
+    let mut problems = Vec::new();
     if s.integrity.corrupted > 0 {
-        breaches.push(format!(
+        problems.push(format!(
             "{} corrupted objects (CRC32C mismatch); corrupted data is never acceptable",
             s.integrity.corrupted
         ));
     }
-    if s.summary.ops > 0 && s.summary.error_rate > sla.max_error_rate {
-        breaches.push(format!(
+    if s.summary.ops > 0 && s.summary.error_rate > MAX_ERROR_RATIO {
+        problems.push(format!(
             "{:.2}% of operations failed ({} of {}), limit {}%",
             s.summary.error_rate * 100.0,
             s.summary.failed_ops,
             s.summary.ops,
-            sla.max_error_rate * 100.0
+            MAX_ERROR_RATIO * 100.0
         ));
     }
     if s.summary.ops == 0 {
-        breaches.push("no operation completed in the measurement window".into());
-    }
-    if let Some(limit) = sla.max_throttle_rate {
-        // Throttled responses per request (design v4 §4: the one throttle rate of the SLA).
-        let rate = throttled_request_ratio(s);
-        if rate > limit {
-            breaches.push(format!(
-                "{:.2}% of requests were throttled (429/503), limit {}%",
-                rate * 100.0,
-                limit * 100.0
-            ));
-        }
+        problems.push("no operation completed in the measurement window".into());
     }
     if let Some(stalled) = StalledOpenLoop::of(s.open_loop.as_ref(), s.summary.latency.p99) {
-        breaches.push(stalled.describe());
+        problems.push(stalled.describe());
     }
-    SlaVerdict {
-        enforced: sla.enforce,
-        passed: breaches.is_empty(),
-        breaches,
-    }
+    problems
 }
 
 #[cfg(test)]
-mod sla_tests {
+mod problem_tests {
     use super::*;
     use crate::trace::{Quantiles, Summary, VerbStats};
 
@@ -308,20 +273,15 @@ mod sla_tests {
     }
 
     #[test]
-    fn default_sla_fails_on_errors_above_one_percent_and_any_corruption() {
-        let sla = Sla::default();
-        assert!(sla.enforce);
-        assert!(
-            check_sla(&snap(1000, 10), &sla).passed,
-            "1% is within the SLA"
-        );
-        let v = check_sla(&snap(1000, 11), &sla);
-        assert!(!v.passed && v.enforced);
-        assert!(v.breaches[0].contains("failed"), "{v:?}");
+    fn errors_above_one_percent_and_any_corruption_are_problems() {
+        assert!(run_problems(&snap(1000, 10)).is_empty(), "1% is allowed");
+        let v = run_problems(&snap(1000, 11));
+        assert_eq!(v.len(), 1);
+        assert!(v[0].contains("failed"), "{v:?}");
         let mut s = snap(1000, 0);
         s.integrity.corrupted = 1;
-        assert!(!check_sla(&s, &sla).passed);
-        // Throttling absorbed by retries is not a breach unless a limit is set.
+        assert!(!run_problems(&s).is_empty());
+        // Throttling absorbed by retries is a finding, never a problem of the run.
         let mut s = snap(100, 0);
         s.verbs = vec![VerbStats {
             verb: "read.full".into(),
@@ -335,33 +295,18 @@ mod sla_tests {
         }];
         s.resilience.throttled_responses = 50;
         s.connections.requests = 400;
-        assert!(check_sla(&s, &sla).passed);
-        let strict = Sla {
-            max_throttle_rate: Some(0.1),
-            ..Sla::default()
-        };
-        let v = check_sla(&s, &strict);
-        assert_eq!(v.breaches.len(), 1);
-        // The limit is on requests (50 of 400 = 12.5%), not on operations (50%).
-        assert!(v.breaches[0].contains("12.50% of requests"), "{v:?}");
-        let loose = Sla {
-            max_throttle_rate: Some(0.2),
-            ..Sla::default()
-        };
-        assert!(check_sla(&s, &loose).passed, "12.5% of requests < 20%");
-        let off = Sla {
-            enforce: false,
-            ..Sla::default()
-        };
-        let v = check_sla(&snap(10, 10), &off);
-        assert!(!v.passed && !v.enforced);
+        assert!(run_problems(&s).is_empty());
+        assert!(
+            !run_problems(&snap(0, 0)).is_empty(),
+            "no operation completed"
+        );
     }
 
     /// An open-loop run against a target that stalls: the operations that completed were
     /// fast, but most arrivals never completed. 9.1 passed the run; 9.2 failed it only against
     /// a p99 limit no flag could set. It is judged with no limit at all.
     #[test]
-    fn a_stalled_open_loop_fails_its_checks_without_any_limit() {
+    fn a_stalled_open_loop_is_a_problem_without_any_limit() {
         use crate::trace::OpenLoopStats;
         // 200 operations of 5 ms, then `censored` arrivals that never completed.
         let stalled = |censored: u64| {
@@ -386,10 +331,9 @@ mod sla_tests {
             });
             s
         };
-        let v = check_sla(&stalled(800), &Sla::default());
-        assert!(!v.passed, "{v:?}");
-        assert_eq!(v.breaches.len(), 1, "{v:?}");
-        let b = &v.breaches[0];
+        let v = run_problems(&stalled(800));
+        assert_eq!(v.len(), 1, "{v:?}");
+        let b = &v[0];
         assert!(
             b.starts_with("800 of 1000 scheduled arrivals never completed (80.0%)"),
             "{b}"
@@ -398,11 +342,11 @@ mod sla_tests {
         assert!(b.contains("the p99 is at least 7.90"), "{b}");
         assert!(b.ends_with("has no upper bound"), "{b}");
         // 1 % of the arrivals cut off at the window's end still bounds the p99: no breach.
-        assert!(check_sla(&stalled(2), &Sla::default()).passed);
+        assert!(run_problems(&stalled(2)).is_empty());
         // Every arrival completed, or a closed loop: nothing to say.
-        assert!(check_sla(&stalled(0), &Sla::default()).passed);
+        assert!(run_problems(&stalled(0)).is_empty());
         let mut closed = stalled(800);
         closed.open_loop = None;
-        assert!(check_sla(&closed, &Sla::default()).passed);
+        assert!(run_problems(&closed).is_empty());
     }
 }

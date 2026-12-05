@@ -276,7 +276,8 @@ async fn a_byte_budget_holds_inside_a_multipart_operation() {
 }
 
 /// Dataset preparation counts against the budgets (9.1 did not count it at all): a dataset
-/// the budget has no room for stops there, with exit 4 and nothing left behind.
+/// the budget has no room for is refused before its upload starts (10.0 P2.2: 9.x uploaded
+/// until the budget stopped it), with exit 4, the size it needs and nothing left behind.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_budget_covers_the_dataset_upload() {
     let lab = lab(None).await;
@@ -301,14 +302,17 @@ async fn a_budget_covers_the_dataset_upload() {
     let e = measure(req)
         .await
         .err()
-        .expect("the budget stops the upload");
+        .expect("the budget refuses the upload");
     let c = oprobe::errors::classify(&e, "s3");
     assert_eq!(
         c.code,
         oprobe::errors::ErrorCode::SafetyBudgetExceeded,
         "{e:#}"
     );
-    assert_eq!(guard.usage().0, 12);
+    assert!(c.message.contains("needs 40 requests"), "{}", c.message);
+    // The preflight's probe, and no object of the dataset.
+    assert!(guard.usage().0 < 12, "{:?}", guard.usage());
+    assert_eq!(lab.multipart_counts().created, 0);
     assert_nothing_left(&lab);
 }
 
@@ -343,6 +347,7 @@ async fn large_conditional_and_metadata_writes_write_their_size() {
         max_ops: Some(24),
         rate: None,
         trace_slow_ops: false,
+        censor_at_end: false,
     };
     let snap = s.run(&knobs, &opts, None).await.unwrap();
     assert_eq!(snap.summary.failed_ops, 0, "{:?}", snap.resilience);
@@ -476,7 +481,7 @@ mod binary {
         c.env("OPROBE_DATA_DIR", home.join("data"))
             .env("OPROBE_CONFIG", home.join("config.toml"))
             .env_remove("OPROBE_OUTPUT")
-            .args(["run", "s3://bkt/x", "-d", "120s", "--warmup", "0s"])
+            .args(["run", "s3://bkt/x", "-d", "120s", "--set", "warmup=0s"])
             .args(["--objects", "8", "--object-size", "64KiB"])
             .args(["--set", &format!("options.endpoint={}", lab.endpoint_url)])
             .args(["--set", "http.proxy=none"])

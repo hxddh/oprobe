@@ -220,7 +220,12 @@ impl App {
     }
 
     /// Check that [`App::save_operator`] would write to `dest` (before a prove's trials run).
-    pub fn check_save(&self, dest: &str, base: &OperatorSpec, operator_ref: &str) -> Result<()> {
+    pub(crate) fn check_save(
+        &self,
+        dest: &str,
+        base: &OperatorSpec,
+        operator_ref: &str,
+    ) -> Result<()> {
         self.save_target(dest, base, operator_ref).map(|_| ())
     }
 

@@ -81,7 +81,7 @@ impl Bucket {
 
 /// The runtime state of the limit faults of one lab server.
 #[derive(Debug)]
-pub struct LimitState {
+pub(crate) struct LimitState {
     first: Mutex<Option<Instant>>,
     global: Mutex<Option<Bucket>>,
     keys: Mutex<HashMap<String, Bucket>>,
@@ -111,7 +111,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// The key a per-key limit counts: the object key (`bucket/key` path), or its prefix.
-pub fn limit_key(path: &str, by_prefix: bool) -> String {
+pub(crate) fn limit_key(path: &str, by_prefix: bool) -> String {
     let p = path.trim_start_matches('/');
     if by_prefix {
         match p.rfind('/') {
@@ -125,7 +125,7 @@ pub fn limit_key(path: &str, by_prefix: bool) -> String {
 
 impl LimitState {
     /// A uniform random number in `[0, 1)` (splitmix64; good enough for fault injection).
-    pub fn uniform(&self) -> f64 {
+    pub(crate) fn uniform(&self) -> f64 {
         let mut z = self
             .rng
             .fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed)
@@ -137,14 +137,14 @@ impl LimitState {
     }
 
     /// Time since the first request this state saw (it starts the clock).
-    pub fn elapsed(&self, now: Instant) -> Duration {
+    pub(crate) fn elapsed(&self, now: Instant) -> Duration {
         let mut f = lock(&self.first);
         let start = *f.get_or_insert(now);
         now.saturating_duration_since(start)
     }
 
     /// The rate of `f` now (it may have stepped).
-    pub fn current_rate(&self, f: &RateLimitFault, now: Instant) -> f64 {
+    pub(crate) fn current_rate(&self, f: &RateLimitFault, now: Instant) -> f64 {
         match f.after {
             Some((after, rps)) if self.elapsed(now) >= after => rps,
             _ => {
@@ -155,7 +155,7 @@ impl LimitState {
     }
 
     /// Admit one request under the global bucket (`false`: throttle it).
-    pub fn admit_global(&self, f: &RateLimitFault, now: Instant) -> bool {
+    pub(crate) fn admit_global(&self, f: &RateLimitFault, now: Instant) -> bool {
         let rate = self.current_rate(f, now).max(0.0);
         let burst = f64::from(f.burst.max(1));
         let mut g = lock(&self.global);
@@ -164,7 +164,7 @@ impl LimitState {
     }
 
     /// Admit one request for `key` under the per-key buckets (`false`: throttle it).
-    pub fn admit_key(&self, f: &KeyRateLimitFault, path: &str, now: Instant) -> bool {
+    pub(crate) fn admit_key(&self, f: &KeyRateLimitFault, path: &str, now: Instant) -> bool {
         let key = limit_key(path, f.by_prefix);
         let burst = f64::from(f.burst.max(1));
         let mut m = lock(&self.keys);
@@ -183,7 +183,7 @@ impl LimitState {
     /// request's start, so the capacity is exactly `servers / service` whatever the runtime's
     /// timer resolution. Holding a semaphore for the sleep's actual length made the capacity
     /// grow with the workers on those systems: a busier runtime overslept less.
-    pub async fn serve_queued(&self, q: &QueueFault) {
+    pub(crate) async fn serve_queued(&self, q: &QueueFault) {
         if let Some(end) = self.reserve_server(q, Instant::now()) {
             tokio::time::sleep_until(end.into()).await;
         }
@@ -211,7 +211,7 @@ impl LimitState {
 
     /// Reserve `bytes` of the aggregate byte budget (`kib_s` KiB/s shared by every stream) and
     /// return how long to wait before sending them.
-    pub fn pace_bytes(&self, bytes: usize, kib_s: u64, now: Instant) -> Duration {
+    pub(crate) fn pace_bytes(&self, bytes: usize, kib_s: u64, now: Instant) -> Duration {
         if kib_s == 0 {
             return Duration::ZERO;
         }

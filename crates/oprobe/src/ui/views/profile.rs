@@ -1576,7 +1576,6 @@ pub fn evidence_value(i: &crate::report::view::EvidenceItem) -> String {
         U::MibPerS => format!("{} MiB/s", fmt::sig3(a)),
         U::RequestsPerS | U::OpsPerS => format!("{}/s", fmt::compact(a)),
         U::Count if a.fract() == 0.0 && a >= 0.0 => fmt::count(a as u64),
-        U::Usd => format!("${a:.2}"),
         U::Count | U::Number => fmt::sig3(a),
     }
 }

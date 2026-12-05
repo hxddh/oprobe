@@ -18,7 +18,7 @@ use crate::trace::EffectiveKnobs;
 /// "exact"), so the parts are as large as the caller's writes; the profile shows the parts
 /// that were uploaded. 9.2 reported the minimum as the part size and warned that a
 /// `chunk_size 0B` nobody asked for was outside the service's limits.
-pub fn effective_write_chunk(cap: &opendal::Capability, requested: usize) -> usize {
+pub(crate) fn effective_write_chunk(cap: &opendal::Capability, requested: usize) -> usize {
     if requested == 0 {
         return 0;
     }
@@ -33,7 +33,7 @@ pub fn effective_write_chunk(cap: &opendal::Capability, requested: usize) -> usi
 }
 
 /// The effective knobs for `k` on a service with capability `cap`.
-pub fn effective_knobs(cap: &opendal::Capability, k: &Knobs) -> EffectiveKnobs {
+pub(crate) fn effective_knobs(cap: &opendal::Capability, k: &Knobs) -> EffectiveKnobs {
     EffectiveKnobs {
         requested_chunk_size: k.chunk_size.0,
         write_chunk_size: effective_write_chunk(cap, k.chunk_size.as_usize()) as u64,
@@ -42,12 +42,10 @@ pub fn effective_knobs(cap: &opendal::Capability, k: &Knobs) -> EffectiveKnobs {
     }
 }
 
-/// Longest per-I/O timeout (`TimeoutLayer::with_io_timeout`).
-pub const MAX_IO_TIMEOUT: Duration = Duration::from_secs(30);
-
 /// `RetryLayer` parameters (exponential backoff, OpenDAL's default factor of 2).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct RetryParams {
+#[cfg(test)]
+pub(crate) struct RetryParams {
     pub max_times: usize,
     pub min_delay: Duration,
     pub max_delay: Duration,
@@ -57,7 +55,7 @@ pub struct RetryParams {
 
 /// `TailCutLayer` parameters.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct TailCutParams {
+pub(crate) struct TailCutParams {
     pub percentile: u8,
     pub safety_factor: f64,
     pub min_samples: usize,
@@ -68,7 +66,8 @@ pub struct TailCutParams {
 
 impl TailCutParams {
     /// The parameters oprobe's client uses with a request `timeout` (the deadline's ceiling).
-    pub fn for_timeout(timeout: Duration) -> Self {
+    #[cfg(test)]
+    pub(crate) fn for_timeout(timeout: Duration) -> Self {
         Self {
             percentile: 95,
             safety_factor: 1.5,
@@ -84,7 +83,7 @@ impl TailCutParams {
     /// power-of-two bucket's upper bound) × `safety_factor`, clamped to
     /// `[min_deadline, max_deadline]`. This is the layer's own rule (`opendal-layer-tail-cut`
     /// 0.59 `calculate_deadline`); the simulator replays traces with it.
-    pub fn deadline(&self, h: &TailCutHistogram) -> Option<Duration> {
+    pub(crate) fn deadline(&self, h: &TailCutHistogram) -> Option<Duration> {
         if (h.total() as usize) < self.min_samples {
             return None;
         }
@@ -102,7 +101,7 @@ impl TailCutParams {
 /// calls) after the operator was built. A run shorter than that is never tail-cut; a
 /// long-lived client is unaffected. (Measured on the lab: a 10 s run cut 8 of ~270
 /// stragglers, all in its last half second.)
-pub const TAIL_CUT_BLIND_START: Duration = Duration::from_secs(10);
+pub(crate) const TAIL_CUT_BLIND_START: Duration = Duration::from_secs(10);
 
 /// Buckets of `TailCutLayer`'s latency histogram (power-of-two milliseconds, 1 ms to 64 s).
 const TAIL_CUT_BUCKETS: usize = 17;
@@ -111,7 +110,7 @@ const TAIL_CUT_BUCKETS: usize = 17;
 /// `WindowedHistogram`, one window): bucket `b` holds latencies in `[2^(b-1), 2^b)` ms and
 /// reads back as `2^b` ms.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct TailCutHistogram {
+pub(crate) struct TailCutHistogram {
     counts: [u64; TAIL_CUT_BUCKETS],
 }
 
@@ -133,35 +132,24 @@ impl TailCutHistogram {
     }
 
     /// Record one successful call.
-    pub fn record(&mut self, latency: Duration) {
+    pub(crate) fn record(&mut self, latency: Duration) {
         self.counts[Self::bucket(latency)] += 1;
     }
 
-    pub fn total(&self) -> u64 {
+    pub(crate) fn total(&self) -> u64 {
         self.counts.iter().sum()
     }
 
     /// The layer's quantile: the upper bound of the bucket holding the `q`-th sample.
-    pub fn quantile(&self, q: f64) -> Option<Duration> {
-        let total = self.total();
-        if total == 0 {
-            return None;
-        }
-        let target = (total as f64 * q).ceil() as u64;
-        let mut cum = 0;
-        for (b, n) in self.counts.iter().enumerate() {
-            cum += n;
-            if cum >= target {
-                return Some(Self::bucket_latency(b));
-            }
-        }
-        Some(Self::bucket_latency(TAIL_CUT_BUCKETS - 1))
+    pub(crate) fn quantile(&self, q: f64) -> Option<Duration> {
+        crate::analysis::stats::bucket_index(&self.counts, q).map(Self::bucket_latency)
     }
 }
 
+#[cfg(test)]
 impl RetryParams {
     /// The parameters of an operator's `layers.retry`.
-    pub fn of(r: &crate::operator::Retry) -> Self {
+    pub(crate) fn of(r: &crate::operator::Retry) -> Self {
         Self {
             max_times: r.max_times,
             min_delay: r.min_delay.get(),
@@ -172,7 +160,7 @@ impl RetryParams {
     }
 
     /// Mean wait before the first retry: `min_delay`, plus on average half of it with jitter.
-    pub fn first_backoff_mean(&self) -> Duration {
+    pub(crate) fn first_backoff_mean(&self) -> Duration {
         if self.jitter {
             self.min_delay.mul_f64(1.5)
         } else {

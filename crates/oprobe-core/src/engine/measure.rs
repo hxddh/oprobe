@@ -3,7 +3,7 @@
 //! app's runs.
 //!
 //! Order: [`Rails`] (run id, prefix, read-only check, budgets) → `--dry-run` plan (callers
-//! return [`Rails::plan`] instead of measuring) → [`open`] (refuses a spent budget, arms the
+//! return `Rails::plan` instead of measuring) → opening the session (refuses a spent budget, arms the
 //! guard on the cancel token, preflight before any write) → the workload window → write
 //! verification → cleanup → interrupted marking → the report → save.
 //!
@@ -67,7 +67,7 @@ impl Rails {
 
     /// A new id, and the prefix that goes with it unless an idempotency key named the prefix:
     /// the first was taken by another run (9.10 E2).
-    pub fn remint(&mut self) {
+    pub(crate) fn remint(&mut self) {
         let own_prefix = self.run_prefix == self.run_id.run_prefix();
         self.run_id = RunId::new();
         if own_prefix {
@@ -76,7 +76,7 @@ impl Rails {
     }
 
     /// The `--dry-run` plan of measuring `profile` under these rails.
-    pub fn plan(&self, profile: &Profile) -> Plan {
+    pub(crate) fn plan(&self, profile: &Profile) -> Plan {
         crate::guard::plan(profile, &self.run_prefix, self.read_only, &self.budgets)
     }
 }
@@ -97,9 +97,9 @@ pub enum Stage {
 }
 
 /// Callback for [`Stage`]s.
-pub type StageFn = Arc<dyn Fn(Stage) + Send + Sync>;
+pub(crate) type StageFn = Arc<dyn Fn(Stage) + Send + Sync>;
 /// Adjust the run before it is saved (exit-code gates, display names, labels).
-pub type FinalizeFn = Box<dyn FnOnce(&mut Run) + Send>;
+pub(crate) type FinalizeFn = Box<dyn FnOnce(&mut Run) + Send>;
 
 /// One measurement.
 pub struct Request {
@@ -127,6 +127,9 @@ pub struct Request {
     pub pending_dir: Option<PathBuf>,
     /// Warmed [`opendal::layers::TailCutLayer`] reused across candidate trials of one prove.
     pub tail_cut: Option<opendal::layers::TailCutLayer>,
+    /// Where the generated dataset is kept for the next trial of the same prove
+    /// ([`SessionOptions::dataset_root`]).
+    pub dataset_root: Option<String>,
 }
 
 impl Request {
@@ -147,6 +150,7 @@ impl Request {
             spec: None,
             pending_dir: None,
             tail_cut: None,
+            dataset_root: None,
         }
     }
 }
@@ -263,7 +267,7 @@ struct Swept {
 }
 
 /// The spec of measuring `profile` at `target_name` (or the profile's own URL).
-pub fn spec_of(profile: &Profile, target_name: Option<&str>) -> RunSpec {
+pub(crate) fn spec_of(profile: &Profile, target_name: Option<&str>) -> RunSpec {
     let operator_ref = target_name
         .map(str::to_owned)
         .unwrap_or_else(|| profile.operator.url.clone());
@@ -286,28 +290,6 @@ pub struct Measured {
     pub warnings: Vec<String>,
 }
 
-/// Open a session under the rails: a spent (shared) budget refuses at once, the guard is armed
-/// on `cancel`, and the preflight runs before anything is written.
-pub async fn open(
-    profile: Profile,
-    rails: &Rails,
-    guard: Option<Arc<Guard>>,
-    trace_max_requests: usize,
-    cancel: Cancel,
-    progress: ProgressFn,
-) -> Result<Session> {
-    open_with_tail_cut(
-        profile,
-        rails,
-        guard,
-        trace_max_requests,
-        cancel,
-        progress,
-        None,
-    )
-    .await
-}
-
 async fn open_with_tail_cut(
     profile: Profile,
     rails: &Rails,
@@ -315,7 +297,7 @@ async fn open_with_tail_cut(
     trace_max_requests: usize,
     cancel: Cancel,
     progress: ProgressFn,
-    tail_cut: Option<opendal::layers::TailCutLayer>,
+    (tail_cut, dataset_root): (Option<opendal::layers::TailCutLayer>, Option<String>),
 ) -> Result<Session> {
     if let Some(b) = guard.as_ref().and_then(|g| g.demand()) {
         return Err(b.to_error());
@@ -330,6 +312,7 @@ async fn open_with_tail_cut(
             trace_max_requests,
             preflight: true,
             tail_cut,
+            dataset_root,
         },
     )
     .await;
@@ -374,6 +357,7 @@ pub async fn measure(req: Request) -> Result<Measured> {
         spec,
         pending_dir,
         tail_cut,
+        dataset_root,
     } = req;
     let spec = spec.unwrap_or_else(|| spec_of(&profile, target_name.as_deref()));
     // The pending-cleanup marker, before anything is written (the preflight writes).
@@ -448,7 +432,7 @@ pub async fn measure(req: Request) -> Result<Measured> {
         trace_max_requests,
         cancel.clone(),
         progress.clone(),
-        tail_cut,
+        (tail_cut, dataset_root),
     )
     .await
     {
@@ -503,7 +487,10 @@ pub async fn measure(req: Request) -> Result<Measured> {
     }
     // A panic inside the window is an error like any other: the dataset it uploaded is
     // removed below (9.3.3 unwound past the cleanup and left it on the target).
-    let options = RunOptions::from_profile(&session.profile);
+    let mut options = RunOptions::from_profile(&session.profile);
+    // A prove trial ends at its window: what is still in flight there is censored, not waited
+    // for (design v10 P1.1).
+    options.censor_at_end = parent_id.is_some();
     let res = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(session.run(
         &knobs,
         &options,

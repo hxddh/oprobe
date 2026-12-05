@@ -14,12 +14,14 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 use super::stats::{Rng, quantile_us_ms};
-use crate::engine::stack::{RetryParams, TAIL_CUT_BLIND_START, TailCutHistogram, TailCutParams};
+#[cfg(test)]
+use crate::engine::stack::{RetryParams, TAIL_CUT_BLIND_START};
+use crate::engine::stack::{TailCutHistogram, TailCutParams};
 use crate::model::{OpRow, ReqRow, Run};
 
 /// The predicted effect of one setting change.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct Prediction {
+pub(crate) struct Prediction {
     /// What was simulated: `tail_cut`, `uncapped_inflight`, `suffix_read`, `cache`,
     /// `concurrency`.
     pub kind: String,
@@ -47,15 +49,6 @@ impl Prediction {
         self.predicted_hi = self.predicted.max(self.current);
         self
     }
-
-    /// Relative change of the metric (`predicted / current - 1`).
-    pub fn change_ratio(&self) -> f64 {
-        if self.current > 0.0 {
-            self.predicted / self.current - 1.0
-        } else {
-            0.0
-        }
-    }
 }
 
 fn op_p99_ms(lat_us: impl Iterator<Item = u64>) -> f64 {
@@ -75,7 +68,7 @@ fn reqs_by_op(reqs: &[ReqRow]) -> HashMap<u64, Vec<&ReqRow>> {
 /// (`engine::stack`, the same values the client is built with), the retry backoff a cut
 /// request waits before it is re-issued, and when the layer starts cutting.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct TailCutSetup {
+pub(crate) struct TailCutSetup {
     pub params: TailCutParams,
     /// Mean wait before the re-issue (the retry layer's first backoff), µs.
     pub backoff_us: u64,
@@ -87,7 +80,8 @@ pub struct TailCutSetup {
 impl TailCutSetup {
     /// The layer on the run's operator (tail-cut switched on), built when the warmup began.
     /// `None` when retries are off: a cut request would fail instead of being re-issued.
-    pub fn of(r: &crate::model::Report) -> Option<Self> {
+    #[cfg(test)]
+    pub(crate) fn of(r: &crate::model::Report) -> Option<Self> {
         let op = &r.spec.profile.operator;
         let retry = RetryParams::of(op.layers.retry.as_ref()?);
         let params = op
@@ -105,20 +99,22 @@ impl TailCutSetup {
     }
 
     /// The same layer on a long-lived client (no blind start): the steady state.
-    pub fn steady(mut self) -> Self {
+    #[cfg(test)]
+    pub(crate) fn steady(mut self) -> Self {
         self.blind_until_us = i64::MIN;
         self
     }
 
     /// Seconds of the window `[0, window_s)` the layer was blind for.
-    pub fn blind_s(&self, window_s: f64) -> f64 {
+    #[cfg(test)]
+    pub(crate) fn blind_s(&self, window_s: f64) -> f64 {
         (self.blind_until_us as f64 / 1e6).clamp(0.0, window_s.max(0.0))
     }
 }
 
 /// A trace replayed through `TailCutLayer`'s rule for one API.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct TailCutReplay {
+pub(crate) struct TailCutReplay {
     pub prediction: Prediction,
     /// The deadline the layer holds at the end of the replay (its steady state), µs; `None`
     /// when it never had enough samples.
@@ -135,7 +131,11 @@ pub struct TailCutReplay {
 /// re-issued after the retry backoff; the re-issue takes a time drawn from the requests that
 /// finished within the deadline. Each operation saves the largest saving of its cut requests
 /// (conservative when an operation's requests overlap).
-pub fn tail_cut(run: &Run, api: crate::trace::Api, setup: &TailCutSetup) -> Option<TailCutReplay> {
+pub(crate) fn tail_cut(
+    run: &Run,
+    api: crate::trace::Api,
+    setup: &TailCutSetup,
+) -> Option<TailCutReplay> {
     let rows: Vec<&ReqRow> = run.reqs.iter().filter(|r| r.api == api).collect();
     let mut ok: Vec<u64> = rows
         .iter()
@@ -236,7 +236,7 @@ pub fn tail_cut(run: &Run, api: crate::trace::Api, setup: &TailCutSetup) -> Opti
 /// The cache `layers.cache` would need for the reads of `run`, or why a whole-object cache does
 /// not fit them ([`Cache::fit`], [`Cache::sized_for`]). The one rule the `repeated_reads`
 /// finding and `prove` share: a finding never offers a proof `prove` would refuse.
-pub fn sized_cache(run: &Run) -> Result<crate::operator::Cache, String> {
+pub(crate) fn sized_cache(run: &Run) -> Result<crate::operator::Cache, String> {
     let r = &run.report;
     let obj_bytes = r.workload.dataset.object_size_bytes;
     let mut seen: std::collections::HashMap<&str, u64> = std::collections::HashMap::new();
@@ -275,7 +275,7 @@ pub fn sized_cache(run: &Run) -> Result<crate::operator::Cache, String> {
 
 /// Replay the read operations' keys through an LRU cache of `capacity_bytes` (object size =
 /// the bytes each read returned); a hit costs no backend request.
-pub fn cache(run: &Run, capacity_bytes: u64) -> Option<Prediction> {
+pub(crate) fn cache(run: &Run, capacity_bytes: u64) -> Option<Prediction> {
     let mut reads: Vec<&OpRow> = run
         .ops
         .iter()

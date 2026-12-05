@@ -35,11 +35,11 @@ pub enum Arrivals {
 }
 
 impl Arrivals {
-    pub fn is_constant(&self) -> bool {
+    pub(crate) fn is_constant(&self) -> bool {
         *self == Arrivals::Constant
     }
 
-    pub fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Arrivals::Constant => "constant",
             Arrivals::Poisson => "poisson",
@@ -228,7 +228,7 @@ impl schemars::JsonSchema for RateShape {
 
 impl RateShape {
     /// The kind (`ramp`, `step`, `diurnal`): `report.schedule.arrivals`.
-    pub fn kind(&self) -> &'static str {
+    pub(crate) fn kind(&self) -> &'static str {
         match self {
             RateShape::Ramp { .. } => "ramp",
             RateShape::Step { .. } => "step",
@@ -238,7 +238,7 @@ impl RateShape {
 
     /// The rate `t` into the window. `base` is `--rate` (the diurnal default peak) and
     /// `window` the measurement window (the diurnal default period).
-    pub fn rate_at(&self, t: Duration, base: f64, window: Duration) -> f64 {
+    pub(crate) fn rate_at(&self, t: Duration, base: f64, window: Duration) -> f64 {
         let ts = t.as_secs_f64();
         match self {
             RateShape::Ramp { from, to, over } => {
@@ -260,28 +260,8 @@ impl RateShape {
         }
     }
 
-    /// The same shape at `f` times the rate (a distributed run's share of it).
-    pub fn scaled(&self, f: f64) -> RateShape {
-        match self {
-            RateShape::Ramp { from, to, over } => RateShape::Ramp {
-                from: from * f,
-                to: to * f,
-                over: *over,
-            },
-            RateShape::Step { rates, every } => RateShape::Step {
-                rates: rates.iter().map(|r| r * f).collect(),
-                every: *every,
-            },
-            RateShape::Diurnal { min, max, period } => RateShape::Diurnal {
-                min: min.map(|v| v * f),
-                max: max.map(|v| v * f),
-                period: *period,
-            },
-        }
-    }
-
     /// The highest rate the shape reaches (the plan's and the slot pool's sizing).
-    pub fn peak(&self, base: f64) -> f64 {
+    pub(crate) fn peak(&self, base: f64) -> f64 {
         match self {
             RateShape::Ramp { from, to, .. } => from.max(*to),
             RateShape::Step { rates, .. } => rates.iter().copied().fold(0.0, f64::max),
@@ -290,7 +270,7 @@ impl RateShape {
     }
 
     /// Expected arrivals over `window` (the plan's estimate).
-    pub fn expected_arrivals(&self, base: f64, window: Duration) -> f64 {
+    pub(crate) fn expected_arrivals(&self, base: f64, window: Duration) -> f64 {
         let steps = 1000u32;
         let dt = window / steps;
         (0..steps)
@@ -301,7 +281,7 @@ impl RateShape {
 
 /// Generates intended start offsets (from the start of the window) one at a time.
 #[derive(Debug)]
-pub struct ArrivalClock {
+pub(crate) struct ArrivalClock {
     arrivals: Arrivals,
     shape: Option<RateShape>,
     base: f64,
@@ -317,7 +297,12 @@ const STEP: f64 = 0.001;
 
 impl ArrivalClock {
     /// `base`: `--rate` (ops/s); with a shape it is only the diurnal default peak.
-    pub fn new(arrivals: Arrivals, shape: Option<RateShape>, base: f64, window: Duration) -> Self {
+    pub(crate) fn new(
+        arrivals: Arrivals,
+        shape: Option<RateShape>,
+        base: f64,
+        window: Duration,
+    ) -> Self {
         Self {
             arrivals,
             shape,
@@ -329,7 +314,7 @@ impl ArrivalClock {
     }
 
     /// `constant`, `poisson`, or the shape's kind (with `+poisson` when gaps are exponential).
-    pub fn label(&self) -> String {
+    pub(crate) fn label(&self) -> String {
         match (&self.shape, self.arrivals) {
             (None, a) => a.label().to_owned(),
             (Some(s), Arrivals::Constant) => s.kind().to_owned(),
@@ -337,7 +322,7 @@ impl ArrivalClock {
         }
     }
 
-    pub fn rate_at(&self, t: Duration) -> f64 {
+    pub(crate) fn rate_at(&self, t: Duration) -> f64 {
         match &self.shape {
             None => self.base,
             Some(s) => s.rate_at(t, self.base, self.window),
@@ -347,7 +332,7 @@ impl ArrivalClock {
     /// The next intended start offset, or `None` once it would be at or past `horizon`.
     /// The first arrival of a constant process is at 0; every gap holds one unit of expected
     /// arrivals (`∫ rate dt = 1`, or an exponential draw for poisson).
-    pub fn next(&mut self, rng: &mut SmallRng, horizon: Duration) -> Option<Duration> {
+    pub(crate) fn next(&mut self, rng: &mut SmallRng, horizon: Duration) -> Option<Duration> {
         let need: f64 = match self.arrivals {
             Arrivals::Constant if !self.started => 0.0,
             Arrivals::Constant => 1.0,
@@ -508,7 +493,7 @@ pub enum SizeDist {
 }
 
 /// Largest generated object of a distribution.
-pub const MAX_DIST_OBJECT: u64 = 1 << 30;
+pub(crate) const MAX_DIST_OBJECT: u64 = 1 << 30;
 
 fn bad_dist(s: &str) -> OprobeError {
     crate::input::invalid(format!("invalid object size distribution `{s}`"))
@@ -517,13 +502,13 @@ fn bad_dist(s: &str) -> OprobeError {
 
 impl SizeDist {
     /// Whether `s` names a distribution rather than one size.
-    pub fn is_dist(s: &str) -> bool {
+    pub(crate) fn is_dist(s: &str) -> bool {
         let l = s.trim().to_ascii_lowercase();
         l.starts_with("dist:") || l.starts_with("file:")
     }
 
     /// The median (lognormal) or the first size (file): the dataset's nominal size.
-    pub fn nominal(&self) -> u64 {
+    pub(crate) fn nominal(&self) -> u64 {
         match self {
             SizeDist::LogNormal { median, .. } => *median,
             SizeDist::File { sizes, .. } => {
@@ -535,7 +520,7 @@ impl SizeDist {
     }
 
     /// The size of object `i` (deterministic for a seed).
-    pub fn size_of(&self, seed: u64, i: usize) -> u64 {
+    pub(crate) fn size_of(&self, seed: u64, i: usize) -> u64 {
         match self {
             SizeDist::LogNormal { median, sigma } => {
                 use rand::SeedableRng;

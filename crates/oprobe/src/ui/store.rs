@@ -1765,6 +1765,7 @@ impl Store {
                 let body = match &o {
                     Outcome::Proved(p) => i18n::tr(match p.verdict {
                         crate::app::ProveVerdict::Improved => "prove.improved",
+                        crate::app::ProveVerdict::TradeOff => "prove.trade_off",
                         crate::app::ProveVerdict::Worse => "prove.worse",
                         crate::app::ProveVerdict::Inconclusive => "prove.inconclusive",
                     })

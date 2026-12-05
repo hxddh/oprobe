@@ -242,8 +242,15 @@
     "NextStep": {
       "description": "A suggested next step: what it does and the CLI command.",
       "properties": {
+        "argv": {
+          "description": "The same command as arguments, to run without a shell.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "cli": {
-          "description": "The command line (`oprobe …`).",
+          "description": "The command line (`oprobe …`), quoted for a POSIX shell.",
           "type": "string"
         },
         "title": {
@@ -253,7 +260,8 @@
       },
       "required": [
         "title",
-        "cli"
+        "cli",
+        "argv"
       ],
       "type": "object"
     },
@@ -347,6 +355,12 @@
           "minimum": 0,
           "type": "integer"
         },
+        "censored_ops_count": {
+          "description": "Operations still in flight when the trial's window ended: cut there, their latencies\nare censored at the window's end (lower bounds) and counted in `p99_ms`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "error_ratio": {
           "description": "Operations that failed for reasons other than throttling, per operation.",
           "format": "double",
@@ -375,6 +389,7 @@
           "type": "integer"
         },
         "p99_ms": {
+          "description": "A lower bound (\"≥\") when `censored_ops_count` > 0.",
           "format": "double",
           "type": "number"
         },
@@ -434,12 +449,21 @@
     },
     "ProveVerdict": {
       "description": "The verdict on the objective.",
-      "enum": [
-        "improved",
-        "worse",
-        "inconclusive"
-      ],
-      "type": "string"
+      "oneOf": [
+        {
+          "enum": [
+            "improved",
+            "worse",
+            "inconclusive"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "trade_off",
+          "description": "The objective improved, and the other performance metric (goodput for a p99 objective,\np99 for a goodput one) regressed beyond its own interval: a choice, not a fix\n(design v10 P1.5).",
+          "type": "string"
+        }
+      ]
     },
     "ReadOptions": {
       "additionalProperties": false,
@@ -540,6 +564,20 @@
         "baseline",
         "candidate",
         "change"
+      ],
+      "type": "object"
+    },
+    "Setting": {
+      "description": "One operator path and its value (`--with`/`--set PATH=VALUE`, typed).",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "value": true
+      },
+      "required": [
+        "path",
+        "value"
       ],
       "type": "object"
     },
@@ -750,6 +788,11 @@
         "null"
       ]
     },
+    "lead": {
+      "default": "",
+      "description": "The result in one plain sentence (the text's first line).",
+      "type": "string"
+    },
     "max_throttle_ratio": {
       "format": "double",
       "type": "number"
@@ -832,6 +875,14 @@
       },
       "type": "array"
     },
+    "settings": {
+      "default": [],
+      "description": "The change, typed: each operator path with its value as a JSON value (a number, a\nboolean or a string).",
+      "items": {
+        "$ref": "#/$defs/Setting"
+      },
+      "type": "array"
+    },
     "sizing": {
       "anyOf": [
         {
@@ -878,6 +929,8 @@
     "secondary",
     "trials",
     "diff",
+    "lead",
+    "settings",
     "next",
     "warnings"
   ],

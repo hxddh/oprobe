@@ -34,7 +34,7 @@ pub enum HypothesisKind {
 }
 
 impl HypothesisKind {
-    pub fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::InflightLimit => "in-flight limit",
             Self::RateLimit => "rate limit",
@@ -112,7 +112,7 @@ pub struct Hypothesis {
 }
 
 /// The 4.x estimate as hypotheses: its in-flight ceiling (selected), else "no limit".
-pub fn from_capacity(c: &Capacity) -> Vec<Hypothesis> {
+pub(crate) fn from_capacity(c: &Capacity) -> Vec<Hypothesis> {
     match &c.inflight_ceiling {
         Some(ceil) => {
             let mut evidence = vec![format!(
@@ -152,64 +152,14 @@ pub fn from_capacity(c: &Capacity) -> Vec<Hypothesis> {
 }
 
 /// The selected hypothesis, if any.
-pub fn selected(hs: &[Hypothesis]) -> Option<&Hypothesis> {
+pub(crate) fn selected(hs: &[Hypothesis]) -> Option<&Hypothesis> {
     hs.iter().find(|h| h.selected)
 }
 
 /// The selected hypothesis when it is confident enough to act on (medium or high): no limit
 /// is asserted below medium confidence (design v5 §4).
-pub fn asserted(hs: &[Hypothesis]) -> Option<&Hypothesis> {
+pub(crate) fn asserted(hs: &[Hypothesis]) -> Option<&Hypothesis> {
     selected(hs).filter(|h| h.confidence >= Confidence::Medium)
-}
-
-impl Hypothesis {
-    /// One line: "rate limit ≈300 requests/s (high confidence)".
-    pub fn summary(&self) -> String {
-        let p = &self.params;
-        let what = match self.kind {
-            HypothesisKind::InflightLimit => format!(
-                "in-flight limit ≈{} requests",
-                p.ceiling_inflight_count.unwrap_or(0)
-            ),
-            HypothesisKind::RateLimit => format!(
-                "rate limit ≈{:.0} requests/s",
-                p.requests_per_s.unwrap_or(0.0)
-            ),
-            HypothesisKind::KeyLimit => format!(
-                "per-key limit ≈{:.0} requests/s{}",
-                p.requests_per_s.unwrap_or(0.0),
-                p.key
-                    .as_deref()
-                    .map(|k| format!(" (hottest `{k}`)"))
-                    .unwrap_or_default()
-            ),
-            HypothesisKind::Queueing => format!(
-                "queueing: {} served at once, ≈{:.1} ms each",
-                p.servers_count.unwrap_or(0),
-                p.service_ms.unwrap_or(0.0)
-            ),
-            HypothesisKind::BandwidthCap => format!(
-                "bandwidth cap ≈{:.1} MiB/s across all streams",
-                p.bytes_per_s.unwrap_or(0.0) / (1024.0 * 1024.0)
-            ),
-            HypothesisKind::TimeVarying => format!(
-                "time-varying limit: {} requests/s",
-                p.segment_requests_per_s
-                    .iter()
-                    .map(|r| format!("{r:.0}"))
-                    .collect::<Vec<_>>()
-                    .join(" → ")
-            ),
-            HypothesisKind::ClientBound => "client-bound".into(),
-            HypothesisKind::None => "no limit".into(),
-        };
-        let conf = match self.confidence {
-            Confidence::Low => "low",
-            Confidence::Medium => "medium",
-            Confidence::High => "high",
-        };
-        format!("{what} ({conf} confidence)")
-    }
 }
 
 #[cfg(test)]

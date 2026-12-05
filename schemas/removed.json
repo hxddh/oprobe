@@ -3,8 +3,15 @@
     "NextStep": {
       "description": "A suggested next step: what it does and the CLI command.",
       "properties": {
+        "argv": {
+          "description": "The same command as arguments, to run without a shell.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "cli": {
-          "description": "The command line (`oprobe …`).",
+          "description": "The command line (`oprobe …`), quoted for a POSIX shell.",
           "type": "string"
         },
         "title": {
@@ -14,7 +21,8 @@
       },
       "required": [
         "title",
-        "cli"
+        "cli",
+        "argv"
       ],
       "type": "object"
     }
@@ -23,10 +31,6 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "The result of `oprobe show --rm RUN -o json`: the deleted run ids",
   "properties": {
-    "dry_run": {
-      "description": "Always `false`: `show --rm` has no dry run. Reserved, and removed at the next major of\nthis result.",
-      "type": "boolean"
-    },
     "next": {
       "description": "Suggested next steps.",
       "items": {
@@ -51,7 +55,6 @@
   },
   "required": [
     "removed",
-    "dry_run",
     "next",
     "warnings"
   ],

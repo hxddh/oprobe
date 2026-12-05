@@ -54,6 +54,7 @@ fn opts(ms: u64) -> RunOptions {
         max_ops: None,
         rate: None,
         trace_slow_ops: true,
+        censor_at_end: false,
     }
 }
 
@@ -175,9 +176,9 @@ async fn http1_requests_are_attributed_stage_by_stage_with() {
     assert!(get.stages.total.p50 >= get.stages.ttfb.p50);
     // connections were dialed during warmup and reused in the window
     assert!(
-        s.connections.reuse_pct > 95.0,
+        s.connections.reuse_ratio > 0.95,
         "reuse {}",
-        s.connections.reuse_pct
+        s.connections.reuse_ratio
     );
     let put = api(&s, Api::PutObject);
     assert!(put.bytes_up > 0);
@@ -257,9 +258,9 @@ async fn keep_alive_off_dials_for_every_request_with() {
     let (s, _, _) = run_once(p, 500).await;
     assert!(s.connections.requests > 10);
     assert!(
-        s.connections.reuse_pct < 1.0,
+        s.connections.reuse_ratio < 0.01,
         "reuse {}",
-        s.connections.reuse_pct
+        s.connections.reuse_ratio
     );
     assert_eq!(s.connections.dialed, s.connections.requests);
     assert!(s.apis.iter().all(|a| a.stages.connect.count == a.count));
@@ -288,7 +289,7 @@ async fn throttling_is_detected_and_diagnosed() {
     // ≥ 50 ms; the lab answers in well under a millisecond).
     let sh = &r.stages.shares;
     assert!(
-        sh.retry_pct > 20.0 && sh.retry_pct > sh.client_pct,
+        sh.retry_ratio > 0.2 && sh.retry_ratio > sh.client_ratio,
         "retry backoff must be its own share: {sh:?}"
     );
     let retry_ms: f64 = r
@@ -908,7 +909,15 @@ fn interrupted_run_exits_130() {
         .env("OPROBE_DATA_DIR", home.path().join("data"))
         .env("OPROBE_CONFIG", home.path().join("config.toml"))
         .env_remove("OPROBE_OUTPUT")
-        .args(["run", "memory://", "-d", "60s", "--warmup", "0s", "--quiet"])
+        .args([
+            "run",
+            "memory://",
+            "-d",
+            "60s",
+            "--set",
+            "warmup=0s",
+            "--quiet",
+        ])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
@@ -953,7 +962,15 @@ fn an_interrupted_prove_leaves_no_trial_runs() {
         c
     };
     let o = cmd()
-        .args(["run", "memory://", "-d", "500ms", "--warmup", "0s", "-q"])
+        .args([
+            "run",
+            "memory://",
+            "-d",
+            "500ms",
+            "--set",
+            "warmup=0s",
+            "-q",
+        ])
         .output()
         .unwrap();
     assert_eq!(
@@ -1059,18 +1076,26 @@ fn run_cli_against(endpoint: &str, extra: &[&str]) -> std::process::Output {
         ])
         .args(["--objects", "4", "--object-size", "16KiB", "-c", "2"])
         .args([
-            "-d", "400ms", "--warmup", "0s", "-q", "--color", "never", "-o", "json",
+            "-d",
+            "400ms",
+            "--set",
+            "warmup=0s",
+            "-q",
+            "--color",
+            "never",
+            "-o",
+            "json",
         ])
         .args(extra)
         .output()
         .unwrap()
 }
 
-/// Failed operations breach the run's default checks (≤ 1% failed, no corruption): the report
-/// says so (a breach is reported, not an exit code). The 5.x keys that relaxed them
-/// (`--set sla=none`, `max_error_rate`) are refused since 6.3: oprobe 6 has no SLA.
+/// Failed operations are a problem of the run (more than 1 % failed): the report says so (a
+/// problem is reported, not an exit code), and the 5.x keys that relaxed the limit are unknown
+/// (oprobe 10 has no SLA).
 #[test]
-fn failed_operations_breach_the_default_sla() {
+fn failed_operations_are_a_problem_of_the_run() {
     let (_rt, lab) = background_lab(LabConfig {
         throttle_every_n_requests: Some(3),
         ..Default::default()
@@ -1080,9 +1105,13 @@ fn failed_operations_breach_the_default_sla() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(0), "{err}");
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    let sla = &v["runs"][0]["report"]["verdict"]["sla"];
-    assert_eq!(sla["passed"], false, "{sla}");
-    assert!(!sla["breaches"].as_array().unwrap().is_empty());
+    let verdict = &v["runs"][0]["report"]["verdict"];
+    assert!(
+        !verdict["problems"].as_array().unwrap().is_empty(),
+        "{verdict}"
+    );
+    assert_eq!(verdict["level"], "critical", "{verdict}");
+    assert!(verdict.get("sla").is_none(), "{verdict}");
     for relaxed in [
         &["--set", "sla=none"][..],
         &["--set", "max_error_rate=100%"][..],
@@ -1092,12 +1121,13 @@ fn failed_operations_breach_the_default_sla() {
         assert_eq!(out.status.code(), Some(2), "{relaxed:?}: a usage error");
         let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert!(
-            v["error"]["message"].as_str().unwrap().contains("no SLA"),
+            v["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("unknown --set key"),
             "{relaxed:?}: {v}"
         );
     }
-    let bad = run_cli_against(&lab.endpoint_url, &["--set", "max_error_rate=150%"]);
-    assert_eq!(bad.status.code(), Some(2), "a usage error");
 }
 
 /// OpenDAL raises S3 write chunks to the 5 MiB minimum part size: the report says which chunk
@@ -1133,4 +1163,82 @@ async fn effective_write_chunk_is_reported() {
         "{:?}",
         r.warnings
     );
+}
+
+/// v10 P1.2: a prove generates its dataset once, under its own prefix, and every trial reads
+/// that one (9.x uploaded it again for each trial); when the prove ends nothing is left on
+/// the target, and no pending-cleanup marker either.
+#[test]
+fn a_prove_shares_one_dataset_and_leaves_nothing() {
+    let (_rt, lab) = background_lab(LabConfig::default());
+    let home = tempfile::tempdir().unwrap();
+    let cmd = || {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_oprobe"));
+        c.env("OPROBE_DATA_DIR", home.path().join("data"))
+            .env("OPROBE_CONFIG", home.path().join("config.toml"))
+            .env_remove("OPROBE_OUTPUT")
+            // From the environment: a secret given by value is not stored with the run, and
+            // the prove could not rebuild its operator.
+            .env("AWS_ACCESS_KEY_ID", "x")
+            .env("AWS_SECRET_ACCESS_KEY", "x")
+            .args(["--color", "never", "-q", "-o", "json"]);
+        c
+    };
+    let json = |o: std::process::Output| -> serde_json::Value {
+        assert!(
+            o.status.code().is_some_and(|c| c == 0 || c == 3),
+            "exit {:?}\nstdout: {}\nstderr: {}",
+            o.status.code(),
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        );
+        serde_json::from_slice(&o.stdout).unwrap()
+    };
+    let endpoint = format!("options.endpoint={}", lab.endpoint_url);
+    let run = json(
+        cmd()
+            .args(["run", "s3://bkt/x", "--set", &endpoint])
+            .args([
+                "--set",
+                "http.proxy=none",
+                "--set",
+                "options.region=us-east-1",
+            ])
+            .args(["--preset", "small-files", "--objects", "4"])
+            .args(["--object-size", "16KiB", "-c", "2", "-d", "300ms"])
+            .args(["--set", "warmup=0s"])
+            .output()
+            .unwrap(),
+    );
+    let run_id = run["runs"][0]["report"]["run"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(lab.stored_object_count(), 0, "{:?}", lab.stored_keys());
+    let prove = json(
+        cmd()
+            .args(["prove", &run_id, "--with", "layers.retry.jitter=on"])
+            .args(["--trial", "300ms", "--pairs", "3"])
+            .output()
+            .unwrap(),
+    );
+    let prove_id = prove["prove_id"].as_str().unwrap();
+    let trials = prove["trials"].as_array().unwrap();
+    assert!(trials.len() >= 6, "{prove}");
+    let shared = format!("oprobe-run-{prove_id}/dataset/");
+    for t in trials {
+        let id = t["run_id"].as_str().unwrap();
+        let shown = json(cmd().args(["show", id]).output().unwrap());
+        let kept = shown["report"]["cleanup"]["kept_dataset"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            kept.starts_with(&shared),
+            "trial {id} kept `{kept}`, not under {shared}"
+        );
+    }
+    assert_eq!(lab.stored_object_count(), 0, "{:?}", lab.stored_keys());
+    let pending = home.path().join("data").join("pending");
+    let markers = std::fs::read_dir(&pending).map_or(0, |d| d.count());
+    assert_eq!(markers, 0, "a pending-cleanup marker was left");
 }

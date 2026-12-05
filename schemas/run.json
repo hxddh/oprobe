@@ -28,7 +28,7 @@
           "minimum": 0,
           "type": "integer"
         },
-        "reused_pct": {
+        "reused_ratio": {
           "format": "double",
           "type": "number"
         },
@@ -63,7 +63,7 @@
         "errors_count",
         "throttled_count",
         "status_count",
-        "reused_pct",
+        "reused_ratio",
         "up_bytes",
         "down_bytes",
         "stages"
@@ -385,6 +385,43 @@
       ],
       "type": "object"
     },
+    "Change": {
+      "description": "One changed value (`path` in `--set` form; values in TOML form, absent when unset).",
+      "properties": {
+        "from": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/ChangeKind"
+        },
+        "path": {
+          "type": "string"
+        },
+        "to": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "path",
+        "kind"
+      ],
+      "type": "object"
+    },
+    "ChangeKind": {
+      "description": "How one part of the operator changed.",
+      "enum": [
+        "added",
+        "changed",
+        "removed"
+      ],
+      "type": "string"
+    },
     "CleanupSummary": {
       "properties": {
         "deleted_count": {
@@ -441,12 +478,13 @@
           "minimum": 0,
           "type": "integer"
         },
-        "cpu_pct": {
-          "description": "Process CPU usage in percent of ONE core (e.g. 350% = 3.5 cores busy).",
+        "cpu_ratio": {
+          "description": "Process CPU usage as a multiple of ONE core (e.g. 3.5 = 3.5 cores busy).",
           "format": "double",
           "type": "number"
         },
-        "peak_cpu_pct": {
+        "peak_cpu_ratio": {
+          "description": "The peak of `cpu_ratio` while measuring.",
           "format": "double",
           "type": "number"
         },
@@ -457,8 +495,8 @@
       },
       "required": [
         "cpu_cores_count",
-        "cpu_pct",
-        "peak_cpu_pct",
+        "cpu_ratio",
+        "peak_cpu_ratio",
         "rss_mib"
       ],
       "type": "object"
@@ -729,7 +767,7 @@
           "minimum": 0,
           "type": "integer"
         },
-        "reuse_pct": {
+        "reuse_ratio": {
           "format": "double",
           "type": "number"
         },
@@ -753,7 +791,7 @@
         "dial_failures_count",
         "requests_count",
         "reused_requests_count",
-        "reuse_pct",
+        "reuse_ratio",
         "http1_requests_count",
         "http2_requests_count",
         "alpn",
@@ -1127,7 +1165,7 @@
             "format": "double",
             "type": "number"
           },
-          "description": "Named measurements (unit-suffixed keys). A `_ratio` is 0–1 and a `_pct` 0–100 (the\nolder keys; they keep their names until the next report major).",
+          "description": "Named measurements (unit-suffixed keys). A `_ratio` is 0–1 (a multiplier where its key\nsays `_to_`, and `overread_ratio`).",
           "type": "object"
         },
         "windows": {
@@ -1221,6 +1259,26 @@
         "counts"
       ],
       "type": "object"
+    },
+    "Held": {
+      "description": "Where a run of a proven operator landed against the proof's interval.",
+      "oneOf": [
+        {
+          "const": "within",
+          "description": "Inside the proven interval: the proof holds here.",
+          "type": "string"
+        },
+        {
+          "const": "beyond",
+          "description": "Better than the whole interval.",
+          "type": "string"
+        },
+        {
+          "const": "short",
+          "description": "Short of the interval: another load, or the gain did not hold here.",
+          "type": "string"
+        }
+      ]
     },
     "HostInfo": {
       "properties": {
@@ -1581,6 +1639,29 @@
       ],
       "type": "object"
     },
+    "Interval": {
+      "description": "An estimate with a confidence interval.",
+      "properties": {
+        "estimate": {
+          "format": "double",
+          "type": "number"
+        },
+        "high": {
+          "format": "double",
+          "type": "number"
+        },
+        "low": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "estimate",
+        "low",
+        "high"
+      ],
+      "type": "object"
+    },
     "LatencyHistogram": {
       "description": "The run's whole operation latency distribution as a log-scale histogram with\n[`LatencyHistogram::BINS_PER_DECADE`] bins per decade (each bin ≈ 12 % wide): every\noperation of the window, never sampled. Only non-empty bins are listed, ascending.",
       "properties": {
@@ -1821,8 +1902,15 @@
     "NextStep": {
       "description": "A suggested next step: what it does and the CLI command.",
       "properties": {
+        "argv": {
+          "description": "The same command as arguments, to run without a shell.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "cli": {
-          "description": "The command line (`oprobe …`).",
+          "description": "The command line (`oprobe …`), quoted for a POSIX shell.",
           "type": "string"
         },
         "title": {
@@ -1832,7 +1920,8 @@
       },
       "required": [
         "title",
-        "cli"
+        "cli",
+        "argv"
       ],
       "type": "object"
     },
@@ -2305,6 +2394,35 @@
       ],
       "type": "object"
     },
+    "OperatorDiff": {
+      "description": "The changes from operator `a` to operator `b`, with their Rust and TOML renderings.",
+      "properties": {
+        "changes": {
+          "items": {
+            "$ref": "#/$defs/Change"
+          },
+          "type": "array"
+        },
+        "operator_rust": {
+          "description": "The whole of `b` as Rust that compiles as written ([`to_rust`]: `build_operator()`,\n`reader()`, `writer()`), secrets left to the credential chain. The `rust` lines above\nshow a change and do not paste.",
+          "type": "string"
+        },
+        "rust": {
+          "description": "The changed layers and options as Rust (`+` added, `~` changed, `-` removed).",
+          "type": "string"
+        },
+        "toml": {
+          "description": "The changed parts of `b` as `op.toml` lines.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "changes",
+        "rust",
+        "toml"
+      ],
+      "type": "object"
+    },
     "OperatorSpec": {
       "additionalProperties": false,
       "description": "One OpenDAL operator: service, layers, read/write options, HTTP client settings.",
@@ -2370,7 +2488,7 @@
         },
         {
           "const": "budget",
-          "description": "A safety budget (`--max-requests`, `--max-bytes`, `--max-duration`, `--max-cost-usd`).",
+          "description": "A safety budget (`--max-requests`, `--max-bytes`, `--max-duration`).",
           "type": "string"
         },
         {
@@ -2407,7 +2525,7 @@
     },
     "Profile": {
       "additionalProperties": false,
-      "description": "Complete, round-trippable profile of a run: the operator, the workload and the SLA.",
+      "description": "Complete, round-trippable profile of a run: the operator and the workload.",
       "properties": {
         "name": {
           "type": [
@@ -2417,13 +2535,6 @@
         },
         "operator": {
           "$ref": "#/$defs/OperatorSpec"
-        },
-        "sla": {
-          "$ref": "#/$defs/Sla",
-          "default": {
-            "enforce": true,
-            "max_error_rate": 0.01
-          }
         },
         "workload": {
           "$ref": "#/$defs/WorkloadSpec",
@@ -2441,10 +2552,304 @@
       },
       "required": [
         "operator",
-        "workload",
-        "sla"
+        "workload"
       ],
       "type": "object"
+    },
+    "ProveObjective": {
+      "description": "What prove judges a change on.",
+      "oneOf": [
+        {
+          "const": "goodput",
+          "description": "Successful operations per second.",
+          "type": "string"
+        },
+        {
+          "const": "p99",
+          "description": "The p99 operation latency.",
+          "type": "string"
+        }
+      ]
+    },
+    "ProveOutput": {
+      "description": "Result of `oprobe prove`: the proven layer diff with its evidence.",
+      "properties": {
+        "budget_exceeded": {
+          "description": "A budget (`--max-duration`, `--max-requests`, `--max-bytes`) stopped the\nprove before it could finish: the result reads what was measured (exit 4).",
+          "type": "boolean"
+        },
+        "change": {
+          "description": "The change, as `PATH=VALUE` pairs (the sized value included).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "diff": {
+          "$ref": "#/$defs/OperatorDiff",
+          "description": "The operator change as Rust and TOML."
+        },
+        "environment": {
+          "description": "Where it was validated (design v6 D3): the scheme and target.",
+          "type": "string"
+        },
+        "finding": {
+          "description": "The finding whose remedy was proven (absent for `--with` alone).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "lead": {
+          "default": "",
+          "description": "The result in one plain sentence (the text's first line).",
+          "type": "string"
+        },
+        "max_throttle_ratio": {
+          "format": "double",
+          "type": "number"
+        },
+        "noise_floor_ratio": {
+          "description": "The A/A noise floor: the per-pair spread of the objective's log ratio.",
+          "format": "double",
+          "type": "number"
+        },
+        "notes": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "objective": {
+          "$ref": "#/$defs/ProveObjective"
+        },
+        "objective_delta": {
+          "$ref": "#/$defs/Interval",
+          "description": "Relative change of the objective (candidate vs baseline) with its 95 % interval,\nsigned in the metric's own direction (goodput +: more; p99 −: faster). The interval is\nsequential (valid whenever the prove stopped) and adjusted for the order of the trials\nwithin a pair; the verdict is whether it excludes no change."
+        },
+        "operator": {
+          "$ref": "#/$defs/OperatorSpec",
+          "description": "The proven candidate operator (secrets redacted), so `.prove.json` stands on its own."
+        },
+        "operator_ref": {
+          "description": "The run's operator as given.",
+          "type": "string"
+        },
+        "pairs_count": {
+          "description": "Interleaved A/B pairs that ran.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "pairs_max_count": {
+          "description": "The A/B pairs the prove planned at most (`--pairs`): the interval's sequential boundary\nis the one of that plan.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "prove_id": {
+          "description": "This prove (its trials are runs with this `parent_id`).",
+          "type": "string"
+        },
+        "run_command": {
+          "description": "`oprobe run` of the run's workload on the proven operator: the next profile.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_id": {
+          "description": "The run whose operator was changed.",
+          "type": "string"
+        },
+        "saved_to": {
+          "description": "Where the proven operator was written (`--save`, when `verdict == improved`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "schema": {
+          "description": "Always [`PROVE_SCHEMA`].",
+          "type": "string"
+        },
+        "secondary": {
+          "description": "The other metrics (shown, never decisive).",
+          "items": {
+            "$ref": "#/$defs/SecondaryMetric"
+          },
+          "type": "array"
+        },
+        "settings": {
+          "default": [],
+          "description": "The change, typed: each operator path with its value as a JSON value (a number, a\nboolean or a string).",
+          "items": {
+            "$ref": "#/$defs/Setting"
+          },
+          "type": "array"
+        },
+        "sizing": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Sizing"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "trials": {
+          "description": "Every trial: sizing, then the A/B pairs.",
+          "items": {
+            "$ref": "#/$defs/ProveTrial"
+          },
+          "type": "array"
+        },
+        "verdict": {
+          "$ref": "#/$defs/ProveVerdict"
+        }
+      },
+      "required": [
+        "schema",
+        "prove_id",
+        "run_id",
+        "operator_ref",
+        "operator",
+        "environment",
+        "change",
+        "objective",
+        "verdict",
+        "objective_delta",
+        "noise_floor_ratio",
+        "pairs_count",
+        "pairs_max_count",
+        "max_throttle_ratio",
+        "secondary",
+        "trials",
+        "diff",
+        "lead",
+        "settings"
+      ],
+      "type": "object"
+    },
+    "ProveTrial": {
+      "description": "One trial run of a prove (an event as it finishes, and a row of the result).",
+      "properties": {
+        "backend_bytes": {
+          "description": "Bytes the service sent and received in request and response bodies (9.4; absent in\nearlier results): what a remedy costs in transfer, against `logical_bytes`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "censored_ops_count": {
+          "description": "Operations still in flight when the trial's window ended: cut there, their latencies\nare censored at the window's end (lower bounds) and counted in `p99_ms`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "error_ratio": {
+          "description": "Operations that failed for reasons other than throttling, per operation.",
+          "format": "double",
+          "type": "number"
+        },
+        "feasible": {
+          "description": "Within `--max-throttle` and the error ratio a run allows (1 %), and, for the remedy of\na `rate_limit` finding, sending no more requests per second than the fitted limit.",
+          "type": "boolean"
+        },
+        "goodput_ops_per_s": {
+          "format": "double",
+          "type": "number"
+        },
+        "kind": {
+          "$ref": "#/$defs/TrialKind"
+        },
+        "logical_bytes": {
+          "description": "Bytes the application read and wrote (9.4; absent in earlier results).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ops_count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "p99_ms": {
+          "description": "A lower bound (\"≥\") when `censored_ops_count` > 0.",
+          "format": "double",
+          "type": "number"
+        },
+        "p99_spread_ratio": {
+          "description": "How far off this trial's p99 can be, as a log ratio: a quarter of the log width of the\nlatencies at the ranks 0.99·n ± 2·√(0.0099·n) of its n operations (the p99's\norder-statistic interval). Above 0.17 those latencies differ by more than 2×: the p99\nsits on a cliff. Absent when 0, and in results of 9.2 and earlier.",
+          "format": "double",
+          "type": "number"
+        },
+        "pair": {
+          "description": "The A/B pair (0-based) of a baseline or candidate trial.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "requests_count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "run_id": {
+          "description": "The stored trial run (a child of the prove).",
+          "type": "string"
+        },
+        "throttled_count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "throttled_request_ratio": {
+          "format": "double",
+          "type": "number"
+        },
+        "value": {
+          "description": "The sized value of a sizing trial (or the candidate's), as `--set` writes it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "run_id",
+        "goodput_ops_per_s",
+        "p99_ms",
+        "ops_count",
+        "requests_count",
+        "throttled_count",
+        "throttled_request_ratio",
+        "error_ratio",
+        "feasible"
+      ],
+      "type": "object"
+    },
+    "ProveVerdict": {
+      "description": "The verdict on the objective.",
+      "oneOf": [
+        {
+          "enum": [
+            "improved",
+            "worse",
+            "inconclusive"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "trade_off",
+          "description": "The objective improved, and the other performance metric (goodput for a p99 objective,\np99 for a goodput one) regressed beyond its own interval: a choice, not a fix\n(design v10 P1.5).",
+          "type": "string"
+        }
+      ]
     },
     "Quantiles": {
       "description": "Latency distribution in milliseconds.",
@@ -2752,15 +3157,12 @@
             "client_saturated": false,
             "process": {
               "cpu_cores_count": 0,
-              "cpu_pct": 0.0,
-              "peak_cpu_pct": 0.0,
+              "cpu_ratio": 0.0,
+              "peak_cpu_ratio": 0.0,
               "rss_mib": 0.0
             }
           },
           "description": "The observer's own cost and the client's health (design v5 §3; `report.self`)."
-        },
-        "sla": {
-          "$ref": "#/$defs/SlaInfo"
         },
         "slowest": {
           "description": "Op ids of the slowest operations (slowest first); their rows are in the run file.",
@@ -2818,7 +3220,6 @@
         "target",
         "workload",
         "effective_write",
-        "sla",
         "verdict",
         "summary",
         "stages",
@@ -3124,6 +3525,17 @@
         },
         "run_id": {
           "type": "string"
+        },
+        "verified": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Verification"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The run used an operator a stored prove proved: where it landed against the proof."
         }
       },
       "required": [
@@ -3289,6 +3701,36 @@
       ],
       "type": "object"
     },
+    "SecondaryMetric": {
+      "description": "A secondary metric: shown, never decisive.",
+      "properties": {
+        "baseline": {
+          "description": "Mean over the baseline trials (in the metric's unit).",
+          "format": "double",
+          "type": "number"
+        },
+        "candidate": {
+          "description": "Mean over the candidate trials.",
+          "format": "double",
+          "type": "number"
+        },
+        "change": {
+          "$ref": "#/$defs/Interval",
+          "description": "Relative change (log ratio) for positive metrics, absolute difference (Newcombe) for\nshares; always within range."
+        },
+        "metric": {
+          "description": "`p99_ms`, `goodput_ops_per_s`, `throttled_request_ratio`, `error_ratio`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "metric",
+        "baseline",
+        "candidate",
+        "change"
+      ],
+      "type": "object"
+    },
     "SelfStats": {
       "description": "The observer's own cost and the client's health (`report.self`, design v5 §3).",
       "properties": {
@@ -3363,6 +3805,20 @@
       ],
       "type": "object"
     },
+    "Setting": {
+      "description": "One operator path and its value (`--with`/`--set PATH=VALUE`, typed).",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "value": true
+      },
+      "required": [
+        "path",
+        "value"
+      ],
+      "type": "object"
+    },
     "Severity": {
       "enum": [
         "info",
@@ -3375,130 +3831,85 @@
       "description": "Object size distribution: dist:lognormal(MEDIAN,SIGMA) or file:PATH",
       "type": "string"
     },
-    "Sla": {
-      "additionalProperties": false,
-      "description": "Service level objectives the run is checked against (`verdict.sla`). A breach is reported,\nnever an exit code (oprobe is not a CI gate, design v6 §1), and the diagnosis grades\nfindings against them.",
+    "Sizing": {
+      "description": "The sizing step: the path, the values tried and the knee.",
       "properties": {
-        "enforce": {
-          "default": true,
-          "description": "A breach makes the verdict critical (otherwise it calls for attention). Corrupted data\n(CRC mismatch) is always a breach.",
+        "feasible": {
+          "description": "Some value met `--max-throttle` (otherwise the least throttled one was chosen).",
           "type": "boolean"
         },
-        "max_error_rate": {
-          "default": 0.01,
-          "description": "Max fraction of failed operations (default 0.01 = 1%).",
-          "format": "double",
-          "type": "number"
+        "path": {
+          "description": "The sized operator path.",
+          "type": "string"
         },
-        "max_throttle_rate": {
-          "description": "Max fraction of operations that hit a 429/503 throttle. Unset: throttling that retries\nabsorb does not breach the SLA of a run (it is still a finding).",
-          "format": "double",
+        "start": {
+          "description": "Where the search started and why.",
+          "type": "string"
+        },
+        "unmeasured": {
+          "description": "Why no trial ran (the value was taken from the evidence instead).",
           "type": [
-            "number",
+            "string",
             "null"
           ]
+        },
+        "value": {
+          "description": "The chosen value (the knee), as `--set` writes it.",
+          "type": "string"
         }
       },
       "required": [
-        "enforce",
-        "max_error_rate"
-      ],
-      "type": "object"
-    },
-    "SlaInfo": {
-      "description": "Service level objectives the run was checked against.",
-      "properties": {
-        "enforced": {
-          "description": "A breach makes the verdict critical (it is never an exit code).",
-          "type": "boolean"
-        },
-        "max_error_ratio": {
-          "format": "double",
-          "type": "number"
-        },
-        "max_throttled_request_ratio": {
-          "description": "Throttled responses / requests the run may have (`sla.max_throttle_rate`).",
-          "format": "double",
-          "type": [
-            "number",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "enforced",
-        "max_error_ratio"
-      ],
-      "type": "object"
-    },
-    "SlaVerdict": {
-      "description": "Outcome of checking a run against its [`Sla`].",
-      "properties": {
-        "breaches": {
-          "description": "One line per breached objective (empty when passed).",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "enforced": {
-          "description": "Whether a breach fails the command (exit code 3).",
-          "type": "boolean"
-        },
-        "passed": {
-          "type": "boolean"
-        }
-      },
-      "required": [
-        "enforced",
-        "passed"
+        "path",
+        "value",
+        "start",
+        "feasible"
       ],
       "type": "object"
     },
     "StageShares": {
       "properties": {
-        "cache_pct": {
+        "cache_ratio": {
           "format": "double",
           "type": "number"
         },
-        "client_pct": {
+        "client_ratio": {
           "format": "double",
           "type": "number"
         },
-        "connect_pct": {
+        "connect_ratio": {
           "format": "double",
           "type": "number"
         },
-        "download_pct": {
+        "download_ratio": {
           "format": "double",
           "type": "number"
         },
-        "queue_pct": {
+        "queue_ratio": {
           "format": "double",
           "type": "number"
         },
-        "retry_pct": {
+        "retry_ratio": {
           "format": "double",
           "type": "number"
         },
-        "server_pct": {
+        "server_ratio": {
           "format": "double",
           "type": "number"
         },
-        "upload_pct": {
+        "upload_ratio": {
           "format": "double",
           "type": "number"
         }
       },
       "required": [
-        "queue_pct",
-        "cache_pct",
-        "connect_pct",
-        "upload_pct",
-        "server_pct",
-        "download_pct",
-        "retry_pct",
-        "client_pct"
+        "queue_ratio",
+        "cache_ratio",
+        "connect_ratio",
+        "upload_ratio",
+        "server_ratio",
+        "download_ratio",
+        "retry_ratio",
+        "client_ratio"
       ],
       "type": "object"
     },
@@ -3558,7 +3969,7 @@
         },
         "shares": {
           "$ref": "#/$defs/StageShares",
-          "description": "Share of total operation time per layer (sums to ~100)."
+          "description": "Share of total operation time per layer, 0–1 each (sums to ~1)."
         }
       },
       "required": [
@@ -3576,6 +3987,12 @@
           "description": "Operations per second, failed ones included.",
           "format": "double",
           "type": "number"
+        },
+        "censored_ops_count": {
+          "description": "Latencies counted in `latency` as censored values, lower bounds: operations cut at the\nend of the window (a prove trial ends there) and open-loop arrivals that never started.\nWith any, the percentiles are \"≥\" values.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
         },
         "error_ratio": {
           "format": "double",
@@ -3895,8 +4312,8 @@
     "TimelinePoint": {
       "description": "One interval of the measurement window.\n\n**When things count.** Operation counts (`ops_*`, `ok_ops_count`, `throttled_ops_count`),\nbytes, the latency quantiles and `latency_rows_count` belong to the interval the operation\n**started** in (they describe the same operations). Events count in the interval they\n**happened** in: a request when it was sent (`requests_count`), a throttled response when\nit arrived (`throttled_count`), a retry when it was issued (`retries_count`) and a failure\nwhen the operation ended (`errors_count`) — a 503 at +7 s is drawn at +7 s, not at the\nsecond its operation began.",
       "properties": {
-        "cpu_pct": {
-          "description": "Client CPU in percent of one core (350 = 3.5 cores busy), when sampled in the interval.",
+        "cpu_ratio": {
+          "description": "Client CPU as a multiple of one core (3.5 = 3.5 cores busy), when sampled in the interval.",
           "format": "double",
           "type": [
             "number",
@@ -4235,6 +4652,26 @@
       ],
       "type": "object"
     },
+    "TrialKind": {
+      "description": "What a trial was for.",
+      "oneOf": [
+        {
+          "const": "sizing",
+          "description": "A sizing trial of the bracket search (the change at `value`).",
+          "type": "string"
+        },
+        {
+          "const": "baseline",
+          "description": "The current operator (A).",
+          "type": "string"
+        },
+        {
+          "const": "candidate",
+          "description": "The changed operator (B).",
+          "type": "string"
+        }
+      ]
+    },
     "VerbBreakdown": {
       "properties": {
         "breakdown": {
@@ -4376,7 +4813,7 @@
           "$ref": "#/$defs/Bottleneck"
         },
         "exit_code": {
-          "description": "What `oprobe run` exits with for this result (0; 130 interrupted; 4/5 when a safety rail\nstopped it). A breached SLA is reported, not an exit code: 3 is `prove`'s `worse`.",
+          "description": "What `oprobe run` exits with for this result (0; 130 interrupted; 4/5 when a safety rail\nstopped it). A problem of the run is reported, not an exit code: 3 is `prove`'s `worse`.",
           "format": "uint8",
           "maximum": 255,
           "minimum": 0,
@@ -4389,16 +4826,19 @@
         "level": {
           "$ref": "#/$defs/VerdictLevel"
         },
-        "sla": {
-          "$ref": "#/$defs/SlaVerdict"
+        "problems": {
+          "description": "The run's own problems, one line each (corrupted data, more than 1 % of operations\nfailed, no operation completed, a stalled open loop). Any problem makes the verdict\ncritical.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         }
       },
       "required": [
         "level",
         "headline",
         "exit_code",
-        "bottleneck",
-        "sla"
+        "bottleneck"
       ],
       "type": "object"
     },
@@ -4427,6 +4867,50 @@
           "type": "string"
         }
       ]
+    },
+    "Verification": {
+      "description": "`run`: this run used the operator a stored prove proved (improved or a trade-off), on the\nsame workload, so it is checked against the proof (10.0 P2.3: the loop has an end).",
+      "properties": {
+        "baseline_run_id": {
+          "description": "The prove's baseline run, which `observed_ratio` is relative to.",
+          "type": "string"
+        },
+        "expected": {
+          "$ref": "#/$defs/Interval",
+          "description": "The proven change of the objective (as the prove's `objective_delta`)."
+        },
+        "held": {
+          "$ref": "#/$defs/Held"
+        },
+        "objective": {
+          "$ref": "#/$defs/ProveObjective"
+        },
+        "observed_ratio": {
+          "description": "This run's objective against the baseline run's: 0.1 is 10 % higher.",
+          "format": "double",
+          "type": "number"
+        },
+        "prove_id": {
+          "type": "string"
+        },
+        "short_by_ratio": {
+          "description": "Short of the interval: how far from its nearer edge (a ratio, as `observed_ratio`).",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "prove_id",
+        "baseline_run_id",
+        "objective",
+        "expected",
+        "observed_ratio",
+        "held"
+      ],
+      "type": "object"
     },
     "WorkloadInfo": {
       "description": "The workload, resolved (preset defaults applied).",
@@ -4659,6 +5143,17 @@
         "$ref": "#/$defs/NextStep"
       },
       "type": "array"
+    },
+    "prove": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ProveOutput"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "`run --prove`: the proof of the run's top provable remedy (absent when there was none)."
     },
     "runs": {
       "items": {

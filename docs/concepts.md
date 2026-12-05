@@ -169,10 +169,10 @@ large a limit should be or how much it would help; claiming so would be a guess.
    when the wall-time budget (`--max-duration`) would be exceeded. A trial that ends throttled
    is followed by a short cool-down, so the next trial (often the other side) does not start
    against a limit the last one drained.
-4. **Decide**: `improved`, `worse` (exit 3) or `inconclusive` on the objective: **goodput**
+4. **Decide**: `improved`, `trade_off`, `worse` (exit 3) or `inconclusive` on the objective: **goodput**
    (successful operations per second) or **p99**. By default it is the finding's: p99 for
    `throttling` and `rate_limit`, goodput for the others. The verdict is whether the
-   objective's interval excludes no change, and nothing else:
+   objective's interval excludes no change, after the gates below:
    - The estimate is the mean of the paired log ratios (B over A, pair by pair), taken as the
      mean of the `AB` pairs' mean and the `BA` pairs' mean. An effect of the order itself (the
      second trial of a pair running warmer, or against a refilled limit) cancels in it.
@@ -200,6 +200,9 @@ large a limit should be or how much it would help; claiming so would be a guess.
      fail fast lower a p99, and that is no improvement. A pair in which a trial has no
      objective at all (no successful operation, nothing measured) is not judged, and ends
      the proof.
+   - **An improvement states its cost.** When the other performance metric (goodput for a
+     p99 objective, the p99 for a goodput one) regresses beyond its own interval, the verdict
+     is `trade_off`, with a note naming the cost ("goodput −21.7 % [−25.5 %, −17.8 %]").
    - **A p99 needs enough operations.** The p99 of a trial is one order statistic: its
      resolution is the spread of the latencies at the ranks 0.99·n ± 2·√(0.0099·n) of the
      trial's n operations, and the noise floor is never below it. When those latencies

@@ -16,7 +16,7 @@ const SECRET_NOTE: &str = "a secret, not written here: your credential chain pro
 
 /// Operations a concurrent-limit layer allows when only the HTTP limit is set (unlimited in
 /// practice; `ConcurrentLimitLayer::new` needs a number).
-pub const UNLIMITED_OPERATIONS: usize = 1 << 20;
+pub(crate) const UNLIMITED_OPERATIONS: usize = 1 << 20;
 
 /// How one part of the operator changed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -54,7 +54,8 @@ pub struct OperatorDiff {
 }
 
 impl OperatorDiff {
-    pub fn is_empty(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
         self.changes.is_empty()
     }
 }
@@ -79,7 +80,7 @@ fn flatten(prefix: &str, v: &toml::Value, out: &mut BTreeMap<String, String>) {
 }
 
 /// Every set value of `s` as `path → toml`, the default layers materialized.
-fn values(s: &OperatorSpec) -> BTreeMap<String, String> {
+pub(super) fn values(s: &OperatorSpec) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     let doc = |v: &dyn erased::Ser| v.toml();
     out.insert("url".into(), toml::Value::String(s.url.clone()).to_string());
@@ -112,7 +113,7 @@ fn values(s: &OperatorSpec) -> BTreeMap<String, String> {
 }
 
 mod erased {
-    pub trait Ser {
+    pub(crate) trait Ser {
         fn toml(&self) -> toml::Value;
     }
     impl<T: serde::Serialize> Ser for T {
@@ -135,7 +136,7 @@ pub fn diff(a: &OperatorSpec, b: &OperatorSpec) -> OperatorDiff {
             continue;
         }
         // A whole layer added or removed is one change, not one per field.
-        if let Some(layer) = layer_of(k)
+        if let Some(layer) = super::fields::layer_path(k)
             && k.as_str() != layer
             && va.contains_key(layer) != vb.contains_key(layer)
         {
@@ -178,13 +179,6 @@ fn redact_value(path: &str, v: &str) -> String {
     } else {
         value.to_owned()
     }
-}
-
-/// `layers.retry` of `layers.retry.max_times`.
-fn layer_of(path: &str) -> Option<&str> {
-    let rest = path.strip_prefix("layers.")?;
-    let name = rest.split('.').next()?;
-    Some(&path[..7 + name.len()])
 }
 
 fn rust_duration(d: Duration) -> String {
@@ -232,7 +226,7 @@ fn rust_arg(a: Arg) -> String {
 /// The builder expression of one layer of `s` (`None`: not in the stack): the constructor and
 /// every applied parameter that differs from OpenDAL's default ([`layer_params`]), so the code
 /// builds the layer that was measured.
-pub fn layer_rust(s: &OperatorSpec, name: &str) -> Option<String> {
+pub(crate) fn layer_rust(s: &OperatorSpec, name: &str) -> Option<String> {
     let params = layer_params(s, name)?;
     let ctor: Vec<String> = params
         .iter()
@@ -303,7 +297,7 @@ fn cache_rust(memory: Arg) -> String {
 /// One wait cannot be moved: the HTTP permit of `concurrent_limit.http` is taken inside the
 /// service (OpenDAL wraps the HTTP transport), so it is always inside `timeout` and
 /// `tail_cut`.
-pub const LAYER_ORDER: [&str; 6] = [
+pub(crate) const LAYER_ORDER: [&str; 6] = [
     "timeout",
     "tail_cut",
     "concurrent_limit",
@@ -701,7 +695,7 @@ fn service_rust(s: &OperatorSpec) -> (String, bool) {
 
 /// The whole operator as Rust that compiles as written: the imports, `build_operator()` (the
 /// service from its URL or its canonical scheme and options, every layer of the stack in
-/// [`LAYER_ORDER`], the HTTP transport), and `reader()` / `writer()` with the `[read]` and
+/// `LAYER_ORDER`, the HTTP transport), and `reader()` / `writer()` with the `[read]` and
 /// `[write]` options. `crates/oprobe-core/tests/codegen/` holds this output for a matrix of
 /// operators, compiled against the workspace's OpenDAL.
 pub fn to_rust(s: &OperatorSpec) -> String {

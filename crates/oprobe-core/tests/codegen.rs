@@ -13,7 +13,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use oprobe_core::operator::diff::to_rust;
-use oprobe_core::operator::{OperatorSpec, SET_PATHS};
+use oprobe_core::operator::{OperatorSpec, fields};
 
 fn dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/codegen")
@@ -104,7 +104,7 @@ fn the_matrix_covers_every_operator_path() {
         .iter()
         .map(|(_, t)| toml::from_str(t).unwrap())
         .collect();
-    for path in SET_PATHS {
+    for path in fields::set_paths() {
         let path = path.replace("options.KEY", "options");
         let set = docs
             .iter()

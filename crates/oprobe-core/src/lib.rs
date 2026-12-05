@@ -18,7 +18,7 @@ pub mod model;
 pub mod operator;
 pub mod output;
 pub mod report;
-pub mod service_options;
+pub(crate) mod service_options;
 pub mod store;
 pub mod util;
 

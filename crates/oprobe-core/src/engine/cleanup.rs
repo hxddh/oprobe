@@ -8,8 +8,21 @@ use futures::TryStreamExt;
 use opendal::{EntryMode, Operator};
 use serde::{Deserialize, Serialize};
 
-pub const RUN_PREFIX: &str = "oprobe-run-";
-pub const DATASET_PREFIX: &str = "oprobe-dataset/";
+pub(crate) const RUN_PREFIX: &str = "oprobe-run-";
+pub(crate) const DATASET_PREFIX: &str = "oprobe-dataset/";
+
+/// Delete `prefix` of `profile`'s target through a fresh cleanup operator (outside any run's
+/// gate): what a command that outlives its sessions left there (one prove's shared dataset).
+pub(crate) async fn delete_prefix_of(
+    profile: &crate::config::Profile,
+    prefix: &str,
+) -> Result<CleanupSummary> {
+    let mut target = profile.operator.target()?;
+    super::operator::prepare_target(&mut target).await?;
+    let base = super::operator::base_operator(&target)?;
+    let cleaner = super::operator::admin_operator(&base, &target)?;
+    Ok(delete_prefix(&cleaner, prefix).await)
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CleanupSummary {
@@ -29,7 +42,7 @@ pub struct CleanupSummary {
 }
 
 /// `oprobe-run-<run id>/` for a fresh run id.
-pub fn new_run_prefix() -> String {
+pub(crate) fn new_run_prefix() -> String {
     crate::model::RunId::new().run_prefix()
 }
 
@@ -55,7 +68,7 @@ async fn list_files(op: &Operator, prefix: &str) -> Result<Vec<String>> {
 }
 
 /// Delete every object under `prefix` and verify nothing remains.
-pub async fn delete_prefix(op: &Operator, prefix: &str) -> CleanupSummary {
+pub(crate) async fn delete_prefix(op: &Operator, prefix: &str) -> CleanupSummary {
     let t0 = Instant::now();
     let mut s = CleanupSummary {
         enabled: true,

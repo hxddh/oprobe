@@ -13,11 +13,10 @@ use std::time::Duration;
 
 use crate::config::{Access, Preset};
 use crate::errors::{ErrorCode, OprobeError};
-use crate::net::HttpVersion;
 use crate::util::ByteSize;
 
 /// A typed input error: `usage.invalid_argument`.
-pub fn invalid(msg: impl Into<String>) -> OprobeError {
+pub(crate) fn invalid(msg: impl Into<String>) -> OprobeError {
     OprobeError::new(ErrorCode::UsageInvalidArgument, msg)
 }
 
@@ -26,7 +25,7 @@ pub fn invalid(msg: impl Into<String>) -> OprobeError {
 // ---------------------------------------------------------------------------------------
 
 /// Levenshtein distance (small strings only).
-pub fn distance(a: &str, b: &str) -> usize {
+pub(crate) fn distance(a: &str, b: &str) -> usize {
     let b: Vec<char> = b.chars().collect();
     let mut prev: Vec<usize> = (0..=b.len()).collect();
     for (i, ca) in a.chars().enumerate() {
@@ -42,7 +41,10 @@ pub fn distance(a: &str, b: &str) -> usize {
 
 /// The candidate closest to `input`, when it is plausibly what was meant (case-insensitive; a
 /// candidate containing the input, or contained in it, counts as close).
-pub fn suggest<'a>(input: &str, candidates: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+pub(crate) fn suggest<'a>(
+    input: &str,
+    candidates: impl IntoIterator<Item = &'a str>,
+) -> Option<&'a str> {
     let key = input.trim().to_ascii_lowercase();
     if key.is_empty() {
         return None;
@@ -64,7 +66,7 @@ pub fn suggest<'a>(input: &str, candidates: impl IntoIterator<Item = &'a str>) -
 }
 
 /// `did you mean `x`? (choose: a, b, c)` or just the choices.
-pub fn choices_hint(input: &str, candidates: &[&str]) -> String {
+pub(crate) fn choices_hint(input: &str, candidates: &[&str]) -> String {
     let all = candidates.join(", ");
     match suggest(input, candidates.iter().copied()) {
         Some(s) => format!("did you mean `{s}`? (choose: {all})"),
@@ -73,7 +75,11 @@ pub fn choices_hint(input: &str, candidates: &[&str]) -> String {
 }
 
 /// Pick one of `choices` (`(name, value)`, aliases allowed) for an input of kind `what`.
-pub fn choice<T: Copy>(what: &str, raw: &str, choices: &[(&str, T)]) -> Result<T, OprobeError> {
+pub(crate) fn choice<T: Copy>(
+    what: &str,
+    raw: &str,
+    choices: &[(&str, T)],
+) -> Result<T, OprobeError> {
     let s = raw.trim().to_ascii_lowercase().replace('_', "-");
     if let Some((_, v)) = choices.iter().find(|(n, _)| *n == s) {
         return Ok(*v);
@@ -139,7 +145,7 @@ pub fn duration(raw: &str) -> Result<Duration, OprobeError> {
 }
 
 /// A duration greater than zero.
-pub fn positive_duration(raw: &str) -> Result<Duration, OprobeError> {
+pub(crate) fn positive_duration(raw: &str) -> Result<Duration, OprobeError> {
     let d = duration(raw)?;
     if d.is_zero() {
         return Err(invalid(format!(
@@ -152,7 +158,7 @@ pub fn positive_duration(raw: &str) -> Result<Duration, OprobeError> {
 }
 
 /// A byte size: `4MiB`, `512KiB`, `1GB`, `65536`.
-pub fn size(raw: &str) -> Result<ByteSize, OprobeError> {
+pub(crate) fn size(raw: &str) -> Result<ByteSize, OprobeError> {
     let s = raw.trim();
     let examples = "examples: 4MiB, 512KiB, 1GB, 65536";
     if s.is_empty() {
@@ -207,7 +213,7 @@ pub fn size(raw: &str) -> Result<ByteSize, OprobeError> {
 }
 
 /// A size greater than zero.
-pub fn nonzero_size(raw: &str) -> Result<ByteSize, OprobeError> {
+pub(crate) fn nonzero_size(raw: &str) -> Result<ByteSize, OprobeError> {
     let v = size(raw)?;
     if v.0 == 0 {
         return Err(
@@ -232,7 +238,7 @@ fn number(what: &str, raw: &str) -> Result<f64, OprobeError> {
 }
 
 /// A finite number `>= 0` (money, volumes) for an input named `what`.
-pub fn non_negative(what: &str, raw: &str) -> Result<f64, OprobeError> {
+pub(crate) fn non_negative(what: &str, raw: &str) -> Result<f64, OprobeError> {
     let v = number(what, raw)?;
     if v < 0.0 {
         return Err(invalid(format!("{what} must be >= 0 (got {})", raw.trim())));
@@ -241,7 +247,7 @@ pub fn non_negative(what: &str, raw: &str) -> Result<f64, OprobeError> {
 }
 
 /// A finite number `> 0` (an arrival rate in ops/s, a latency limit) for an input named `what`.
-pub fn positive(what: &str, raw: &str) -> Result<f64, OprobeError> {
+pub(crate) fn positive(what: &str, raw: &str) -> Result<f64, OprobeError> {
     let v = number(what, raw)?;
     if v <= 0.0 {
         return Err(invalid(format!("{what} must be > 0 (got {})", raw.trim())));
@@ -250,7 +256,7 @@ pub fn positive(what: &str, raw: &str) -> Result<f64, OprobeError> {
 }
 
 /// A whole number of at least `min` for an input named `what` (rejected, never clamped).
-pub fn count_at_least(what: &str, raw: &str, min: u64) -> Result<u64, OprobeError> {
+pub(crate) fn count_at_least(what: &str, raw: &str, min: u64) -> Result<u64, OprobeError> {
     let s = raw.trim();
     let n: u64 = s
         .parse()
@@ -279,7 +285,7 @@ pub fn share(what: &str, raw: &str) -> Result<f64, OprobeError> {
 }
 
 /// A boolean: `true|false`, `on|off`, `yes|no`, `1|0`.
-pub fn boolean(what: &str, raw: &str) -> Result<bool, OprobeError> {
+pub(crate) fn boolean(what: &str, raw: &str) -> Result<bool, OprobeError> {
     choice(
         what,
         raw,
@@ -301,7 +307,7 @@ pub fn boolean(what: &str, raw: &str) -> Result<bool, OprobeError> {
 // ---------------------------------------------------------------------------------------
 
 /// A workload preset.
-pub fn preset(raw: &str) -> Result<Preset, OprobeError> {
+pub(crate) fn preset(raw: &str) -> Result<Preset, OprobeError> {
     let s = raw.trim().to_ascii_lowercase().replace('_', "-");
     if let Some(p) = Preset::ALL.iter().find(|p| p.slug() == s) {
         return Ok(*p);
@@ -311,7 +317,7 @@ pub fn preset(raw: &str) -> Result<Preset, OprobeError> {
 }
 
 /// A key popularity pattern: `uniform`, `zipf[:S]`, `hotset[:F/P]`.
-pub fn access(raw: &str) -> Result<Access, OprobeError> {
+pub(crate) fn access(raw: &str) -> Result<Access, OprobeError> {
     let s = raw.trim().to_ascii_lowercase();
     let hint = "uniform | zipf:1.1 | hotset:0.2/0.8";
     if s == "uniform" {
@@ -375,20 +381,8 @@ pub fn access(raw: &str) -> Result<Access, OprobeError> {
     )
 }
 
-/// HTTP version: `auto`, `h1` (`http1`, `http/1.1`), `h2` (`http2`).
-pub fn http_version(raw: &str) -> Result<HttpVersion, OprobeError> {
-    let s = raw.trim().to_ascii_lowercase();
-    match s.as_str() {
-        "auto" => Ok(HttpVersion::Auto),
-        "h1" | "http1" | "http/1.1" | "http1.1" | "1.1" => Ok(HttpVersion::H1),
-        "h2" | "http2" | "http/2" | "2" => Ok(HttpVersion::H2),
-        _ => Err(invalid(format!("invalid HTTP version `{}`", raw.trim()))
-            .with_hint(choices_hint(&s, &["auto", "h1", "h2"]))),
-    }
-}
-
 /// A `lab://` scenario name.
-pub fn lab_scenario(raw: &str) -> Result<crate::lab::Scenario, OprobeError> {
+pub(crate) fn lab_scenario(raw: &str) -> Result<crate::lab::Scenario, OprobeError> {
     let s = raw.trim().to_ascii_lowercase();
     if s.is_empty() {
         return Ok(crate::lab::Scenario::Clean);
@@ -417,7 +411,7 @@ pub fn lab_scenario(raw: &str) -> Result<crate::lab::Scenario, OprobeError> {
 }
 
 /// URL schemes oprobe resolves, with the OpenDAL service each maps to.
-pub const SCHEMES: &[(&str, &str)] = &[
+pub(crate) const SCHEMES: &[(&str, &str)] = &[
     ("s3", "s3"),
     ("s3a", "s3"),
     ("r2", "s3"),
@@ -449,7 +443,7 @@ pub const SCHEMES: &[(&str, &str)] = &[
 ];
 
 /// The OpenDAL service of a URL scheme (`s3a` → `s3`, `gs` → `gcs`, …).
-pub fn scheme(raw: &str) -> Result<&'static str, OprobeError> {
+pub(crate) fn scheme(raw: &str) -> Result<&'static str, OprobeError> {
     let s = raw.trim().to_ascii_lowercase();
     if let Some((_, svc)) = SCHEMES.iter().find(|(n, _)| *n == s) {
         return Ok(svc);
@@ -469,12 +463,12 @@ pub fn scheme(raw: &str) -> Result<&'static str, OprobeError> {
 }
 
 /// The examples every URL error points at.
-pub const URL_EXAMPLES: &str = "examples: s3://bucket/prefix, gcs://bucket, azblob://container, fs:///tmp/bench, memory://, lab://demo";
+pub(crate) const URL_EXAMPLES: &str = "examples: s3://bucket/prefix, gcs://bucket, azblob://container, fs:///tmp/bench, memory://, lab://demo";
 
 /// Syntax of a storage URL (`SCHEME://…`): the scheme must be known and bucket-style schemes
 /// need a bucket (or container). Returns the OpenDAL service. Resolution of the URL into a
 /// target (`TargetSpec::from_url`) raises the same errors.
-pub fn storage_url(raw: &str) -> Result<&'static str, OprobeError> {
+pub(crate) fn storage_url(raw: &str) -> Result<&'static str, OprobeError> {
     let s = raw.trim();
     let Some((sch, rest)) = s.split_once("://") else {
         return Err(
@@ -509,7 +503,7 @@ pub fn storage_url(raw: &str) -> Result<&'static str, OprobeError> {
 ///   `azblob://CONTAINER/KEY?endpoint=https://ACCOUNT.blob.core.windows.net`.
 ///
 /// The address's query (a pre-signed URL's signature) is never kept.
-pub fn cloud_url(raw: &str) -> Option<String> {
+pub(crate) fn cloud_url(raw: &str) -> Option<String> {
     let u = url::Url::parse(raw.trim()).ok()?;
     if !matches!(u.scheme(), "http" | "https") || u.port().is_some() {
         return None;
@@ -682,7 +676,7 @@ fn web_address(raw: &str) -> OprobeError {
 }
 
 /// `bucket` / `container` for services addressed by one, `None` otherwise.
-pub fn bucket_kind(service: &str) -> Option<&'static str> {
+pub(crate) fn bucket_kind(service: &str) -> Option<&'static str> {
     match service {
         "s3" | "gcs" | "oss" | "cos" | "b2" | "obs" | "tos" => Some("bucket"),
         "azblob" => Some("container"),
@@ -691,33 +685,13 @@ pub fn bucket_kind(service: &str) -> Option<&'static str> {
 }
 
 /// The error of a bucket-style URL without its bucket.
-pub fn missing_bucket(scheme: &str, what: &str) -> OprobeError {
+pub(crate) fn missing_bucket(scheme: &str, what: &str) -> OprobeError {
     invalid(format!("`{scheme}://` URL needs a {what}"))
         .with_hint(format!("put the {what} first: {scheme}://my-{what}/prefix"))
 }
 
-/// A bucket (or container) name: 3–63 characters of lowercase letters, digits, `-`, `.` and
-/// `_`, starting and ending with a letter or digit.
-pub fn bucket(raw: &str) -> Result<String, OprobeError> {
-    let s = raw.trim();
-    let ok_char = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || "-._".contains(c);
-    let edge = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric());
-    if (3..=63).contains(&s.len())
-        && s.chars().all(ok_char)
-        && edge(s.chars().next())
-        && edge(s.chars().last())
-    {
-        return Ok(s.to_owned());
-    }
-    let mut hint = "3–63 lowercase letters, digits, `-`, `.` or `_`".to_owned();
-    if s.chars().any(|c| c.is_ascii_uppercase()) {
-        hint = format!("did you mean `{}`? ({hint})", s.to_ascii_lowercase());
-    }
-    Err(invalid(format!("invalid bucket name `{s}`")).with_hint(hint))
-}
-
 /// An HTTP(S) endpoint URL with a host (`--endpoint`).
-pub fn endpoint(raw: &str) -> Result<String, OprobeError> {
+pub(crate) fn endpoint(raw: &str) -> Result<String, OprobeError> {
     let s = raw.trim();
     let hint = "examples: https://s3.eu-west-1.amazonaws.com, http://127.0.0.1:9000";
     let u = url::Url::parse(s)
@@ -736,7 +710,7 @@ pub fn endpoint(raw: &str) -> Result<String, OprobeError> {
 }
 
 /// `KEY=VALUE` (an `--option` or a `--set`).
-pub fn key_value(what: &str, raw: &str) -> Result<(String, String), OprobeError> {
+pub(crate) fn key_value(what: &str, raw: &str) -> Result<(String, String), OprobeError> {
     match raw.split_once('=') {
         Some((k, v)) if !k.trim().is_empty() => Ok((k.trim().to_owned(), v.trim().to_owned())),
         _ => Err(
@@ -744,23 +718,6 @@ pub fn key_value(what: &str, raw: &str) -> Result<(String, String), OprobeError>
                 .with_hint(format!("e.g. {what} concurrency=8")),
         ),
     }
-}
-
-/// A RUNREF's syntax: an id, an id prefix, `last`, `last~N` or a path. Only the
-/// `last~N` form can be malformed; resolution (`store::resolve_run`) decides whether it exists.
-pub fn run_ref(raw: &str) -> Result<String, OprobeError> {
-    let s = raw.trim();
-    if s.is_empty() {
-        return Err(invalid("empty run reference")
-            .with_hint("pass a run id, `last`, `last~N` or a .oprobe path"));
-    }
-    if let Some(n) = s.strip_prefix("last~")
-        && n.parse::<usize>().is_err()
-    {
-        return Err(invalid(format!("invalid run reference `{s}`"))
-            .with_hint("`last~N` takes a whole number, e.g. last~1"));
-    }
-    Ok(s.to_owned())
 }
 
 /// clap `value_parser`s: validate with the typed parsers above and keep the text as typed, so
@@ -796,44 +753,15 @@ pub mod clap {
     pub fn preset(s: &str) -> Result<String, OprobeError> {
         super::preset(s).map(|_| s.trim().to_owned())
     }
-    pub fn access(s: &str) -> Result<String, OprobeError> {
-        super::access(s).map(|_| s.trim().to_owned())
-    }
-    pub fn endpoint(s: &str) -> Result<String, OprobeError> {
-        super::endpoint(s)
-    }
-    pub fn storage_url(s: &str) -> Result<String, OprobeError> {
-        super::storage_url(s).map(|_| s.trim().to_owned())
-    }
     pub fn lab_scenario(s: &str) -> Result<String, OprobeError> {
         super::lab_scenario(s).map(|_| s.trim().to_owned())
-    }
-    pub fn run_ref(s: &str) -> Result<String, OprobeError> {
-        super::run_ref(s)
     }
     pub fn key_value(s: &str) -> Result<String, OprobeError> {
         super::key_value("PATH=VALUE", s).map(|_| s.to_owned())
     }
-    pub fn set(s: &str) -> Result<String, OprobeError> {
-        let (k, v) = super::key_value("--set", s)?;
-        crate::model::Overrides::new().set(&k, &v)?;
-        Ok(s.to_owned())
-    }
-    /// Money, volumes, fractions given as numbers: finite and `>= 0`.
-    pub fn non_negative(s: &str) -> Result<f64, OprobeError> {
-        super::non_negative("value", s)
-    }
     /// Arrival rates, latency limits: finite and `> 0`.
     pub fn positive(s: &str) -> Result<f64, OprobeError> {
         super::positive("value", s)
-    }
-    /// A fraction within 0..1 given as a number.
-    pub fn fraction(s: &str) -> Result<f64, OprobeError> {
-        let v = super::non_negative("fraction", s)?;
-        if v > 1.0 {
-            return Err(invalid(format!("fraction must be within 0..1 (got {s})")));
-        }
-        Ok(v)
     }
 }
 
@@ -1053,15 +981,9 @@ mod tests {
             crate::engine::operator::missing_service_feature("azdls").is_none(),
             "{h}"
         );
-        assert_eq!(bucket("my-bucket").unwrap(), "my-bucket");
-        let (_, h) = code(bucket("MyBucket"));
-        assert!(h.contains("mybucket"), "{h}");
-        assert!(bucket("a").is_err());
         assert!(endpoint("https://s3.example.com").is_ok());
         assert!(endpoint("ftp://x").is_err());
         assert!(endpoint("not a url").is_err());
-        assert_eq!(http_version("HTTP2").unwrap(), HttpVersion::H2);
-        assert!(http_version("h3").is_err());
         assert!(lab_scenario("demo").is_ok());
         // Unlisted scenarios still run; an unknown one lists the six.
         assert!(lab_scenario("hotkey").is_ok());
@@ -1080,16 +1002,13 @@ mod tests {
     }
 
     #[test]
-    fn key_values_and_run_refs() {
+    fn key_values() {
         assert_eq!(
             key_value("--set", "concurrency = 8").unwrap(),
             ("concurrency".into(), "8".into())
         );
         assert!(key_value("--set", "novalue").is_err());
         assert!(key_value("--set", "=x").is_err());
-        assert!(run_ref("last~2").is_ok());
-        assert!(run_ref("last~x").is_err());
-        assert!(run_ref(" ").is_err());
     }
 
     #[test]

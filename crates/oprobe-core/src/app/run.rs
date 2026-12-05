@@ -12,7 +12,7 @@ use super::{Ctx, live};
 use crate::config::Profile;
 use crate::engine::measure::Rails;
 use crate::engine::{Cancel, Progress, ProgressFn};
-use crate::errors::{ErrorCode, OprobeError, exit};
+use crate::errors::{ErrorCode, OprobeError};
 use crate::guard::{Budgets, Guard, Plan};
 use crate::model::{Report, Run};
 use crate::output::{CommandOutput, OutputFormat};
@@ -28,6 +28,9 @@ pub struct RunOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     pub report: Report,
+    /// The run used an operator a stored prove proved: where it landed against the proof.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verified: Option<super::runs::Verification>,
     /// The run with its trace rows (not serialized).
     #[serde(skip)]
     #[schemars(skip)]
@@ -41,11 +44,32 @@ pub struct RunOutput {
 
 impl CommandOutput for RunOutput {
     fn next(&self) -> Vec<crate::output::NextStep> {
-        crate::app::next::after_run(&self.report)
+        let mut v = crate::app::next::after_run(&self.report);
+        // A verified run ends the loop: nothing more to prove.
+        if self
+            .verified
+            .as_ref()
+            .is_some_and(|x| x.held != super::runs::Held::Short)
+        {
+            v.retain(|n| !n.cli.starts_with("oprobe prove"));
+        }
+        v
     }
 
     fn text(&self) -> String {
-        brief::render(&self.report)
+        let mut o = brief::render(&self.report);
+        if let Some(v) = &self.verified {
+            let line = v.line();
+            o += &format!(
+                "  {}\n",
+                if v.held == super::runs::Held::Short {
+                    crate::report::style::yellow(&line)
+                } else {
+                    crate::report::style::green(&line)
+                }
+            );
+        }
+        o
     }
     fn exit_code(&self) -> u8 {
         self.report.verdict.exit_code
@@ -64,11 +88,36 @@ pub struct RunSet {
     /// what finished and the partial run it cut short, all saved.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<crate::errors::ErrorBody>,
+    /// `run --prove`: the proof of the run's top provable remedy (absent when there was none).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prove: Option<Box<super::prove::ProveOutput>>,
 }
 
 impl RunSet {
+    /// What `run --prove` proves: the run's id and its first finding whose remedy a prove
+    /// can A/B test (the one the run's `next` names). `None` for several runs, a run a
+    /// budget cut short, or a run with no such finding.
+    pub fn provable(&self) -> Option<(String, String)> {
+        let [one] = self.runs.as_slice() else {
+            return None;
+        };
+        if self.error.is_some() || one.breach.is_some() {
+            return None;
+        }
+        one.report
+            .findings
+            .iter()
+            .find(|f| {
+                f.remedy
+                    .next
+                    .as_deref()
+                    .is_some_and(|n| n.starts_with("oprobe prove"))
+            })
+            .map(|f| (one.run_id.clone(), f.code.to_string()))
+    }
+
     /// The runs, with the comparison when there are several.
-    pub fn new(runs: Vec<RunOutput>) -> Self {
+    pub(crate) fn new(runs: Vec<RunOutput>) -> Self {
         let comparison = (runs.len() > 1).then(|| {
             let reports: Vec<&Report> = runs.iter().map(|r| &r.report).collect();
             crate::report::view::CompareView::of(&reports)
@@ -81,12 +130,16 @@ impl RunSet {
             runs,
             comparison,
             error,
+            prove: None,
         }
     }
 }
 
 impl CommandOutput for RunSet {
     fn next(&self) -> Vec<crate::output::NextStep> {
+        if let Some(p) = &self.prove {
+            return p.next();
+        }
         match self.runs.as_slice() {
             [one] => one.next(),
             _ => vec![crate::app::next::list_runs()],
@@ -95,7 +148,11 @@ impl CommandOutput for RunSet {
 
     fn text(&self) -> String {
         let Some(cmp) = &self.comparison else {
-            return self.runs.iter().map(|r| r.text()).collect();
+            let mut o: String = self.runs.iter().map(|r| r.text()).collect();
+            if let Some(p) = &self.prove {
+                o += &p.text();
+            }
+            return o;
         };
         // Side by side: one row per operator, then each operator's top finding.
         let rows: Vec<Vec<String>> = cmp
@@ -160,6 +217,10 @@ impl CommandOutput for RunSet {
     fn exit_code(&self) -> u8 {
         if let Some(e) = &self.error {
             return e.exit_code();
+        }
+        // The loop ends on the proof's verdict.
+        if let Some(p) = &self.prove {
+            return p.exit_code();
         }
         self.runs.iter().map(|r| r.exit_code()).max().unwrap_or(0)
     }
@@ -265,7 +326,7 @@ impl CommandOutput for PlanOutput {
 }
 
 /// `layers: retry, timeout · read.concurrent=1 · http=auto`: the operator in one line.
-pub fn operator_summary(o: &crate::operator::OperatorSpec) -> String {
+pub(crate) fn operator_summary(o: &crate::operator::OperatorSpec) -> String {
     let layers: Vec<&str> = crate::operator::diff::LAYER_ORDER
         .iter()
         .copied()
@@ -287,7 +348,42 @@ pub fn operator_summary(o: &crate::operator::OperatorSpec) -> String {
 }
 
 /// Parse the safety flags into budgets; unset ones come from `[defaults.budgets]`.
-pub fn budgets(ctx: &Ctx, s: &Safety) -> Result<Budgets> {
+/// A duration budget that cannot hold `profile`'s warmup and a second of its window (or the
+/// whole window, when shorter) is refused before anything is sent: the run it stops could not
+/// be judged (10.0 P2.2).
+pub(crate) fn refuse_unjudgeable_duration(profile: &Profile, b: &Budgets) -> Result<()> {
+    let Some(max) = b.max_duration_s else {
+        return Ok(());
+    };
+    let w = &profile.workload;
+    let needs = w.warmup.get().as_secs_f64() + w.duration.get().as_secs_f64().min(1.0);
+    if max >= needs {
+        return Ok(());
+    }
+    let s = |v: f64| {
+        if v.fract().abs() < 1e-9 {
+            format!("{v:.0}s")
+        } else {
+            format!("{v:.1}s")
+        }
+    };
+    Err(OprobeError::new(
+        ErrorCode::SafetyBudgetExceeded,
+        format!(
+            "the duration budget ({}) is too short: a run that can be judged needs at least {} (its {} warmup and a second of its window)",
+            s(max),
+            s(needs),
+            s(w.warmup.get().as_secs_f64()),
+        ),
+    )
+    .with_hint(format!(
+        "raise --max-duration to well over {} (`--dry-run` estimates the whole run), or shorten the warmup with --set warmup=…",
+        s(needs)
+    ))
+    .into())
+}
+
+pub(crate) fn budgets(ctx: &Ctx, s: &Safety) -> Result<Budgets> {
     let bad = |flag: &str, e: anyhow::Error| -> anyhow::Error {
         OprobeError::new(
             ErrorCode::UsageInvalidArgument,
@@ -319,7 +415,7 @@ pub fn budgets(ctx: &Ctx, s: &Safety) -> Result<Budgets> {
 }
 
 /// The safety rails of one measurement (a new run id each call).
-pub fn rails(ctx: &Ctx, profile: &Profile, s: &Safety) -> Result<Rails> {
+pub(crate) fn rails(ctx: &Ctx, profile: &Profile, s: &Safety) -> Result<Rails> {
     Rails::new(
         profile,
         s.read_only,
@@ -329,7 +425,7 @@ pub fn rails(ctx: &Ctx, profile: &Profile, s: &Safety) -> Result<Rails> {
 }
 
 /// Progress for this output mode: a live line on a terminal, messages on stderr otherwise.
-pub fn progress_for(ctx: &Ctx, total_s: f64) -> (ProgressFn, Option<Arc<live::LiveLine>>) {
+pub(crate) fn progress_for(ctx: &Ctx, total_s: f64) -> (ProgressFn, Option<Arc<live::LiveLine>>) {
     let quiet = ctx.out.quiet;
     if quiet || ctx.out.non_interactive || !std::io::stderr().is_terminal() {
         let msg: ProgressFn = Arc::new(move |p| {
@@ -349,73 +445,24 @@ pub fn progress_for(ctx: &Ctx, total_s: f64) -> (ProgressFn, Option<Arc<live::Li
 }
 
 /// No progress at all (prove's trials report through prove's own lines).
-pub fn quiet_progress() -> ProgressFn {
+pub(crate) fn quiet_progress() -> ProgressFn {
     Arc::new(|_| {})
 }
 
 /// The `--json` report file.
-pub fn save_outputs(r: &Report, o: &OutputOptions) -> Result<()> {
+pub(crate) fn save_outputs(r: &Report, o: &OutputOptions) -> Result<()> {
     if let Some(p) = &o.json {
         write_file(p, &serde_json::to_string_pretty(r)?)?;
     }
     Ok(())
 }
 
-/// `--fail-on`: exit 3 when the diagnosis has findings of this severity or worse. Returns
-/// whether the gate changed the exit code.
-pub fn fail_on_gate(r: &mut Report, level: FailOn) -> bool {
-    use crate::analysis::diagnosis::Severity;
-    let min = match level {
-        FailOn::Warning => Severity::Warning,
-        FailOn::Critical => Severity::Critical,
-    };
-    if r.worst_severity() >= min && r.verdict.exit_code == exit::OK {
-        r.verdict.exit_code = exit::GATE;
-        return true;
-    }
-    false
-}
-
-/// What [`measure`] produced.
-pub enum Measured {
-    /// `--dry-run`: the plan; nothing was sent.
-    Plan(Box<PlanOutput>),
-    Run(Box<RunOutput>),
-}
-
-/// Measure a resolved profile under the safety rails, build the report and save the run
-/// (shared by `oprobe run` and `oprobe demo`).
-pub async fn measure(
-    ctx: &Ctx,
-    profile: Profile,
-    target_name: Option<String>,
-    safety: &Safety,
-    output: &OutputOptions,
-    cancel: Cancel,
-) -> Result<Measured> {
-    let guard = if safety.dry_run {
-        None
-    } else {
-        crate::engine::measure::guard_for(&budgets(ctx, safety)?)
-    };
-    measure_guarded(
-        ctx,
-        profile,
-        target_name,
-        None,
-        safety,
-        output,
-        guard,
-        &cancel,
-    )
-    .await
-}
-
-/// [`measure`] under the command's guard: every measurement of a command that measures
-/// several times (`verify`, `fix`, `baseline calibrate`) passes the same guard, so the budgets
-/// cover the whole command; once it has tripped, the next measurement refuses at once.
+/// Measure a resolved profile under the safety rails and the command's guard, build the
+/// report and save the run. Every measurement of a command that measures several times passes
+/// the same guard, so the budgets cover the whole command; once it has tripped, the next
+/// measurement refuses at once. A dry run never gets here ([`super::App::run`] plans it).
 #[allow(clippy::too_many_arguments)]
-pub async fn measure_guarded(
+pub(crate) async fn measure_guarded(
     ctx: &Ctx,
     profile: Profile,
     target_name: Option<String>,
@@ -424,12 +471,8 @@ pub async fn measure_guarded(
     output: &OutputOptions,
     guard: Option<Arc<Guard>>,
     cancel: &Cancel,
-) -> Result<Measured> {
+) -> Result<RunOutput> {
     let rails = rails(ctx, &profile, safety)?;
-    if safety.dry_run {
-        let plan = rails.plan(&profile);
-        return Ok(Measured::Plan(Box::new(PlanOutput { plan, proof: None })));
-    }
     for w in crate::guard::workload_warnings(&profile) {
         ctx.out.warn(w);
     }
@@ -458,17 +501,19 @@ pub async fn measure_guarded(
             cancel,
             parent_id: None,
             tail_cut: None,
+            dataset_root: None,
         },
     )
     .await?;
     let run = m.run;
-    Ok(Measured::Run(Box::new(RunOutput {
+    Ok(RunOutput {
+        verified: None,
         run_id: run.id().to_owned(),
         path: m.path.map(|p| p.display().to_string()),
         report: run.report.clone(),
         full: Some(Box::new(run)),
         breach: m.breach,
-    })))
+    })
 }
 
 #[cfg(test)]

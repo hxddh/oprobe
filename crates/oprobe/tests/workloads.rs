@@ -140,6 +140,7 @@ async fn run_mix(
         max_ops: None,
         rate: None,
         trace_slow_ops: false,
+        censor_at_end: false,
     };
     let snap = s.run(&knobs, &opts, None).await.unwrap();
     let t = s.take_trace().unwrap();
@@ -428,6 +429,7 @@ async fn lab_scenarios_inject_their_faults() {
             max_ops: None,
             rate: None,
             trace_slow_ops: false,
+            censor_at_end: false,
         };
         let out = s.run(&knobs, &opts, None).await.unwrap();
         s.close().await;
@@ -522,8 +524,8 @@ fn a_streamed_run_keeps_memory_flat() {
             "list-stat",
             "-d",
             "10s",
-            "--warmup",
-            "0s",
+            "--set",
+            "warmup=0s",
             "-c",
             "8",
             "-o",

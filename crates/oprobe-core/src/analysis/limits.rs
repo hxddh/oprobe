@@ -35,7 +35,7 @@ use crate::model::{OpRow, ReqRow};
 
 /// What the rows do not carry: the client's own saturation.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct FitInputs {
+pub(crate) struct FitInputs {
     /// Busy CPU of the load generator as a share of its cores (1 = every core busy).
     pub client_cpu_busy_ratio: Option<f64>,
     /// The client's scheduler lagged (`report.self.client_saturated`, T7): its timing, not
@@ -56,7 +56,7 @@ const BURST_FACTORS: [f64; 7] = [MIN_BURST_FACTOR, 0.05, 0.1, 0.3, 1.0, 3.0, MAX
 /// Throttled requests below this count are never fitted (a handful of 503s is noise).
 const MIN_THROTTLED: u64 = 5;
 /// CPU busy share at which the client is the bottleneck.
-pub const CLIENT_BOUND_RATIO: f64 = 0.85;
+pub(crate) const CLIENT_BOUND_RATIO: f64 = 0.85;
 
 /// One request as the models see it.
 #[derive(Clone, Copy, Debug)]
@@ -1184,7 +1184,7 @@ fn queueing_fits(obs: &[Obs]) -> Option<(Fit, Fit, bool)> {
 
 /// What a fitted queue of `servers` costs the requests of a window.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct QueueWait {
+pub(crate) struct QueueWait {
     /// The busiest populated level of requests in flight.
     pub busiest_inflight_count: u32,
     /// The mean wait in the queue of a request that arrived at that level (ms).
@@ -1197,7 +1197,7 @@ pub struct QueueWait {
 /// `[from_us, to_us)`: of a request that arrived at `L` in flight, the share `1 − 1/factor(L)`
 /// of its own time to first byte. It is the model's wait, request by request: unlike "time
 /// to first byte beyond the service time", noise around the service time adds nothing to it.
-pub fn queue_wait(reqs: &[ReqRow], window: (i64, i64), servers: u64) -> Option<QueueWait> {
+pub(crate) fn queue_wait(reqs: &[ReqRow], window: (i64, i64), servers: u64) -> Option<QueueWait> {
     let servers = u32::try_from(servers).ok().filter(|s| *s > 0)?;
     let rows: Vec<&ReqRow> = reqs
         .iter()
@@ -1226,7 +1226,7 @@ pub fn queue_wait(reqs: &[ReqRow], window: (i64, i64), servers: u64) -> Option<Q
 /// How the time to first byte moved as the requests in flight rose, over the requests of a
 /// window.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct TtfbGrowth {
+pub(crate) struct TtfbGrowth {
     /// Slope of `ln ttfb` on `ln level`, within each API: 0 for a service that answers as
     /// fast whatever is in flight, 1 for one where every further request only waits.
     pub elasticity: f64,
@@ -1243,7 +1243,7 @@ impl TtfbGrowth {
     /// The time to first byte stayed put as the requests in flight at least doubled, beyond
     /// doubt (less than a quarter of proportional growth, two standard errors included): the
     /// service had room for all of them.
-    pub fn flat(&self) -> bool {
+    pub(crate) fn flat(&self) -> bool {
         self.elasticity + 2.0 * self.stderr < 0.25
     }
 }
@@ -1256,7 +1256,7 @@ impl TtfbGrowth {
 /// at most one per level below the busiest. They carry the busy level's time to first byte
 /// and would make any service look as if it had room; among twice as many real ones they
 /// cannot.
-pub fn ttfb_growth(reqs: &[ReqRow], window: (i64, i64)) -> Option<TtfbGrowth> {
+pub(crate) fn ttfb_growth(reqs: &[ReqRow], window: (i64, i64)) -> Option<TtfbGrowth> {
     let rows: Vec<&ReqRow> = reqs
         .iter()
         .filter(|q| q.t_us >= window.0 && q.t_us < window.1)
@@ -1498,7 +1498,7 @@ fn rank(mut fits: Vec<Fit>, n: f64, enough: bool) -> Vec<Hypothesis> {
 
 /// Fit the limit models to the rows that started in `[from_us, to_us)`; the selected
 /// hypothesis first.
-pub fn fit(
+pub(crate) fn fit(
     reqs: &[ReqRow],
     ops: &[OpRow],
     window: (i64, i64),

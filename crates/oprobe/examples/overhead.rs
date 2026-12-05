@@ -271,7 +271,7 @@ async fn main() -> anyhow::Result<()> {
                     mode.label(),
                     c.requests,
                     c.dialed,
-                    c.reuse_pct
+                    c.reuse_ratio * 100.0
                 );
             }
             let ops = median(rs.iter().map(|x| x.ops).collect());

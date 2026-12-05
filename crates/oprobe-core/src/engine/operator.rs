@@ -84,7 +84,7 @@ pub fn base_operator(target: &TargetSpec) -> Result<Operator> {
 
 /// What to set when OpenDAL refuses a backend configuration: the required options that are
 /// really missing (the bucket or container usually comes from the URL), then where options go.
-pub fn backend_config_hint(
+pub(crate) fn backend_config_hint(
     scheme: &str,
     opts: &std::collections::BTreeMap<String, String>,
 ) -> String {
@@ -115,7 +115,7 @@ pub fn backend_config_hint(
 /// Where the region of an S3 target comes from.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum RegionSource {
+pub(crate) enum RegionSource {
     /// `region` option (URL, flag, target).
     Configured,
     /// `AWS_REGION` / `AWS_DEFAULT_REGION`.
@@ -128,7 +128,7 @@ pub enum RegionSource {
 
 /// The region of an S3 target and where it comes from; detects it (HeadBucket, ≤ 3 s) when
 /// none is configured. `None` for other services.
-pub async fn s3_region(target: &TargetSpec) -> Option<(String, RegionSource)> {
+pub(crate) async fn s3_region(target: &TargetSpec) -> Option<(String, RegionSource)> {
     if target.scheme != "s3" {
         return None;
     }
@@ -205,7 +205,7 @@ pub(crate) fn parse_aws_config_region(text: &str, profile: &str) -> Option<Strin
 }
 
 /// The region the service reports for an S3 bucket (`None`: not determinable).
-pub async fn detect_s3_region(target: &TargetSpec) -> Option<String> {
+pub(crate) async fn detect_s3_region(target: &TargetSpec) -> Option<String> {
     let bucket = target.options.get("bucket")?.clone();
     let endpoint = target
         .options
@@ -264,14 +264,14 @@ pub async fn detect_s3_region(target: &TargetSpec) -> Option<String> {
 
 /// Prepare a target before its operator is built: detect the region of an S3 bucket that has
 /// none configured.
-pub async fn prepare_target(target: &mut TargetSpec) -> Result<()> {
+pub(crate) async fn prepare_target(target: &mut TargetSpec) -> Result<()> {
     if let Some((region, RegionSource::Detected)) = s3_region(target).await {
         target.options.insert("region".into(), region);
     }
     Ok(())
 }
 
-pub fn tls_options(target: &TargetSpec) -> Result<TlsClientOptions> {
+pub(crate) fn tls_options(target: &TargetSpec) -> Result<TlsClientOptions> {
     let extra_ca_pem = match &target.ca_cert {
         Some(p) => {
             let pem = std::fs::read_to_string(p).map_err(|e| {
@@ -309,7 +309,7 @@ pub fn tls_options(target: &TargetSpec) -> Result<TlsClientOptions> {
     })
 }
 
-pub fn proxy_setting(target: &TargetSpec) -> Option<Option<String>> {
+pub(crate) fn proxy_setting(target: &TargetSpec) -> Option<Option<String>> {
     match target.proxy.as_deref() {
         None => None,
         Some(p) if p.eq_ignore_ascii_case("none") || p.is_empty() => Some(None),
@@ -333,7 +333,7 @@ pub fn transport_config(target: &TargetSpec, http: &HttpOptions) -> Result<Trans
 
 /// The tracing layer: OpenDAL's own HTTP client, instrumented (the fidelity transport), behind
 /// the run's `gate` (budgets and cancellation) when there is one.
-pub fn trace_layer(
+pub(crate) fn trace_layer(
     target: &TargetSpec,
     http: &HttpOptions,
     recorder: Option<Arc<Recorder>>,
@@ -359,7 +359,7 @@ fn transport_layer(
 /// The header the run's cleaner marks its requests with, on a local endpoint only (the lab):
 /// the lab spares cleanup from its faults and limits, and only cleanup. 9.3.4's lab spared
 /// every delete, so a delete-heavy workload looked clean on the fault labs.
-pub const CLEANUP_HEADER: &str = "x-oprobe-cleanup";
+pub(crate) const CLEANUP_HEADER: &str = "x-oprobe-cleanup";
 
 /// A transport that marks every request as cleanup ([`CLEANUP_HEADER`]).
 struct CleanupMark<T>(T);
@@ -409,7 +409,7 @@ pub async fn measured_operator(
 
 /// [`measured_operator`] behind the run's `gate`, reusing an already-warmed
 /// [`opendal::layers::TailCutLayer`] when given.
-pub async fn measured_operator_with(
+pub(crate) async fn measured_operator_with(
     base: &Operator,
     target: &TargetSpec,
     spec: &OperatorSpec,
@@ -466,7 +466,7 @@ pub async fn measured_operator_with(
 /// key that does not exist, without retries; any HTTP answer (404, 403, ...) passes. The probe
 /// uses the run's transport and HTTP version (a server that only speaks HTTP/2 is reachable
 /// for an HTTP/2 client), behind the run's `gate`.
-pub async fn check_reachable(
+pub(crate) async fn check_reachable(
     base: &Operator,
     target: &TargetSpec,
     http: &HttpOptions,
@@ -564,7 +564,7 @@ fn host_port(endpoint: &str) -> Option<String> {
 /// Behind a proxy the client only ever connects to the proxy, so the proxy is what refused,
 /// could not be resolved or could not be reached: it is named, not the endpoint (9.2 said the
 /// endpoint refused the connection, and hinted at `options.endpoint`).
-pub fn unreachable_error(target: &TargetSpec, chain: &str) -> OprobeError {
+pub(crate) fn unreachable_error(target: &TargetSpec, chain: &str) -> OprobeError {
     if let Some((proxy, set_by)) = proxy_in_use(target) {
         return proxy_unreachable_error(target, &proxy, set_by, chain);
     }
@@ -658,12 +658,12 @@ fn proxy_unreachable_error(
 }
 
 /// What [`credential_source`] says of a target that sends unsigned requests.
-pub const UNSIGNED: &str = "unsigned requests";
+pub(crate) const UNSIGNED: &str = "unsigned requests";
 
 /// Where the credentials of `target` come from, as far as the configuration and the
 /// environment tell (`AWS_ACCESS_KEY_ID`, `~/.aws/credentials`, an operator option); `None`
 /// when nothing names them (the service's metadata endpoint, or no credentials at all).
-pub fn credential_source(target: &TargetSpec) -> Option<String> {
+pub(crate) fn credential_source(target: &TargetSpec) -> Option<String> {
     let opt = |k: &str| target.options.get(k).is_some_and(|v| !v.trim().is_empty());
     let env = |k: &str| std::env::var(k).is_ok_and(|v| !v.trim().is_empty());
     let on = |k: &str| target.options.get(k).is_some_and(|v| v.trim() == "true");
@@ -774,7 +774,7 @@ fn credentials_hint(scheme: &str) -> &'static str {
 /// which credentials (`credentials rejected by s3.eu-west-1.amazonaws.com:443 (credentials from
 /// AWS_ACCESS_KEY_ID): InvalidAccessKeyId: …`); the storage library's report becomes the
 /// detail. Other errors pass through unchanged.
-pub fn explain_preflight(err: anyhow::Error, target: &TargetSpec) -> anyhow::Error {
+pub(crate) fn explain_preflight(err: anyhow::Error, target: &TargetSpec) -> anyhow::Error {
     let Some(e) = err.downcast_ref::<OprobeError>() else {
         return err;
     };
@@ -810,7 +810,7 @@ pub fn explain_preflight(err: anyhow::Error, target: &TargetSpec) -> anyhow::Err
 /// With `http.version = "h2"`, check the target speaks HTTP/2 before anything else (design v5 §3, M6):
 /// an endpoint without h2c (plain HTTP) or without `h2` in ALPN (TLS) would otherwise fail
 /// every request of the run.
-pub async fn check_protocol(
+pub(crate) async fn check_protocol(
     base: &Operator,
     target: &TargetSpec,
     http: &HttpOptions,
@@ -868,7 +868,7 @@ pub async fn check_protocol(
 
 /// Untraced operator that fails fast (few retries, short timeouts): the preflight check,
 /// behind the run's `gate`.
-pub fn preflight_operator(
+pub(crate) fn preflight_operator(
     base: &Operator,
     target: &TargetSpec,
     gate: Option<&Gate>,
@@ -909,7 +909,7 @@ pub fn admin_operator(base: &Operator, target: &TargetSpec) -> Result<Operator> 
 
 /// [`admin_operator`] behind the run's `gate`: dataset preparation and verification, which
 /// count against the budgets and stop when the run is cancelled.
-pub fn admin_operator_with(
+pub(crate) fn admin_operator_with(
     base: &Operator,
     target: &TargetSpec,
     gate: Option<&Gate>,

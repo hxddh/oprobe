@@ -276,7 +276,7 @@ impl Archived {
         x.missed += y.missed;
         x.dials += y.dials;
         x.inflight_peak = x.inflight_peak.max(y.inflight_peak);
-        x.cpu_pct = match (x.cpu_pct, y.cpu_pct) {
+        x.cpu_ratio = match (x.cpu_ratio, y.cpu_ratio) {
             (Some(a), Some(b)) => Some((a + b) / 2.0),
             (a, b) => a.or(b),
         };
@@ -348,8 +348,8 @@ struct Bucket {
     inflight_peak: u64,
     /// Connections dialed during the interval.
     dials: u64,
-    /// Client CPU (percent of one core) sampled in the interval.
-    cpu_pct: Option<f64>,
+    /// Client CPU (a multiple of one core: 1.0 = one core busy) sampled in the interval.
+    cpu_ratio: Option<f64>,
 }
 
 impl Bucket {
@@ -371,7 +371,7 @@ impl Bucket {
             heat: [0; 20],
             inflight_peak: 0,
             dials: 0,
-            cpu_pct: None,
+            cpu_ratio: None,
         }
     }
 
@@ -467,7 +467,8 @@ struct Agg {
     open_loop: Option<OpenLoopStats>,
     /// The `schedule` stage of open-loop operations (intended → actual start).
     schedule: Histogram<u64>,
-    /// Missed arrivals recorded as censored latencies.
+    /// Latencies recorded as censored lower bounds: missed open-loop arrivals and operations
+    /// cut at the end of the window.
     censored: u64,
     /// Prefixes, hot keys, size buckets, cold vs warm (design v5 §3, M12).
     dims: crate::dims::DimAgg,
@@ -1410,6 +1411,45 @@ impl Recorder {
         a.bucket(idx).missed += 1;
     }
 
+    /// An operation that started at `intended` and was cut at the end of the window before it
+    /// ended (a prove trial does not wait for its stragglers): its latency is at least
+    /// `lower_bound_us`, and it is counted in the latency distribution as that censored value.
+    /// It is not an operation of the window's counts (neither completed nor failed); its
+    /// requests are requests of the window.
+    /// `data` is what the operation recorded before the cut: its requests still count against
+    /// the run's budgets.
+    pub fn censor_op(&self, measured: bool, op_id: u64, lower_bound_us: u64, data: &OpScopeData) {
+        self.inflight_ops.fetch_sub(1, Ordering::Relaxed);
+        if let Some(g) = self.guard.get() {
+            let bytes: u64 = data.requests.iter().map(|r| r.bytes_up + r.bytes_down).sum();
+            g.add(data.requests.len() as u64 + data.dropped_requests, bytes);
+        }
+        self.live_ops
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&op_id);
+        if self.trees_on.load(Ordering::Acquire) {
+            self.trees
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&op_id);
+        }
+        if !measured || !self.is_measuring() {
+            return;
+        }
+        let mut a = self.agg();
+        a.censored += 1;
+        rec(&mut a.all_latency, lower_bound_us.max(1));
+        // Its requests happened in the window: a throttled operation waiting out its backoff
+        // is the one most likely to be cut, and leaving its answers out would understate the
+        // throttled share of exactly the arm that backs off longest.
+        for r in &data.requests {
+            a.record_request(r);
+        }
+        a.res.retries += data.retries;
+        a.res.retry_backoff_ms += data.retry_backoff_us as f64 / 1000.0;
+    }
+
     pub fn op_started(&self, op_id: u64) {
         self.op_started_at(op_id, Instant::now());
     }
@@ -1883,15 +1923,15 @@ impl Recorder {
         }
     }
 
-    pub fn update_client(&self, cpu_pct: f64, rss_mib: f64) {
+    pub fn update_client(&self, cpu_ratio: f64, rss_mib: f64) {
         let mut c = self.client.lock().unwrap_or_else(|e| e.into_inner());
-        c.cpu_pct = if c.cpu_pct == 0.0 {
-            cpu_pct
+        c.cpu_ratio = if c.cpu_ratio == 0.0 {
+            cpu_ratio
         } else {
-            c.cpu_pct * 0.7 + cpu_pct * 0.3
+            c.cpu_ratio * 0.7 + cpu_ratio * 0.3
         };
         if self.is_measuring() {
-            c.cpu_pct_peak = c.cpu_pct_peak.max(cpu_pct);
+            c.cpu_ratio_peak = c.cpu_ratio_peak.max(cpu_ratio);
         }
         c.rss_mib = rss_mib;
         drop(c);
@@ -1899,7 +1939,7 @@ impl Recorder {
             let (mut a, window_start) = self.agg_at();
             let idx = bucket_index(window_start.elapsed().as_secs());
             self.ensure_bucket(&mut a, idx, window_start);
-            a.bucket(idx).cpu_pct = Some(cpu_pct);
+            a.bucket(idx).cpu_ratio = Some(cpu_ratio);
         }
     }
 
@@ -1976,7 +2016,7 @@ impl Recorder {
                 errors: s.errors,
                 throttled: s.throttled,
                 status: s.status.clone(),
-                reused_pct: crate::util::pct(s.reused as f64, s.connected as f64),
+                reused_ratio: crate::util::ratio(s.reused as f64, s.connected as f64),
                 bytes_up: s.bytes_up,
                 bytes_down: s.bytes_down,
                 stages: StageStats {
@@ -1996,7 +2036,7 @@ impl Recorder {
             dial_failures: a.conn.failures,
             requests: a.requests,
             reused_requests: a.reused_requests,
-            reuse_pct: crate::util::pct(
+            reuse_ratio: crate::util::ratio(
                 a.reused_requests as f64,
                 (a.h1_requests + a.h2_requests) as f64,
             ),
@@ -2084,7 +2124,7 @@ impl Recorder {
                     max_ms: ms(q[4]),
                     inflight_peak: b.inflight_peak,
                     new_connections: b.dials,
-                    cpu_pct: b.cpu_pct,
+                    cpu_ratio: b.cpu_ratio,
                     latency_rows_count: if b.ops > 0 {
                         b.heat.iter().map(|c| u64::from(*c)).collect()
                     } else {
@@ -2142,6 +2182,7 @@ impl Recorder {
             write_mib_per_s: mib(a.logical_write) / elapsed,
             latency: quantiles(&a.all_latency),
             inflight_ops: self.inflight_ops.load(Ordering::Relaxed),
+            censored_ops: a.censored,
         };
 
         let snap = Snapshot {
@@ -2523,6 +2564,33 @@ mod tests {
         let snap = rec.snapshot();
         let last = snap.timeline.iter().map(|p| p.t_s).fold(0.0, f64::max);
         assert!(last < 1.0, "intervals up to {last} s in a window {} s old", snap.elapsed_s);
+    }
+
+    /// v10 P1.1: an operation cut at the end of the window keeps the requests it made in the
+    /// window's request counts. A throttled operation waits out a backoff and is the one most
+    /// likely to be cut: dropping its 503 halved a 1 s-backoff baseline's throttled share
+    /// (1.18 % against the candidate's 2.60 %) and turned a proof inconclusive.
+    #[test]
+    fn a_censored_operation_keeps_its_requests() {
+        let rec = Recorder::always_on(1000);
+        rec.op_started(1);
+        let mut thr = req(0, 0, 1_000);
+        thr.status = 503;
+        let data = OpScopeData {
+            requests: vec![req(0, 0, 1_000), thr],
+            retries: 1,
+            throttled: true,
+            ..Default::default()
+        };
+        rec.censor_op(true, 1, 900_000, &data);
+        let snap = rec.snapshot();
+        assert_eq!(snap.summary.ops, 0, "a cut operation did not complete");
+        assert_eq!(snap.summary.censored_ops, 1);
+        assert_eq!(snap.summary.inflight_ops, 0);
+        assert_eq!(snap.resilience.throttled_responses, 1, "{:?}", snap.resilience);
+        assert_eq!(snap.resilience.retries, 1);
+        assert_eq!(snap.connections.requests, 2);
+        assert!(snap.summary.latency.max >= 899.0, "{:?}", snap.summary.latency);
     }
 
     /// 9.6: the requests, throttled answers and retries of an operation that started before a
@@ -3104,9 +3172,9 @@ mod tests {
         let s = kept.snapshot();
         let c = &s.connections;
         assert_eq!((c.requests, c.http1_requests), (3, 3), "{c:?}");
-        assert_eq!((c.reused_requests, c.reuse_pct, c.dialed), (0, 0.0, 0), "{c:?}");
+        assert_eq!((c.reused_requests, c.reuse_ratio, c.dialed), (0, 0.0, 0), "{c:?}");
         assert!(!c.observed(), "{c:?}");
-        assert_eq!(s.apis[0].reused_pct, 0.0);
+        assert_eq!(s.apis[0].reused_ratio, 0.0);
 
         let own = Recorder::always_on(8);
         own.record_unscoped_request(&RequestRecord {
@@ -3118,9 +3186,9 @@ mod tests {
         }
         let s = own.snapshot();
         let c = &s.connections;
-        assert_eq!((c.reused_requests, c.reuse_pct, c.dialed), (3, 75.0, 1), "{c:?}");
+        assert_eq!((c.reused_requests, c.reuse_ratio, c.dialed), (3, 0.75, 1), "{c:?}");
         assert!(c.observed(), "{c:?}");
-        assert_eq!(s.apis[0].reused_pct, 75.0);
+        assert_eq!(s.apis[0].reused_ratio, 0.75);
         // Nothing over HTTP: nothing to observe.
         assert!(Recorder::always_on(8).snapshot().connections.observed());
     }

@@ -192,7 +192,7 @@ impl RunList {
 
 /// The stored runs, newest first: the runs you made (and, with `all`, prove trials too),
 /// and the proves.
-pub fn list(app: &App, all: bool) -> Result<RunList> {
+pub(crate) fn list(app: &App, all: bool) -> Result<RunList> {
     let store = app.store();
     let every = store.list()?;
     let trials = every.iter().filter(|r| r.parent_id.is_some()).count() as u64;
@@ -284,7 +284,7 @@ impl ByTable {
                 vec![
                     g.key.clone(),
                     g.requests_count.to_string(),
-                    format!("{:.1}%", g.time_pct),
+                    format!("{:.1}%", g.time_ratio * 100.0),
                     fmt_ms(g.p50_ms),
                     fmt_ms(g.p99_ms),
                     g.errors_count.to_string(),
@@ -547,7 +547,7 @@ impl CommandOutput for ShownProve {
 /// The stored prove `r` names (its id, prefix, `last-prove` or `.prove.json` path), or `None`
 /// when `r` names no prove. A prove whose run or trials were removed still shows: its result
 /// is stored whole.
-pub fn show_prove(app: &App, r: &RunRef) -> Result<Option<ShownProve>> {
+pub(crate) fn show_prove(app: &App, r: &RunRef) -> Result<Option<ShownProve>> {
     let Some(path) = app.store().resolve_prove(&r.0)? else {
         return Ok(None);
     };
@@ -693,12 +693,13 @@ impl CommandOutput for Comparison {
 }
 
 /// Side-by-side comparison of two or more stored runs or `.oprobe` files (`oprobe show A B`).
-pub fn compare(app: &App, refs: &[RunRef], detail: bool) -> Result<Comparison> {
+pub(crate) fn compare(app: &App, refs: &[RunRef], detail: bool) -> Result<Comparison> {
     let mut runs = Vec::with_capacity(refs.len());
     for r in refs {
         let path = app.store().resolve(&r.0)?;
         let run = crate::store::runs::load_path(&path)?;
         runs.push(super::run::RunOutput {
+            verified: None,
             run_id: run.report.run.id.clone(),
             path: Some(path.display().to_string()),
             report: run.report.clone(),
@@ -719,7 +720,7 @@ pub fn compare(app: &App, refs: &[RunRef], detail: bool) -> Result<Comparison> {
 /// whose operator is the candidate a stored prove of the first run proved, what that prove
 /// expected of its objective and what this run observed. The line is what tells whether the
 /// proven gain held outside the trials.
-pub fn expectations(app: &App, reports: &[&crate::model::Report]) -> Vec<String> {
+pub(crate) fn expectations(app: &App, reports: &[&crate::model::Report]) -> Vec<String> {
     if reports.len() < 2 {
         return Vec::new();
     }
@@ -795,8 +796,131 @@ pub fn expectations(app: &App, reports: &[&crate::model::Report]) -> Vec<String>
     out
 }
 
+/// Where a run of a proven operator landed against the proof's interval.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Held {
+    /// Inside the proven interval: the proof holds here.
+    Within,
+    /// Better than the whole interval.
+    Beyond,
+    /// Short of the interval: another load, or the gain did not hold here.
+    Short,
+}
+
+/// `run`: this run used the operator a stored prove proved (improved or a trade-off), on the
+/// same workload, so it is checked against the proof (10.0 P2.3: the loop has an end).
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct Verification {
+    pub prove_id: String,
+    /// The prove's baseline run, which `observed_ratio` is relative to.
+    pub baseline_run_id: String,
+    pub objective: super::prove::ProveObjective,
+    /// The proven change of the objective (as the prove's `objective_delta`).
+    pub expected: crate::analysis::stats::Interval,
+    /// This run's objective against the baseline run's: 0.1 is 10 % higher.
+    pub observed_ratio: f64,
+    pub held: Held,
+    /// Short of the interval: how far from its nearer edge (a ratio, as `observed_ratio`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub short_by_ratio: Option<f64>,
+}
+
+impl Verification {
+    /// One line: "verified: matches the proof …", or how far short it fell.
+    pub fn line(&self) -> String {
+        let pct = |v: f64| format!("{:+.1} %", v * 100.0);
+        let d = &self.expected;
+        let proof = format!(
+            "prove {} expected {} {} [{}, {}] against run {}, and this run observed {}",
+            self.prove_id,
+            self.objective.label(),
+            pct(d.estimate),
+            pct(d.low),
+            pct(d.high),
+            self.baseline_run_id,
+            pct(self.observed_ratio)
+        );
+        match self.held {
+            Held::Within => format!("verified: matches the proof ({proof})"),
+            Held::Beyond => format!("verified: better than the proof ({proof})"),
+            Held::Short => format!(
+                "short of the proof by {:.1} points ({proof}): another load, or the gain did not hold here",
+                self.short_by_ratio.unwrap_or(0.0) * 100.0
+            ),
+        }
+    }
+}
+
+/// The check of `b` against the newest stored prove (improved or a trade-off) whose proven
+/// operator `b` used, on the workload of the prove's baseline run; `None` when there is none.
+pub(crate) fn verification(app: &App, b: &crate::model::Report) -> Option<Verification> {
+    use super::prove::{ProveObjective, ProveOutput, ProveVerdict};
+    let used = crate::model::spec::redact_operator(&b.spec.profile.operator);
+    let workload = serde_json::to_value(&b.spec.profile.workload).ok()?;
+    let store = app.store();
+    let proves = store.proves().ok()?;
+    for v in proves {
+        let Ok(p) = serde_json::from_value::<ProveOutput>(v) else {
+            continue;
+        };
+        if !matches!(p.verdict, ProveVerdict::Improved | ProveVerdict::TradeOff)
+            || p.run_id == b.run.id
+            || !crate::operator::diff::diff(&p.operator, &used)
+                .changes
+                .iter()
+                .all(|c| c.path == "url")
+        {
+            continue;
+        }
+        let Ok(path) = store.resolve(&p.run_id) else {
+            continue;
+        };
+        let Ok(a) = crate::store::runs::load_path(&path).map(|r| r.report) else {
+            continue;
+        };
+        if serde_json::to_value(&a.spec.profile.workload).ok()? != workload {
+            continue;
+        }
+        let (na, nb) = (
+            crate::report::view::NumbersView::of(&a),
+            crate::report::view::NumbersView::of(b),
+        );
+        let (base, now) = match p.objective {
+            ProveObjective::Goodput => (na.goodput_ops_per_s, nb.goodput_ops_per_s),
+            ProveObjective::P99 => (na.p99_ms, nb.p99_ms),
+        };
+        if base <= 0.0 || now <= 0.0 {
+            continue;
+        }
+        let observed = now / base - 1.0;
+        let d = &p.objective_delta;
+        let (lo, hi) = (d.low.min(d.high), d.low.max(d.high));
+        // The proven direction: goodput up, p99 down (the estimate's sign).
+        let up = d.estimate >= 0.0;
+        let (held, short_by_ratio) = if (lo..=hi).contains(&observed) {
+            (Held::Within, None)
+        } else if (up && observed > hi) || (!up && observed < lo) {
+            (Held::Beyond, None)
+        } else {
+            let edge = if up { lo } else { hi };
+            (Held::Short, Some((observed - edge).abs()))
+        };
+        return Some(Verification {
+            prove_id: p.prove_id.clone(),
+            baseline_run_id: p.run_id.clone(),
+            objective: p.objective,
+            expected: p.objective_delta,
+            observed_ratio: observed,
+            held,
+            short_by_ratio,
+        });
+    }
+    None
+}
+
 /// The run `r` names, with its rows.
-pub fn show(app: &App, r: &RunRef) -> Result<Profile> {
+pub(crate) fn show(app: &App, r: &RunRef) -> Result<Profile> {
     let path = app.store().resolve(&r.0)?;
     let run = crate::store::runs::load_path(&path)?;
     Ok(Profile {
@@ -818,9 +942,6 @@ pub fn show(app: &App, r: &RunRef) -> Result<Profile> {
 pub struct RemovedRuns {
     /// The ids deleted: each run, and each prove followed by its trial runs (oldest first).
     pub removed: Vec<String>,
-    /// Always `false`: `show --rm` has no dry run. Reserved, and removed at the next major of
-    /// this result.
-    pub dry_run: bool,
 }
 
 impl CommandOutput for RemovedRuns {
@@ -832,20 +953,15 @@ impl CommandOutput for RemovedRuns {
         if self.removed.is_empty() {
             return "nothing to remove\n".into();
         }
-        let verb = if self.dry_run {
-            yellow("would remove")
-        } else {
-            "removed".into()
-        };
         self.removed
             .iter()
-            .map(|id| format!("  {verb} {id}\n"))
+            .map(|id| format!("  removed {id}\n"))
             .collect()
     }
 }
 
 /// The ids of the stored runs (or proves) `refs` name (a file outside the store is refused).
-pub fn stored_ids(app: &App, refs: &[RunRef]) -> Result<Vec<String>> {
+pub(crate) fn stored_ids(app: &App, refs: &[RunRef]) -> Result<Vec<String>> {
     let store = app.store();
     let mut ids: Vec<String> = Vec::new();
     // A run named twice (`show --rm X X`, an id and `last`) is one run: once in the result.
@@ -890,7 +1006,7 @@ pub fn stored_ids(app: &App, refs: &[RunRef]) -> Result<Vec<String>> {
 }
 
 /// Delete the stored runs `refs` name; returns their ids.
-pub fn rm(app: &App, refs: &[RunRef]) -> Result<RemovedRuns> {
+pub(crate) fn rm(app: &App, refs: &[RunRef]) -> Result<RemovedRuns> {
     let ids = stored_ids(app, refs)?;
     let store = app.store();
     let mut removed = Vec::with_capacity(ids.len());
@@ -913,14 +1029,11 @@ pub fn rm(app: &App, refs: &[RunRef]) -> Result<RemovedRuns> {
             }
         }
     }
-    Ok(RemovedRuns {
-        removed,
-        dry_run: false,
-    })
+    Ok(RemovedRuns { removed })
 }
 
 /// How long runs stay in the trash (`<data>/trash/`) before [`trash`] removes them for good.
-pub const TRASH_KEEP: std::time::Duration = std::time::Duration::from_secs(7 * 86_400);
+pub(crate) const TRASH_KEEP: std::time::Duration = std::time::Duration::from_secs(7 * 86_400);
 
 /// Runs moved to the trash by [`App::trash`]: their ids and the trash folder that holds their
 /// files, which [`App::restore`] puts back.
@@ -933,7 +1046,7 @@ pub struct TrashedRuns {
 
 /// Move the stored runs `refs` name (a prove with its trial runs) into a new folder of
 /// `<data>/trash/`; folders older than [`TRASH_KEEP`] go for good.
-pub fn trash(app: &App, refs: &[RunRef]) -> Result<TrashedRuns> {
+pub(crate) fn trash(app: &App, refs: &[RunRef]) -> Result<TrashedRuns> {
     let ids = stored_ids(app, refs)?;
     let root = app.paths.data_dir.join("trash");
     empty_trash(&root, TRASH_KEEP);
@@ -943,7 +1056,7 @@ pub fn trash(app: &App, refs: &[RunRef]) -> Result<TrashedRuns> {
 }
 
 /// Put runs [`trash`] moved back into the store.
-pub fn restore(app: &App, t: &TrashedRuns) -> Result<()> {
+pub(crate) fn restore(app: &App, t: &TrashedRuns) -> Result<()> {
     let root = app.paths.data_dir.join("trash");
     // A folder `trash` made: directly under `<data>/trash/`, named by a run id, no `..`.
     let named = t

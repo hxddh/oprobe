@@ -10,34 +10,15 @@ use std::path::PathBuf;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-/// `--fail-on`: findings of this severity or worse fail the command (exit 3).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum FailOn {
-    Warning,
-    Critical,
-}
-
-/// `--sla`: whether an SLA breach fails the command.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum SlaMode {
-    /// Exit with code 3 when the SLA is breached (the default)
-    Enforce,
-    /// Report the SLA verdict but never fail on it
-    None,
-}
-
 /// How a run's profile is put together: the operator, the workload flags and `[defaults]`,
 /// then `set` pairs and the label (as `oprobe run`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
-pub struct ProfileRequest {
+pub(crate) struct ProfileRequest {
     /// The operator: a URL (`s3://bucket/prefix`, `lab://demo`), an operator file (`op.toml`)
     /// or a name of the config file's `[operators.NAME]`
     pub operator: String,
     pub workload: WorkloadInput,
-    pub sla: SlaInput,
     /// `--set PATH=VALUE` pairs (operator paths, workload and SLA keys), applied last
     pub set: Vec<String>,
     /// Label stored in the report
@@ -60,13 +41,6 @@ pub struct Safety {
     pub max_duration: Option<String>,
     /// Name the run prefix after KEY: a retried command reuses and cleans it up
     pub idempotency_key: Option<String>,
-}
-
-impl Safety {
-    /// Whether every write and delete is refused.
-    pub fn refuses_writes(&self) -> bool {
-        self.read_only
-    }
 }
 
 /// What to run.
@@ -107,20 +81,6 @@ pub struct WorkloadInput {
     pub shape: Option<String>,
 }
 
-/// Service level objectives (`[sla]` in a profile). By default `oprobe run` / `tune` exit with
-/// code 3 when more than 1% of operations fail or any data is corrupted.
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, Default)]
-#[serde(default)]
-pub struct SlaInput {
-    /// `none` reports the SLA verdict without failing the command
-    pub sla: Option<SlaMode>,
-    /// Max share of failed operations, e.g. 1% or 0.01 (default 1%)
-    pub max_error_rate: Option<String>,
-    /// Max share of throttled (429/503) operations, e.g. 0% (default: not checked by `run`;
-    /// `tune` rejects any throttling)
-    pub max_throttle_rate: Option<String>,
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, Default)]
 #[serde(default)]
 /// What to do with a measured run besides returning it.
@@ -129,9 +89,6 @@ pub struct OutputOptions {
     pub json: Option<PathBuf>,
     /// Do not save the run in the run store
     pub no_save: bool,
-    /// Also exit with code 3 if the diagnosis has findings of this severity or worse
-    /// (SLA breaches always do, unless `--sla none`)
-    pub fail_on: Option<FailOn>,
     /// Label stored in the report (e.g. a git SHA)
     pub label: Option<String>,
 }

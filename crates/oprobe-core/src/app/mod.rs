@@ -27,18 +27,18 @@
 //! **Long work.** `run` and `prove` are `async` and take a [`Cancel`]; progress and log lines go
 //! to the [`EventSink`] (`sink.bus()` carries the `oprobe.events/9` events the app draws from).
 //!
-//! The other modules hold the commands' work: [`run`] and [`runs`] (measuring and the run
-//! history), [`prove`], [`lab`], [`profile`] (profile assembly).
+//! The other modules hold the commands' work: `run` and `runs` (measuring and the run
+//! history), [`prove`], `lab`, `profile` (profile assembly).
 
 pub mod input;
-pub mod lab;
-pub mod live;
-pub mod measure;
-pub mod next;
-pub mod profile;
+pub(crate) mod lab;
+pub(crate) mod live;
+pub(crate) mod measure;
+pub(crate) mod next;
+pub(crate) mod profile;
 pub mod prove;
-pub mod run;
-pub mod runs;
+pub(crate) mod run;
+pub(crate) mod runs;
 mod save;
 
 use std::collections::BTreeMap;
@@ -50,15 +50,15 @@ use serde::{Deserialize, Serialize};
 
 pub use crate::engine::Cancel;
 use crate::errors::{ErrorCode, OprobeError};
-pub use crate::lab::LabHandle;
+pub(crate) use crate::lab::LabHandle;
 use crate::model::RunSpec;
 use crate::store::{ConfigFile, Paths};
 pub use input::*;
 pub use lab::LabOutput;
 pub use prove::{ProveObjective, ProveOutcome, ProveOutput, ProveRequest, ProveVerdict};
-pub use run::{PlanOutput, RunOutput, RunPlan, RunSet};
-pub use runs::{Comparison, Profile, RemovedRuns, RunList, TrashedRuns};
-pub use save::SavedOperator;
+pub use run::{PlanOutput, RunPlan, RunSet};
+pub(crate) use runs::Comparison;
+pub use runs::{Profile, RemovedRuns, RunList, TrashedRuns};
 
 /// How long a front end waits for a job it cancelled before it gives up on it (the app
 /// quitting): the abort of one multipart upload may take 30 s to give up on a service that
@@ -124,7 +124,7 @@ impl App {
     }
 
     /// Drop any cached `config.toml` so the next [`Self::config`] reloads from disk.
-    pub fn invalidate_config(&self) {
+    pub(crate) fn invalidate_config(&self) {
         *self.config.write().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
@@ -157,7 +157,7 @@ impl App {
     }
 
     /// A command context: this app and `sink`.
-    pub fn ctx(&self, sink: &EventSink) -> Ctx {
+    pub(crate) fn ctx(&self, sink: &EventSink) -> Ctx {
         Ctx {
             out: sink.clone(),
             app: self.clone(),
@@ -178,10 +178,6 @@ impl Ctx {
             out,
             app: App::new(paths),
         }
-    }
-
-    pub fn with_app(out: EventSink, app: App) -> Self {
-        Self { out, app }
     }
 
     pub fn app(&self) -> &App {
@@ -274,7 +270,7 @@ impl RunForm {
 /// A resolved profile: the operator with its credentials (never serialized) and where it
 /// came from.
 #[derive(Clone, Debug)]
-pub struct Resolved {
+pub(crate) struct Resolved {
     pub profile: crate::config::Profile,
     /// The configured operator's name, when one was used.
     pub target_name: Option<String>,
@@ -284,7 +280,8 @@ pub struct Resolved {
 
 impl Resolved {
     /// The replayable spec of this profile (secrets redacted).
-    pub fn spec(&self) -> RunSpec {
+    #[cfg(test)]
+    pub(crate) fn spec(&self) -> RunSpec {
         RunSpec::new(&self.profile, self.operator_ref.clone())
     }
 }
@@ -296,8 +293,7 @@ pub struct RunRequest {
     /// URLs, operator files or configured names (at least one)
     pub operators: Vec<String>,
     pub workload: WorkloadInput,
-    pub sla: SlaInput,
-    /// `--set PATH=VALUE` pairs (operator paths, workload and SLA keys), applied to every
+    /// `--set PATH=VALUE` pairs (operator paths and workload keys), applied to every
     /// operator
     pub set: Vec<String>,
     /// Label stored in the reports
@@ -321,15 +317,10 @@ impl RunRequest {
         }
     }
 
-    pub fn with_safety(mut self, safety: Safety) -> Self {
-        self.safety = safety;
-        self
-    }
-
     /// The arguments of the `oprobe` command that sends this request: `run`, the operators,
     /// the workload flags, `--set` for every workload setting without a flag and for every
     /// pair of `set`, then the safety flags. (The label has no flag.)
-    pub fn args(&self) -> Vec<String> {
+    pub(crate) fn args(&self) -> Vec<String> {
         let w = &self.workload;
         let mut a: Vec<String> = vec!["run".into()];
         a.extend(self.operators.iter().cloned());
@@ -388,7 +379,7 @@ impl RunRequest {
     }
 
     /// The `oprobe run …` command line that sends this request.
-    pub fn command(&self) -> String {
+    pub(crate) fn command(&self) -> String {
         crate::model::spec::command_line(&self.args())
     }
 
@@ -397,7 +388,6 @@ impl RunRequest {
         ProfileRequest {
             operator: operator.to_owned(),
             workload: self.workload.clone(),
-            sla: self.sla.clone(),
             set: self.set.clone(),
             label: self.label.clone(),
         }
@@ -417,7 +407,7 @@ impl App {
     /// Run a stored run's `spec` again: its operator as it was given, its whole workload (the
     /// open-loop rate, the dataset, the seed, …) and every operator value that is not what
     /// the reference names today (the operator file's, the configured operator's, or the
-    /// default operator of a URL: [`RunSpec::replay_on`]), under the same label. Secrets are
+    /// default operator of a URL: `RunSpec::replay_on`), under the same label. Secrets are
     /// not in a spec: they come from where the operator does (its file, the config file, the
     /// environment), as for any run. A reference that no longer resolves is kept as it is
     /// (running it says so), its values those that differ from its URL's defaults. One that
@@ -496,7 +486,7 @@ impl App {
     }
 
     /// The run that reproduces the workload a production trace recorded (9.9 L1/L2): its
-    /// service, with [`crate::model::trace_file::reproduction`]'s settings (the preset and the
+    /// service, with `crate::model::trace_file::reproduction`'s settings (the preset and the
     /// concurrency in their fields, the rest as `--set` pairs). A workload like the trace's,
     /// not a replay: a trace has none. `None` for a run that is not a trace, or a trace that
     /// does not name its service.
@@ -524,7 +514,7 @@ impl App {
     }
 
     /// Resolve and validate the profile of every operator of `req`.
-    pub fn resolve(&self, req: &RunRequest) -> Result<Vec<Resolved>> {
+    pub(crate) fn resolve(&self, req: &RunRequest) -> Result<Vec<Resolved>> {
         if req.operators.is_empty() {
             return Err(OprobeError::new(ErrorCode::UsageUnknownTarget, "no operator given")
                 .with_hint("pass a URL (s3://bucket/prefix, lab://demo), an op.toml file or a configured name")
@@ -594,13 +584,17 @@ impl App {
         }
         let resolved = self.resolve(&req)?;
         let ctx = self.ctx(&sink);
-        let guard = crate::engine::measure::guard_for(&run::budgets(&ctx, &req.safety)?);
+        let budgets = run::budgets(&ctx, &req.safety)?;
+        if let Some(first) = resolved.first() {
+            run::refuse_unjudgeable_duration(&first.profile, &budgets)?;
+        }
+        let guard = crate::engine::measure::guard_for(&budgets);
         let mut runs = Vec::new();
         for r in resolved {
             if cancel.is_cancelled() {
                 break;
             }
-            match run::measure_guarded(
+            let mut o = run::measure_guarded(
                 &ctx,
                 r.profile,
                 r.target_name,
@@ -610,18 +604,14 @@ impl App {
                 guard.clone(),
                 &cancel,
             )
-            .await?
-            {
-                run::Measured::Run(o) => {
-                    // A spent budget covers the whole command: the operators after it do
-                    // not run (K10: what ran is printed, then the error, exit 4).
-                    let stop = o.breach.is_some();
-                    runs.push(*o);
-                    if stop {
-                        break;
-                    }
-                }
-                run::Measured::Plan(_) => unreachable!("not a dry run"),
+            .await?;
+            o.verified = runs::verification(self, &o.report);
+            // A spent budget covers the whole command: the operators after it do not run
+            // (K10: what ran is printed, then the error, exit 4).
+            let stop = o.breach.is_some();
+            runs.push(o);
+            if stop {
+                break;
             }
         }
         Ok(RunOutcome::Run(Box::new(RunSet::new(runs))))
@@ -637,28 +627,6 @@ impl App {
         prove::prove(&self.ctx(&sink), req, cancel).await
     }
 
-    /// Prove the remedy of finding `code` of run `run` exactly as `oprobe prove RUN CODE` does:
-    /// the remedy's size is searched with short trials, then A and B are interleaved, within
-    /// `budget` (a wall-time budget such as `2m`; `None`: none). The one path for a front end's
-    /// "prove this finding".
-    pub async fn prove_finding(
-        &self,
-        run: RunRef,
-        code: &str,
-        budget: Option<String>,
-        sink: EventSink,
-        cancel: Cancel,
-    ) -> Result<ProveOutput> {
-        let req = ProveRequest {
-            budget,
-            ..ProveRequest::for_finding(run.0, code)
-        };
-        match self.prove(req, sink, cancel).await? {
-            ProveOutcome::Proved(p) => Ok(*p),
-            ProveOutcome::Plan(_) => unreachable!("not a dry run"),
-        }
-    }
-
     /// A stored run (or a run file) with its rows.
     pub fn show(&self, r: RunRef) -> Result<Profile> {
         runs::show(self, &r)
@@ -670,7 +638,7 @@ impl App {
     }
 
     /// What a stored prove of the first report expected of each later one that runs its
-    /// proven candidate, against what that run observed ([`runs::expectations`]).
+    /// proven candidate, against what that run observed (`runs::expectations`).
     pub fn expectations(&self, reports: &[&crate::model::Report]) -> Vec<String> {
         runs::expectations(self, reports)
     }
@@ -718,7 +686,8 @@ impl App {
     }
 
     /// The run ids `r` names (to report what [`App::rm`] removes).
-    pub fn run_ids(&self, r: &[RunRef]) -> Result<Vec<String>> {
+    #[cfg(test)]
+    pub(crate) fn run_ids(&self, r: &[RunRef]) -> Result<Vec<String>> {
         runs::stored_ids(self, r)
     }
 
