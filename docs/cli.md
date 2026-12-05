@@ -110,7 +110,8 @@ Sizing follows the same bound. A remedy for throttling (`throttling`, `rate_limi
 among the values whose trials stay within `--max-throttle`; any other remedy among the values
 that add no more than `--max-throttle` to what the run already had. When no value qualifies,
 the least throttled one is tested and a note says so ("no value met --max-throttle"); the rule
-above still decides the verdict.
+above still decides the verdict. A trial is over `--max-throttle` only beyond chance (as the
+rule above judges): a few throttled answers in a 1 s trial do not refuse its value.
 
 The same holds for failures, on either objective: a changed operator whose operations fail more
 than the run allows (1 %), and more than the current operator's, is `inconclusive` with a note

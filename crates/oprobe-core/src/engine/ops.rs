@@ -35,6 +35,54 @@ pub(crate) struct OpCtx {
     pub aborts: Aborts,
     /// The run's cancellation: an operation it stopped did not fail.
     pub cancel: Cancel,
+    /// How long the service takes to serve a request, and whether a window cut requests it
+    /// may still be serving ([`ServiceClock`]).
+    pub service: ServiceClock,
+}
+
+/// The service's time per request, as the requests of completed operations measured it, and
+/// the operations a window cut at its deadline. A request the client dropped is still served:
+/// the next window waits about one service time before it starts (v10 P1.1).
+#[derive(Default)]
+pub(crate) struct ServiceClock {
+    sum_us: std::sync::atomic::AtomicU64,
+    count: std::sync::atomic::AtomicU64,
+    cut: std::sync::atomic::AtomicU64,
+}
+
+impl ServiceClock {
+    /// The longest a window waits for the service after a cut.
+    const MAX_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
+    /// The requests of a completed operation: their time past the client's own queue.
+    pub fn served(&self, requests: &[crate::trace::RequestRecord]) {
+        use std::sync::atomic::Ordering::Relaxed;
+        for r in requests {
+            let t = r.timing.total_us.saturating_sub(r.timing.queue_us);
+            self.sum_us.fetch_add(t, Relaxed);
+            self.count.fetch_add(1, Relaxed);
+        }
+    }
+
+    /// An operation cut at the window's deadline.
+    pub fn note_cut(&self) {
+        self.cut.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// What to wait after a window for the requests it cut: the mean service time (at most
+    /// [`Self::MAX_WAIT`]), or nothing when it cut none. Resets the cut count.
+    pub fn wait_after_cut(&self) -> std::time::Duration {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.cut.swap(0, Relaxed) == 0 {
+            return std::time::Duration::ZERO;
+        }
+        let mean_us = self
+            .sum_us
+            .load(Relaxed)
+            .checked_div(self.count.load(Relaxed))
+            .unwrap_or(Self::MAX_WAIT.as_micros() as u64);
+        std::time::Duration::from_micros(mean_us).min(Self::MAX_WAIT)
+    }
 }
 
 /// Outcome of one logical operation.

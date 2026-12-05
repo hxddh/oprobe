@@ -1515,22 +1515,41 @@ struct Feasible {
 }
 
 impl Feasible {
-    /// A trial of the changed operator that counted `ops` operations, `throttled_ratio` of
-    /// its requests throttled, `error_ratio` of its operations failed, at `requests_per_s`.
+    /// A trial of the changed operator that counted `ops` operations, `throttled` of its
+    /// `requests` throttled, `error_ratio` of its operations failed, at `requests_per_s`.
+    ///
+    /// The throttled share is over `max_throttle` only beyond chance: a one-sided test of the
+    /// share against the limit, z > 2, as the A/B gate judges ([`share_gate`]). A few
+    /// throttled answers in a 1 s trial are noise, and refusing the value they fell on sized a
+    /// cap below the limit it was fitted at (an in-flight limit of 8 sized 7: −11 % goodput).
     fn admits(
         &self,
         ops: u64,
-        throttled_ratio: f64,
+        requests: u64,
+        throttled: u64,
         error_ratio: f64,
         requests_per_s: f64,
     ) -> bool {
         ops > 0
-            && throttled_ratio <= self.max_throttle
+            && !over_beyond_chance(throttled, requests, self.max_throttle)
             && error_ratio <= self.max_error
             && self
                 .max_requests_per_s
                 .is_none_or(|max| requests_per_s <= max)
     }
+}
+
+/// Whether `k` events in `n` are a share over `limit` beyond chance (one-sided, z > 2).
+fn over_beyond_chance(k: u64, n: u64, limit: f64) -> bool {
+    if n == 0 {
+        return false;
+    }
+    let share = k as f64 / n as f64;
+    if share <= limit {
+        return false;
+    }
+    let se = (limit * (1.0 - limit) / n as f64).sqrt();
+    se <= 0.0 || (share - limit) / se > 2.0
 }
 
 /// How long to wait after a trial before the next one starts. A trial that ended throttled
@@ -1782,7 +1801,8 @@ impl Trials<'_> {
             error_ratio,
             feasible: self.limits.admits(
                 ops,
-                throttled_request_ratio,
+                requests,
+                thr,
                 error_ratio,
                 requests as f64 / r.run.window_s.max(1e-3),
             ),
@@ -4604,7 +4624,9 @@ mod tests {
             async fn measure(&mut self, v: u64) -> Result<Option<ProveTrial>> {
                 self.1.push(v);
                 let (rps, throttled, p99) = at(v);
-                let feasible = self.0.admits(1000, throttled, 0.0, rps);
+                let feasible =
+                    self.0
+                        .admits(1000, 1000, (throttled * 1000.0).round() as u64, 0.0, rps);
                 Ok(Some(ProveTrial {
                     throttled_request_ratio: throttled,
                     ..trial(rps, p99, feasible)
@@ -4645,8 +4667,28 @@ mod tests {
             .unwrap();
         assert!(!feasible);
         // Exactly at the limit is within it; a trial that counted nothing never is.
-        assert!(limits.admits(10, 0.0, 0.0, 270.0));
-        assert!(!limits.admits(0, 0.0, 0.0, 1.0));
+        assert!(limits.admits(10, 10, 0, 0.0, 270.0));
+        assert!(!limits.admits(0, 0, 0, 0.0, 1.0));
+    }
+
+    /// A throttled share over `--max-throttle` by chance alone is feasible: a cap at an
+    /// in-flight limit of 8 that saw 3 throttled answers in 1 300 requests (0.23 %, against
+    /// 0.1 %) was refused, sized at 7, and cost 11 % goodput. Beyond chance (z > 2, as the A/B
+    /// gate judges) it is not.
+    #[test]
+    fn a_throttled_share_over_the_limit_by_chance_is_feasible() {
+        let limits = Feasible {
+            max_throttle: 0.001,
+            max_error: 0.01,
+            max_requests_per_s: None,
+        };
+        assert!(limits.admits(1240, 1300, 3, 0.0, 1300.0));
+        assert!(
+            !limits.admits(1240, 1300, 9, 0.0, 1300.0),
+            "0.7 % is the cap's doing"
+        );
+        assert!(!limits.admits(1240, 1300, 60, 0.0, 1300.0));
+        assert!(limits.admits(1240, 1300, 0, 0.0, 1300.0));
     }
 
     /// v10 P1.3: a fitted limit is tested with one step above it (2 trials, not 5–6). The

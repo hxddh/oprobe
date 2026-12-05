@@ -135,9 +135,9 @@ pub struct RunOptions {
     pub rate: Option<f64>,
     /// Capture await-tree call stacks of slow operations.
     pub trace_slow_ops: bool,
-    /// End the measured window at its deadline: an operation still in flight there is dropped
-    /// and its latency recorded as censored at the deadline (a lower bound), instead of the
-    /// window draining it. A prove trial ends this way; a profile drains.
+    /// End each window at its deadline: an operation still in flight there is dropped (in the
+    /// measured window its latency is recorded as censored at the deadline, a lower bound)
+    /// instead of the window draining it. A prove trial ends this way; a profile drains.
     pub censor_at_end: bool,
 }
 
@@ -479,6 +479,7 @@ impl Session {
             state: super::workloads::WorkloadState::new(self.capability, &self.mix),
             aborts: self.aborts.clone(),
             cancel: self.cancel.clone(),
+            service: Default::default(),
         });
 
         // Background sampler: slow-op call stacks, client CPU/RSS, live snapshots.
@@ -529,6 +530,19 @@ impl Session {
                     tree.as_ref(),
                 )
                 .await?;
+                // A warmup cut at its deadline dropped its operations, and their uploads abort
+                // on their own tasks: they finish before the measured window starts.
+                // A warmup cut at its deadline dropped its operations, and their uploads abort
+                // on their own tasks: they finish before the measured window starts.
+                self.aborts.settle(&self.cancel).await;
+                // The service is still serving the requests the cut dropped.
+                let wait = ctx.service.wait_after_cut();
+                if !wait.is_zero() {
+                    tokio::select! {
+                        _ = tokio::time::sleep(wait) => {}
+                        _ = self.cancel.cancelled() => {}
+                    }
+                }
             }
             recorder.set_phase(Phase::Measure);
             let probe = super::selfobs::SelfProbe::start();
@@ -647,8 +661,9 @@ impl Session {
             }
         };
         let seed = self.profile.workload.seed ^ (trial << 32) ^ if measured { 0x5eed } else { 0 };
-        // A measured window that ends at its deadline cuts what is still in flight there.
-        let cutoff = (measured && opts.censor_at_end && max_ops.is_none()).then_some(deadline);
+        // A window that ends at its deadline cuts what is still in flight there: the measured
+        // window censors it, and the warmup's operations, never measured, are just dropped.
+        let cutoff = (opts.censor_at_end && max_ops.is_none()).then_some(deadline);
 
         let rate = opts.rate.or_else(|| {
             self.profile
@@ -1068,6 +1083,7 @@ async fn run_one(
             Err(_) => {
                 let lower_us = at.saturating_duration_since(intended).as_micros() as u64;
                 rec.censor_op(measured, scope.id, lower_us, &scope.take());
+                ctx.service.note_cut();
                 return Outcome::Censored;
             }
         },
@@ -1091,6 +1107,7 @@ async fn run_one(
         }
     };
     let data = scope.take();
+    ctx.service.served(&data.requests);
     let name = if name == "write"
         && data.requests.iter().any(|r| {
             matches!(
@@ -1309,7 +1326,9 @@ mod tests {
         });
         let knobs = Knobs::of(&s.profile);
         let mut o = opts(400, None);
-        o.warmup = Duration::ZERO;
+        // The warmup ends at its deadline too: its operations are not measured, and draining
+        // them (a 1 s retry backoff doubling) took most of a 1 s trial's 3 s overhead.
+        o.warmup = Duration::from_millis(300);
         o.censor_at_end = true;
         let t = Instant::now();
         let snap = s.run(&knobs, &o, None).await.unwrap();
@@ -1330,6 +1349,39 @@ mod tests {
             "{:?}",
             snap.summary.latency
         );
+    }
+
+    /// v10 P1.1: a cut warmup does not throttle the measured window. What the warmup cut at
+    /// its deadline goes on at the service: the writes abort their uploads on tasks of their
+    /// own, and the requests the client dropped are still being served. A measured window that
+    /// started at once met both past the operator's in-flight cap, and a cap at
+    /// `lab://throttle`'s limit of 8 was throttled in some trials (up to 5 % of a 1 s trial's
+    /// requests), so a prove sized the cap one below the limit.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_cut_warmup_leaves_the_service_settled_for_the_window() {
+        let lab =
+            crate::lab::LabServer::spawn("127.0.0.1:0", crate::lab::Scenario::Throttle.config())
+                .await
+                .unwrap();
+        let mut p = lab.profile("b");
+        p.workload = profile("memory://").workload;
+        // Writes: a cut write aborts its upload on a task of its own.
+        p.workload.preset = crate::config::Preset::SmallFiles;
+        p.workload.concurrency = 64;
+        p.operator.set("layers.retry", "off").unwrap();
+        p.operator.set("layers.concurrent_limit.http", "8").unwrap();
+        let s = Session::open(p, Cancel::new(), quiet()).await.unwrap();
+        let knobs = Knobs::of(&s.profile);
+        let mut o = opts(1000, None);
+        o.warmup = Duration::from_millis(300);
+        o.censor_at_end = true;
+        let mut ratios = Vec::new();
+        for _ in 0..6 {
+            let snap = s.run(&knobs, &o, None).await.unwrap();
+            ratios.push(snap.summary.throttled_request_ratio);
+        }
+        s.close().await;
+        assert!(ratios.iter().all(|r| *r == 0.0), "throttled: {ratios:?}");
     }
 
     /// 9.5 C1: a write the client timed out but the server stored is not `corrupted`. Writes

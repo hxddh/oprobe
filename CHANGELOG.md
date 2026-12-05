@@ -19,7 +19,10 @@ accumulate here.
 - **A prove trial ends at its window.** An operation still in flight at the deadline is cut and
   its latency is censored there (a lower bound), in both arms, instead of the trial waiting for
   it. `summary.censored_ops_count` and `trials[].censored_ops_count` count them; a censored p99
-  prints as "≥". The requests a cut operation made still count.
+  prints as "≥". The requests a cut operation made still count. The warmup ends at its deadline
+  too (draining its retry backoffs took most of a trial's overhead); the measured window then
+  waits for the cut writes' aborts and about one service time, so what the cut left at the
+  service does not throttle it.
 - **`trade_off` verdict:** an improvement whose other performance metric (goodput on a p99
   objective, the p99 on a goodput one) regresses beyond its own interval is a `trade_off`, with a
   note naming the cost. 9.12 called a rate cap "improved on p99 −78 %" while goodput fell 22 %.
@@ -29,6 +32,8 @@ accumulate here.
 - **One dataset per prove:** the first trial generates it under the prove's own prefix and every
   later trial reads it; the prove deletes it when it ends (a killed prove's is swept by the next
   run against the target).
+- **Sizing tolerates chance:** a trial is over `--max-throttle` only beyond chance (z > 2), as
+  the verdict judges it: 3 throttled answers in 1 300 no longer refuse a cap at the limit.
 - **Fit-first sizing:** a fitted in-flight, rate or bandwidth limit is tested with one step above
   it (2 trials) instead of a bracket search (5–6); a fit that proves too high falls back to the
   search.
