@@ -1480,25 +1480,32 @@ mod tests {
         assert!(!sched.open_loop);
     }
 
-    /// 9.5 C6: an open loop that is stopped misses no arrival that was due after the stop:
-    /// its samples are its operations. The window ended when the loop noticed the stop, and
-    /// the next arrival counted as missed, at 1 µs.
+    /// 9.5 C6: an open loop that is stopped misses no arrival that was due after the stop.
+    /// The window ended when the loop noticed the stop, and the next arrival counted as missed,
+    /// at 1 µs. Arrivals due before the stop that a late timer had not started yet are missed
+    /// rightly (macOS CI: the timer woke 86 ms late, and 2 of the 14 were): the arrivals counted
+    /// are at most those due by the stop, and each is an operation or a missed arrival.
     #[tokio::test]
     async fn a_stopped_open_loop_misses_no_arrival_after_the_stop() {
         let p = profile("memory://");
         let cancel = Cancel::new();
         let s = Session::open(p, cancel.clone(), quiet()).await.unwrap();
         let knobs = Knobs::of(&s.profile);
+        let (stop_ms, rate) = (330u64, 40.0);
         let stop = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(330)).await;
+            tokio::time::sleep(Duration::from_millis(stop_ms)).await;
             cancel.cancel();
         });
-        let snap = s.run(&knobs, &opts(5_000, Some(40.0)), None).await.unwrap();
+        let snap = s.run(&knobs, &opts(5_000, Some(rate)), None).await.unwrap();
         stop.await.unwrap();
         let ol = snap.open_loop.clone().expect("open-loop stats");
-        assert_eq!(ol.missed, 0, "{ol:?}");
+        // Arrivals at 0, 25, …, 325 ms are due by the stop (the window starts after the timer).
+        let due_by_stop = (stop_ms as f64 * rate / 1000.0).floor() as u64 + 1;
+        assert!(ol.intended_count <= due_by_stop, "{ol:?}");
+        assert_eq!(ol.intended_count, snap.summary.ops + ol.missed, "{ol:?}");
         assert_eq!(
-            snap.summary.latency.count, snap.summary.ops,
+            snap.summary.latency.count,
+            snap.summary.ops + ol.missed,
             "{:?}",
             snap.summary
         );
