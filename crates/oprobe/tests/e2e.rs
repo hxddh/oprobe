@@ -1177,6 +1177,10 @@ fn a_prove_shares_one_dataset_and_leaves_nothing() {
         c.env("OPROBE_DATA_DIR", home.path().join("data"))
             .env("OPROBE_CONFIG", home.path().join("config.toml"))
             .env_remove("OPROBE_OUTPUT")
+            // From the environment: a secret given by value is not stored with the run, and
+            // the prove could not rebuild its operator.
+            .env("AWS_ACCESS_KEY_ID", "x")
+            .env("AWS_SECRET_ACCESS_KEY", "x")
             .args(["--color", "never", "-q", "-o", "json"]);
         c
     };
@@ -1200,8 +1204,6 @@ fn a_prove_shares_one_dataset_and_leaves_nothing() {
                 "--set",
                 "options.region=us-east-1",
             ])
-            .args(["--set", "options.access_key_id=x"])
-            .args(["--set", "options.secret_access_key=x"])
             .args(["--preset", "small-files", "--objects", "4"])
             .args(["--object-size", "16KiB", "-c", "2", "-d", "300ms"])
             .args(["--set", "warmup=0s"])

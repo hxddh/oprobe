@@ -288,7 +288,8 @@ prove tail_stragglers · goodput · run 20261130-102347-bb72 · prove 20261130-1
 · B #3 : 2343.0 ops/s · p99 82.1ms · 0.00 % throttled
 ```
 
-The verdict is `improved`, `worse` (exit 3) or `inconclusive`, on the finding's objective (p99
+The verdict is `improved`, `trade_off` (improved at a cost a note names), `worse` (exit 3) or
+`inconclusive`, on the finding's objective (p99
 for `throttling` and `rate_limit`, goodput otherwise; `--objective` overrides it). Only an
 `improved` result ends with the diff:
 
@@ -533,10 +534,10 @@ large a limit should be or how much it would help; claiming so would be a guess.
    when the wall-time budget (`--max-duration`) would be exceeded. A trial that ends throttled
    is followed by a short cool-down, so the next trial (often the other side) does not start
    against a limit the last one drained.
-4. **Decide**: `improved`, `worse` (exit 3) or `inconclusive` on the objective: **goodput**
+4. **Decide**: `improved`, `trade_off`, `worse` (exit 3) or `inconclusive` on the objective: **goodput**
    (successful operations per second) or **p99**. By default it is the finding's: p99 for
    `throttling` and `rate_limit`, goodput for the others. The verdict is whether the
-   objective's interval excludes no change, and nothing else:
+   objective's interval excludes no change, after the gates below:
    - The estimate is the mean of the paired log ratios (B over A, pair by pair), taken as the
      mean of the `AB` pairs' mean and the `BA` pairs' mean. An effect of the order itself (the
      second trial of a pair running warmer, or against a refilled limit) cancels in it.
@@ -564,6 +565,9 @@ large a limit should be or how much it would help; claiming so would be a guess.
      fail fast lower a p99, and that is no improvement. A pair in which a trial has no
      objective at all (no successful operation, nothing measured) is not judged, and ends
      the proof.
+   - **An improvement states its cost.** When the other performance metric (goodput for a
+     p99 objective, the p99 for a goodput one) regresses beyond its own interval, the verdict
+     is `trade_off`, with a note naming the cost ("goodput −21.7 % [−25.5 %, −17.8 %]").
    - **A p99 needs enough operations.** The p99 of a trial is one order statistic: its
      resolution is the spread of the latencies at the ranks 0.99·n ± 2·√(0.0099·n) of the
      trial's n operations, and the noise floor is never below it. When those latencies
@@ -978,13 +982,20 @@ Sizing follows the same bound. A remedy for throttling (`throttling`, `rate_limi
 among the values whose trials stay within `--max-throttle`; any other remedy among the values
 that add no more than `--max-throttle` to what the run already had. When no value qualifies,
 the least throttled one is tested and a note says so ("no value met --max-throttle"); the rule
-above still decides the verdict.
+above still decides the verdict. A trial is over `--max-throttle` only beyond chance (as the
+rule above judges): a few throttled answers in a 1 s trial do not refuse its value.
 
 The same holds for failures, on either objective: a changed operator whose operations fail more
 than the run allows (1 %), and more than the current operator's, is `inconclusive` with a note
 (a timeout that fails the slow operations lowers the p99 and improves nothing). A pair in which
 a trial has no objective to compare (no successful operation, or nothing measured) is not
 judged: the proof stops there and a note says so.
+
+An improvement that costs the other performance metric is a `trade_off` (exit 0), with a note
+naming the cost: on a p99 objective, goodput fell beyond its own interval; on a goodput
+objective, the p99 rose beyond its. The diff is shown, as for `improved`; `--save` writes only an
+`improved` one. Requests per operation and bytes moved stay informational: they are what a
+remedy pays by design.
 
 When the proof stops early because more pairs would not help, a note names the smallest change
 its planned pairs could have shown at the noise it measured. On `--objective p99`, when the
@@ -1947,7 +1958,7 @@ it. Toggle a layer or change a value (a limit, a chunk size) yourself and **Prov
 change with the values you set. The trials stream in live and their A/B pairs are drawn as they
 converge: each pair's change as a dot, the running estimate with its 95 % interval narrowing,
 and the noise floor around no change, until the sequential test decides: **improved**,
-**worse** or **inconclusive**. Below, A's and B's latency tails, each pooled over all its
+**trade-off** (improved at a cost the notes name), **worse** or **inconclusive**. Below, A's and B's latency tails, each pooled over all its
 trials, on one chart. **Copy** puts the winning diff (Rust or TOML) on the clipboard; when
 the run came from an `op.toml` file, **Save to op.toml** writes the proven change back to it in
 place (preserving credentials and `${ENV}` references). The notice then offers **Run With
