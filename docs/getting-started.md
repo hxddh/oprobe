@@ -67,14 +67,14 @@ out. It starts with the
 number of trials and the ETA of the whole proof, and prints each trial as it ends (on stderr):
 
 ```text
-prove tail_stragglers · goodput · run 20261130-102347-bb72 · prove 20261130-102358-5c1e
-6–12 trials (3–6 pairs of A and B) · ETA 57s – 1m 53s
-· A #1 : 1757.9 ops/s · p99 261ms · 0.00 % throttled
-· B #1 : 2354.5 ops/s · p99 82.2ms · 0.00 % throttled
-· A #2 : 1747.9 ops/s · p99 261ms · 0.00 % throttled
-· B #2 : 2330.5 ops/s · p99 82.2ms · 0.00 % throttled
-· A #3 : 1765.4 ops/s · p99 261ms · 0.00 % throttled
-· B #3 : 2343.0 ops/s · p99 82.1ms · 0.00 % throttled
+prove tail_stragglers · goodput · run 20261205-030601-72eb · prove 20261205-030611-2e6c
+6–24 trials (3–12 pairs of A and B) · ETA 22s – 54s
+· B #1 : 1369.9 ops/s · p99 ≥ 82.0ms · 0.00 % throttled
+· A #1 : 1044.9 ops/s · p99 ≥ 261ms · 0.00 % throttled
+· A #2 : 1041.0 ops/s · p99 ≥ 261ms · 0.00 % throttled
+· B #2 : 1379.0 ops/s · p99 ≥ 82.0ms · 0.00 % throttled
+· A #3 : 1048.0 ops/s · p99 ≥ 261ms · 0.00 % throttled
+· B #3 : 1388.0 ops/s · p99 ≥ 81.8ms · 0.00 % throttled
 ```
 
 The verdict is `improved`, `trade_off` (improved at a cost a note names), `worse` (exit 3) or
@@ -83,8 +83,8 @@ for `throttling` and `rate_limit`, goodput otherwise; `--objective` overrides it
 `improved` result ends with the diff:
 
 ```text
-improved on goodput: +35.0 %, 95 % interval [+22.2, +49.2] (3 pairs of trials, noise ±2.0 %) · lab://demo (local lab)
-secondary (not decisive; 95 % intervals): p99 -68.4 % [-70.0, -66.8] · requests/op +2.6 % [-2.4, +7.8] · bytes moved/byte +0.8 % [-4.1, +6.0] · throttled 0.00 % → 0.00 % · errors 0.00 % → 0.00 %
+improved on goodput: +31.8 %, 95 % interval [+15.3, +50.6] (3 pairs of trials, noise ±2.0 %) · lab://demo (local lab)
+secondary (not decisive; 95 % intervals): p99 -68.6 % [-70.1, -67.0] · requests/op +1.8 % [-3.1, +7.0] · bytes moved/byte +0.8 % [-4.1, +5.9] · throttled 0.00 % → 0.00 % · errors 0.00 % → 0.00 %
 note: TailCutLayer re-issues through RetryLayer: its first backoff is shortened so a cut request is retried at once; trials warm up 11.5 s because the layer ignores its first 10 s
 + TailCutLayer::builder().safety_factor(1.5).min_samples(32).min_deadline(Duration::from_millis(50)).max_deadline(Duration::from_secs(10)).build()
 ~ RetryLayer::new().with_min_delay(Duration::from_millis(20))
@@ -95,8 +95,8 @@ tail_cut = true
 ```
 
 The diff is Rust you can paste into your operator, and the same change as `op.toml`. TailCutLayer
-ignores its first 10 seconds, so its candidate trials warm up for 11.5 s: this proof took a
-minute. To prove a change of your own: `oprobe prove last --with layers.retry.jitter=on`.
+ignores its first 10 seconds, so the first candidate trial warms it up for 11.5 s and the later
+ones reuse it: this proof took 21 seconds. To prove a change of your own: `oprobe prove last --with layers.retry.jitter=on`.
 
 ## 4. Open the app
 
