@@ -674,7 +674,10 @@ fn prove_judges_a_change_and_hides_its_trials() {
     assert!(matches!(code(&o), 0 | 3), "{}\n{}", stdout(&o), stderr(&o));
     let v = json(&o);
     validate("prove", &v);
-    assert!(["improved", "worse", "inconclusive"].contains(&v["verdict"].as_str().unwrap()));
+    assert!(
+        ["improved", "trade_off", "worse", "inconclusive"]
+            .contains(&v["verdict"].as_str().unwrap())
+    );
     assert_eq!(v["run_id"], run_id.as_str());
     assert_eq!(v["change"][0], "read.gap=1MiB");
     assert!(v["diff"]["toml"].as_str().unwrap().contains("gap"), "{v}");

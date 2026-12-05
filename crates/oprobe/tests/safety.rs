@@ -343,6 +343,7 @@ async fn large_conditional_and_metadata_writes_write_their_size() {
         max_ops: Some(24),
         rate: None,
         trace_slow_ops: false,
+        censor_at_end: false,
     };
     let snap = s.run(&knobs, &opts, None).await.unwrap();
     assert_eq!(snap.summary.failed_ops, 0, "{:?}", snap.resilience);

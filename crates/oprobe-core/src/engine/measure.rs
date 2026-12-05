@@ -127,6 +127,9 @@ pub struct Request {
     pub pending_dir: Option<PathBuf>,
     /// Warmed [`opendal::layers::TailCutLayer`] reused across candidate trials of one prove.
     pub tail_cut: Option<opendal::layers::TailCutLayer>,
+    /// Where the generated dataset is kept for the next trial of the same prove
+    /// ([`SessionOptions::dataset_root`]).
+    pub dataset_root: Option<String>,
 }
 
 impl Request {
@@ -147,6 +150,7 @@ impl Request {
             spec: None,
             pending_dir: None,
             tail_cut: None,
+            dataset_root: None,
         }
     }
 }
@@ -293,7 +297,7 @@ async fn open_with_tail_cut(
     trace_max_requests: usize,
     cancel: Cancel,
     progress: ProgressFn,
-    tail_cut: Option<opendal::layers::TailCutLayer>,
+    (tail_cut, dataset_root): (Option<opendal::layers::TailCutLayer>, Option<String>),
 ) -> Result<Session> {
     if let Some(b) = guard.as_ref().and_then(|g| g.demand()) {
         return Err(b.to_error());
@@ -308,6 +312,7 @@ async fn open_with_tail_cut(
             trace_max_requests,
             preflight: true,
             tail_cut,
+            dataset_root,
         },
     )
     .await;
@@ -352,6 +357,7 @@ pub async fn measure(req: Request) -> Result<Measured> {
         spec,
         pending_dir,
         tail_cut,
+        dataset_root,
     } = req;
     let spec = spec.unwrap_or_else(|| spec_of(&profile, target_name.as_deref()));
     // The pending-cleanup marker, before anything is written (the preflight writes).
@@ -426,7 +432,7 @@ pub async fn measure(req: Request) -> Result<Measured> {
         trace_max_requests,
         cancel.clone(),
         progress.clone(),
-        tail_cut,
+        (tail_cut, dataset_root),
     )
     .await
     {
@@ -481,7 +487,10 @@ pub async fn measure(req: Request) -> Result<Measured> {
     }
     // A panic inside the window is an error like any other: the dataset it uploaded is
     // removed below (9.3.3 unwound past the cleanup and left it on the target).
-    let options = RunOptions::from_profile(&session.profile);
+    let mut options = RunOptions::from_profile(&session.profile);
+    // A prove trial ends at its window: what is still in flight there is censored, not waited
+    // for (design v10 P1.1).
+    options.censor_at_end = parent_id.is_some();
     let res = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(session.run(
         &knobs,
         &options,

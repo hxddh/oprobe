@@ -36,13 +36,15 @@ pub struct ReportInput<'a> {
 /// the operation rows, so the report and its findings read the same estimator (design v4
 /// §4). Only when the rows are complete: not sampled, the rows of the window are the
 /// operations the recorder counted (within 1 %, for operations straddling the end), and no
-/// open-loop arrival was censored: a missed arrival has no row, and its lower bound must stay
-/// in the percentiles (T3: no coordinated omission), so the recorder's histogram is kept.
+/// latency was censored: a missed open-loop arrival and an operation cut at the end of a prove
+/// trial have no row, and their lower bounds must stay in the percentiles (T3: no coordinated
+/// omission), so the recorder's histogram is kept.
 fn exact_latency(snapshot: &mut Snapshot, ops: &[super::OpRow], sampled: bool) {
-    let censored = snapshot
-        .open_loop
-        .as_ref()
-        .is_some_and(|ol| ol.censored_count > 0 || ol.missed > 0);
+    let censored = snapshot.summary.censored_ops > 0
+        || snapshot
+            .open_loop
+            .as_ref()
+            .is_some_and(|ol| ol.censored_count > 0 || ol.missed > 0);
     if sampled || ops.is_empty() || censored {
         return;
     }
@@ -616,6 +618,32 @@ mod tests {
     use super::*;
     use crate::analysis::diagnosis::Bottleneck;
     use crate::analysis::hypothesis::Hypothesis;
+
+    /// v10 P1.1: an operation cut at the end of a prove trial has no row; its censored lower
+    /// bound is only in the recorder's histogram, which the rows must then not replace.
+    #[test]
+    fn censored_operations_keep_the_histogram_percentiles() {
+        let mut run = crate::report::fixture::run();
+        let ops = std::mem::take(&mut run.ops);
+        let mut snap = Snapshot {
+            elapsed_s: 10.0,
+            ..Default::default()
+        };
+        snap.summary.ops = ops.len() as u64;
+        snap.summary.latency.p99 = 2_000.0;
+        let mut exact = snap.clone();
+        exact_latency(&mut exact, &ops, false);
+        assert_eq!(
+            exact.summary.latency.p99, 900.0,
+            "the rows replace the histogram"
+        );
+        snap.summary.censored_ops = 1;
+        exact_latency(&mut snap, &ops, false);
+        assert_eq!(
+            snap.summary.latency.p99, 2_000.0,
+            "a censored lower bound is kept"
+        );
+    }
 
     fn report() -> Report {
         let mut r: Report =

@@ -77,7 +77,8 @@ prove tail_stragglers · goodput · run 20261130-102347-bb72 · prove 20261130-1
 · B #3 : 2343.0 ops/s · p99 82.1ms · 0.00 % throttled
 ```
 
-The verdict is `improved`, `worse` (exit 3) or `inconclusive`, on the finding's objective (p99
+The verdict is `improved`, `trade_off` (improved at a cost a note names), `worse` (exit 3) or
+`inconclusive`, on the finding's objective (p99
 for `throttling` and `rate_limit`, goodput otherwise; `--objective` overrides it). Only an
 `improved` result ends with the diff:
 

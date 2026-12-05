@@ -3486,6 +3486,12 @@
           "format": "double",
           "type": "number"
         },
+        "censored_ops_count": {
+          "description": "Latencies counted in `latency` as censored values, lower bounds: operations cut at the\nend of the window (a prove trial ends there) and open-loop arrivals that never started.\nWith any, the percentiles are \"≥\" values.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "error_ratio": {
           "format": "double",
           "type": "number"

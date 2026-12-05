@@ -29,6 +29,8 @@ pub(crate) struct Opts<'a> {
     pub parent_id: Option<String>,
     /// Warmed [`opendal::layers::TailCutLayer`] reused across candidate trials of one prove.
     pub tail_cut: Option<opendal::layers::TailCutLayer>,
+    /// Where one prove's trials keep their shared dataset.
+    pub dataset_root: Option<String>,
 }
 
 /// Measure `profile` once through the pipeline and save the run (unless `--no-save`). A budget
@@ -98,6 +100,7 @@ pub(crate) async fn measure_to_breach(
     req.store = (!o.output.no_save).then(|| ctx.store());
     req.parent_id = o.parent_id;
     req.tail_cut = o.tail_cut;
+    req.dataset_root = o.dataset_root;
     req.pending_dir = Some(crate::store::pending::dir(&ctx.paths.data_dir));
     req.on_stage = Some(on_stage);
     let res = pipeline::measure(req).await;

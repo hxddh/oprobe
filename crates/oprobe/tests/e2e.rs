@@ -54,6 +54,7 @@ fn opts(ms: u64) -> RunOptions {
         max_ops: None,
         rate: None,
         trace_slow_ops: true,
+        censor_at_end: false,
     }
 }
 
@@ -1162,4 +1163,78 @@ async fn effective_write_chunk_is_reported() {
         "{:?}",
         r.warnings
     );
+}
+
+/// v10 P1.2: a prove generates its dataset once, under its own prefix, and every trial reads
+/// that one (9.x uploaded it again for each trial); when the prove ends nothing is left on
+/// the target, and no pending-cleanup marker either.
+#[test]
+fn a_prove_shares_one_dataset_and_leaves_nothing() {
+    let (_rt, lab) = background_lab(LabConfig::default());
+    let home = tempfile::tempdir().unwrap();
+    let cmd = || {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_oprobe"));
+        c.env("OPROBE_DATA_DIR", home.path().join("data"))
+            .env("OPROBE_CONFIG", home.path().join("config.toml"))
+            .env_remove("OPROBE_OUTPUT")
+            .args(["--color", "never", "-q", "-o", "json"]);
+        c
+    };
+    let json = |o: std::process::Output| -> serde_json::Value {
+        assert!(
+            o.status.code().is_some_and(|c| c == 0 || c == 3),
+            "{}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        serde_json::from_slice(&o.stdout).unwrap()
+    };
+    let endpoint = format!("options.endpoint={}", lab.endpoint_url);
+    let run = json(
+        cmd()
+            .args(["run", "s3://bkt/x", "--set", &endpoint])
+            .args([
+                "--set",
+                "http.proxy=none",
+                "--set",
+                "options.region=us-east-1",
+            ])
+            .args(["--set", "options.access_key_id=x"])
+            .args(["--set", "options.secret_access_key=x"])
+            .args(["--preset", "small-files", "--objects", "4"])
+            .args(["--object-size", "16KiB", "-c", "2", "-d", "300ms"])
+            .args(["--set", "warmup=0s"])
+            .output()
+            .unwrap(),
+    );
+    let run_id = run["runs"][0]["report"]["run"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(lab.stored_object_count(), 0, "{:?}", lab.stored_keys());
+    let prove = json(
+        cmd()
+            .args(["prove", &run_id, "--with", "layers.retry.jitter=on"])
+            .args(["--trial", "300ms", "--pairs", "3"])
+            .output()
+            .unwrap(),
+    );
+    let prove_id = prove["prove_id"].as_str().unwrap();
+    let trials = prove["trials"].as_array().unwrap();
+    assert!(trials.len() >= 6, "{prove}");
+    let shared = format!("oprobe-run-{prove_id}/dataset/");
+    for t in trials {
+        let id = t["run_id"].as_str().unwrap();
+        let shown = json(cmd().args(["show", id]).output().unwrap());
+        let kept = shown["report"]["cleanup"]["kept_dataset"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            kept.starts_with(&shared),
+            "trial {id} kept `{kept}`, not under {shared}"
+        );
+    }
+    assert_eq!(lab.stored_object_count(), 0, "{:?}", lab.stored_keys());
+    let pending = home.path().join("data").join("pending");
+    let markers = std::fs::read_dir(&pending).map_or(0, |d| d.count());
+    assert_eq!(markers, 0, "a pending-cleanup marker was left");
 }

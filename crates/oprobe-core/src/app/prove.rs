@@ -171,8 +171,28 @@ impl Default for ProveRequest {
 #[serde(rename_all = "snake_case")]
 pub enum ProveVerdict {
     Improved,
+    /// The objective improved, and the other performance metric (goodput for a p99 objective,
+    /// p99 for a goodput one) regressed beyond its own interval: a choice, not a fix
+    /// (design v10 P1.5).
+    TradeOff,
     Worse,
     Inconclusive,
+}
+
+impl ProveVerdict {
+    /// The objective is proven better: improved, or a trade-off at a stated cost.
+    pub fn proven(self) -> bool {
+        matches!(self, Self::Improved | Self::TradeOff)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Improved => "improved",
+            Self::TradeOff => "trade_off",
+            Self::Worse => "worse",
+            Self::Inconclusive => "inconclusive",
+        }
+    }
 }
 
 /// What a trial was for.
@@ -200,8 +220,13 @@ pub struct ProveTrial {
     /// The stored trial run (a child of the prove).
     pub run_id: String,
     pub goodput_ops_per_s: f64,
+    /// A lower bound ("≥") when `censored_ops_count` > 0.
     pub p99_ms: f64,
     pub ops_count: u64,
+    /// Operations still in flight when the trial's window ended: cut there, their latencies
+    /// are censored at the window's end (lower bounds) and counted in `p99_ms`.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub censored_ops_count: u64,
     pub requests_count: u64,
     pub throttled_count: u64,
     pub throttled_request_ratio: f64,
@@ -382,6 +407,7 @@ impl ProveOutput {
         let measured = self.pairs_count > 0;
         let verdict = match self.verdict {
             ProveVerdict::Improved => green("improved"),
+            ProveVerdict::TradeOff => yellow("trade-off"),
             ProveVerdict::Worse => red("worse"),
             ProveVerdict::Inconclusive if !measured => yellow("not measured"),
             ProveVerdict::Inconclusive => yellow("inconclusive"),
@@ -476,9 +502,10 @@ impl ProveOutput {
             o += &dim(&format!("change not tested: {}\n", self.change.join(" ")));
             return o;
         }
-        if self.verdict != ProveVerdict::Improved {
+        if !self.verdict.proven() {
             // Measured, and not shown better: printed as code to paste it read as a proven
-            // diff (9.7). The JSON keeps the diff.
+            // diff (9.7). The JSON keeps the diff. A trade-off is proven, at its cost (its
+            // note says which).
             o += &dim(&format!("change not proven: {}\n", self.change.join(" ")));
             return o;
         }
@@ -531,7 +558,7 @@ impl CommandOutput for ProveOutput {
         }
         // A change that was not proven better has no operator worth a profile (9.7: after
         // `worse`, `next` said to profile the worse operator): its trials are what is left.
-        if self.verdict != ProveVerdict::Improved {
+        if !self.verdict.proven() {
             return vec![NextStep::new("its trials", "oprobe show --list --all")];
         }
         // The run's own workload (preset, `-c`, `-d`, `--existing`, …) on the proven operator;
@@ -979,6 +1006,9 @@ struct SizedPath {
     follow: fn(u64, &Run) -> Vec<(String, String)>,
     /// Sizing trials cannot measure this value; take `start` as the size.
     unmeasured: Option<String>,
+    /// `start` is the finding's fitted limit: sizing measures it and one step above
+    /// ([`search_fitted`]) instead of searching a bracket.
+    fitted: bool,
 }
 
 fn no_follow(_: u64, _: &Run) -> Vec<(String, String)> {
@@ -1083,7 +1113,7 @@ fn remedy_change(run: &Run, f: &Finding) -> Result<Change> {
         max_requests_per_s: None,
         notes: Vec::new(),
     };
-    let limit = |start: u64, why: String| SizedPath {
+    let limit = |start: u64, why: String, fitted: bool| SizedPath {
         path: "layers.concurrent_limit.http".into(),
         domain: Domain::Count {
             min: 1,
@@ -1093,18 +1123,20 @@ fn remedy_change(run: &Run, f: &Finding) -> Result<Change> {
         start_why: why,
         follow: no_follow,
         unmeasured: None,
+        fitted,
     };
     match f.code.as_str() {
         "throttling" => {
             c.fixed.push(("layers.retry.jitter".into(), "on".into()));
-            let (start, why) = match evidence(f, "fitted_inflight_count") {
+            let fitted = evidence(f, "fitted_inflight_count");
+            let (start, why) = match fitted {
                 Some(n) => (n as u64, "the fitted in-flight limit".to_owned()),
                 None => (
                     (peak / 2).max(1),
                     "half the requests in flight at the run's peak".to_owned(),
                 ),
             };
-            c.sized = Some(limit(start.max(1), why));
+            c.sized = Some(limit(start.max(1), why, fitted.is_some()));
         }
         "rate_limit" => {
             c.fixed.push(("layers.retry.jitter".into(), "on".into()));
@@ -1123,7 +1155,7 @@ fn remedy_change(run: &Run, f: &Finding) -> Result<Change> {
                     "half the requests in flight at the run's peak".to_owned(),
                 ),
             };
-            c.sized = Some(limit(start, why));
+            c.sized = Some(limit(start, why, c.max_requests_per_s.is_some()));
         }
         "bandwidth_cap" => {
             let writes = r
@@ -1139,6 +1171,7 @@ fn remedy_change(run: &Run, f: &Finding) -> Result<Change> {
                 .with_hint("pass the change to test with --with PATH=VALUE")
                 .into());
             }
+            let fitted = evidence(f, "fitted_bytes_per_s").is_some();
             let bps = evidence(f, "fitted_bytes_per_s")
                 .unwrap_or(r.summary.mib_per_s * 1024.0 * 1024.0)
                 .max(1024.0 * 1024.0);
@@ -1153,6 +1186,7 @@ fn remedy_change(run: &Run, f: &Finding) -> Result<Change> {
                 start_why: "the fitted aggregate cap".into(),
                 follow: throttle_burst_follow,
                 unmeasured: None,
+                fitted,
             });
         }
         "tail_stragglers" => {
@@ -1197,6 +1231,7 @@ fn remedy_change(run: &Run, f: &Finding) -> Result<Change> {
                 start_why: "twenty times the median request".into(),
                 follow: no_follow,
                 unmeasured: None,
+                fitted: false,
             });
         }
         "small_ranges" if f.remedy.path.as_deref() == Some("read.concurrent") => {
@@ -1212,6 +1247,7 @@ fn remedy_change(run: &Run, f: &Finding) -> Result<Change> {
                     no_follow
                 },
                 unmeasured: None,
+                fitted: false,
             });
         }
         "small_ranges" => {
@@ -1225,6 +1261,7 @@ fn remedy_change(run: &Run, f: &Finding) -> Result<Change> {
                 start_why: "twice OpenDAL's 1 MiB default coalescing gap".into(),
                 follow: no_follow,
                 unmeasured: None,
+                fitted: false,
             });
         }
         "slow_multipart" => {
@@ -1235,6 +1272,7 @@ fn remedy_change(run: &Run, f: &Finding) -> Result<Change> {
                 start_why: "four parts in flight per write".into(),
                 follow: no_follow,
                 unmeasured: None,
+                fitted: false,
             });
         }
         "repeated_reads" => {
@@ -1278,6 +1316,7 @@ fn remedy_change(run: &Run, f: &Finding) -> Result<Change> {
                 start_why: "a short first backoff: the failures do not follow the load".into(),
                 follow: no_follow,
                 unmeasured: None,
+                fitted: false,
             });
         }
         // A 7.0 run's remedy for retried 5xx.
@@ -1363,6 +1402,8 @@ struct Trials<'a> {
     run: &'a Run,
     base: Profile,
     prove_id: String,
+    /// The dataset every trial reads, generated once.
+    shared: &'a SharedDataset,
     safety: Safety,
     guard: Option<std::sync::Arc<crate::guard::Guard>>,
     cancel: Cancel,
@@ -1676,6 +1717,7 @@ impl Trials<'_> {
         p.name = Some(format!("prove {} {}", self.prove_id, kind_label(kind)));
         p.validate()?;
         let rails = super::run::rails(self.ctx, &p, &self.safety)?;
+        let dataset_root = self.shared.root_for(self.ctx, &p, rails.read_only);
         let output = OutputOptions::default();
         let started = Instant::now();
         let m = super::measure::measure(
@@ -1690,6 +1732,7 @@ impl Trials<'_> {
                 cancel: &self.cancel,
                 parent_id: Some(self.prove_id.clone()),
                 tail_cut: shared_tail_cut.as_ref().map(|(_, l)| l.clone()),
+                dataset_root,
             },
         )
         .await?;
@@ -1732,6 +1775,7 @@ impl Trials<'_> {
             goodput_ops_per_s: r.good_ops_per_s(),
             p99_ms: r.summary.latency.p99,
             ops_count: ops,
+            censored_ops_count: r.summary.censored_ops,
             requests_count: requests,
             throttled_count: thr,
             throttled_request_ratio,
@@ -1751,11 +1795,12 @@ impl Trials<'_> {
             .bus()
             .emit(crate::events::EventKind::Trial { trial: t.clone() });
         self.ctx.out.info(dim(&format!(
-            "· {} {}{}: {:.1} ops/s · p99 {} · {:.2} % throttled",
+            "· {} {}{}: {:.1} ops/s · p99 {}{} · {:.2} % throttled",
             kind_label(kind),
             pair.map(|p| format!("#{} ", p + 1)).unwrap_or_default(),
             t.value.clone().unwrap_or_default(),
             t.goodput_ops_per_s,
+            if t.censored_ops_count > 0 { "≥ " } else { "" },
             crate::util::fmt_ms(t.p99_ms),
             t.throttled_request_ratio * 100.0
         )));
@@ -1779,6 +1824,84 @@ impl Drop for OrphanTrials {
         }
         for id in self.store.children(&self.prove_id).unwrap_or_default() {
             let _ = self.store.delete(&id);
+        }
+    }
+}
+
+/// One prove's dataset: generated by its first trial under the prove's own prefix
+/// (`oprobe-run-<prove id>/dataset/`) and read by every later one (design v10 P1.2: 9.x
+/// uploaded it again for each trial). While the prove runs it holds a pending-cleanup marker
+/// for that prefix, so a prove killed hard has its dataset swept by the next run against the
+/// target; [`SharedDataset::delete`] removes it when the prove ends.
+struct SharedDataset {
+    prove_id: String,
+    /// `None` until the first trial that shares the dataset; then the marker, if the target
+    /// has data that outlives the process (`memory://` and `lab://` do not).
+    held: std::sync::Mutex<Option<Option<crate::store::pending::Pending>>>,
+}
+
+impl SharedDataset {
+    fn new(prove_id: String) -> Self {
+        Self {
+            prove_id,
+            held: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn prefix(&self) -> String {
+        format!("{}{}/", crate::engine::cleanup::RUN_PREFIX, self.prove_id)
+    }
+
+    /// The root a trial of `p` keeps its dataset under, or `None` when it keeps its own: an
+    /// existing or persisted dataset, a read-only run, or no marker could be written (then a
+    /// killed prove could not be swept).
+    fn root_for(&self, ctx: &Ctx, p: &Profile, read_only: bool) -> Option<String> {
+        let ds = p.workload.effective_dataset();
+        if read_only || !p.workload.cleanup || ds.existing_prefix.is_some() || ds.persist {
+            return None;
+        }
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        if held.is_none() {
+            let marker = p
+                .operator
+                .target()
+                .ok()
+                .and_then(|t| crate::store::pending::Marker::of(&t, &self.prefix()));
+            let pending = match marker {
+                None => None,
+                Some(m) => {
+                    let dir = crate::store::pending::dir(&ctx.paths.data_dir);
+                    match crate::store::pending::Pending::create(&dir, &self.prove_id, &m) {
+                        Ok(p) => Some(p),
+                        Err(_) => return None,
+                    }
+                }
+            };
+            *held = Some(pending);
+        }
+        Some(format!("{}dataset/", self.prefix()))
+    }
+
+    /// Delete the shared dataset (if a trial made one), then its marker once the prefix is
+    /// verified empty; otherwise the marker stays and the next run sweeps the prefix.
+    async fn delete(&self, ctx: &Ctx, base: &Profile) {
+        let Some(pending) = self.held.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            return;
+        };
+        let prefix = self.prefix();
+        match crate::engine::cleanup::delete_prefix_of(base, &prefix).await {
+            Ok(c) if c.verified => {
+                if let Some(p) = pending {
+                    p.finish();
+                }
+            }
+            Ok(c) => ctx.out.warn(format!(
+                "the prove's dataset under {prefix} is not gone ({} objects remain): the next run against this target deletes it",
+                c.remaining
+            )),
+            Err(e) => ctx.out.warn(format!(
+                "cannot delete the prove's dataset under {prefix} ({e:#}): the next run against this target deletes it"
+            )),
         }
     }
 }
@@ -1921,7 +2044,12 @@ async fn size(
     max_trials: usize,
 ) -> Result<(u64, bool)> {
     let d = s.domain;
-    search(d, s.start, obj, max_trials, SizingTrials { t, c, d }).await
+    let trials = SizingTrials { t, c, d };
+    if s.fitted {
+        search_fitted(d, s.start, obj, max_trials, trials).await
+    } else {
+        search(d, s.start, obj, max_trials, trials).await
+    }
 }
 
 /// The bracket search over one value of domain `d` from `start`, measuring each value with
@@ -1935,9 +2063,47 @@ async fn search(
     start: u64,
     obj: ProveObjective,
     max_trials: usize,
+    trial: impl Measure,
+) -> Result<(u64, bool)> {
+    search_with(BTreeMap::new(), d, start, obj, max_trials, trial).await
+}
+
+/// Fit-first sizing (design v10 P1.3): when the finding fitted the limit, the fitted value
+/// and one step above it (a quarter more) are measured — 2 trials, where the bracket search
+/// takes 5 or 6 — and the step is kept only when it is feasible and better beyond the knee
+/// ratio ([`knee`]). A fitted value that is not feasible (the fit was too high) continues as
+/// the bracket search from there, reusing its trial.
+async fn search_fitted(
+    d: Domain,
+    start: u64,
+    obj: ProveObjective,
+    max_trials: usize,
     mut trial: impl Measure,
 ) -> Result<(u64, bool)> {
     let mut evals: BTreeMap<u64, ProveTrial> = BTreeMap::new();
+    let v0 = d.clamp(start);
+    let Some(first) = eval_at(&mut evals, &mut trial, v0, max_trials).await? else {
+        return Ok((v0, false));
+    };
+    if !first.feasible {
+        return search_with(evals, d, v0, obj, max_trials, trial).await;
+    }
+    let step = d.clamp(v0.saturating_add((v0 / 4).max(1)));
+    if step != v0 {
+        eval_at(&mut evals, &mut trial, step, max_trials).await?;
+    }
+    Ok(knee(&evals, obj))
+}
+
+/// [`search`], with the values already measured in `evals`.
+async fn search_with(
+    mut evals: BTreeMap<u64, ProveTrial>,
+    d: Domain,
+    start: u64,
+    obj: ProveObjective,
+    max_trials: usize,
+    mut trial: impl Measure,
+) -> Result<(u64, bool)> {
     let v0 = d.clamp(start);
     let Some(first) = eval_at(&mut evals, &mut trial, v0, max_trials).await? else {
         return Ok((v0, false));
@@ -2148,6 +2314,49 @@ fn throttle_gate(
         max_throttle * 100.0
     );
     (ProveVerdict::Inconclusive, Some(note))
+}
+
+/// An improvement whose other performance metric regressed beyond its own interval is a
+/// trade-off (design v10 P1.5): 9.12 called a rate cap "improved on p99 −78 %" while goodput
+/// fell 22 % [−26 %, −18 %]. The cost metrics (requests per operation, bytes) are what a
+/// remedy pays by design and stay informational; throttling and failures have their gates.
+fn trade_off_gate(
+    verdict: ProveVerdict,
+    obj: ProveObjective,
+    secondary: &[SecondaryMetric],
+) -> (ProveVerdict, Option<String>) {
+    if verdict != ProveVerdict::Improved {
+        return (verdict, None);
+    }
+    // Goodput regresses downwards, a p99 upwards: the whole interval on that side.
+    let (metric, lower_is_worse) = match obj {
+        ProveObjective::P99 => ("goodput_ops_per_s", true),
+        ProveObjective::Goodput => ("p99_ms", false),
+    };
+    let regressed = |i: &Interval| {
+        if lower_is_worse {
+            i.high < 0.0
+        } else {
+            i.low > 0.0
+        }
+    };
+    let Some(m) = secondary
+        .iter()
+        .find(|m| m.metric == metric && regressed(&m.change))
+    else {
+        return (verdict, None);
+    };
+    let what = match obj {
+        ProveObjective::P99 => "goodput",
+        ProveObjective::Goodput => "p99",
+    };
+    let note = format!(
+        "trade-off: the objective improved at the cost of {what} {:+.1} % [{:+.1} %, {:+.1} %]: choose it for the objective, or keep the current operator",
+        m.change.estimate * 100.0,
+        m.change.low * 100.0,
+        m.change.high * 100.0
+    );
+    (ProveVerdict::TradeOff, Some(note))
 }
 
 /// The same gate on failures (K3-1): a candidate whose operations fail (for reasons other than
@@ -2551,9 +2760,11 @@ pub(crate) async fn prove(ctx: &Ctx, req: ProveRequest, cancel: Cancel) -> Resul
     let run = ctx.store().load(&req.run)?;
     let unstored = unstored_secrets(ctx, &run.report.spec);
     let scheme = run.report.spec.profile.operator.scheme();
-    prove_run(ctx, &run, req, cancel)
-        .await
-        .map_err(|e| explain_unstored_secrets(e, &scheme, &unstored))
+    let shared = SharedDataset::new(RunId::new().to_string());
+    let res = prove_run(ctx, &run, req, cancel, &shared).await;
+    // Every way out of the trials, an error or an interruption included.
+    shared.delete(ctx, &run.report.spec.profile).await;
+    res.map_err(|e| explain_unstored_secrets(e, &scheme, &unstored))
 }
 
 async fn prove_run(
@@ -2561,6 +2772,7 @@ async fn prove_run(
     run: &Run,
     req: ProveRequest,
     cancel: Cancel,
+    shared: &SharedDataset,
 ) -> Result<ProveOutcome> {
     if run.report.is_trace() {
         return Err(OprobeError::new(
@@ -2698,7 +2910,7 @@ async fn prove_run(
         }
         (estimate, times)
     };
-    let prove_id = RunId::new().to_string();
+    let prove_id = shared.prove_id.clone();
     let mut safety = req.safety.clone();
     // The budget also bounds the trials themselves (with room for the last one's cleanup).
     safety.max_duration = budget.map(|b| format!("{}ms", (b.as_millis() as u64) * 2));
@@ -2719,6 +2931,7 @@ async fn prove_run(
         run,
         base: base.clone(),
         prove_id: prove_id.clone(),
+        shared,
         safety,
         guard,
         cancel: cancel.clone(),
@@ -2984,6 +3197,8 @@ async fn prove_run(
     let (verdict, error_note) = error_gate(verdict, &a_ran, &b_ran, t.limits.max_error);
     notes.extend(error_note);
     let secondary = secondary(obj, &a_trials, &b_trials, &pair_orders(&t.out, pairs));
+    let (verdict, trade_off_note) = trade_off_gate(verdict, obj, &secondary);
+    notes.extend(trade_off_note);
     let base_spec: &OperatorSpec = &run.report.spec.profile.operator;
     // What the result shows and stores: the operator as its file gives it (a relative
     // `http.ca_cert` stays relative, not this machine's absolute path).
@@ -3010,11 +3225,7 @@ async fn prove_run(
     if let Some(dest) = &req.save
         && save_now.is_none()
     {
-        let v_label = match verdict {
-            ProveVerdict::Improved => "improved",
-            ProveVerdict::Worse => "worse",
-            ProveVerdict::Inconclusive => "inconclusive",
-        };
+        let v_label = verdict.label();
         notes.push(format!(
             "--save `{dest}` skipped: verdict is {v_label}, not improved"
         ));
@@ -3136,6 +3347,43 @@ fn profile_command(spec: &crate::model::RunSpec, sets: &[(String, String)]) -> S
 mod tests {
     use super::*;
 
+    /// v10 P1.5 (defect 1): an improvement that costs the other performance metric beyond its
+    /// interval is a trade-off; within the interval, or on the good side, it stays improved.
+    #[test]
+    fn an_improvement_that_costs_goodput_is_a_trade_off() {
+        let m = |metric: &str, estimate: f64, low: f64, high: f64| SecondaryMetric {
+            metric: metric.into(),
+            baseline: 1.0,
+            candidate: 1.0,
+            change: Interval {
+                estimate,
+                low,
+                high,
+            },
+        };
+        let lost = [m("goodput_ops_per_s", -0.217, -0.255, -0.178)];
+        let (v, note) = trade_off_gate(ProveVerdict::Improved, ProveObjective::P99, &lost);
+        assert_eq!(v, ProveVerdict::TradeOff);
+        assert!(note.unwrap().contains("goodput -21.7 %"));
+        // Inside its interval: not a regression.
+        let noise = [m("goodput_ops_per_s", -0.05, -0.12, 0.02)];
+        let (v, _) = trade_off_gate(ProveVerdict::Improved, ProveObjective::P99, &noise);
+        assert_eq!(v, ProveVerdict::Improved);
+        // A goodput objective reads the p99: slower beyond its interval is the cost.
+        let slower = [
+            m("p99_ms", 0.4, 0.1, 0.8),
+            m("requests_per_op", 1.0, 0.9, 1.1),
+        ];
+        let (v, _) = trade_off_gate(ProveVerdict::Improved, ProveObjective::Goodput, &slower);
+        assert_eq!(v, ProveVerdict::TradeOff);
+        // A cost metric alone is what the remedy pays by design.
+        let (v, _) = trade_off_gate(ProveVerdict::Improved, ProveObjective::P99, &slower);
+        assert_eq!(v, ProveVerdict::Improved);
+        // Only an improvement becomes a trade-off.
+        let (v, _) = trade_off_gate(ProveVerdict::Inconclusive, ProveObjective::P99, &lost);
+        assert_eq!(v, ProveVerdict::Inconclusive);
+    }
+
     fn trial(v: f64, p99: f64, feasible: bool) -> ProveTrial {
         ProveTrial {
             kind: TrialKind::Sizing,
@@ -3145,6 +3393,7 @@ mod tests {
             goodput_ops_per_s: v,
             p99_ms: p99,
             ops_count: 100,
+            censored_ops_count: 0,
             requests_count: 100,
             throttled_count: if feasible { 0 } else { 10 },
             throttled_request_ratio: if feasible { 0.0 } else { 0.1 },
@@ -3316,6 +3565,7 @@ mod tests {
             kind,
             pair: Some(pair),
             ops_count: ops,
+            censored_ops_count: 0,
             ..trial(goodput, 10.0, true)
         }
     }
@@ -3857,6 +4107,7 @@ mod tests {
             kind,
             pair: Some(pair),
             ops_count: ops,
+            censored_ops_count: 0,
             requests_count: ops,
             error_ratio: failed as f64 / ops.max(1) as f64,
             goodput_ops_per_s: (ops - failed) as f64 / 2.0,
@@ -4115,6 +4366,7 @@ mod tests {
             kind,
             pair: Some(pair),
             ops_count: 600,
+            censored_ops_count: 0,
             ..trial(300.0, p99, true)
         };
         // AB, BA, AB, BA: the second trial of each pair is 20 % faster.
@@ -4155,6 +4407,7 @@ mod tests {
             kind,
             pair: Some(pair),
             ops_count: 600,
+            censored_ops_count: 0,
             ..trial(goodput, p99, true)
         };
         let a = [
@@ -4225,6 +4478,7 @@ mod tests {
             kind,
             pair: Some(pair),
             ops_count: 1000,
+            censored_ops_count: 0,
             p99_spread_ratio: spread,
             ..trial(500.0, p99, true)
         };
@@ -4393,5 +4647,40 @@ mod tests {
         // Exactly at the limit is within it; a trial that counted nothing never is.
         assert!(limits.admits(10, 0.0, 0.0, 270.0));
         assert!(!limits.admits(0, 0.0, 0.0, 1.0));
+    }
+
+    /// v10 P1.3: a fitted limit is tested with one step above it (2 trials, not 5–6). The
+    /// step is kept only when it is feasible and better; a fitted value that is not feasible
+    /// (the fit was too high) falls back to the bracket search.
+    #[tokio::test]
+    async fn fitted_sizing_tests_the_fit_and_one_step_above() {
+        // An in-flight limit of 8: over it the service throttles; under it the cap queues.
+        struct Lab(Vec<u64>);
+        impl Measure for Lab {
+            async fn measure(&mut self, v: u64) -> Result<Option<ProveTrial>> {
+                self.0.push(v);
+                let feasible = v <= 8;
+                let p99 = if feasible { 800.0 / v as f64 } else { 1500.0 };
+                Ok(Some(trial(100.0, p99, feasible)))
+            }
+        }
+        let d = Domain::Count { min: 1, max: 32 };
+        let mut lab = Lab(Vec::new());
+        let got = search_fitted(d, 8, ProveObjective::P99, 8, &mut lab).await;
+        assert_eq!(got.unwrap(), (8, true));
+        assert_eq!(lab.0, [8, 10], "the fit and a quarter more");
+        // A fit a little low: the step up is feasible and better, and taken.
+        let mut lab = Lab(Vec::new());
+        let got = search_fitted(d, 6, ProveObjective::P99, 8, &mut lab).await;
+        assert_eq!(got.unwrap(), (7, true));
+        assert_eq!(lab.0, [6, 7]);
+        // A fit too high: the bracket search finds the limit below it.
+        let mut lab = Lab(Vec::new());
+        let (v, feasible) = search_fitted(d, 12, ProveObjective::P99, 8, &mut lab)
+            .await
+            .unwrap();
+        assert!(feasible && (6..=8).contains(&v), "{v} {:?}", lab.0);
+        assert_eq!(lab.0[0], 12, "the fitted value is not measured twice");
+        assert_eq!(lab.0.iter().filter(|x| **x == 12).count(), 1);
     }
 }

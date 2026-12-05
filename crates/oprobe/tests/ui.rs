@@ -286,7 +286,7 @@ fn operator_toggles_a_layer_and_proves_it_against_the_lab() {
     // 9.9 O5: A's and B's whole tails, pooled over their trials.
     wait_long(&mut app, "id:prove-tail");
     assert!(
-        ["improved", "worse", "inconclusive"]
+        ["improved", "trade-off", "worse", "inconclusive"]
             .iter()
             .any(|v| app.shows(v)),
         "{:?}",

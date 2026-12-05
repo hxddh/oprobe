@@ -574,6 +574,7 @@ fn prove_state(s: Store, st: crate::ui::jobs::State, p99: bool, has_file: bool) 
         Some(Outcome::Proved(p)) => {
             let (tone, key) = match p.verdict {
                 ProveVerdict::Improved => (Tone::Ok, "prove.improved"),
+                ProveVerdict::TradeOff => (Tone::Warn, "prove.trade_off"),
                 ProveVerdict::Worse => (Tone::Crit, "prove.worse"),
                 ProveVerdict::Inconclusive => (Tone::Inconclusive, "prove.inconclusive"),
             };

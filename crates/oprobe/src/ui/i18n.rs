@@ -616,6 +616,7 @@ static EN: &[(&str, &str)] = &[
     ("operator.proven_diff", "The proven diff"),
     ("operator.stopped", "Stopped."),
     ("prove.improved", "improved"),
+    ("prove.trade_off", "trade-off"),
     ("prove.worse", "worse"),
     ("prove.inconclusive", "inconclusive"),
     // Compare
@@ -1402,6 +1403,7 @@ static ZH: &[(&str, &str)] = &[
     ("operator.proven_diff", "已证明的改动"),
     ("operator.stopped", "已停止。"),
     ("prove.improved", "有改善"),
+    ("prove.trade_off", "有取舍"),
     ("prove.worse", "变差"),
     ("prove.inconclusive", "无定论"),
     ("compare.none", "请选择两次或更多运行"),

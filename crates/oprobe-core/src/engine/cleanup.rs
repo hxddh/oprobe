@@ -11,6 +11,19 @@ use serde::{Deserialize, Serialize};
 pub(crate) const RUN_PREFIX: &str = "oprobe-run-";
 pub(crate) const DATASET_PREFIX: &str = "oprobe-dataset/";
 
+/// Delete `prefix` of `profile`'s target through a fresh cleanup operator (outside any run's
+/// gate): what a command that outlives its sessions left there (one prove's shared dataset).
+pub(crate) async fn delete_prefix_of(
+    profile: &crate::config::Profile,
+    prefix: &str,
+) -> Result<CleanupSummary> {
+    let mut target = profile.operator.target()?;
+    super::operator::prepare_target(&mut target).await?;
+    let base = super::operator::base_operator(&target)?;
+    let cleaner = super::operator::admin_operator(&base, &target)?;
+    Ok(delete_prefix(&cleaner, prefix).await)
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CleanupSummary {
     pub enabled: bool,

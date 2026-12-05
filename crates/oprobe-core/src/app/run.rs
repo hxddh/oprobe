@@ -405,6 +405,7 @@ pub(crate) async fn measure_guarded(
             cancel,
             parent_id: None,
             tail_cut: None,
+            dataset_root: None,
         },
     )
     .await?;

@@ -72,7 +72,7 @@ race on the same workload. Workload: `--preset small-files|large-objects|range-r
   the bottleneck); also `errors` (→ `layers.retry.min_delay` + `layers.retry.jitter` when retries
   recovered the failures, raise `layers.throttle.burst` when ThrottleLayer refused writes larger
   than it, else none) and `invalid_run`.
-- `prove` (`oprobe.prove/9`): `verdict` (`improved`, `worse`, `inconclusive`), `objective`,
+- `prove` (`oprobe.prove/9`): `verdict` (`improved`, `trade_off`, `worse`, `inconclusive`), `objective`,
   `objective_delta` (estimate with interval), `pairs_count`, `secondary[]` (shown, never
   decisive) and `diff` with the change as `rust` and `toml`. Hand the user the diff only when
   `verdict` is `improved`: otherwise the change is not proven (the text says so, and the JSON

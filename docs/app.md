@@ -226,7 +226,7 @@ it. Toggle a layer or change a value (a limit, a chunk size) yourself and **Prov
 change with the values you set. The trials stream in live and their A/B pairs are drawn as they
 converge: each pair's change as a dot, the running estimate with its 95 % interval narrowing,
 and the noise floor around no change, until the sequential test decides: **improved**,
-**worse** or **inconclusive**. Below, A's and B's latency tails, each pooled over all its
+**trade-off** (improved at a cost the notes name), **worse** or **inconclusive**. Below, A's and B's latency tails, each pooled over all its
 trials, on one chart. **Copy** puts the winning diff (Rust or TOML) on the clipboard; when
 the run came from an `op.toml` file, **Save to op.toml** writes the proven change back to it in
 place (preserving credentials and `${ENV}` references). The notice then offers **Run With

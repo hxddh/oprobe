@@ -3326,6 +3326,12 @@
           "format": "double",
           "type": "number"
         },
+        "censored_ops_count": {
+          "description": "Latencies counted in `latency` as censored values, lower bounds: operations cut at the\nend of the window (a prove trial ends there) and open-loop arrivals that never started.\nWith any, the percentiles are \"≥\" values.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "error_ratio": {
           "format": "double",
           "type": "number"
@@ -4603,6 +4609,12 @@
           "minimum": 0,
           "type": "integer"
         },
+        "censored_ops_count": {
+          "description": "Operations still in flight when the trial's window ended: cut there, their latencies\nare censored at the window's end (lower bounds) and counted in `p99_ms`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "error_ratio": {
           "description": "Operations that failed for reasons other than throttling, per operation.",
           "format": "double",
@@ -4631,6 +4643,7 @@
           "type": "integer"
         },
         "p99_ms": {
+          "description": "A lower bound (\"≥\") when `censored_ops_count` > 0.",
           "format": "double",
           "type": "number"
         },

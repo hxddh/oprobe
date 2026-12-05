@@ -1,7 +1,8 @@
 //! Lab convergence (design v6 §8 "Tests"): `prove` on each lab fault. For every scenario the
 //! run names the right finding with the right remedy path (and no sizing number), `prove`
 //! sizes the remedy to a value within tolerance of the lab's true limit, and the verdict on the
-//! objective is `improved`. A fault-free lab invents no limit.
+//! objective is `improved` (`trade_off` for the cap under a rate limit, which costs goodput by
+//! construction). A fault-free lab invents no limit.
 //!
 //! Objectives follow what the remedy changes on OpenDAL's defaults (retry after 1 s, no
 //! jitter): capping requests in flight removes the throttled operations' 1 s backoffs from
@@ -144,6 +145,20 @@ fn sized(p: &Value) -> String {
 
 fn improved(p: &Value) {
     assert_eq!(p["verdict"], "improved", "{p:#}");
+    in_range(p);
+}
+
+/// A cap under a token bucket trades goodput for the p99 by construction (one request in
+/// flight sends at most 82 requests/s of the 100 the lab allows): the verdict says so
+/// (design v10 P1.5; 9.12 called it `improved`).
+fn trade_off_on_goodput(p: &Value) {
+    assert_eq!(p["verdict"], "trade_off", "{p:#}");
+    let notes = p["notes"].to_string();
+    assert!(notes.contains("at the cost of goodput"), "{notes}");
+    in_range(p);
+}
+
+fn in_range(p: &Value) {
     let d = &p["objective_delta"];
     let (lo, hi) = (d["low"].as_f64().unwrap(), d["high"].as_f64().unwrap());
     assert!(lo > -1.0 && lo <= hi, "the interval stays in range: {d}");
@@ -230,7 +245,7 @@ fn a_rate_limit_is_capped_under_the_rate() {
         n, 1,
         "one request in flight fits under the rate, two do not"
     );
-    improved(&p);
+    trade_off_on_goodput(&p);
     // The capped client runs under the lab's rate.
     for t in p["trials"].as_array().unwrap() {
         if t["kind"] == "candidate" {
@@ -286,7 +301,7 @@ fn the_default_rate_limit_lab_is_a_rate_limit() {
     // W8: the finding's `next`, exactly as printed (default trials, its objective), decides.
     let p = env.run_next(&f);
     assert_eq!(p["objective"], "p99", "{p:#}");
-    improved(&p);
+    trade_off_on_goodput(&p);
 }
 
 /// The default `lab://throttle` (64 workers over an in-flight limit of 8): the finding's

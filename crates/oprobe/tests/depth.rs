@@ -21,6 +21,7 @@ fn opts(ms: u64) -> RunOptions {
         max_ops: None,
         rate: None,
         trace_slow_ops: false,
+        censor_at_end: false,
     }
 }
 

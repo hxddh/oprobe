@@ -135,6 +135,10 @@ pub struct RunOptions {
     pub rate: Option<f64>,
     /// Capture await-tree call stacks of slow operations.
     pub trace_slow_ops: bool,
+    /// End the measured window at its deadline: an operation still in flight there is dropped
+    /// and its latency recorded as censored at the deadline (a lower bound), instead of the
+    /// window draining it. A prove trial ends this way; a profile drains.
+    pub censor_at_end: bool,
 }
 
 impl RunOptions {
@@ -145,6 +149,7 @@ impl RunOptions {
             max_ops: p.workload.max_ops,
             rate: p.workload.rate,
             trace_slow_ops: true,
+            censor_at_end: false,
         }
     }
 }
@@ -171,6 +176,9 @@ pub(crate) struct SessionOptions {
     pub preflight: bool,
     /// Warmed [`opendal::layers::TailCutLayer`] reused across candidate trials of one prove.
     pub tail_cut: Option<opendal::layers::TailCutLayer>,
+    /// Where a generated dataset is kept for reuse by the next session (one prove's trials
+    /// share theirs); its owner deletes it. `None`: under the run prefix, deleted with it.
+    pub dataset_root: Option<String>,
 }
 
 impl Default for SessionOptions {
@@ -181,6 +189,7 @@ impl Default for SessionOptions {
             trace_max_requests: crate::trace::DEFAULT_MAX_REQUESTS,
             preflight: true,
             tail_cut: None,
+            dataset_root: None,
         }
     }
 }
@@ -353,7 +362,7 @@ impl Session {
             },
             &spec,
             profile.workload.seed,
-            &run_prefix,
+            (&run_prefix, opts.dataset_root.as_deref()),
             needs_objects,
             &cancel,
             &move |m| p2(Progress::Message(m)),
@@ -638,6 +647,8 @@ impl Session {
             }
         };
         let seed = self.profile.workload.seed ^ (trial << 32) ^ if measured { 0x5eed } else { 0 };
+        // A measured window that ends at its deadline cuts what is still in flight there.
+        let cutoff = (measured && opts.censor_at_end && max_ops.is_none()).then_some(deadline);
 
         let rate = opts.rate.or_else(|| {
             self.profile
@@ -682,6 +693,7 @@ impl Session {
                                 &mut rng,
                                 slot,
                                 Instant::now(),
+                                cutoff,
                                 false,
                                 in_window,
                                 &rec,
@@ -859,6 +871,7 @@ impl Session {
                             &mut op_rng,
                             lease.1,
                             intended,
+                            cutoff,
                             true,
                             in_window,
                             &rec,
@@ -1010,6 +1023,7 @@ async fn run_one(
     rng: &mut SmallRng,
     slot: u64,
     intended: Instant,
+    cutoff: Option<Instant>,
     open_loop: bool,
     measured: bool,
     rec: &Arc<Recorder>,
@@ -1037,11 +1051,26 @@ async fn run_one(
             Job::Mix(kind) => execute(ctx, kind, rng, slot, &mut key).await,
         }
     });
-    let res = match tree {
-        Some(reg) => {
-            scope.set_tree_registry(reg.clone());
-            reg.register(scope.id, name).instrument(fut).await
+    let fut = async {
+        match tree {
+            Some(reg) => {
+                scope.set_tree_registry(reg.clone());
+                reg.register(scope.id, name).instrument(fut).await
+            }
+            None => fut.await,
         }
+    };
+    // Cut at `cutoff`: the operation is dropped where it is (its requests are cancelled as a
+    // timeout cancels them) and its latency is censored there, a lower bound.
+    let res = match cutoff {
+        Some(at) => match tokio::time::timeout_at(at.into(), fut).await {
+            Ok(r) => r,
+            Err(_) => {
+                let lower_us = at.saturating_duration_since(intended).as_micros() as u64;
+                rec.censor_op(measured, scope.id, lower_us, &scope.take());
+                return Outcome::Censored;
+            }
+        },
         None => fut.await,
     };
     let latency_us = intended.elapsed().as_micros() as u64;
@@ -1100,6 +1129,8 @@ enum Outcome {
     Ended,
     /// The run's cancellation stopped it.
     Stopped,
+    /// The window ended first ([`RunOptions::censor_at_end`]): its latency is censored.
+    Censored,
 }
 
 /// What one arrival runs: an operation of the mix.
@@ -1254,7 +1285,51 @@ mod tests {
             max_ops: None,
             rate,
             trace_slow_ops: false,
+            censor_at_end: false,
         }
+    }
+
+    /// v10 P1.1: a prove trial ends at its window. An operation still in flight at the deadline
+    /// is cut and censored there (a lower bound), and the window does not wait for it.
+    #[tokio::test]
+    async fn a_window_that_censors_at_its_end_does_not_wait_for_stragglers() {
+        let lab = crate::lab::LabServer::spawn("127.0.0.1:0", crate::lab::LabConfig::default())
+            .await
+            .unwrap();
+        let mut p = lab.profile("b");
+        p.workload = profile("memory://").workload;
+        p.workload.concurrency = 4;
+        p.operator.set("layers.retry", "off").unwrap();
+        let s = Session::open(p, Cancel::new(), quiet()).await.unwrap();
+        // Every 2nd request answers after 5 s, once the dataset is in place.
+        lab.update_faults(crate::lab::LabConfig {
+            straggler_every_n: 2,
+            straggler_delay: Duration::from_secs(5),
+            ..Default::default()
+        });
+        let knobs = Knobs::of(&s.profile);
+        let mut o = opts(400, None);
+        o.warmup = Duration::ZERO;
+        o.censor_at_end = true;
+        let t = Instant::now();
+        let snap = s.run(&knobs, &o, None).await.unwrap();
+        let took = t.elapsed();
+        lab.update_faults(crate::lab::LabConfig::default());
+        s.close().await;
+        assert!(took < Duration::from_secs(3), "the window waited: {took:?}");
+        assert!(snap.summary.censored_ops >= 1, "{:?}", snap.summary);
+        assert_eq!(snap.summary.inflight_ops, 0, "{:?}", snap.summary);
+        // A censored latency is the time to the deadline: the tail is a lower bound near it.
+        assert!(
+            snap.summary.latency.max >= 250.0,
+            "{:?}",
+            snap.summary.latency
+        );
+        assert!(
+            snap.summary.latency.max < 2_000.0,
+            "{:?}",
+            snap.summary.latency
+        );
     }
 
     /// 9.5 C1: a write the client timed out but the server stored is not `corrupted`. Writes

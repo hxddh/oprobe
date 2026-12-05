@@ -627,6 +627,11 @@ pub struct Summary {
     pub latency: Quantiles,
     #[serde(rename = "inflight_ops_count")]
     pub inflight_ops: u64,
+    /// Latencies counted in `latency` as censored values, lower bounds: operations cut at the
+    /// end of the window (a prove trial ends there) and open-loop arrivals that never started.
+    /// With any, the percentiles are "≥" values.
+    #[serde(default, rename = "censored_ops_count", skip_serializing_if = "is_zero")]
+    pub censored_ops: u64,
 }
 
 /// The load generator's own health over the measurement window (design v5 §3): what the

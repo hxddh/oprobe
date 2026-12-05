@@ -80,12 +80,21 @@
     },
     "ProveVerdict": {
       "description": "The verdict on the objective.",
-      "enum": [
-        "improved",
-        "worse",
-        "inconclusive"
-      ],
-      "type": "string"
+      "oneOf": [
+        {
+          "enum": [
+            "improved",
+            "worse",
+            "inconclusive"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "trade_off",
+          "description": "The objective improved, and the other performance metric (goodput for a p99 objective,\np99 for a goodput one) regressed beyond its own interval: a choice, not a fix\n(design v10 P1.5).",
+          "type": "string"
+        }
+      ]
     },
     "RunSummary": {
       "description": "Sidecar summary of a run (`runs/<id>.json`).",

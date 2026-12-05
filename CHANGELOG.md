@@ -4,6 +4,37 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## Unreleased — 10.0
+
+The plan is `docs/design/v10.md`. 10.0 is released with OpenDAL 0.60; until then the milestones
+accumulate here.
+
+### Changed (breaking)
+
+- **The SLA is gone.** `verdict.problems` (fixed checks: corrupted data, errors over 1 %, no
+  operation, a stalled open loop) replaces `report.sla`, `verdict.sla`, the `sla.*` keys and
+  `--fail-on`.
+- **Shares are ratios (0–1):** every `*_pct` field is now `*_ratio`; the cost-model leftovers
+  (`monthly_usd`) are removed.
+- **A prove trial ends at its window.** An operation still in flight at the deadline is cut and
+  its latency is censored there (a lower bound), in both arms, instead of the trial waiting for
+  it. `summary.censored_ops_count` and `trials[].censored_ops_count` count them; a censored p99
+  prints as "≥". The requests a cut operation made still count.
+- **`trade_off` verdict:** an improvement whose other performance metric (goodput on a p99
+  objective, the p99 on a goodput one) regresses beyond its own interval is a `trade_off`, with a
+  note naming the cost. 9.12 called a rate cap "improved on p99 −78 %" while goodput fell 22 %.
+
+### Changed
+
+- **One dataset per prove:** the first trial generates it under the prove's own prefix and every
+  later trial reads it; the prove deletes it when it ends (a killed prove's is swept by the next
+  run against the target).
+- **Fit-first sizing:** a fitted in-flight, rate or bandwidth limit is tested with one step above
+  it (2 trials) instead of a bracket search (5–6); a fit that proves too high falls back to the
+  search.
+- **Internals:** one field registry for `--set`, the app's editor and the diff; one stats kernel
+  for every quantile; oprobe-core's public surface cut from 1444 to 543 items.
+
 ## v9.12.0 — 2026-12-03
 
 `docs/design/v10-plan.md`: the evaluation of oprobe 10 and of what the dependencies now offer. 9.12

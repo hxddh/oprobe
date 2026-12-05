@@ -467,7 +467,8 @@ struct Agg {
     open_loop: Option<OpenLoopStats>,
     /// The `schedule` stage of open-loop operations (intended → actual start).
     schedule: Histogram<u64>,
-    /// Missed arrivals recorded as censored latencies.
+    /// Latencies recorded as censored lower bounds: missed open-loop arrivals and operations
+    /// cut at the end of the window.
     censored: u64,
     /// Prefixes, hot keys, size buckets, cold vs warm (design v5 §3, M12).
     dims: crate::dims::DimAgg,
@@ -1410,6 +1411,45 @@ impl Recorder {
         a.bucket(idx).missed += 1;
     }
 
+    /// An operation that started at `intended` and was cut at the end of the window before it
+    /// ended (a prove trial does not wait for its stragglers): its latency is at least
+    /// `lower_bound_us`, and it is counted in the latency distribution as that censored value.
+    /// It is not an operation of the window's counts (neither completed nor failed); its
+    /// requests are requests of the window.
+    /// `data` is what the operation recorded before the cut: its requests still count against
+    /// the run's budgets.
+    pub fn censor_op(&self, measured: bool, op_id: u64, lower_bound_us: u64, data: &OpScopeData) {
+        self.inflight_ops.fetch_sub(1, Ordering::Relaxed);
+        if let Some(g) = self.guard.get() {
+            let bytes: u64 = data.requests.iter().map(|r| r.bytes_up + r.bytes_down).sum();
+            g.add(data.requests.len() as u64 + data.dropped_requests, bytes);
+        }
+        self.live_ops
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&op_id);
+        if self.trees_on.load(Ordering::Acquire) {
+            self.trees
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&op_id);
+        }
+        if !measured || !self.is_measuring() {
+            return;
+        }
+        let mut a = self.agg();
+        a.censored += 1;
+        rec(&mut a.all_latency, lower_bound_us.max(1));
+        // Its requests happened in the window: a throttled operation waiting out its backoff
+        // is the one most likely to be cut, and leaving its answers out would understate the
+        // throttled share of exactly the arm that backs off longest.
+        for r in &data.requests {
+            a.record_request(r);
+        }
+        a.res.retries += data.retries;
+        a.res.retry_backoff_ms += data.retry_backoff_us as f64 / 1000.0;
+    }
+
     pub fn op_started(&self, op_id: u64) {
         self.op_started_at(op_id, Instant::now());
     }
@@ -2142,6 +2182,7 @@ impl Recorder {
             write_mib_per_s: mib(a.logical_write) / elapsed,
             latency: quantiles(&a.all_latency),
             inflight_ops: self.inflight_ops.load(Ordering::Relaxed),
+            censored_ops: a.censored,
         };
 
         let snap = Snapshot {
@@ -2523,6 +2564,33 @@ mod tests {
         let snap = rec.snapshot();
         let last = snap.timeline.iter().map(|p| p.t_s).fold(0.0, f64::max);
         assert!(last < 1.0, "intervals up to {last} s in a window {} s old", snap.elapsed_s);
+    }
+
+    /// v10 P1.1: an operation cut at the end of the window keeps the requests it made in the
+    /// window's request counts. A throttled operation waits out a backoff and is the one most
+    /// likely to be cut: dropping its 503 halved a 1 s-backoff baseline's throttled share
+    /// (1.18 % against the candidate's 2.60 %) and turned a proof inconclusive.
+    #[test]
+    fn a_censored_operation_keeps_its_requests() {
+        let rec = Recorder::always_on(1000);
+        rec.op_started(1);
+        let mut thr = req(0, 0, 1_000);
+        thr.status = 503;
+        let data = OpScopeData {
+            requests: vec![req(0, 0, 1_000), thr],
+            retries: 1,
+            throttled: true,
+            ..Default::default()
+        };
+        rec.censor_op(true, 1, 900_000, &data);
+        let snap = rec.snapshot();
+        assert_eq!(snap.summary.ops, 0, "a cut operation did not complete");
+        assert_eq!(snap.summary.censored_ops, 1);
+        assert_eq!(snap.summary.inflight_ops, 0);
+        assert_eq!(snap.resilience.throttled_responses, 1, "{:?}", snap.resilience);
+        assert_eq!(snap.resilience.retries, 1);
+        assert_eq!(snap.connections.requests, 2);
+        assert!(snap.summary.latency.max >= 899.0, "{:?}", snap.summary.latency);
     }
 
     /// 9.6: the requests, throttled answers and retries of an operation that started before a

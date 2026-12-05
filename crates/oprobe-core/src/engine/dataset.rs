@@ -250,7 +250,7 @@ impl Dataset {
         via: Via<'_>,
         spec: &DatasetSpec,
         seed: u64,
-        run_prefix: &str,
+        (run_prefix, shared_root): (&str, Option<&str>),
         needs_objects: bool,
         cancel: &crate::engine::Cancel,
         progress: &(dyn Fn(String) + Send + Sync),
@@ -274,8 +274,12 @@ impl Dataset {
                 ..Default::default()
             });
         }
+        // A shared root (one prove's trials) keeps it as a persisted dataset is kept, under the
+        // root's owner, who deletes it.
         let (base, persisted) = if spec.persist {
             (format!("{DATASET_ROOT}{}/", fingerprint(spec, seed)), true)
+        } else if let Some(root) = shared_root {
+            (format!("{root}{}/", fingerprint(spec, seed)), true)
         } else {
             (format!("{run_prefix}data/"), false)
         };
@@ -588,7 +592,16 @@ mod tests {
             cleaner: op,
             aborts: &aborts,
         };
-        Dataset::prepare(via, &spec(), 7, "oprobe-run-x/", true, cancel, &|_| {}).await
+        Dataset::prepare(
+            via,
+            &spec(),
+            7,
+            ("oprobe-run-x/", None),
+            true,
+            cancel,
+            &|_| {},
+        )
+        .await
     }
 
     /// 9.7 E3: a stopped upload of a persisted dataset leaves it alone once another process

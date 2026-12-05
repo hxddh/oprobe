@@ -118,6 +118,12 @@ than the run allows (1 %), and more than the current operator's, is `inconclusiv
 a trial has no objective to compare (no successful operation, or nothing measured) is not
 judged: the proof stops there and a note says so.
 
+An improvement that costs the other performance metric is a `trade_off` (exit 0), with a note
+naming the cost: on a p99 objective, goodput fell beyond its own interval; on a goodput
+objective, the p99 rose beyond its. The diff is shown, as for `improved`; `--save` writes only an
+`improved` one. Requests per operation and bytes moved stay informational: they are what a
+remedy pays by design.
+
 When the proof stops early because more pairs would not help, a note names the smallest change
 its planned pairs could have shown at the noise it measured. On `--objective p99`, when the
 latencies around a trial's p99 differ by more than 2×, a note says `p99 sits on a cliff: lengthen
