@@ -38,7 +38,7 @@ pub fn usage() -> Option<Usage> {
 }
 
 #[cfg(windows)]
-pub fn usage() -> Option<Usage> {
+pub(crate) fn usage() -> Option<Usage> {
     use windows_sys::Win32::Foundation::FILETIME;
     use windows_sys::Win32::System::ProcessStatus::{
         GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
@@ -73,24 +73,24 @@ pub fn usage() -> Option<Usage> {
 }
 
 #[cfg(not(any(unix, windows)))]
-pub fn usage() -> Option<Usage> {
+pub(crate) fn usage() -> Option<Usage> {
     None
 }
 
 /// Turns successive [`usage`] readings into CPU % (of one core) over the interval.
-pub struct CpuMeter {
+pub(crate) struct CpuMeter {
     last: Option<(Instant, Duration)>,
 }
 
 impl CpuMeter {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             last: usage().map(|u| (Instant::now(), u.cpu)),
         }
     }
 
     /// `(cpu_ratio, rss_mib)` since the previous call: CPU as a multiple of one core.
-    pub fn sample(&mut self) -> Option<(f64, f64)> {
+    pub(crate) fn sample(&mut self) -> Option<(f64, f64)> {
         let u = usage()?;
         let now = Instant::now();
         let prev = self.last.replace((now, u.cpu));

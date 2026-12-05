@@ -136,7 +136,7 @@ const VARY_THE_LOAD: &str = "`--set shape=ramp:FROM..TO/D` (arrivals per second,
 /// went — and when nothing throttled, that a run at a steady load shows no limit, and how to
 /// vary the load (N2). An open loop that stalled says so first, with its arithmetic
 /// ([`StalledOpenLoop`]): its latencies are lower bounds, whatever the findings say.
-pub fn headline(r: &Report) -> String {
+pub(crate) fn headline(r: &Report) -> String {
     let what = what_happened(r);
     match StalledOpenLoop::of(r.open_loop.as_ref(), r.summary.latency.p99) {
         Some(stalled) if r.summary.ops > 0 => format!("{}. {what}", stalled.describe()),
@@ -187,7 +187,7 @@ fn what_happened(r: &Report) -> String {
 /// Mark a built run as partial (a budget stopped it, it was cancelled after the window, …):
 /// `run.partial`, the warning, suppressed findings and the verdict follow. A budget stop is
 /// kept over a plain interruption (the budget is why it was interrupted).
-pub fn mark_partial(run: &mut Run, reason: PartialReason) {
+pub(crate) fn mark_partial(run: &mut Run, reason: PartialReason) {
     let r = &mut run.report;
     let reason = match &r.run.partial {
         Some(p) if p.reason == PartialReason::Budget => PartialReason::Budget,
@@ -328,7 +328,7 @@ fn mix_entry(m: &crate::config::OpSpec) -> MixEntry {
 }
 
 /// The workload of a profile in report form (preset defaults applied).
-pub fn workload_info(p: &Profile) -> WorkloadInfo {
+pub(crate) fn workload_info(p: &Profile) -> WorkloadInfo {
     let w = &p.workload;
     let ds = w.effective_dataset();
     WorkloadInfo {

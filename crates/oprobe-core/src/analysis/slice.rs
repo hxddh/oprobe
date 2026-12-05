@@ -27,7 +27,7 @@ pub enum By {
 }
 
 impl By {
-    pub fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Api => "api",
             Self::Conn => "conn",
@@ -56,7 +56,7 @@ impl By {
 
 /// The group of the requests that had no connection (reset or refused before one was
 /// reported): `--by conn` and the remotes table count them under this row.
-pub const NO_CONNECTION: &str = "no connection";
+pub(crate) const NO_CONNECTION: &str = "no connection";
 
 /// One group of a `--by` table.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -81,12 +81,13 @@ pub struct GroupRow {
 }
 
 /// Group `reqs` by `by` (seconds in time order; other keys by request count, descending).
-pub fn group(reqs: &[&ReqRow], by: By) -> Vec<GroupRow> {
+#[cfg(test)]
+pub(crate) fn group(reqs: &[&ReqRow], by: By) -> Vec<GroupRow> {
     group_weighted(reqs, by, &std::collections::HashMap::new())
 }
 
 /// [`group`] weighted by per-operation sampling weights (`op_id -> weight`, defaulting to 1).
-pub fn group_weighted(
+pub(crate) fn group_weighted(
     reqs: &[&ReqRow],
     by: By,
     weights: &std::collections::HashMap<u64, f64>,
@@ -185,7 +186,7 @@ pub struct StageRow {
 
 impl StageRow {
     /// Any request carried a signal beyond the stage timings.
-    pub fn has_signals(&self) -> bool {
+    pub(crate) fn has_signals(&self) -> bool {
         self.streams_max_count.is_some()
             || self.upload_acked.is_some()
             || self.send_buffered.is_some()
@@ -247,12 +248,13 @@ fn stage_row(
 }
 
 /// Per-stage p50/p99 per API (busiest first) and for all requests (last).
-pub fn stage_table(reqs: &[&ReqRow]) -> Vec<StageRow> {
+#[cfg(test)]
+pub(crate) fn stage_table(reqs: &[&ReqRow]) -> Vec<StageRow> {
     stage_table_weighted(reqs, &std::collections::HashMap::new())
 }
 
 /// [`stage_table`] weighted by per-operation sampling weights (`op_id -> weight`, defaulting to 1).
-pub fn stage_table_weighted(
+pub(crate) fn stage_table_weighted(
     reqs: &[&ReqRow],
     weights: &std::collections::HashMap<u64, f64>,
 ) -> Vec<StageRow> {

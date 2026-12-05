@@ -68,7 +68,7 @@ pub struct RunSet {
 
 impl RunSet {
     /// The runs, with the comparison when there are several.
-    pub fn new(runs: Vec<RunOutput>) -> Self {
+    pub(crate) fn new(runs: Vec<RunOutput>) -> Self {
         let comparison = (runs.len() > 1).then(|| {
             let reports: Vec<&Report> = runs.iter().map(|r| &r.report).collect();
             crate::report::view::CompareView::of(&reports)
@@ -265,7 +265,7 @@ impl CommandOutput for PlanOutput {
 }
 
 /// `layers: retry, timeout · read.concurrent=1 · http=auto`: the operator in one line.
-pub fn operator_summary(o: &crate::operator::OperatorSpec) -> String {
+pub(crate) fn operator_summary(o: &crate::operator::OperatorSpec) -> String {
     let layers: Vec<&str> = crate::operator::diff::LAYER_ORDER
         .iter()
         .copied()
@@ -287,7 +287,7 @@ pub fn operator_summary(o: &crate::operator::OperatorSpec) -> String {
 }
 
 /// Parse the safety flags into budgets; unset ones come from `[defaults.budgets]`.
-pub fn budgets(ctx: &Ctx, s: &Safety) -> Result<Budgets> {
+pub(crate) fn budgets(ctx: &Ctx, s: &Safety) -> Result<Budgets> {
     let bad = |flag: &str, e: anyhow::Error| -> anyhow::Error {
         OprobeError::new(
             ErrorCode::UsageInvalidArgument,
@@ -319,7 +319,7 @@ pub fn budgets(ctx: &Ctx, s: &Safety) -> Result<Budgets> {
 }
 
 /// The safety rails of one measurement (a new run id each call).
-pub fn rails(ctx: &Ctx, profile: &Profile, s: &Safety) -> Result<Rails> {
+pub(crate) fn rails(ctx: &Ctx, profile: &Profile, s: &Safety) -> Result<Rails> {
     Rails::new(
         profile,
         s.read_only,
@@ -329,7 +329,7 @@ pub fn rails(ctx: &Ctx, profile: &Profile, s: &Safety) -> Result<Rails> {
 }
 
 /// Progress for this output mode: a live line on a terminal, messages on stderr otherwise.
-pub fn progress_for(ctx: &Ctx, total_s: f64) -> (ProgressFn, Option<Arc<live::LiveLine>>) {
+pub(crate) fn progress_for(ctx: &Ctx, total_s: f64) -> (ProgressFn, Option<Arc<live::LiveLine>>) {
     let quiet = ctx.out.quiet;
     if quiet || ctx.out.non_interactive || !std::io::stderr().is_terminal() {
         let msg: ProgressFn = Arc::new(move |p| {
@@ -349,58 +349,24 @@ pub fn progress_for(ctx: &Ctx, total_s: f64) -> (ProgressFn, Option<Arc<live::Li
 }
 
 /// No progress at all (prove's trials report through prove's own lines).
-pub fn quiet_progress() -> ProgressFn {
+pub(crate) fn quiet_progress() -> ProgressFn {
     Arc::new(|_| {})
 }
 
 /// The `--json` report file.
-pub fn save_outputs(r: &Report, o: &OutputOptions) -> Result<()> {
+pub(crate) fn save_outputs(r: &Report, o: &OutputOptions) -> Result<()> {
     if let Some(p) = &o.json {
         write_file(p, &serde_json::to_string_pretty(r)?)?;
     }
     Ok(())
 }
 
-/// What [`measure`] produced.
-pub enum Measured {
-    /// `--dry-run`: the plan; nothing was sent.
-    Plan(Box<PlanOutput>),
-    Run(Box<RunOutput>),
-}
-
-/// Measure a resolved profile under the safety rails, build the report and save the run
-/// (shared by `oprobe run` and `oprobe demo`).
-pub async fn measure(
-    ctx: &Ctx,
-    profile: Profile,
-    target_name: Option<String>,
-    safety: &Safety,
-    output: &OutputOptions,
-    cancel: Cancel,
-) -> Result<Measured> {
-    let guard = if safety.dry_run {
-        None
-    } else {
-        crate::engine::measure::guard_for(&budgets(ctx, safety)?)
-    };
-    measure_guarded(
-        ctx,
-        profile,
-        target_name,
-        None,
-        safety,
-        output,
-        guard,
-        &cancel,
-    )
-    .await
-}
-
-/// [`measure`] under the command's guard: every measurement of a command that measures
-/// several times (`verify`, `fix`, `baseline calibrate`) passes the same guard, so the budgets
-/// cover the whole command; once it has tripped, the next measurement refuses at once.
+/// Measure a resolved profile under the safety rails and the command's guard, build the
+/// report and save the run. Every measurement of a command that measures several times passes
+/// the same guard, so the budgets cover the whole command; once it has tripped, the next
+/// measurement refuses at once. A dry run never gets here ([`super::App::run`] plans it).
 #[allow(clippy::too_many_arguments)]
-pub async fn measure_guarded(
+pub(crate) async fn measure_guarded(
     ctx: &Ctx,
     profile: Profile,
     target_name: Option<String>,
@@ -409,12 +375,8 @@ pub async fn measure_guarded(
     output: &OutputOptions,
     guard: Option<Arc<Guard>>,
     cancel: &Cancel,
-) -> Result<Measured> {
+) -> Result<RunOutput> {
     let rails = rails(ctx, &profile, safety)?;
-    if safety.dry_run {
-        let plan = rails.plan(&profile);
-        return Ok(Measured::Plan(Box::new(PlanOutput { plan, proof: None })));
-    }
     for w in crate::guard::workload_warnings(&profile) {
         ctx.out.warn(w);
     }
@@ -447,13 +409,13 @@ pub async fn measure_guarded(
     )
     .await?;
     let run = m.run;
-    Ok(Measured::Run(Box::new(RunOutput {
+    Ok(RunOutput {
         run_id: run.id().to_owned(),
         path: m.path.map(|p| p.display().to_string()),
         report: run.report.clone(),
         full: Some(Box::new(run)),
         breach: m.breach,
-    })))
+    })
 }
 
 #[cfg(test)]

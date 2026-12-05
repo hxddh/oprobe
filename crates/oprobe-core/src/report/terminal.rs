@@ -11,7 +11,7 @@ use crate::trace::{ApiStats, VerbStats};
 use crate::util::{fmt_bytes, fmt_ms};
 
 /// `OK` / `Review` / `Attention` / `Critical` badge of a verdict level.
-pub fn verdict_badge(level: VerdictLevel) -> String {
+pub(crate) fn verdict_badge(level: VerdictLevel) -> String {
     let color = match level {
         VerdictLevel::Ok => "42;30",
         VerdictLevel::Review => "46;30",
@@ -25,7 +25,7 @@ fn section(out: &mut String, title: &str) {
     let _ = writeln!(out, "\n{}", bold(&cyan(title)));
 }
 
-pub fn severity_icon(s: Severity) -> String {
+pub(crate) fn severity_icon(s: Severity) -> String {
     match s {
         Severity::Critical => red("✖"),
         Severity::Warning => yellow("▲"),
@@ -52,16 +52,11 @@ fn share_bars(rows: &[super::view::StageShare]) -> String {
     out
 }
 
-/// The time-share bars of every operation.
-pub fn time_share_lines(r: &Report) -> String {
-    share_bars(&super::view::TimeView::of(r, None).stages)
-}
-
 /// One request of an operation that started at `op_t_us`, with what it recorded beyond its
 /// stages: the signals that explain a slow request on their own (error code, `Retry-After`,
 /// the HTTP/2 stream wait and flow-control stall, the CDN cache), and with `detail` every
 /// other one (round trip, retransmits, `Server-Timing`, the kernel's upload timing, region).
-pub fn request_line(i: usize, r: &ReqRow, op_t_us: i64, detail: bool) -> String {
+pub(crate) fn request_line(i: usize, r: &ReqRow, op_t_us: i64, detail: bool) -> String {
     let t = r;
     let ms = |us: u64| fmt_ms(us as f64 / 1000.0);
     let status = if r.status == 0 {
@@ -148,7 +143,7 @@ pub fn request_line(i: usize, r: &ReqRow, op_t_us: i64, detail: bool) -> String 
 
 /// An operation with its request timeline; `detail` adds every request signal and the async
 /// call stack.
-pub fn slow_op_block(op: &OpRow, requests: &[&ReqRow], detail: bool) -> String {
+pub(crate) fn slow_op_block(op: &OpRow, requests: &[&ReqRow], detail: bool) -> String {
     let mut out = String::new();
     let b = &op.breakdown;
     let ms = |us: u64| fmt_ms(us as f64 / 1000.0);
@@ -198,12 +193,12 @@ pub fn slow_op_block(op: &OpRow, requests: &[&ReqRow], detail: bool) -> String {
 }
 
 /// Width the default full report fits in.
-pub const WIDTH: usize = 80;
+pub(crate) const WIDTH: usize = 80;
 
 /// Wrap a line to `max` visible columns at spaces (ANSI escapes are kept). Nothing is ever
 /// cut: a continuation is indented two columns past the line's own indent, and a word longer
 /// than the width (a URL, a command's argument) stays whole on its own line.
-pub fn wrap_line(line: &str, max: usize) -> Vec<String> {
+pub(crate) fn wrap_line(line: &str, max: usize) -> Vec<String> {
     if visible_width(line) <= max {
         return vec![line.to_owned()];
     }
@@ -233,7 +228,7 @@ pub fn wrap_line(line: &str, max: usize) -> Vec<String> {
 }
 
 /// Operations: compact columns by default, every column with `detail`.
-pub fn verbs_table(verbs: &[VerbStats], detail: bool) -> String {
+pub(crate) fn verbs_table(verbs: &[VerbStats], detail: bool) -> String {
     let rows: Vec<Vec<String>> = verbs
         .iter()
         .map(|v| {
@@ -336,7 +331,7 @@ fn p50_p99(p50: f64, p99: f64) -> String {
 
 /// Backend requests: compact columns by default (the app's: ttfb and total p50/p99, bytes
 /// down/up, statuses), every stage's p50/p99 with `detail`.
-pub fn apis_table(r: &Report, detail: bool) -> String {
+pub(crate) fn apis_table(r: &Report, detail: bool) -> String {
     // No share of warm requests where the connections were not observed (the operator's own
     // HTTP client): unknown is not 0 %.
     let observed = r.connections.observed();
@@ -411,18 +406,19 @@ pub fn apis_table(r: &Report, detail: bool) -> String {
 }
 
 /// The full report of a report without trace rows.
-pub fn render(r: &Report) -> String {
+pub(crate) fn render(r: &Report) -> String {
     render_with(r, None, false)
 }
 
 /// The full report of a run (`oprobe runs show`), fitting 80 columns.
-pub fn render_run(run: &Run) -> String {
+#[cfg(test)]
+pub(crate) fn render_run(run: &Run) -> String {
     render_with(&run.report, Some(run), false)
 }
 
 /// The full report; `detail` adds every column, per-stage and per-verb breakdowns, remote
 /// addresses, the per-second timeline, effective knobs and the five slowest operations.
-pub fn render_run_with(run: &Run, detail: bool) -> String {
+pub(crate) fn render_run_with(run: &Run, detail: bool) -> String {
     render_with(&run.report, Some(run), detail)
 }
 
@@ -982,7 +978,7 @@ fn render_with(r: &Report, run: Option<&Run>, detail: bool) -> String {
 }
 
 /// Rows the detailed timeline shows at most: a long run is merged into fewer, longer rows.
-pub const TIMELINE_ROWS: usize = 60;
+pub(crate) const TIMELINE_ROWS: usize = 60;
 
 /// `1 s`, `10 s`, `2 min`.
 fn interval_label(s: f64) -> String {
@@ -1002,7 +998,7 @@ fn cell_u64(v: &[u64], i: usize) -> String {
 
 /// The TIMELINE section of `show --detail`: one row per interval (its real length), at most
 /// [`TIMELINE_ROWS`] rows.
-pub fn timeline_section(t: &super::view::TimelineView) -> String {
+pub(crate) fn timeline_section(t: &super::view::TimelineView) -> String {
     let mut out = String::new();
     if t.is_empty() {
         return out;
@@ -1079,7 +1075,7 @@ pub fn timeline_section(t: &super::view::TimelineView) -> String {
 
 /// The SPREAD section of `show --detail`: where the traffic went (hot keys, object sizes,
 /// prefixes, remotes).
-pub fn spread_section(s: &super::view::SpreadView) -> String {
+pub(crate) fn spread_section(s: &super::view::SpreadView) -> String {
     let mut out = String::new();
     if s.is_empty() {
         return out;
@@ -1182,7 +1178,7 @@ fn cleanup_section(out: &mut String, cl: &crate::engine::CleanupSummary) {
 }
 
 /// Word-wrap plain text to `width` columns.
-pub fn wrap_text(s: &str, width: usize) -> Vec<String> {
+pub(crate) fn wrap_text(s: &str, width: usize) -> Vec<String> {
     let mut lines = Vec::new();
     let mut cur = String::new();
     for word in s.split_whitespace() {
@@ -1204,7 +1200,7 @@ pub fn wrap_text(s: &str, width: usize) -> Vec<String> {
 
 /// `2.0–6.0 s`, with the digits a short range needs to show its length (`0.000–0.001 s`,
 /// not `0.0–0.0 s`): one decimal, and as many more as the length's first digit lies after.
-pub fn range_span(since_s: f64, until_s: f64) -> String {
+pub(crate) fn range_span(since_s: f64, until_s: f64) -> String {
     let span = until_s - since_s;
     let decimals = if span > 0.0 {
         ((-span.log10() - 1e-9).ceil() as usize).clamp(1, 6)
@@ -1217,11 +1213,12 @@ pub fn range_span(since_s: f64, until_s: f64) -> String {
 /// `show --since/--until`: one time range of a run, recomputed from its trace rows
 /// ([`super::range::RangeView`]): the numbers, where the time went, the verbs, the requests by
 /// API and the slowest operations of the range.
-pub fn range_section(run: &Run, v: &super::range::RangeView) -> String {
+#[cfg(test)]
+pub(crate) fn range_section(run: &Run, v: &super::range::RangeView) -> String {
     range_section_with(run, v, false)
 }
 
-pub fn range_section_with(run: &Run, v: &super::range::RangeView, detail: bool) -> String {
+pub(crate) fn range_section_with(run: &Run, v: &super::range::RangeView, detail: bool) -> String {
     let r = &run.report;
     let mut out = String::new();
     let _ = writeln!(

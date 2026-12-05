@@ -11,13 +11,8 @@ use crate::errors::{ErrorCode, OprobeError};
 use crate::operator::resolve::OperatorSource;
 use crate::util::HumanDuration;
 
-/// Budgets of the safety flags, unset ones from `[defaults.budgets]`.
-pub fn safety_budgets(ctx: &Ctx, s: &Safety) -> Result<crate::guard::Budgets> {
-    super::run::budgets(ctx, s)
-}
-
 /// Trace rows kept per run: `$OPROBE_MAX_REQUESTS` > `[defaults] max_requests` > built-in.
-pub fn trace_max_requests(ctx: &Ctx) -> usize {
+pub(crate) fn trace_max_requests(ctx: &Ctx) -> usize {
     std::env::var("OPROBE_MAX_REQUESTS")
         .ok()
         .and_then(|v| v.trim().parse().ok())
@@ -40,7 +35,7 @@ fn apply_defaults(w: &mut WorkloadInput, d: &crate::store::Defaults) {
 
 /// Apply the workload flags that were given to `p` (unset flags leave `p` alone). Not
 /// validated.
-pub fn apply_workload(p: &mut Profile, w: &WorkloadInput) -> Result<()> {
+pub(crate) fn apply_workload(p: &mut Profile, w: &WorkloadInput) -> Result<()> {
     if let Some(c) = w.concurrency {
         if c == 0 {
             return Err(crate::input::invalid("-c/--concurrency must be at least 1").into());
@@ -159,7 +154,7 @@ fn flag_values(p: &Profile, w: &WorkloadInput) -> Vec<(&'static str, String)> {
 /// The profile `oprobe run` measures: the operator (a URL, an `op.toml` file or a configured
 /// name), `[defaults]`, the workload flags, then the `--set` pairs. Returns where the operator
 /// came from.
-pub fn run_profile(ctx: &Ctx, a: &ProfileRequest) -> Result<(Profile, OperatorSource)> {
+pub(crate) fn run_profile(ctx: &Ctx, a: &ProfileRequest) -> Result<(Profile, OperatorSource)> {
     let cfg = ctx.config()?;
     let (operator, source) = crate::operator::resolve::resolve(&a.operator, &cfg)?;
     let mut p = Profile::from_operator(operator);
@@ -213,7 +208,7 @@ pub fn run_profile(ctx: &Ctx, a: &ProfileRequest) -> Result<(Profile, OperatorSo
 /// The profile replaying `spec` (a stored run's): its operator with the redacted secrets
 /// resolved again from the operator reference (configured operator or URL), credentials
 /// coming from the environment as for any run.
-pub fn spec_profile(ctx: &Ctx, spec: crate::model::RunSpec) -> Result<Profile> {
+pub(crate) fn spec_profile(ctx: &Ctx, spec: crate::model::RunSpec) -> Result<Profile> {
     use crate::model::spec::REDACTED;
     let mut p = spec.resolved_profile();
     // Secrets were redacted: take them from where the operator came from when that still

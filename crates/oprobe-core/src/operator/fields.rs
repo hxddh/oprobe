@@ -1,7 +1,7 @@
 //! The operator's fields: one table of every `PATH` `--set`, the app's editor and the diff know.
 //!
 //! Before 10, the path schema was written out by hand in `SET_PATHS`, the app's sections, its
-//! `value_of` and two `layer_of`s with different rules. [`FIELDS`] is now the only list:
+//! `value_of` and two `layer_of`s with different rules. `FIELDS` is now the only list:
 //! [`set_paths`] and the app's sections are derived from it, and [`value_of`] reads any field
 //! through the same flattening the diff uses.
 
@@ -59,7 +59,7 @@ use FieldKind::*;
 
 /// Every field of the operator, a layer before its parameters, in the app's order. `url` and
 /// `options.KEY` are not fields: they name the service ([`set_paths`] adds them).
-pub const FIELDS: &[Field] = &[
+pub(crate) const FIELDS: &[Field] = &[
     f("layers.concurrent_limit", Layer, "ConcurrentLimitLayer"),
     f(
         "layers.concurrent_limit.http",
@@ -109,7 +109,7 @@ pub const FIELDS: &[Field] = &[
 ];
 
 /// The field at `path`.
-pub fn field(path: &str) -> Option<&'static Field> {
+pub(crate) fn field(path: &str) -> Option<&'static Field> {
     FIELDS.iter().find(|f| f.path == path)
 }
 
@@ -120,7 +120,7 @@ pub fn set_paths() -> impl Iterator<Item = &'static str> {
         .chain(FIELDS.iter().map(|f| f.path))
 }
 
-/// The editable fields by section (`layers`, `read`, `write`, `http`), in [`FIELDS`] order.
+/// The editable fields by section (`layers`, `read`, `write`, `http`), in `FIELDS` order.
 pub fn sections() -> Vec<(&'static str, Vec<&'static Field>)> {
     let mut out: Vec<(&'static str, Vec<&'static Field>)> = Vec::new();
     for f in FIELDS.iter().filter(|f| f.editable) {
@@ -142,7 +142,7 @@ pub fn parent_layer(path: &str) -> Option<&str> {
 }
 
 /// The layer `path` belongs to, the layer itself included (`layers.retry` → `layers.retry`).
-pub fn layer_path(path: &str) -> Option<&str> {
+pub(crate) fn layer_path(path: &str) -> Option<&str> {
     let rest = path.strip_prefix("layers.")?;
     let name = rest.split('.').next()?;
     Some(&path[..7 + name.len()])

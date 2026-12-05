@@ -13,7 +13,7 @@ use super::view::{FindingView, NumbersView, VerdictView};
 use crate::util::fmt_ms;
 
 /// Render the brief result of a run, for this terminal.
-pub fn render(r: &Report) -> String {
+pub(crate) fn render(r: &Report) -> String {
     render_width(r, term_width())
 }
 
@@ -26,7 +26,7 @@ fn confidence(c: crate::analysis::capacity::Confidence) -> &'static str {
 }
 
 /// The key numbers on one line.
-pub fn numbers_line(n: &NumbersView) -> String {
+pub(crate) fn numbers_line(n: &NumbersView) -> String {
     let mut s = format!(
         "{:.1} ops/s · {:.1} MiB/s · p50 {} · p99 {} · errors {:.2}%",
         n.goodput_ops_per_s,
@@ -45,7 +45,7 @@ pub fn numbers_line(n: &NumbersView) -> String {
 }
 
 /// [`render`] for `width` columns.
-pub fn render_width(r: &Report, width: usize) -> String {
+pub(crate) fn render_width(r: &Report, width: usize) -> String {
     let width = width.max(40);
     let v = VerdictView::of(r);
     let findings: Vec<FindingView> = super::view::findings(r);

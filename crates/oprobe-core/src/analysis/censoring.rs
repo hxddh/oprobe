@@ -18,7 +18,7 @@ use crate::trace::OpenLoopStats;
 /// An open-loop run whose p99 has no upper bound: its rank falls among the arrivals that
 /// never completed.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct StalledOpenLoop {
+pub(crate) struct StalledOpenLoop {
     /// Scheduled arrivals that never completed.
     pub censored_count: u64,
     /// Every scheduled arrival of the window.
@@ -31,7 +31,7 @@ pub struct StalledOpenLoop {
 impl StalledOpenLoop {
     /// The stall of an open-loop run with the p99 `p99_ms` over all its arrivals; `None` for
     /// a closed loop, and while the p99 is still bounded from above (at most 1 % censored).
-    pub fn of(open_loop: Option<&OpenLoopStats>, p99_ms: f64) -> Option<Self> {
+    pub(crate) fn of(open_loop: Option<&OpenLoopStats>, p99_ms: f64) -> Option<Self> {
         let o = open_loop?;
         let censored = o.censored_count.max(o.missed);
         // A report from before the schedule counted its arrivals cannot say what share.
@@ -46,12 +46,12 @@ impl StalledOpenLoop {
     }
 
     /// Share of the scheduled arrivals that never completed (0–1).
-    pub fn censored_ratio(&self) -> f64 {
+    pub(crate) fn censored_ratio(&self) -> f64 {
         self.censored_count as f64 / self.arrivals_count.max(1) as f64
     }
 
     /// The stall in one sentence, with its arithmetic.
-    pub fn describe(&self) -> String {
+    pub(crate) fn describe(&self) -> String {
         format!(
             "{} of {} scheduled arrivals never completed ({:.1}%): the p99 is at least {} and has no upper bound",
             self.censored_count,

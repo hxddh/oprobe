@@ -3,12 +3,11 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::time::Duration;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-pub use crate::engine::schedule::{Arrivals, RateShape, SizeDist};
+pub(crate) use crate::engine::schedule::{Arrivals, RateShape, SizeDist};
 use crate::net::HttpVersion;
 use crate::util::{ByteSize, HumanDuration};
 
@@ -21,22 +20,22 @@ fn invalid(msg: impl Into<String>) -> anyhow::Error {
 /// Defaults of `oprobe prove` (design v6 §8 "Prove").
 pub mod prove_defaults {
     /// Measurement window of one trial (sizing and A/B).
-    pub const TRIAL_DURATION: &str = "2s";
+    pub(crate) const TRIAL_DURATION: &str = "2s";
     /// Warmup of one trial.
-    pub const TRIAL_WARMUP: &str = "300ms";
+    pub(crate) const TRIAL_WARMUP: &str = "300ms";
     /// Share of throttled requests a sized value may cause (`--max-throttle`).
-    pub const MAX_THROTTLE_RATIO: f64 = 0.001;
+    pub(crate) const MAX_THROTTLE_RATIO: f64 = 0.001;
     /// A/B pairs at most (the sequential test usually stops earlier).
     pub const MAX_PAIRS: usize = 6;
     /// A/B pairs at least before a decision (fewer give `inconclusive`).
-    pub const MIN_PAIRS: usize = 3;
+    pub(crate) const MIN_PAIRS: usize = 3;
     /// Sizing trials at most (the bracket search).
-    pub const MAX_SIZING_TRIALS: usize = 8;
+    pub(crate) const MAX_SIZING_TRIALS: usize = 8;
 }
 
 /// The built-in defaults of `oprobe prove`, parsed.
 #[derive(Clone, Debug, PartialEq, Serialize, schemars::JsonSchema)]
-pub struct ProveDefaults {
+pub(crate) struct ProveDefaults {
     pub trial_duration: HumanDuration,
     pub trial_warmup: HumanDuration,
     pub max_throttle_ratio: f64,
@@ -49,7 +48,7 @@ pub struct ProveDefaults {
 /// instead of hard-coding their own. A profile's defaults are `Profile::from_target`'s
 /// (the same values); `[defaults]` in the config file and flags override them.
 #[derive(Clone, Debug, PartialEq, Serialize, schemars::JsonSchema)]
-pub struct BuiltinDefaults {
+pub(crate) struct BuiltinDefaults {
     pub workload: WorkloadSpec,
     pub prove: ProveDefaults,
     /// The demo target (`oprobe demo`, the App's Demo button).
@@ -59,7 +58,7 @@ pub struct BuiltinDefaults {
 }
 
 /// The built-in defaults (see [`BuiltinDefaults`]).
-pub fn defaults() -> BuiltinDefaults {
+pub(crate) fn defaults() -> BuiltinDefaults {
     let d = |s: &str| HumanDuration(crate::util::parse_duration(s).unwrap_or_default());
     BuiltinDefaults {
         workload: WorkloadSpec::default(),
@@ -145,19 +144,8 @@ impl Preset {
         }
     }
 
-    pub fn describe(&self) -> &'static str {
-        match self {
-            Preset::SmallFiles => "small objects: whole-object reads and writes, some stats",
-            Preset::LargeObjects => "large objects: multipart writes and full reads",
-            Preset::RangeReads => {
-                "range reads: footer + vectored column-chunk ranges (parquet-like)"
-            }
-            Preset::ListStat => "metadata: list + stat over partitions",
-        }
-    }
-
     /// Typed: see [`crate::input::preset`].
-    pub fn parse(s: &str) -> Result<Self> {
+    pub(crate) fn parse(s: &str) -> Result<Self> {
         Ok(crate::input::preset(s)?)
     }
 
@@ -311,7 +299,7 @@ fn default_meta_entries() -> u32 {
 
 impl OpKind {
     /// The operation writes or deletes (refused on read-only datasets).
-    pub fn is_write(&self) -> bool {
+    pub(crate) fn is_write(&self) -> bool {
         matches!(
             self,
             OpKind::Write { .. }
@@ -324,7 +312,7 @@ impl OpKind {
     }
 
     /// The operation works on dataset objects (the dataset must be prepared).
-    pub fn needs_dataset(&self) -> bool {
+    pub(crate) fn needs_dataset(&self) -> bool {
         matches!(
             self,
             OpKind::Read { .. }
@@ -351,7 +339,7 @@ pub enum Access {
 
 impl std::str::FromStr for Access {
     type Err = anyhow::Error;
-    /// Typed: see [`crate::input::access`].
+    /// Typed: see `crate::input::access`.
     fn from_str(s: &str) -> Result<Self> {
         Ok(crate::input::access(s)?)
     }
@@ -520,13 +508,8 @@ impl Default for WorkloadSpec {
 }
 
 impl WorkloadSpec {
-    /// Whether arrivals follow a schedule (`rate` or `shape`) instead of closed-loop workers.
-    pub fn open_loop(&self) -> bool {
-        self.rate.is_some() || self.shape.is_some()
-    }
-
     /// Expected open-loop arrivals over `window` (`None`: closed loop). The plan's estimate.
-    pub fn expected_arrivals(&self, window: std::time::Duration) -> Option<f64> {
+    pub(crate) fn expected_arrivals(&self, window: std::time::Duration) -> Option<f64> {
         match &self.shape {
             Some(s) => Some(s.expected_arrivals(self.rate.unwrap_or(0.0), window)),
             None => self.rate.map(|r| r * window.as_secs_f64()),
@@ -534,20 +517,20 @@ impl WorkloadSpec {
     }
 
     /// The highest open-loop arrival rate of the run (ops/s), when it is open-loop.
-    pub fn peak_rate(&self) -> Option<f64> {
+    pub(crate) fn peak_rate(&self) -> Option<f64> {
         match &self.shape {
             Some(s) => Some(s.peak(self.rate.unwrap_or(0.0))),
             None => self.rate,
         }
     }
 
-    pub fn effective_dataset(&self) -> DatasetSpec {
+    pub(crate) fn effective_dataset(&self) -> DatasetSpec {
         self.dataset
             .clone()
             .unwrap_or_else(|| self.preset.defaults().0)
     }
 
-    pub fn effective_mix(&self) -> Vec<OpSpec> {
+    pub(crate) fn effective_mix(&self) -> Vec<OpSpec> {
         if self.mix.is_empty() {
             self.preset.defaults().1
         } else {
@@ -558,7 +541,7 @@ impl WorkloadSpec {
 
 /// The tuner's search vector (transitional, until `prove` replaces the tuner): the workload's
 /// concurrency and the operator values the tuner varies, flattened. Derived from a profile
-/// ([`Knobs::of`]) and written back to one ([`Knobs::apply`]); never stored in a profile.
+/// ([`Knobs::of`]); never stored in a profile.
 /// `chunk_size` and `range_gap` are 0 when unset (OpenDAL's default).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -644,30 +627,13 @@ impl Default for Knobs {
 }
 
 impl Knobs {
-    pub fn summary(&self) -> String {
-        format!(
-            "concurrency={} io={} chunk={} gap={} inflight={} http={:?} keep-alive={} cache={} retries={}{}",
-            self.concurrency,
-            self.io_concurrency,
-            self.chunk_size,
-            self.range_gap,
-            if self.max_inflight_requests == 0 { "∞".to_owned() } else { self.max_inflight_requests.to_string() },
-            self.http_version,
-            self.keep_alive,
-            if self.cache { self.cache_size.to_string() } else { "off".into() },
-            self.retries,
-            if self.tail_cut { " tail-cut" } else { "" },
-        )
-        .to_ascii_lowercase()
-    }
-
     /// The knobs of `p`: its workload's concurrency and its operator's values.
     pub fn of(p: &Profile) -> Self {
         Self::of_spec(&p.operator, p.workload.concurrency)
     }
 
     /// The knobs of operator `o` at `concurrency`.
-    pub fn of_spec(o: &crate::operator::OperatorSpec, concurrency: usize) -> Self {
+    pub(crate) fn of_spec(o: &crate::operator::OperatorSpec, concurrency: usize) -> Self {
         let cache = o.layers.cache.as_ref();
         Self {
             concurrency,
@@ -685,14 +651,8 @@ impl Knobs {
         }
     }
 
-    /// Write these knobs back to `p` (only the values that differ from `p`'s own).
-    pub fn apply(&self, p: &mut Profile) {
-        p.workload.concurrency = self.concurrency;
-        self.apply_to(&mut p.operator);
-    }
-
     /// Write every knob but the concurrency to operator `o` (only the values that differ).
-    pub fn apply_to(&self, o: &mut crate::operator::OperatorSpec) {
+    pub(crate) fn apply_to(&self, o: &mut crate::operator::OperatorSpec) {
         use crate::operator::{Cache, ConcurrentLimit, Retry, TailCut, Timeout};
         let cur = Self::of_spec(o, self.concurrency);
         if self.io_concurrency != cur.io_concurrency {
@@ -757,11 +717,11 @@ impl Knobs {
 /// The lowest open-loop rate (operations per second): one arrival in under 17 minutes. Below
 /// it the gap between arrivals no longer fits a run (9.3.3 panicked on `--rate 1e-20`, after
 /// the dataset was uploaded, and left it on the target).
-pub const MIN_RATE: f64 = 1e-3;
+pub(crate) const MIN_RATE: f64 = 1e-3;
 /// The highest open-loop rate (operations per second): one arrival a microsecond. Far above
 /// what one client sends, and far from the nanosecond at which the arrival clock could no
 /// longer advance (9.3.3 spun for ever on `--rate 1e9`, deaf to Ctrl-C and SIGTERM).
-pub const MAX_RATE: f64 = 1e6;
+pub(crate) const MAX_RATE: f64 = 1e6;
 
 /// `path` with its `%XX` escapes decoded (invalid UTF-8 stays escaped: the path is kept as
 /// given). `+` is a plus sign in a path, not a space.
@@ -1086,7 +1046,8 @@ impl TargetSpec {
     }
 
     /// The OpenDAL scheme, derived from `url` when not set explicitly.
-    pub fn service_scheme(&self) -> Result<String> {
+    #[cfg(test)]
+    pub(crate) fn service_scheme(&self) -> Result<String> {
         if !self.scheme.is_empty() {
             return Ok(self.scheme.clone());
         }
@@ -1098,7 +1059,7 @@ impl TargetSpec {
     }
 
     /// The scheme as the user wrote it in `url` (`r2`, `minio`, `s3a`, ...).
-    pub fn url_scheme(&self) -> Option<String> {
+    pub(crate) fn url_scheme(&self) -> Option<String> {
         self.url
             .as_deref()
             .and_then(|u| u.split_once("://"))
@@ -1163,7 +1124,7 @@ impl TargetSpec {
     /// Options with `${ENV}` references expanded, ready for `Operator::via_iter`.
     /// S3 gets a default region (`AWS_DEFAULT_REGION`, else `us-east-1`) unless one is
     /// configured; the default is applied here so it is never persisted as a user setting.
-    pub fn resolved_options(&self) -> Result<BTreeMap<String, String>> {
+    pub(crate) fn resolved_options(&self) -> Result<BTreeMap<String, String>> {
         let mut opts: BTreeMap<String, String> = self
             .options
             .iter()
@@ -1250,13 +1211,13 @@ impl TargetSpec {
         }
     }
 
-    pub fn is_network(&self) -> bool {
+    pub(crate) fn is_network(&self) -> bool {
         !matches!(self.scheme.as_str(), "memory" | "fs")
     }
 }
 
 /// URL schemes this build resolves (aliases included), for messages.
-pub fn supported_schemes() -> Vec<&'static str> {
+pub(crate) fn supported_schemes() -> Vec<&'static str> {
     [
         ("s3", "s3"),
         ("r2", "s3"),
@@ -1358,7 +1319,7 @@ fn uri_options(scheme: &str, raw: &str) -> Result<Option<BTreeMap<String, String
 }
 
 /// Options each service cannot work without (checked before building, for a clear message).
-pub fn required_options(scheme: &str) -> &'static [&'static str] {
+pub(crate) fn required_options(scheme: &str) -> &'static [&'static str] {
     match scheme {
         "s3" | "gcs" | "oss" | "cos" | "b2" | "obs" | "tos" => &["bucket"],
         "azblob" => &["container"],
@@ -1372,14 +1333,14 @@ pub fn required_options(scheme: &str) -> &'static [&'static str] {
 }
 
 /// Expand `${NAME}` references from the environment.
-pub fn expand_env(v: &str) -> Result<String> {
+pub(crate) fn expand_env(v: &str) -> Result<String> {
     expand_with(v, |name| std::env::var(name).ok())
 }
 
 /// Expand the value of option `key`: an error names the option and never echoes the value (a
 /// secret may hold `${`), and names a secret's reference only when it reads as an environment
 /// variable's name (9.9 printed the whole value).
-pub fn expand_option(key: &str, v: &str) -> Result<String> {
+pub(crate) fn expand_option(key: &str, v: &str) -> Result<String> {
     expand_named(v, Some(key), |name| std::env::var(name).ok())
 }
 
@@ -1438,7 +1399,7 @@ fn expand_named(
 
 impl Profile {
     /// The default profile of `operator`. A `lab://NAME` operator starts from its scenario's
-    /// default workload ([`crate::lab::Scenario::defaults`]).
+    /// default workload (`crate::lab::Scenario::defaults`).
     pub fn from_operator(operator: crate::operator::OperatorSpec) -> Self {
         let scenario = crate::lab::Scenario::of_url(&operator.url);
         let mut p = Self {
@@ -1458,14 +1419,14 @@ impl Profile {
     }
 
     /// The service target of the operator, normalized when it resolves (else as written).
-    pub fn target(&self) -> TargetSpec {
+    pub(crate) fn target(&self) -> TargetSpec {
         let t = self.operator.target_spec();
         t.normalized().unwrap_or(t)
     }
 
     /// Check every value; errors are typed (`usage.invalid_argument`, or `config.unknown_option`
     /// for service options the service would ignore).
-    pub fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         self.operator.validate()?;
         let target = self.operator.target()?;
         let w = &self.workload;
@@ -1518,14 +1479,11 @@ impl Profile {
     }
 
     /// Serialize to TOML (secrets redacted).
-    pub fn to_toml(&self) -> Result<String> {
+    #[cfg(test)]
+    pub(crate) fn to_toml(&self) -> Result<String> {
         let mut p = self.clone();
         p.operator = p.operator.redacted();
         Ok(toml::to_string_pretty(&p)?)
-    }
-
-    pub fn duration(&self) -> Duration {
-        self.workload.duration.get()
     }
 }
 

@@ -94,7 +94,7 @@ impl Shields {
 
 /// Puts [`ShieldWriter`]s beneath the layers stacked after it.
 #[derive(Clone)]
-pub struct AbortShieldLayer {
+pub(crate) struct AbortShieldLayer {
     shields: Arc<Shields>,
 }
 
@@ -391,7 +391,7 @@ impl Slot {
 
 /// A writer whose abort no layer above can cut, and which the session can abort while it
 /// waits between two calls ([`Shields::abort_idle`]).
-pub struct ShieldWriter {
+pub(crate) struct ShieldWriter {
     slot: Arc<Slot>,
 }
 

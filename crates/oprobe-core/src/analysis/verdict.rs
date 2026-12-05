@@ -17,7 +17,7 @@
 use super::stats::Interval;
 
 /// Two-sided 97.5 % quantile of Student's t.
-pub fn t975(df: f64) -> f64 {
+pub(crate) fn t975(df: f64) -> f64 {
     const T: [f64; 30] = [
         12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228, 2.201, 2.179, 2.160,
         2.145, 2.131, 2.120, 2.110, 2.101, 2.093, 2.086, 2.080, 2.074, 2.069, 2.064, 2.060, 2.056,
@@ -53,7 +53,7 @@ fn mean_var(v: &[f64]) -> (f64, f64) {
 /// Pairs are formed before anything is left out: a pair with a value that is not positive
 /// goes whole. (9.3.4 filtered each side first, so one zero on each side, in different pairs,
 /// paired every later trial with another pair's.)
-pub fn log_ratio(a: &[f64], b: &[f64], paired: bool, floor_sd: f64) -> Interval {
+pub(crate) fn log_ratio(a: &[f64], b: &[f64], paired: bool, floor_sd: f64) -> Interval {
     if paired && a.len() == b.len() {
         let diffs: Vec<f64> = a
             .iter()
@@ -98,7 +98,7 @@ fn interval(d: f64, h: f64) -> Interval {
 }
 
 /// Wilson score interval (95 %) of `k` successes in `n` trials: always inside `[0, 1]`.
-pub fn wilson(k: f64, n: f64) -> (f64, f64) {
+pub(crate) fn wilson(k: f64, n: f64) -> (f64, f64) {
     if n <= 0.0 {
         return (0.0, 1.0);
     }
@@ -112,7 +112,7 @@ pub fn wilson(k: f64, n: f64) -> (f64, f64) {
 
 /// The difference `kb/nb − ka/na` of two shares with Newcombe's hybrid score interval (95 %):
 /// always inside `[−1, 1]`, sensible at 0 events.
-pub fn ratio_difference(ka: f64, na: f64, kb: f64, nb: f64) -> Interval {
+pub(crate) fn ratio_difference(ka: f64, na: f64, kb: f64, nb: f64) -> Interval {
     let (pa, pb) = (ka / na.max(1.0), kb / nb.max(1.0));
     let (la, ua) = wilson(ka, na);
     let (lb, ub) = wilson(kb, nb);
@@ -125,13 +125,13 @@ pub fn ratio_difference(ka: f64, na: f64, kb: f64, nb: f64) -> Interval {
 }
 
 /// The smallest noise floor assumed before the trials have spoken (per-pair log ratio).
-pub const MIN_NOISE_SD: f64 = 0.02;
+pub(crate) const MIN_NOISE_SD: f64 = 0.02;
 /// The smallest effect the sequential test looks for.
-pub const MIN_EFFECT: f64 = 0.03;
+pub(crate) const MIN_EFFECT: f64 = 0.03;
 /// A/B pairs at least before a verdict other than `inconclusive`: with fewer, the spread of
 /// the pairs cannot be estimated.
 pub const MIN_DECISIVE_PAIRS: usize = 3;
-/// A/B pairs at most: the sequential boundary ([`critical`]) is calibrated up to here.
+/// A/B pairs at most: the sequential boundary (`critical`) is calibrated up to here.
 pub const MAX_PAIRS: usize = 12;
 /// The two-sided error rate the sequential boundary is calibrated to stay under.
 const ALPHA: f64 = 0.05;
@@ -140,7 +140,7 @@ const BETA: f64 = 0.10;
 
 /// What an [`Sprt`] concluded about the candidate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SprtDecision {
+pub(crate) enum SprtDecision {
     /// Better by at least the minimum effect.
     Better,
     /// Worse by at least the minimum effect.
@@ -156,14 +156,14 @@ pub enum SprtDecision {
 /// is two-sided, so each side takes half of it; `beta` is the share of real effects a "same"
 /// may miss. [`AbTest`] uses it only to stop sampling early, never to make a verdict.
 #[derive(Clone, Copy, Debug)]
-pub struct Sprt {
+pub(crate) struct Sprt {
     delta: f64,
     alpha: f64,
     beta: f64,
 }
 
 impl Sprt {
-    pub fn new(delta: f64, alpha: f64, beta: f64) -> Self {
+    pub(crate) fn new(delta: f64, alpha: f64, beta: f64) -> Self {
         Self {
             delta: delta.max(1e-3),
             alpha,
@@ -176,7 +176,7 @@ impl Sprt {
     /// pairs, and the crossover estimate's `(1/n_AB + 1/n_BA) / 4` in [`AbTest`] (9.2 passed
     /// the pair count here, so with an odd number of pairs the stop assumed a tighter estimate
     /// than the interval beside it).
-    pub fn decision(&self, weight: f64, mean: f64, sd: f64) -> SprtDecision {
+    pub(crate) fn decision(&self, weight: f64, mean: f64, sd: f64) -> SprtDecision {
         if !(weight.is_finite() && weight > 0.0 && mean.is_finite()) {
             return SprtDecision::Continue;
         }
@@ -202,7 +202,7 @@ impl Sprt {
 /// The smallest change a trial of `ops` operations can resolve, as a log ratio: one operation
 /// more or less is `ln(1 + 1/ops)` (2.7 % at 37 operations). Below it, a run of A/A trials that
 /// happen to agree exactly says nothing about the noise (0 when nothing was counted).
-pub fn count_resolution(ops: u64) -> f64 {
+pub(crate) fn count_resolution(ops: u64) -> f64 {
     if ops == 0 {
         0.0
     } else {
@@ -212,13 +212,13 @@ pub fn count_resolution(ops: u64) -> f64 {
 
 /// The latencies around a trial's p99 differ by more than this: the p99 sits on a cliff
 /// ([`p99_spread`]), and which side of it a trial lands on is chance.
-pub const P99_CLIFF_RATIO: f64 = 2.0;
+pub(crate) const P99_CLIFF_RATIO: f64 = 2.0;
 
 /// The ranks (1-based, within `1..=n`) that bracket the p99 of `n` sorted latencies:
 /// `0.99·n ± 2·√(0.0099·n)`, two standard deviations of how many of `n` samples fall below
 /// the true p99 (a binomial count). The latencies at these ranks are the p99's order-statistic
 /// interval. `None` when nothing was measured.
-pub fn p99_rank_band(n: u64) -> Option<(u64, u64)> {
+pub(crate) fn p99_rank_band(n: u64) -> Option<(u64, u64)> {
     if n == 0 {
         return None;
     }
@@ -233,7 +233,7 @@ pub fn p99_rank_band(n: u64) -> Option<(u64, u64)> {
 /// ranks of [`p99_rank_band`]: the band is two standard deviations either way, so a quarter of
 /// its log width. It is to a p99 what [`count_resolution`] is to a count: what one trial cannot
 /// resolve, however well two trials happen to agree. 0 when the band has no width.
-pub fn p99_spread(lo_ms: f64, hi_ms: f64) -> f64 {
+pub(crate) fn p99_spread(lo_ms: f64, hi_ms: f64) -> f64 {
     if lo_ms > 0.0 && hi_ms > lo_ms && hi_ms.is_finite() {
         (hi_ms / lo_ms).ln() / 4.0
     } else {
@@ -243,7 +243,7 @@ pub fn p99_spread(lo_ms: f64, hi_ms: f64) -> f64 {
 
 /// A trial whose p99 spreads by `spread` ([`p99_spread`]) has latencies around its p99 that
 /// differ by more than [`P99_CLIFF_RATIO`].
-pub fn p99_on_a_cliff(spread: f64) -> bool {
+pub(crate) fn p99_on_a_cliff(spread: f64) -> bool {
     spread > P99_CLIFF_RATIO.ln() / 4.0
 }
 
@@ -253,7 +253,7 @@ pub fn p99_on_a_cliff(spread: f64) -> bool {
 /// number of pairs the two orders differ by at most one. 9.1 drew every pair's order alone:
 /// one proof in four ran its first three pairs in the same order, and an order effect (the
 /// second trial of a pair running warmer, or against a drained limit) read as the change.
-pub fn candidate_first(seed: u64, pair: u64) -> bool {
+pub(crate) fn candidate_first(seed: u64, pair: u64) -> bool {
     let mut z = seed.wrapping_add((pair / 2 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
@@ -311,7 +311,7 @@ const CRITICAL: [&[f64]; MAX_PAIRS - MIN_DECISIVE_PAIRS + 1] = [
 /// verdict is read, and the interval shown is the wider of Student's plain one on one degree
 /// of freedom (12.706) and the plan's widest look. Both counts are clamped to the calibrated
 /// range.
-pub fn critical(max_pairs: usize, pairs: usize) -> f64 {
+pub(crate) fn critical(max_pairs: usize, pairs: usize) -> f64 {
     let planned = max_pairs.max(pairs).clamp(MIN_DECISIVE_PAIRS, MAX_PAIRS);
     let row = CRITICAL[planned - MIN_DECISIVE_PAIRS];
     if pairs < MIN_DECISIVE_PAIRS {
@@ -328,9 +328,9 @@ pub struct AbPair {
     /// The fewest operations either trial counted (the resolution of a count).
     pub ops_count: u64,
     /// A spread of this pair's log ratio that its two values cannot show, 0 when none is
-    /// known: for a p99, both trials' order-statistic spreads ([`p99_spread`]) combined.
+    /// known: for a p99, both trials' order-statistic spreads (`p99_spread`) combined.
     pub resolution: f64,
-    /// The candidate ran first ([`candidate_first`]).
+    /// The candidate ran first (`candidate_first`).
     pub candidate_first: bool,
 }
 
@@ -339,7 +339,7 @@ impl AbPair {
     /// successful operation has no goodput, and one that measured nothing has no p99; 9.2
     /// clamped such a value to 1e-9, so a candidate with no latency at all "improved" the p99
     /// by 100 %.
-    pub fn comparable(&self) -> bool {
+    pub(crate) fn comparable(&self) -> bool {
         [self.baseline, self.candidate]
             .iter()
             .all(|v| v.is_finite() && *v > 0.0)
@@ -349,7 +349,7 @@ impl AbPair {
 /// The smallest change a proof planned for `max_pairs` pairs can show when a pair's log ratio
 /// spreads by `sd`, as a log ratio: the half-width of its interval at the last look, on the
 /// balanced schedule ([`candidate_first`]).
-pub fn resolvable(max_pairs: usize, sd: f64) -> f64 {
+pub(crate) fn resolvable(max_pairs: usize, sd: f64) -> f64 {
     let k = max_pairs.clamp(MIN_DECISIVE_PAIRS, MAX_PAIRS);
     let (n_first, n_second) = (k.div_ceil(2) as f64, (k / 2) as f64);
     let w = (1.0 / n_first + 1.0 / n_second) / 4.0;
@@ -358,7 +358,7 @@ pub fn resolvable(max_pairs: usize, sd: f64) -> f64 {
 
 /// What the pairs so far say about the candidate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AbVerdict {
+pub(crate) enum AbVerdict {
     Improved,
     Worse,
     Inconclusive,
@@ -366,7 +366,7 @@ pub enum AbVerdict {
 
 /// Whether an [`AbTest`] wants another pair.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AbDecision {
+pub(crate) enum AbDecision {
     /// Run another pair.
     Continue,
     /// The interval excludes no change, by at least the minimum effect.
@@ -431,7 +431,7 @@ fn crossover(d: &[f64], candidate_first: &[bool]) -> (f64, f64, f64) {
 /// interval. At least [`MIN_NOISE_SD`] and the count `resolution` ([`count_resolution`]), and
 /// doubled while there is no difference yet (fewer than three pairs: nothing says how precise
 /// it is).
-pub fn noise_floor_paired(d: &[f64], candidate_first: &[bool], resolution: f64) -> f64 {
+pub(crate) fn noise_floor_paired(d: &[f64], candidate_first: &[bool], resolution: f64) -> f64 {
     let mut squares = Vec::new();
     for order in [true, false] {
         let mine: Vec<f64> = d
@@ -459,7 +459,7 @@ pub fn noise_floor_paired(d: &[f64], candidate_first: &[bool], resolution: f64) 
 /// `ln(b/a)`) in the orders they ran (`candidate_first[i]`): a metric shown beside the
 /// objective. 9.3.4 took every pair as run in one order, so an order effect (the second trial
 /// of a pair running warmer) read as noise and widened the metric's interval.
-pub fn noise_floor_of_pairs(
+pub(crate) fn noise_floor_of_pairs(
     a: &[f64],
     b: &[f64],
     candidate_first: &[bool],
@@ -499,7 +499,7 @@ pub fn noise_floor_of_pairs(
 ///   the boundary's error rate holds. An estimate read after an early stop is biased away
 ///   from zero (the proof stopped because it was large); the interval's coverage is not.
 #[derive(Clone, Debug)]
-pub struct AbTest {
+pub(crate) struct AbTest {
     higher_is_better: bool,
     min_pairs: usize,
     max_pairs: usize,
@@ -510,7 +510,7 @@ impl AbTest {
     /// A test of a metric where more is better (`higher_is_better`: goodput) or less is
     /// (p99), looking from `min_pairs` to `max_pairs` (clamped to
     /// [`MIN_DECISIVE_PAIRS`]..=[`MAX_PAIRS`]).
-    pub fn new(higher_is_better: bool, min_pairs: usize, max_pairs: usize) -> Self {
+    pub(crate) fn new(higher_is_better: bool, min_pairs: usize, max_pairs: usize) -> Self {
         let max_pairs = max_pairs.clamp(MIN_DECISIVE_PAIRS, MAX_PAIRS);
         Self {
             higher_is_better,
@@ -522,7 +522,7 @@ impl AbTest {
 
     /// Add a completed pair; whether to run another. A pair that cannot be compared
     /// ([`AbPair::comparable`]) is not added: it is never judged.
-    pub fn push(&mut self, pair: AbPair) -> AbDecision {
+    pub(crate) fn push(&mut self, pair: AbPair) -> AbDecision {
         if pair.comparable() {
             self.pairs.push(pair);
         }
@@ -530,13 +530,13 @@ impl AbTest {
     }
 
     /// Pairs so far.
-    pub fn pairs(&self) -> usize {
+    pub(crate) fn pairs(&self) -> usize {
         self.pairs.len()
     }
 
     /// The noise floor after the pairs so far (a per-pair log-ratio spread), from the paired
     /// differences ([`noise_floor_paired`]).
-    pub fn noise_floor(&self) -> f64 {
+    pub(crate) fn noise_floor(&self) -> f64 {
         let d: Vec<f64> = self.pairs.iter().map(|p| self.signed(p)).collect();
         let orders: Vec<bool> = self.pairs.iter().map(|p| p.candidate_first).collect();
         let count = self
@@ -567,7 +567,7 @@ impl AbTest {
     /// The smallest change this proof can show at the spread of its pairs so far, as a
     /// relative change ([`resolvable`]): what a futility stop gave up on. `None` before the
     /// first pair.
-    pub fn resolvable_change(&self) -> Option<f64> {
+    pub(crate) fn resolvable_change(&self) -> Option<f64> {
         let (_, _, sd, _) = self.estimate()?;
         Some(resolvable(self.max_pairs, sd).max(MIN_EFFECT).exp() - 1.0)
     }
@@ -589,7 +589,7 @@ impl AbTest {
     /// The objective's relative change (candidate vs baseline) with its sequential,
     /// order-adjusted 95 % interval, in the metric's own direction (goodput +: more; p99 −:
     /// faster), as `exp(·) − 1` — never below −100 %.
-    pub fn interval(&self) -> Interval {
+    pub(crate) fn interval(&self) -> Interval {
         let Some((est, half, _, _)) = self.estimate() else {
             return Interval::default();
         };
@@ -607,7 +607,7 @@ impl AbTest {
 
     /// The verdict of the pairs so far: whether the interval excludes no change (never with
     /// fewer than [`MIN_DECISIVE_PAIRS`]).
-    pub fn verdict(&self) -> AbVerdict {
+    pub(crate) fn verdict(&self) -> AbVerdict {
         match self.estimate() {
             Some((est, half, _, _)) if self.pairs.len() >= MIN_DECISIVE_PAIRS => {
                 if est - half > 0.0 {
@@ -623,7 +623,7 @@ impl AbTest {
     }
 
     /// Whether to run another pair.
-    pub fn decision(&self) -> AbDecision {
+    pub(crate) fn decision(&self) -> AbDecision {
         let n = self.pairs.len();
         let Some((est, _, sd, w)) = self.estimate().filter(|_| n >= self.min_pairs) else {
             return AbDecision::Continue;

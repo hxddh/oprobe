@@ -3,12 +3,12 @@
 //!
 //! Budgets are enforced on the wire. Every operator a run talks to its target with before
 //! cleanup (reachability probes, preflight, dataset preparation, warm-up, the window and
-//! verification) sends its requests through [`crate::engine::gate`]: a request is admitted
-//! by [`Guard::admit`] when it is sent (so retries and re-sent requests count, each with its
-//! body), response bytes are counted by [`Guard::add_bytes`] as they stream, and a request the
+//! verification) sends its requests through `crate::engine::gate`: a request is admitted
+//! by `Guard::admit` when it is sent (so retries and re-sent requests count, each with its
+//! body), response bytes are counted by `Guard::add_bytes` as they stream, and a request the
 //! budget has no room for is never sent. In-process services (`memory://`, `fs://`) have no
-//! HTTP: the recorder feeds their completed calls to [`Guard::add`]. The runner's sampler
-//! calls [`Guard::tick`]. Cleanup (deleting the run prefix, aborting multipart uploads) is
+//! HTTP: the recorder feeds their completed calls to `Guard::add`. The runner's sampler
+//! calls `Guard::tick`. Cleanup (deleting the run prefix, aborting multipart uploads) is
 //! never counted and never refused. The first breach cancels the run, which cuts what is in
 //! flight, and the command fails with `safety.budget_exceeded` (exit 4).
 
@@ -35,16 +35,7 @@ pub struct Budgets {
 }
 
 impl Budgets {
-    /// Every limit `self` leaves unset taken from `defaults`.
-    pub fn or(self, defaults: &Budgets) -> Self {
-        Self {
-            max_requests_count: self.max_requests_count.or(defaults.max_requests_count),
-            max_bytes: self.max_bytes.or(defaults.max_bytes),
-            max_duration_s: self.max_duration_s.or(defaults.max_duration_s),
-        }
-    }
-
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.max_requests_count.is_none()
             && self.max_bytes.is_none()
             && self.max_duration_s.is_none()
@@ -65,7 +56,7 @@ pub struct BudgetBreach {
 }
 
 impl BudgetBreach {
-    pub fn message(&self) -> String {
+    pub(crate) fn message(&self) -> String {
         match (self.budget.as_str(), self.refused_request_bytes) {
             ("requests", _) => format!(
                 "request budget spent: {} requests (limit {})",
@@ -90,7 +81,7 @@ impl BudgetBreach {
         }
     }
 
-    pub fn to_error(&self) -> anyhow::Error {
+    pub(crate) fn to_error(&self) -> anyhow::Error {
         OprobeError::new(ErrorCode::SafetyBudgetExceeded, self.message())
             .with_hint(
                 "raise the budget (--max-requests, --max-bytes, --max-duration) or shorten the run",
@@ -139,11 +130,11 @@ fn take_room(counter: &AtomicU64, room: impl Fn(u64) -> Option<u64>) -> Result<u
 
 impl Guard {
     /// The byte budget, if any.
-    pub fn max_bytes(&self) -> Option<u64> {
+    pub(crate) fn max_bytes(&self) -> Option<u64> {
         self.budgets.max_bytes
     }
 
-    pub fn new(budgets: Budgets) -> Arc<Self> {
+    pub(crate) fn new(budgets: Budgets) -> Arc<Self> {
         Arc::new(Self {
             budgets,
             started: Instant::now(),
@@ -160,7 +151,7 @@ impl Guard {
     /// Cancel `cancel` when a budget is exceeded. A guard shared by several measurements
     /// (one aggregate budget for `run --repeat`, `matrix`) is re-armed by each of them; a
     /// guard that has already tripped cancels at once.
-    pub fn arm(&self, cancel: Cancel) {
+    pub(crate) fn arm(&self, cancel: Cancel) {
         if self.tripped() {
             cancel.cancel();
         }
@@ -172,7 +163,7 @@ impl Guard {
     /// allows 500 requests, not 501. Spending it exactly is not a breach by itself: only
     /// exceeding it, or work it stopped ([`Guard::note_cut_short`]), is.
     #[inline]
-    pub fn add(&self, requests: u64, bytes: u64) {
+    pub(crate) fn add(&self, requests: u64, bytes: u64) {
         let r = self.requests.fetch_add(requests, Ordering::Relaxed) + requests;
         let b = self.bytes.fetch_add(bytes, Ordering::Relaxed) + bytes;
         if let Some(max) = self.budgets.max_requests_count
@@ -196,7 +187,7 @@ impl Guard {
     ///
     /// Once the byte budget is spent, every request is refused, one without a body too: its
     /// response would be cut at its first chunk, after the target has done the work.
-    pub fn admit(&self, body_bytes: u64) -> Result<(), BudgetBreach> {
+    pub(crate) fn admit(&self, body_bytes: u64) -> Result<(), BudgetBreach> {
         self.tick();
         let mut spent = None;
         match self.budgets.max_bytes {
@@ -256,7 +247,7 @@ impl Guard {
     /// Count `bytes` of a response body as they arrive. Bytes past the budget were
     /// transferred all the same (they are counted), but the stream must stop there (`Err`):
     /// the overshoot is at most the chunks in flight.
-    pub fn add_bytes(&self, bytes: u64) -> Result<(), BudgetBreach> {
+    pub(crate) fn add_bytes(&self, bytes: u64) -> Result<(), BudgetBreach> {
         let b = self.bytes.fetch_add(bytes, Ordering::AcqRel) + bytes;
         if let Some(max) = self.budgets.max_bytes
             && b >= max
@@ -278,7 +269,7 @@ impl Guard {
 
     /// Check the wall-clock budget.
     #[inline]
-    pub fn tick(&self) {
+    pub(crate) fn tick(&self) {
         if let Some(max) = self.budgets.max_duration_s {
             let s = self.started.elapsed().as_secs_f64();
             if s > max {
@@ -323,19 +314,19 @@ impl Guard {
     }
 
     /// A budget is spent: nothing more may start (work it stops cancels the measurement).
-    pub fn tripped(&self) -> bool {
+    pub(crate) fn tripped(&self) -> bool {
         self.tripped.load(Ordering::Acquire)
     }
 
     /// Work that was still to be done was stopped (the cancellation cut a measurement short,
     /// or another measurement wants to start): a spent budget is then breached.
-    pub fn note_cut_short(&self) {
+    pub(crate) fn note_cut_short(&self) {
         self.cut_short.store(true, Ordering::Release);
     }
 
     /// The breach of a spent budget that was exceeded or stopped work; `None` while no budget
     /// is spent, and for a budget spent exactly by work that was done anyway.
-    pub fn breach(&self) -> Option<BudgetBreach> {
+    pub(crate) fn breach(&self) -> Option<BudgetBreach> {
         if !self.exceeded.load(Ordering::Acquire) && !self.cut_short.load(Ordering::Acquire) {
             return None;
         }
@@ -346,7 +337,7 @@ impl Guard {
     }
 
     /// A measurement wants to start: the breach that refuses it when a budget is spent.
-    pub fn demand(&self) -> Option<BudgetBreach> {
+    pub(crate) fn demand(&self) -> Option<BudgetBreach> {
         self.tick();
         if self.tripped() {
             self.note_cut_short();
@@ -364,7 +355,7 @@ impl Guard {
 }
 
 /// `--read-only` (implied by `--existing`): refuse a run that would write or delete.
-pub fn check_read_only(profile: &Profile) -> anyhow::Result<()> {
+pub(crate) fn check_read_only(profile: &Profile) -> anyhow::Result<()> {
     let ds = profile.workload.effective_dataset();
     if ds.existing_prefix.is_some() {
         // Write operations are removed from the mix of an existing dataset; nothing is written.
@@ -422,7 +413,12 @@ pub struct Plan {
 }
 
 /// Build the plan of a run without touching the target.
-pub fn plan(profile: &Profile, run_prefix: &str, read_only: bool, budgets: &Budgets) -> Plan {
+pub(crate) fn plan(
+    profile: &Profile,
+    run_prefix: &str,
+    read_only: bool,
+    budgets: &Budgets,
+) -> Plan {
     let w = &profile.workload;
     let k = &crate::config::Knobs::of(profile);
     let ds = w.effective_dataset();
@@ -625,7 +621,7 @@ pub(crate) fn budget_warnings(b: &Budgets, requests: u64, bytes: u64, eta_s: f64
 
 impl Budgets {
     /// `≤ 500 requests · ≤ 1.0 GiB · ≤ 60s`, or `None` without a budget.
-    pub fn line(&self) -> Option<String> {
+    pub(crate) fn line(&self) -> Option<String> {
         let mut parts = Vec::new();
         if let Some(n) = self.max_requests_count {
             parts.push(format!("≤ {n} requests"));
@@ -642,7 +638,7 @@ impl Budgets {
 
 /// The target of a profile as typed: its URL (or `lab://` scenario) without secrets, else its
 /// display form.
-pub fn target_ref(profile: &Profile) -> String {
+pub(crate) fn target_ref(profile: &Profile) -> String {
     profile
         .target()
         .url
@@ -653,7 +649,7 @@ pub fn target_ref(profile: &Profile) -> String {
 
 /// Warnings about a workload that would run but probably not as meant (AG-9): a warmup at
 /// least as long as the measurement window spends most of the run unmeasured.
-pub fn workload_warnings(profile: &Profile) -> Vec<String> {
+pub(crate) fn workload_warnings(profile: &Profile) -> Vec<String> {
     // A warm-up a layer needs is not one to shorten (9.10 V1).
     if let Some(need) = profile.operator.layer_warmup()
         && profile.workload.warmup.get() >= need
@@ -668,7 +664,7 @@ pub fn workload_warnings(profile: &Profile) -> Vec<String> {
 
 /// The warning of a warmup at least as long as the measurement window, with the setting that
 /// shortens it (`--set warmup=…`).
-pub fn warmup_warning(profile: &Profile) -> Option<String> {
+pub(crate) fn warmup_warning(profile: &Profile) -> Option<String> {
     let w = &profile.workload;
     let (warmup, window) = (w.warmup.get(), w.duration.get());
     (!warmup.is_zero() && warmup >= window && w.max_ops.is_none()).then(|| {
@@ -683,7 +679,7 @@ pub fn warmup_warning(profile: &Profile) -> Option<String> {
 
 /// Outcome of [`preflight`].
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct Preflight {
+pub(crate) struct Preflight {
     /// Listing the target root worked.
     pub list: bool,
     /// A tiny object could be written and deleted under the run prefix.
@@ -702,7 +698,7 @@ const PROBE_DELETE_TIMEOUT: Duration = Duration::from_secs(30);
 /// of its write. A gate that closes between the write and the delete (the write spent the
 /// request budget, or Ctrl-C) would otherwise leave the object, and nothing cleans up after a
 /// run that never opened.
-pub async fn preflight(
+pub(crate) async fn preflight(
     admin: &opendal::Operator,
     cleaner: &opendal::Operator,
     run_prefix: &str,

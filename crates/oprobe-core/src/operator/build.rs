@@ -18,7 +18,7 @@ use crate::trace::OpScope;
 
 impl OperatorSpec {
     /// The service target of this spec (URL and options; not yet normalized).
-    pub fn target_spec(&self) -> TargetSpec {
+    pub(crate) fn target_spec(&self) -> TargetSpec {
         TargetSpec {
             url: Some(self.url.clone()),
             scheme: String::new(),
@@ -37,7 +37,7 @@ impl OperatorSpec {
 
 /// A layer parameter's value, as passed to the OpenDAL builder.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Arg {
+pub(crate) enum Arg {
     Count(usize),
     F32(f32),
     F64(f64),
@@ -49,7 +49,7 @@ pub enum Arg {
 
 /// OpenDAL's own value for a parameter when its builder method is not called.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum OpendalDefault {
+pub(crate) enum OpendalDefault {
     /// A constructor argument: always spelled out.
     Ctor,
     /// Not applied unless the method is called.
@@ -61,7 +61,7 @@ pub enum OpendalDefault {
 /// One applied layer parameter: the builder method that sets it, the value oprobe applies and
 /// OpenDAL's default for it.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Param {
+pub(crate) struct Param {
     pub method: &'static str,
     pub value: Arg,
     pub opendal_default: OpendalDefault,
@@ -85,7 +85,7 @@ impl Param {
     }
 
     /// Whether generated code must call the method for the layer to behave as measured.
-    pub fn spelled(&self) -> bool {
+    pub(crate) fn spelled(&self) -> bool {
         match self.opendal_default {
             OpendalDefault::Ctor | OpendalDefault::Unset => true,
             OpendalDefault::Value(d) => d != self.value,
@@ -98,7 +98,7 @@ impl Param {
 /// this list, so what is measured is what is emitted.
 ///
 /// The OpenDAL defaults are those of OpenDAL 0.59.5.
-pub fn layer_params(s: &OperatorSpec, name: &str) -> Option<Vec<Param>> {
+pub(crate) fn layer_params(s: &OperatorSpec, name: &str) -> Option<Vec<Param>> {
     use Arg::*;
     let l = &s.layers;
     let secs = |n| Time(Duration::from_secs(n));
@@ -185,7 +185,7 @@ fn bytes(p: &[Param], method: &str) -> u64 {
 }
 
 /// `TailCutLayer` from its applied parameters.
-pub fn tail_cut_layer(params: &[Param]) -> TailCutLayer {
+pub(crate) fn tail_cut_layer(params: &[Param]) -> TailCutLayer {
     let mut b = TailCutLayer::builder();
     for p in params {
         b = match (p.method, p.value) {
@@ -233,12 +233,18 @@ fn timeout_layer(params: &[Param]) -> TimeoutLayer {
 
 /// Wrap `op` (the service, already traced) in the spec's layers. Retries are reported to the
 /// operation's [`OpScope`] (backoff, throttling) when `observe` is set.
-pub async fn apply_layers(op: Operator, spec: &OperatorSpec, observe: bool) -> Result<Operator> {
+#[cfg(test)]
+pub(crate) async fn apply_layers(
+    op: Operator,
+    spec: &OperatorSpec,
+    observe: bool,
+) -> Result<Operator> {
     apply_layers_with_tail_cut(op, spec, observe, None).await
 }
 
 /// [`apply_layers`], reusing an already-warmed [`TailCutLayer`] when given.
-pub async fn apply_layers_with_tail_cut(
+#[cfg(test)]
+pub(crate) async fn apply_layers_with_tail_cut(
     op: Operator,
     spec: &OperatorSpec,
     observe: bool,
@@ -249,7 +255,7 @@ pub async fn apply_layers_with_tail_cut(
 
 /// [`apply_layers_with_tail_cut`], also observing in-memory cache lookups into `recorder`
 /// when `layers.cache` is enabled.
-pub async fn apply_layers_with_recorder(
+pub(crate) async fn apply_layers_with_recorder(
     mut op: Operator,
     spec: &OperatorSpec,
     observe: bool,
@@ -338,25 +344,25 @@ pub async fn apply_layers_with_recorder(
 /// object larger than a shard's share cannot be kept, and a budget that covers the objects
 /// read still evicts whenever the hash fills one shard before the others. With one shard, the
 /// budget holds any set of objects that fits it.
-pub const CACHE_SHARDS: usize = 1;
+pub(crate) const CACHE_SHARDS: usize = 1;
 
 /// The largest object a cache of `memory_bytes` admits: any object that fits the budget. The
 /// one admission rule of `layers.cache`, used by the measured cache, by the generated Rust
 /// and by `prove` when it sizes the budget.
-pub fn cache_max_entry_bytes(memory_bytes: usize) -> usize {
+pub(crate) fn cache_max_entry_bytes(memory_bytes: usize) -> usize {
     memory_bytes / CACHE_SHARDS
 }
 
 /// The largest budget `prove` proposes for `layers.cache`: `FoyerLayer` caches whole objects in
 /// memory, and above this an object is not something to fetch and hold whole.
-pub const CACHE_MAX_SIZED_BYTES: u64 = 1 << 30;
+pub(crate) const CACHE_MAX_SIZED_BYTES: u64 = 1 << 30;
 
 impl Cache {
     /// Whether a whole-object cache fits reads that touched objects holding `objects_bytes`
     /// in all and transferred `read_bytes` of them. `FoyerLayer` fetches an object whole at
     /// its first read, a ranged one too: when the objects hold more than the run read at
     /// all, the cache would transfer more than it could ever save. `Err` says why.
-    pub fn fit(objects_bytes: u64, read_bytes: u64) -> Result<(), String> {
+    pub(crate) fn fit(objects_bytes: u64, read_bytes: u64) -> Result<(), String> {
         if objects_bytes > read_bytes {
             return Err(format!(
                 "the reads are ranges of objects that hold {} in all, and the run read {} of them: FoyerLayer fetches an object whole at its first read",
@@ -374,7 +380,10 @@ impl Cache {
     /// cannot be one that admits nothing it was sized for. `Err` (with the reason) when the
     /// largest object is above the ceiling: 9.2 proposed `memory = 5GiB` for reads of a 5 GiB
     /// object, to be fetched whole on the first of them.
-    pub fn sized_for(read_set_bytes: u64, largest_object_bytes: u64) -> Result<Self, String> {
+    pub(crate) fn sized_for(
+        read_set_bytes: u64,
+        largest_object_bytes: u64,
+    ) -> Result<Self, String> {
         if largest_object_bytes.saturating_mul(CACHE_SHARDS as u64) > CACHE_MAX_SIZED_BYTES {
             return Err(format!(
                 "the largest object read is {}: FoyerLayer caches whole objects in memory, and oprobe sizes no cache above {}",

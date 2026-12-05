@@ -17,7 +17,7 @@ use crate::operator::OperatorSpec;
 use crate::trace::Recorder;
 
 /// Shared context for workers.
-pub struct OpCtx {
+pub(crate) struct OpCtx {
     pub op: Operator,
     pub dataset: Arc<Dataset>,
     pub picker: Arc<Picker>,
@@ -38,7 +38,7 @@ pub struct OpCtx {
 }
 
 /// Outcome of one logical operation.
-pub struct OpOutcome {
+pub(crate) struct OpOutcome {
     pub logical_read: u64,
     pub logical_write: u64,
 }
@@ -59,7 +59,7 @@ async fn reader(ctx: &OpCtx, path: &str) -> opendal::Result<opendal::Reader> {
     b.await
 }
 
-pub fn verb(kind: &OpKind) -> &'static str {
+pub(crate) fn verb(kind: &OpKind) -> &'static str {
     match kind {
         OpKind::Read { size: None } => "read.full",
         OpKind::Read { size: Some(_) } => "read.range",
@@ -81,7 +81,7 @@ pub fn verb(kind: &OpKind) -> &'static str {
 /// The payload an operation of `kind` writes (`None`: it writes none). Every kind is listed,
 /// so a new one cannot be forgotten: the payload pool is sized from this ([`max_payload`]) and
 /// the operations take their payload through it ([`payload`]).
-pub fn payload_size(kind: &OpKind) -> Option<usize> {
+pub(crate) fn payload_size(kind: &OpKind) -> Option<usize> {
     match kind {
         OpKind::Write { size }
         | OpKind::MultipartWrite { size }
@@ -99,7 +99,7 @@ pub fn payload_size(kind: &OpKind) -> Option<usize> {
 }
 
 /// The largest payload any operation of `kinds` writes (0: none writes).
-pub fn max_payload<'a>(kinds: impl IntoIterator<Item = &'a OpKind>) -> usize {
+pub(crate) fn max_payload<'a>(kinds: impl IntoIterator<Item = &'a OpKind>) -> usize {
     kinds
         .into_iter()
         .filter_map(payload_size)
@@ -162,7 +162,7 @@ fn aligned_offset(rng: &mut impl Rng, max: u64) -> u64 {
 
 /// Execute `kind`. `slot` selects the scratch key for writes (bounded footprint via overwrite).
 /// `key` receives the object key (or listed prefix) as soon as it is chosen, also on failure.
-pub async fn execute(
+pub(crate) async fn execute(
     ctx: &OpCtx,
     kind: &OpKind,
     rng: &mut (impl Rng + Send),
@@ -565,7 +565,7 @@ fn source_cause(e: &opendal::Error) -> Option<Cause> {
 }
 
 /// The request never got a connection (refused, unreachable, DNS, dial timeout).
-pub fn is_connect_failure(e: &opendal::Error) -> bool {
+pub(crate) fn is_connect_failure(e: &opendal::Error) -> bool {
     source_cause(e) == Some(Cause::Connect)
 }
 
@@ -577,7 +577,7 @@ pub fn is_connect_failure(e: &opendal::Error) -> bool {
 /// hyper, oprobe's dialer and I/O), the exact messages of OpenDAL's own timeout and tail-cut
 /// layers, and [`opendal::Error::is_temporary`]. Substrings of the formatted error are never
 /// matched: object names (`obj-00429.bin`), dates and ports contain digits and words too.
-pub fn error_class(e: &anyhow::Error, last_status: Option<u16>) -> String {
+pub(crate) fn error_class(e: &anyhow::Error, last_status: Option<u16>) -> String {
     match e.downcast_ref::<opendal::Error>() {
         Some(oe) => error_class_of(oe, last_status),
         None => "other".into(),
@@ -585,7 +585,7 @@ pub fn error_class(e: &anyhow::Error, last_status: Option<u16>) -> String {
 }
 
 /// [`error_class`] of an OpenDAL error.
-pub fn error_class_of(oe: &opendal::Error, last_status: Option<u16>) -> String {
+pub(crate) fn error_class_of(oe: &opendal::Error, last_status: Option<u16>) -> String {
     use opendal::ErrorKind as K;
     let class = match oe.kind() {
         K::RateLimited => "rate_limited",

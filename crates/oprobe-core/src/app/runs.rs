@@ -192,7 +192,7 @@ impl RunList {
 
 /// The stored runs, newest first: the runs you made (and, with `all`, prove trials too),
 /// and the proves.
-pub fn list(app: &App, all: bool) -> Result<RunList> {
+pub(crate) fn list(app: &App, all: bool) -> Result<RunList> {
     let store = app.store();
     let every = store.list()?;
     let trials = every.iter().filter(|r| r.parent_id.is_some()).count() as u64;
@@ -547,7 +547,7 @@ impl CommandOutput for ShownProve {
 /// The stored prove `r` names (its id, prefix, `last-prove` or `.prove.json` path), or `None`
 /// when `r` names no prove. A prove whose run or trials were removed still shows: its result
 /// is stored whole.
-pub fn show_prove(app: &App, r: &RunRef) -> Result<Option<ShownProve>> {
+pub(crate) fn show_prove(app: &App, r: &RunRef) -> Result<Option<ShownProve>> {
     let Some(path) = app.store().resolve_prove(&r.0)? else {
         return Ok(None);
     };
@@ -693,7 +693,7 @@ impl CommandOutput for Comparison {
 }
 
 /// Side-by-side comparison of two or more stored runs or `.oprobe` files (`oprobe show A B`).
-pub fn compare(app: &App, refs: &[RunRef], detail: bool) -> Result<Comparison> {
+pub(crate) fn compare(app: &App, refs: &[RunRef], detail: bool) -> Result<Comparison> {
     let mut runs = Vec::with_capacity(refs.len());
     for r in refs {
         let path = app.store().resolve(&r.0)?;
@@ -719,7 +719,7 @@ pub fn compare(app: &App, refs: &[RunRef], detail: bool) -> Result<Comparison> {
 /// whose operator is the candidate a stored prove of the first run proved, what that prove
 /// expected of its objective and what this run observed. The line is what tells whether the
 /// proven gain held outside the trials.
-pub fn expectations(app: &App, reports: &[&crate::model::Report]) -> Vec<String> {
+pub(crate) fn expectations(app: &App, reports: &[&crate::model::Report]) -> Vec<String> {
     if reports.len() < 2 {
         return Vec::new();
     }
@@ -796,7 +796,7 @@ pub fn expectations(app: &App, reports: &[&crate::model::Report]) -> Vec<String>
 }
 
 /// The run `r` names, with its rows.
-pub fn show(app: &App, r: &RunRef) -> Result<Profile> {
+pub(crate) fn show(app: &App, r: &RunRef) -> Result<Profile> {
     let path = app.store().resolve(&r.0)?;
     let run = crate::store::runs::load_path(&path)?;
     Ok(Profile {
@@ -837,7 +837,7 @@ impl CommandOutput for RemovedRuns {
 }
 
 /// The ids of the stored runs (or proves) `refs` name (a file outside the store is refused).
-pub fn stored_ids(app: &App, refs: &[RunRef]) -> Result<Vec<String>> {
+pub(crate) fn stored_ids(app: &App, refs: &[RunRef]) -> Result<Vec<String>> {
     let store = app.store();
     let mut ids: Vec<String> = Vec::new();
     // A run named twice (`show --rm X X`, an id and `last`) is one run: once in the result.
@@ -882,7 +882,7 @@ pub fn stored_ids(app: &App, refs: &[RunRef]) -> Result<Vec<String>> {
 }
 
 /// Delete the stored runs `refs` name; returns their ids.
-pub fn rm(app: &App, refs: &[RunRef]) -> Result<RemovedRuns> {
+pub(crate) fn rm(app: &App, refs: &[RunRef]) -> Result<RemovedRuns> {
     let ids = stored_ids(app, refs)?;
     let store = app.store();
     let mut removed = Vec::with_capacity(ids.len());
@@ -909,7 +909,7 @@ pub fn rm(app: &App, refs: &[RunRef]) -> Result<RemovedRuns> {
 }
 
 /// How long runs stay in the trash (`<data>/trash/`) before [`trash`] removes them for good.
-pub const TRASH_KEEP: std::time::Duration = std::time::Duration::from_secs(7 * 86_400);
+pub(crate) const TRASH_KEEP: std::time::Duration = std::time::Duration::from_secs(7 * 86_400);
 
 /// Runs moved to the trash by [`App::trash`]: their ids and the trash folder that holds their
 /// files, which [`App::restore`] puts back.
@@ -922,7 +922,7 @@ pub struct TrashedRuns {
 
 /// Move the stored runs `refs` name (a prove with its trial runs) into a new folder of
 /// `<data>/trash/`; folders older than [`TRASH_KEEP`] go for good.
-pub fn trash(app: &App, refs: &[RunRef]) -> Result<TrashedRuns> {
+pub(crate) fn trash(app: &App, refs: &[RunRef]) -> Result<TrashedRuns> {
     let ids = stored_ids(app, refs)?;
     let root = app.paths.data_dir.join("trash");
     empty_trash(&root, TRASH_KEEP);
@@ -932,7 +932,7 @@ pub fn trash(app: &App, refs: &[RunRef]) -> Result<TrashedRuns> {
 }
 
 /// Put runs [`trash`] moved back into the store.
-pub fn restore(app: &App, t: &TrashedRuns) -> Result<()> {
+pub(crate) fn restore(app: &App, t: &TrashedRuns) -> Result<()> {
     let root = app.paths.data_dir.join("trash");
     // A folder `trash` made: directly under `<data>/trash/`, named by a run id, no `..`.
     let named = t

@@ -1765,7 +1765,7 @@ mod tests {
     #[test]
     fn every_evidence_key_the_core_labels_is_in_the_catalog() {
         let src = include_str!("../../../oprobe-core/src/model/report.rs");
-        let from = src.find("pub fn evidence_label").unwrap();
+        let from = src.find("fn evidence_label(").unwrap();
         let table = &src[from..from + src[from..].find("_ => None,").unwrap()];
         let keys: Vec<&str> = table
             .split('"')

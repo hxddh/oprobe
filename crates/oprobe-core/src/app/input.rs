@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 /// then `set` pairs and the label (as `oprobe run`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
-pub struct ProfileRequest {
+pub(crate) struct ProfileRequest {
     /// The operator: a URL (`s3://bucket/prefix`, `lab://demo`), an operator file (`op.toml`)
     /// or a name of the config file's `[operators.NAME]`
     pub operator: String,
@@ -41,13 +41,6 @@ pub struct Safety {
     pub max_duration: Option<String>,
     /// Name the run prefix after KEY: a retried command reuses and cleans it up
     pub idempotency_key: Option<String>,
-}
-
-impl Safety {
-    /// Whether every write and delete is refused.
-    pub fn refuses_writes(&self) -> bool {
-        self.read_only
-    }
 }
 
 /// What to run.

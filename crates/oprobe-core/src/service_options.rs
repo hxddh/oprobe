@@ -67,7 +67,7 @@ fn fields_of<'de, T: Deserialize<'de>>() -> Vec<&'static str> {
 
 /// Option keys the OpenDAL service behind `scheme` accepts, or `None` for a scheme oprobe does
 /// not know the configuration of.
-pub fn accepted_keys(scheme: &str) -> Option<BTreeSet<&'static str>> {
+pub(crate) fn accepted_keys(scheme: &str) -> Option<BTreeSet<&'static str>> {
     use opendal::services::*;
     let fields = match scheme {
         #[cfg(feature = "services-s3")]
@@ -116,7 +116,10 @@ fn suggestion<'a>(key: &str, accepted: impl IntoIterator<Item = &'a str>) -> Opt
 }
 
 /// Reject option keys the service would silently ignore.
-pub fn validate_keys<'a>(scheme: &str, keys: impl IntoIterator<Item = &'a String>) -> Result<()> {
+pub(crate) fn validate_keys<'a>(
+    scheme: &str,
+    keys: impl IntoIterator<Item = &'a String>,
+) -> Result<()> {
     let Some(accepted) = accepted_keys(scheme) else {
         return Ok(());
     };

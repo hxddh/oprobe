@@ -3,7 +3,7 @@
 //! app's runs.
 //!
 //! Order: [`Rails`] (run id, prefix, read-only check, budgets) → `--dry-run` plan (callers
-//! return [`Rails::plan`] instead of measuring) → [`open`] (refuses a spent budget, arms the
+//! return `Rails::plan` instead of measuring) → opening the session (refuses a spent budget, arms the
 //! guard on the cancel token, preflight before any write) → the workload window → write
 //! verification → cleanup → interrupted marking → the report → save.
 //!
@@ -67,7 +67,7 @@ impl Rails {
 
     /// A new id, and the prefix that goes with it unless an idempotency key named the prefix:
     /// the first was taken by another run (9.10 E2).
-    pub fn remint(&mut self) {
+    pub(crate) fn remint(&mut self) {
         let own_prefix = self.run_prefix == self.run_id.run_prefix();
         self.run_id = RunId::new();
         if own_prefix {
@@ -76,7 +76,7 @@ impl Rails {
     }
 
     /// The `--dry-run` plan of measuring `profile` under these rails.
-    pub fn plan(&self, profile: &Profile) -> Plan {
+    pub(crate) fn plan(&self, profile: &Profile) -> Plan {
         crate::guard::plan(profile, &self.run_prefix, self.read_only, &self.budgets)
     }
 }
@@ -97,9 +97,9 @@ pub enum Stage {
 }
 
 /// Callback for [`Stage`]s.
-pub type StageFn = Arc<dyn Fn(Stage) + Send + Sync>;
+pub(crate) type StageFn = Arc<dyn Fn(Stage) + Send + Sync>;
 /// Adjust the run before it is saved (exit-code gates, display names, labels).
-pub type FinalizeFn = Box<dyn FnOnce(&mut Run) + Send>;
+pub(crate) type FinalizeFn = Box<dyn FnOnce(&mut Run) + Send>;
 
 /// One measurement.
 pub struct Request {
@@ -263,7 +263,7 @@ struct Swept {
 }
 
 /// The spec of measuring `profile` at `target_name` (or the profile's own URL).
-pub fn spec_of(profile: &Profile, target_name: Option<&str>) -> RunSpec {
+pub(crate) fn spec_of(profile: &Profile, target_name: Option<&str>) -> RunSpec {
     let operator_ref = target_name
         .map(str::to_owned)
         .unwrap_or_else(|| profile.operator.url.clone());
@@ -284,28 +284,6 @@ pub struct Measured {
     /// The cancel token fired (Ctrl-C, Stop, `cancel_run`, a budget).
     pub cancelled: bool,
     pub warnings: Vec<String>,
-}
-
-/// Open a session under the rails: a spent (shared) budget refuses at once, the guard is armed
-/// on `cancel`, and the preflight runs before anything is written.
-pub async fn open(
-    profile: Profile,
-    rails: &Rails,
-    guard: Option<Arc<Guard>>,
-    trace_max_requests: usize,
-    cancel: Cancel,
-    progress: ProgressFn,
-) -> Result<Session> {
-    open_with_tail_cut(
-        profile,
-        rails,
-        guard,
-        trace_max_requests,
-        cancel,
-        progress,
-        None,
-    )
-    .await
 }
 
 async fn open_with_tail_cut(

@@ -64,13 +64,13 @@ const VALID_ON_BROKEN_RUNS: &[&str] = &[
 ];
 
 /// The share of the effect a limit model must explain for `high` confidence (T8).
-pub const HIGH_EXPLAINS_RATIO: f64 = 0.7;
+pub(crate) const HIGH_EXPLAINS_RATIO: f64 = 0.7;
 
 /// What the remedy at `path` costs besides what it fixes, when it costs something (9.4): its
 /// key (`cache`, `tail_cut` or `concurrent_chunks`, the app's `tradeoff.*` catalog entries)
 /// and the note in words. `prove` measures the cost: requests per operation and bytes moved
 /// per byte read.
-pub fn trade_off(path: &str) -> Option<(&'static str, &'static str)> {
+pub(crate) fn trade_off(path: &str) -> Option<(&'static str, &'static str)> {
     if path.starts_with("layers.cache") {
         Some((
             "cache",
@@ -92,14 +92,14 @@ pub fn trade_off(path: &str) -> Option<(&'static str, &'static str)> {
 }
 
 /// How [`remedy`] appends a trade-off note to the remedy's sentence.
-pub fn with_trade_off(text: &str, note: &str) -> String {
+pub(crate) fn with_trade_off(text: &str, note: &str) -> String {
     format!("{text}; trade-off: {note}")
 }
 
 /// The remedy of `code` (`variant` picks between the two paths of `small_ranges` and
 /// `cold_connections`): the path, the OpenDAL API, whether prove sizes it, and the sentence,
 /// with the remedy's trade-off when it has one (9.7: the JSON did not carry it).
-pub fn remedy(code: &str, variant: Option<&str>) -> Remedy {
+pub(crate) fn remedy(code: &str, variant: Option<&str>) -> Remedy {
     let r = |path: Option<&str>, with: &[&str], opendal: &str, sized: bool, text: &str| Remedy {
         path: path.map(str::to_owned),
         with: with.iter().map(|s| (*s).to_owned()).collect(),
@@ -335,12 +335,15 @@ fn slowest_ops(run: &Run, ids: impl IntoIterator<Item = u64>) -> Vec<u64> {
 /// divided between the request stages in proportion to what its requests spent in each. 9.2
 /// summed the request rows instead, which have no row for an operation that waited before its
 /// first request: a run whose time was 97 % queue printed "slowest 1 %: server 99 %".
-pub fn tail_split(run: &Run) -> Vec<(&'static str, f64)> {
+pub(crate) fn tail_split(run: &Run) -> Vec<(&'static str, f64)> {
     tail_split_of(run, run.ops.iter().filter(|o| o.t_us >= 0).collect())
 }
 
 /// [`tail_split`] of `ops`, operations of `run` (a time range's, 9.9 O1).
-pub fn tail_split_of(run: &Run, mut ops: Vec<&crate::model::OpRow>) -> Vec<(&'static str, f64)> {
+pub(crate) fn tail_split_of(
+    run: &Run,
+    mut ops: Vec<&crate::model::OpRow>,
+) -> Vec<(&'static str, f64)> {
     if ops.is_empty() {
         return Vec::new();
     }
@@ -462,7 +465,7 @@ fn same_finding(a: HypothesisKind, b: HypothesisKind) -> bool {
 }
 
 /// Client CPU busy share of its cores.
-pub fn client_busy_ratio(r: &Report) -> f64 {
+pub(crate) fn client_busy_ratio(r: &Report) -> f64 {
     let p = &r.self_stats.process;
     r.self_stats
         .cpu_ratio
@@ -474,7 +477,7 @@ pub fn client_busy_ratio(r: &Report) -> f64 {
 /// fails a write larger than `layers.throttle.burst` with that kind before it sends a byte.
 /// These are failures like any other, not throttling (9.2 dropped them from both, and a run
 /// in which every write failed had no finding at all).
-pub fn refused_by_client(r: &Report) -> u64 {
+pub(crate) fn refused_by_client(r: &Report) -> u64 {
     if r.resilience.throttled_responses > 0 {
         return 0;
     }
@@ -529,7 +532,7 @@ fn failure_classes(r: &Report) -> Vec<(&str, u64)> {
 }
 
 /// Operations that failed for a reason other than the service's throttling (T10).
-pub fn non_throttle_failures(r: &Report) -> u64 {
+pub(crate) fn non_throttle_failures(r: &Report) -> u64 {
     r.summary
         .failed_ops
         .saturating_sub(throttled_out_of_retries(r))
@@ -847,7 +850,7 @@ fn throttle_family(c: &Ctx) -> (Option<Finding>, bool) {
 /// Evidence value of the share of operation time a finding costs (retry backoff for the
 /// throttle family, the stragglers' wait beyond a typical request for `tail_stragglers`): it
 /// orders findings of one severity.
-pub const COST_KEY: &str = "time_cost_ratio";
+pub(crate) const COST_KEY: &str = "time_cost_ratio";
 
 /// Backoff share of operation time from which throttling is critical.
 const CRITICAL_BACKOFF_RATIO: f64 = 0.5;
@@ -858,7 +861,11 @@ const WARNING_BACKOFF_RATIO: f64 = 0.05;
 /// operations failed out of retries than the run allows, or when half the operation time is
 /// retry backoff; a warning when some operations failed or the backoff is a noticeable share;
 /// otherwise informational (a few 429/503 that retries absorbed at no cost).
-pub fn throttle_severity(failed_ratio: f64, backoff_share: f64, max_error_ratio: f64) -> Severity {
+pub(crate) fn throttle_severity(
+    failed_ratio: f64,
+    backoff_share: f64,
+    max_error_ratio: f64,
+) -> Severity {
     if failed_ratio > max_error_ratio || backoff_share >= CRITICAL_BACKOFF_RATIO {
         Severity::Critical
     } else if failed_ratio > 0.0 || backoff_share >= WARNING_BACKOFF_RATIO {
@@ -881,7 +888,7 @@ fn cost_ratio(f: &Finding) -> f64 {
 /// Most severe first; within one severity, a saturated client first (it makes the others'
 /// timing unreliable), then the costliest (a stable sort: findings that estimate no cost keep
 /// their order).
-pub fn rank(findings: &mut [Finding]) {
+pub(crate) fn rank(findings: &mut [Finding]) {
     let client = |f: &Finding| f.code == "client_bound";
     findings.sort_by(|a, b| {
         b.severity
@@ -1070,7 +1077,7 @@ fn remedy_setup(r: &Report) -> TailCutSetup {
 
 /// The retry backoff prove pairs with `layers.tail_cut` (µs): a cut request is re-issued at
 /// once, not after OpenDAL's default 1 s.
-pub const TAIL_CUT_REISSUE_US: u64 = 20_000;
+pub(crate) const TAIL_CUT_REISSUE_US: u64 = 20_000;
 
 /// Whether request `q` spent most of its time waiting for its first byte from the server.
 /// Through a transport the layer only wraps (`keep_http_transport`), connecting and sending
@@ -1867,7 +1874,7 @@ fn excess_latency_ms(f: &Finding) -> Option<f64> {
 }
 
 /// All findings of a run, one per code, most severe first, with each remedy's next command.
-pub fn derive(run: &Run) -> Vec<Finding> {
+pub(crate) fn derive(run: &Run) -> Vec<Finding> {
     let r = &run.report;
     let c = Ctx {
         run,
@@ -1928,7 +1935,7 @@ pub fn derive(run: &Run) -> Vec<Finding> {
 /// (goodput): `p99` for an in-flight or rate limit. Capping the requests in flight takes the
 /// throttled operations' retry backoffs out of the tail, but cannot raise goodput while spare
 /// workers already keep the service at its limit.
-pub fn proof_objective(code: &str) -> Option<&'static str> {
+pub(crate) fn proof_objective(code: &str) -> Option<&'static str> {
     matches!(code, "throttling" | "rate_limit").then_some("p99")
 }
 
@@ -1936,7 +1943,7 @@ pub fn proof_objective(code: &str) -> Option<&'static str> {
 /// on) when the remedy is a change of the operator, else where to look. A remedy that is not a
 /// layer (`key_limit`: the key layout; a bandwidth cap on reads) has nothing to prove: the
 /// hot keys and the cap are in `show --detail`.
-pub fn next_command(run_id: &str, f: &Finding) -> String {
+pub(crate) fn next_command(run_id: &str, f: &Finding) -> String {
     match f.code.as_str() {
         "errors" if f.remedy.path.is_none() => format!("oprobe show {run_id} --by api"),
         _ if !f.remedy.provable() => format!("oprobe show {run_id} --detail"),
@@ -1951,7 +1958,7 @@ pub fn next_command(run_id: &str, f: &Finding) -> String {
 /// failed than the SLA allows for reasons other than throttling — T10), or it is partial and
 /// too short to judge.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Validity {
+pub(crate) struct Validity {
     pub invalid: Option<String>,
     /// Performance findings are suppressed.
     pub suppress: bool,
@@ -1960,7 +1967,7 @@ pub struct Validity {
 impl Validity {
     /// Why the run cannot be judged on performance (invalid, or partial and too short), or
     /// `None` for a run that can: `prove` refuses such a run, and no finding suggests it.
-    pub fn unjudged(&self, r: &Report) -> Option<String> {
+    pub(crate) fn unjudged(&self, r: &Report) -> Option<String> {
         if let Some(why) = &self.invalid {
             return Some(why.clone());
         }
@@ -1975,7 +1982,7 @@ impl Validity {
 }
 
 /// The run's [`Validity`].
-pub fn run_validity(r: &Report) -> Validity {
+pub(crate) fn run_validity(r: &Report) -> Validity {
     let s = &r.summary;
     let window = r.run.window_s;
     let failed = non_throttle_failures(r);
@@ -2016,7 +2023,7 @@ pub fn run_validity(r: &Report) -> Validity {
 /// cannot be judged, and `invalid_run` says why. It leads, and no finding suggests `prove`
 /// (which refuses such a run): a limit seen in a broken run is a lead, not a remedy to size.
 /// Idempotent.
-pub fn validity(r: &Report, findings: Vec<Finding>) -> (Vec<Finding>, Validity) {
+pub(crate) fn validity(r: &Report, findings: Vec<Finding>) -> (Vec<Finding>, Validity) {
     let v = run_validity(r);
     let mut out: Vec<Finding> = findings
         .into_iter()

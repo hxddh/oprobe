@@ -31,7 +31,7 @@ pub const REPORT_SCHEMA: &str = "oprobe.report/7";
 /// fractions (0–1, shown as a percentage) and multipliers; `_count` counts (also a
 /// count per something, e.g. `peak_inflight_per_op_count`, and maps of counts like
 /// `status_count`); `_mean` fractional means of counts (`inflight_mean`, v4 §4).
-pub const UNIT_SUFFIXES: &[&str] = &[
+pub(crate) const UNIT_SUFFIXES: &[&str] = &[
     "_us", "_ms", "_s", "_bytes", "_mib", "_gib", "_bps", "_per_s", "_pp", "_ratio", "_count",
     "_mean", "_days",
 ];
@@ -44,7 +44,7 @@ pub const UNIT_SUFFIXES: &[&str] = &[
 /// (`p99_ms.estimate`);
 /// and values whose unit is a sibling `unit` field (`Expectation`, gate checks, tune deltas:
 /// `predicted`, `lo`, `hi`, `baseline`, `candidate`, watch SLO `value` and `limit`).
-pub const UNITLESS_FIELDS: &[&str] = &[
+pub(crate) const UNITLESS_FIELDS: &[&str] = &[
     "id",
     "op_ids",
     "slowest",
@@ -75,7 +75,7 @@ pub const UNITLESS_FIELDS: &[&str] = &[
 ];
 
 /// Whether a numeric report field name follows the unit rule.
-pub fn has_unit(name: &str) -> bool {
+pub(crate) fn has_unit(name: &str) -> bool {
     UNIT_SUFFIXES.iter().any(|s| name.ends_with(s))
         || UNITLESS_FIELDS.contains(&name)
         || name.ends_with("_id")
@@ -143,7 +143,7 @@ pub struct Report {
 
 impl Report {
     /// The most severe finding (info when there are none).
-    pub fn worst_severity(&self) -> Severity {
+    pub(crate) fn worst_severity(&self) -> Severity {
         self.findings
             .iter()
             .map(|f| f.severity)
@@ -152,7 +152,7 @@ impl Report {
     }
 
     /// Goodput: successful operations per second (failed operations never count).
-    pub fn good_ops_per_s(&self) -> f64 {
+    pub(crate) fn good_ops_per_s(&self) -> f64 {
         let s = &self.summary;
         if self.run.window_s > 0.0 {
             s.ops.saturating_sub(s.failed_ops) as f64 / self.run.window_s
@@ -165,7 +165,7 @@ impl Report {
     /// the rate of an open loop), to look for the ceiling. `None` when the run found
     /// something, stopped early, is a trace, or ran in process (`memory://` has no ceiling to
     /// find, 9.8 U1).
-    pub fn ceiling_spec(&self) -> Option<super::spec::RunSpec> {
+    pub(crate) fn ceiling_spec(&self) -> Option<super::spec::RunSpec> {
         if !self.findings.is_empty()
             || self.run.partial.is_some()
             || self.is_trace()
@@ -214,7 +214,7 @@ impl Report {
 
     /// Parse a report from JSON: a bare report, a `{"report": …}` command result, or a
     /// `{"kind":"report", …}` run-file line. Other schemas are rejected with a clear error.
-    pub fn from_json_value(mut v: serde_json::Value) -> anyhow::Result<Self> {
+    pub(crate) fn from_json_value(mut v: serde_json::Value) -> anyhow::Result<Self> {
         if v.get("schema").is_none()
             && let Some(inner) = v.get_mut("report")
         {
@@ -346,17 +346,8 @@ pub enum RunSource {
     Trace,
 }
 
-impl RunSource {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Run => "run",
-            Self::Trace => "trace",
-        }
-    }
-}
-
 /// What a production trace's report shows where a run shows its workload preset.
-pub const TRACE_WORKLOAD_LABEL: &str = "production trace";
+pub(crate) const TRACE_WORKLOAD_LABEL: &str = "production trace";
 
 /// Why a run stopped before its configured end.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -372,7 +363,7 @@ pub enum PartialReason {
 }
 
 impl PartialReason {
-    pub fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Interrupted => "interrupted",
             Self::Budget => "budget",
@@ -381,7 +372,7 @@ impl PartialReason {
     }
 
     /// `interrupted` / `stopped by a budget` / `stopped by an error`.
-    pub fn describe(self) -> &'static str {
+    pub(crate) fn describe(self) -> &'static str {
         match self {
             Self::Interrupted => "interrupted",
             Self::Budget => "stopped by a budget",
@@ -408,7 +399,7 @@ pub struct HostInfo {
 }
 
 impl HostInfo {
-    pub fn current() -> Self {
+    pub(crate) fn current() -> Self {
         Self {
             os: std::env::consts::OS.to_owned(),
             arch: std::env::consts::ARCH.to_owned(),
@@ -551,7 +542,7 @@ impl VerdictLevel {
 
     /// How text output names the level: `OK`, `Review`, `Attention`, `Critical` (JSON keeps
     /// [`Self::as_str`]).
-    pub fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Ok => "OK",
             Self::Review => "Review",
@@ -613,22 +604,6 @@ impl From<&crate::analysis::diagnosis::TimeShares> for StageShares {
             retry_ratio: s.retry,
             client_ratio: s.client,
         }
-    }
-}
-
-impl StageShares {
-    /// `(name, ratio)` in display order.
-    pub fn parts(&self) -> [(&'static str, f64); 8] {
-        [
-            ("queue", self.queue_ratio),
-            ("cache", self.cache_ratio),
-            ("connect", self.connect_ratio),
-            ("upload", self.upload_ratio),
-            ("server", self.server_ratio),
-            ("download", self.download_ratio),
-            ("retry", self.retry_ratio),
-            ("client", self.client_ratio),
-        ]
     }
 }
 
@@ -708,7 +683,7 @@ pub struct Heatmap {
 }
 
 /// Fixed log-scale latency bucket bounds (ms): comparable across runs.
-pub const HEATMAP_LATENCY_BOUNDS_MS: [f64; 20] = [
+pub(crate) const HEATMAP_LATENCY_BOUNDS_MS: [f64; 20] = [
     0.0, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1_000.0, 2_000.0,
     5_000.0, 10_000.0, 20_000.0, 50_000.0, 100_000.0,
 ];
@@ -728,7 +703,7 @@ const _: () = {
 
 impl Heatmap {
     /// At most `max_columns` time buckets of whole seconds over `window_s`.
-    pub fn from_ops(ops: &[super::OpRow], window_s: f64, max_columns: usize) -> Self {
+    pub(crate) fn from_ops(ops: &[super::OpRow], window_s: f64, max_columns: usize) -> Self {
         let window = window_s.max(0.0);
         let width = (window / max_columns.max(1) as f64).ceil().max(1.0);
         let n_t = ((window / width).ceil() as usize).max(1);
@@ -751,7 +726,7 @@ impl Heatmap {
     /// The heatmap of the interval sketches (every operation, not the sampled rows; design v5
     /// §3, M11): at most `max_columns` time buckets of whole seconds over `window_s`. `None`
     /// when the timeline carries no per-interval counts.
-    pub fn from_timeline(
+    pub(crate) fn from_timeline(
         timeline: &[TimelinePoint],
         window_s: f64,
         max_columns: usize,
@@ -822,7 +797,7 @@ pub struct Remedy {
 
 impl Remedy {
     /// `oprobe prove` can test this remedy (it changes the operator).
-    pub fn provable(&self) -> bool {
+    pub(crate) fn provable(&self) -> bool {
         self.path.is_some()
     }
 }
@@ -848,7 +823,7 @@ impl Evidence {
     /// The named values for people (P2-8): a label without the unit suffix and the value in
     /// its unit — ratios as percentages, times as ms/s, sizes in bytes units, counts as whole
     /// numbers.
-    pub fn labelled(&self) -> Vec<(String, String)> {
+    pub(crate) fn labelled(&self) -> Vec<(String, String)> {
         self.values
             .iter()
             .map(|(k, v)| evidence_label(k, *v))
@@ -857,7 +832,7 @@ impl Evidence {
 }
 
 /// `throttled_request_ratio` = 0.047 → (`Throttled requests`, `4.7%`).
-pub fn evidence_label(key: &str, v: f64) -> (String, String) {
+pub(crate) fn evidence_label(key: &str, v: f64) -> (String, String) {
     use crate::util::{fmt_bytes, fmt_ms};
     let known: Option<&str> = match key {
         "throttled_request_ratio" => Some("Throttled requests"),
@@ -983,7 +958,7 @@ fn pct(p: f64) -> String {
 
 /// `12345.6` → `12 346` (narrow no-break spaces between groups of three, `decimals` after the
 /// point): the number format of evidence values, also used in evidence texts.
-pub fn group_thousands(v: f64, decimals: usize) -> String {
+pub(crate) fn group_thousands(v: f64, decimals: usize) -> String {
     let s = format!("{:.*}", decimals, v.abs());
     let (int, frac) = s.split_once('.').map_or((s.as_str(), ""), |(a, b)| (a, b));
     let mut out = String::new();

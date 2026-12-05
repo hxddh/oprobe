@@ -4,15 +4,14 @@
 //! `invalid_run`); a test also scans the engine's source for code literals. Lookups accept `-`
 //! and `_` interchangeably.
 
-use schemars::JsonSchema;
-use serde::Serialize;
-
 use crate::analysis::diagnosis::Severity;
+#[cfg(test)]
 use crate::model::Remedy;
 
 /// Documentation of one finding code.
-#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
-pub struct FindingDoc {
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FindingDoc {
     /// Stable code as it appears in `report.findings[].code`.
     pub code: &'static str,
     pub title: &'static str,
@@ -26,6 +25,8 @@ pub struct FindingDoc {
     pub remedy: Remedy,
 }
 
+// `title`, `meaning` and `causes` document the code; the catalog tests read them.
+#[cfg_attr(not(test), allow(dead_code))]
 struct Entry {
     code: &'static str,
     title: &'static str,
@@ -167,10 +168,12 @@ const ENTRIES: &[Entry] = &[
     },
 ];
 
+#[cfg(test)]
 fn norm(code: &str) -> String {
     code.trim().to_ascii_lowercase().replace('-', "_")
 }
 
+#[cfg(test)]
 fn doc(e: &Entry) -> FindingDoc {
     FindingDoc {
         code: e.code,
@@ -183,7 +186,8 @@ fn doc(e: &Entry) -> FindingDoc {
 }
 
 /// Every documented finding code, in catalog order.
-pub fn all() -> Vec<FindingDoc> {
+#[cfg(test)]
+pub(crate) fn all() -> Vec<FindingDoc> {
     ENTRIES.iter().map(doc).collect()
 }
 
@@ -193,7 +197,8 @@ pub fn codes() -> Vec<&'static str> {
 }
 
 /// Look up a finding code (`-` and `_` are interchangeable, case-insensitive).
-pub fn get(code: &str) -> Option<FindingDoc> {
+#[cfg(test)]
+pub(crate) fn get(code: &str) -> Option<FindingDoc> {
     let n = norm(code);
     ENTRIES.iter().find(|e| norm(e.code) == n).map(doc)
 }

@@ -8,7 +8,7 @@ use crate::report::style::{dim, red, yellow};
 use crate::trace::Phase;
 use crate::util::fmt_ms;
 
-pub struct LiveLine {
+pub(crate) struct LiveLine {
     total: Duration,
     started: Instant,
     state: Mutex<(usize, bool)>,
@@ -17,7 +17,7 @@ pub struct LiveLine {
 const SPIN: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
 impl LiveLine {
-    pub fn new(total: Duration) -> Self {
+    pub(crate) fn new(total: Duration) -> Self {
         Self {
             total,
             started: Instant::now(),
@@ -35,7 +35,7 @@ impl LiveLine {
             .max(40)
     }
 
-    pub fn update(&self, p: Progress) {
+    pub(crate) fn update(&self, p: Progress) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         // Through `stderr_text`: a terminal that went away stops the command, instead of being
         // drawn to for the rest of the run.
@@ -95,7 +95,7 @@ impl LiveLine {
         }
     }
 
-    pub fn finish(&self) {
+    pub(crate) fn finish(&self) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.1 = true;
         crate::output::stderr_text("\r\x1b[2K");

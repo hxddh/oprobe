@@ -6,28 +6,30 @@
 //! file is written atomically (temporary file + rename).
 //!
 //! Permissions (design v5 §5, S5): on unix every file oprobe writes here is created `0600` and
-//! every directory it creates `0700` ([`private_file`], [`create_private_dir_all`]): the config
+//! every directory it creates `0700` (`private_file`, `create_private_dir_all`): the config
 //! may hold inline secrets, and run files name buckets, endpoints and object keys.
 
-pub mod config;
+pub(crate) mod config;
 pub mod pending;
 pub mod runfile;
 pub mod runs;
-pub mod target_id;
+pub(crate) mod target_id;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
-pub use config::{ConfigFile, Defaults};
-pub use runs::{RunStore, RunSummary, read_run_file, resolve_run, write_run_file};
-pub use target_id::TargetId;
+pub use config::ConfigFile;
+pub(crate) use config::Defaults;
+pub(crate) use runs::RunStore;
+pub use runs::{RunSummary, read_run_file, write_run_file};
+pub(crate) use target_id::TargetId;
 
 /// Environment variable overriding the config file path.
-pub const ENV_CONFIG: &str = "OPROBE_CONFIG";
+pub(crate) const ENV_CONFIG: &str = "OPROBE_CONFIG";
 /// Environment variable overriding the data directory.
-pub const ENV_DATA_DIR: &str = "OPROBE_DATA_DIR";
+pub(crate) const ENV_DATA_DIR: &str = "OPROBE_DATA_DIR";
 
 /// Where oprobe keeps its files.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,19 +67,19 @@ impl Paths {
         }
     }
 
-    pub fn runs_dir(&self) -> PathBuf {
+    pub(crate) fn runs_dir(&self) -> PathBuf {
         self.data_dir.join("runs")
     }
 
     /// The run store under this data directory.
-    pub fn run_store(&self) -> RunStore {
+    pub(crate) fn run_store(&self) -> RunStore {
         RunStore::new(self.runs_dir())
     }
 }
 
 /// Write `bytes` to `path` atomically: a temporary file in the same directory, flushed and
 /// synced, then renamed over `path`. Parent directories are created.
-pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let dir = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
         _ => PathBuf::from("."),
@@ -111,7 +113,7 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
 /// the file it points to, and keeping that file's permissions. 9.3.3's `--save` replaced a
 /// symlinked `op.toml` (the one under version control was never updated) with a file of its
 /// own, and reset the mode of every file it edited to `0600`.
-pub fn atomic_replace(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn atomic_replace(path: &Path, bytes: &[u8]) -> Result<()> {
     let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let perms = std::fs::metadata(&target).ok().map(|m| m.permissions());
     atomic_write(&target, bytes)?;
@@ -126,7 +128,7 @@ pub fn atomic_replace(path: &Path, bytes: &[u8]) -> Result<()> {
 /// on unix).
 /// [`private_file`] that refuses a file that already exists (`AlreadyExists`): a name that must
 /// belong to one writer, such as a run's marker (9.10 E2).
-pub fn private_file_new(path: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn private_file_new(path: &Path) -> std::io::Result<std::fs::File> {
     let mut o = std::fs::OpenOptions::new();
     o.read(true).write(true).create_new(true);
     #[cfg(unix)]
@@ -137,7 +139,7 @@ pub fn private_file_new(path: &Path) -> std::io::Result<std::fs::File> {
     o.open(path)
 }
 
-pub fn private_file(path: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn private_file(path: &Path) -> std::io::Result<std::fs::File> {
     let mut o = std::fs::OpenOptions::new();
     o.read(true).write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -157,7 +159,7 @@ pub fn private_file(path: &Path) -> std::io::Result<std::fs::File> {
 
 /// `create_dir_all`, with the directories it creates accessible to their owner only (`0700`
 /// on unix). Existing directories keep their permissions.
-pub fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
     let mut b = std::fs::DirBuilder::new();
     b.recursive(true);
     #[cfg(unix)]
@@ -166,11 +168,6 @@ pub fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
         b.mode(0o700);
     }
     b.create(dir)
-}
-
-/// Write a small secret (a token) to `path`: `0600`, atomically.
-pub fn write_secret(path: &Path, secret: &str) -> Result<()> {
-    atomic_write(path, secret.as_bytes())
 }
 
 #[cfg(test)]

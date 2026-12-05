@@ -16,7 +16,7 @@ use crate::guard::Guard;
 use crate::report::style::dim;
 
 /// What one CLI measurement needs besides the profile.
-pub struct Opts<'a> {
+pub(crate) struct Opts<'a> {
     pub target_name: Option<String>,
     /// The operator as given (the spec's `operator_ref`; default: the target name or URL).
     pub operator_ref: Option<String>,
@@ -33,7 +33,7 @@ pub struct Opts<'a> {
 
 /// Measure `profile` once through the pipeline and save the run (unless `--no-save`). A budget
 /// breach saves the partial run and returns its error (exit 4).
-pub async fn measure(ctx: &Ctx, profile: Profile, o: Opts<'_>) -> Result<Measured> {
+pub(crate) async fn measure(ctx: &Ctx, profile: Profile, o: Opts<'_>) -> Result<Measured> {
     let m = measure_to_breach(ctx, profile, o).await?;
     match &m.breach {
         Some(b) => Err(b.to_error()),
@@ -44,7 +44,11 @@ pub async fn measure(ctx: &Ctx, profile: Profile, o: Opts<'_>) -> Result<Measure
 /// [`measure`], with a budget breach returned in [`Measured::breach`] next to the partial run
 /// (saved) instead of as an error: `oprobe run` prints what was measured before the budget ran
 /// out, as it does after Ctrl-C.
-pub async fn measure_to_breach(ctx: &Ctx, profile: Profile, o: Opts<'_>) -> Result<Measured> {
+pub(crate) async fn measure_to_breach(
+    ctx: &Ctx,
+    profile: Profile,
+    o: Opts<'_>,
+) -> Result<Measured> {
     let total_s = profile.workload.duration.get().as_secs_f64();
     let trial = o.parent_id.is_some();
     let (progress, line) = if trial {

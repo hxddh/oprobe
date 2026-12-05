@@ -55,7 +55,7 @@ impl LabOutput {
 }
 
 /// `oprobe lab`: start the server (it serves until the returned handle is dropped).
-pub async fn lab(a: LabRequest) -> Result<crate::lab::LabHandle> {
+pub(crate) async fn lab(a: LabRequest) -> Result<crate::lab::LabHandle> {
     use crate::lab::{LabConfig, LabServer, lab_ca_pem};
     if let Some(p) = &a.write_ca {
         write_file(p, lab_ca_pem())?;

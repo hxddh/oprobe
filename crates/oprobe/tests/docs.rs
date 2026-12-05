@@ -379,7 +379,8 @@ fn messages_name_only_flags_that_exist() {
     }
     for f in files {
         let src = std::fs::read_to_string(&f).unwrap();
-        let src = src.split("#[cfg(test)]").next().unwrap_or("");
+        // Up to the test module (test-only items above it are scanned too).
+        let src = src.split("#[cfg(test)]\nmod ").next().unwrap_or("");
         for line in src.lines() {
             let code = line.trim_start();
             if code.starts_with("//") || code.starts_with("#[") {

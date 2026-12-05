@@ -92,7 +92,8 @@ impl RunSummary {
 
 /// Encode a run as `oprobe.run/7` in memory (tests and small exports; the store streams to
 /// disk with [`super::runfile::write_run`]).
-pub fn encode_run(run: &Run) -> Result<Vec<u8>> {
+#[cfg(test)]
+pub(crate) fn encode_run(run: &Run) -> Result<Vec<u8>> {
     let dir = tempdir_for_encode()?;
     let path = dir.join("run.oprobe");
     super::runfile::write_run(&path, run)?;
@@ -101,6 +102,7 @@ pub fn encode_run(run: &Run) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+#[cfg(test)]
 fn tempdir_for_encode() -> Result<PathBuf> {
     let d = std::env::temp_dir().join(format!(
         "oprobe-encode-{}-{}",
@@ -113,7 +115,7 @@ fn tempdir_for_encode() -> Result<PathBuf> {
 
 /// Decode an `oprobe.run/7` stream (other versions are refused with a hint; a damaged or
 /// truncated file of this version says so, not that it is of another version).
-pub fn decode_run(r: impl Read) -> Result<Run> {
+pub(crate) fn decode_run(r: impl Read) -> Result<Run> {
     super::runfile::read_run(r).map_err(|e| {
         let msg = format!("{e:#}");
         let invalid = |hint: &str| -> anyhow::Error {
@@ -164,11 +166,6 @@ pub fn read_run_file(path: &Path) -> Result<Run> {
     decode_run(f).with_context(|| format!("cannot read run file `{}`", path.display()))
 }
 
-/// Resolve a RUNREF in the default store (`$OPROBE_DATA_DIR` or the platform data dir).
-pub fn resolve_run(r: &str) -> Result<PathBuf> {
-    super::Paths::resolve(None).run_store().resolve(r)
-}
-
 /// Runs under one directory.
 #[derive(Clone, Debug)]
 pub struct RunStore {
@@ -176,11 +173,11 @@ pub struct RunStore {
 }
 
 impl RunStore {
-    pub fn new(dir: impl Into<PathBuf>) -> Self {
+    pub(crate) fn new(dir: impl Into<PathBuf>) -> Self {
         Self { dir: dir.into() }
     }
 
-    pub fn dir(&self) -> &Path {
+    pub(crate) fn dir(&self) -> &Path {
         &self.dir
     }
 
@@ -193,7 +190,7 @@ impl RunStore {
     }
 
     /// Save a run (file + sidecar). Returns the run file path.
-    pub fn save(&self, run: &Run) -> Result<PathBuf> {
+    pub(crate) fn save(&self, run: &Run) -> Result<PathBuf> {
         let id = run.id();
         anyhow::ensure!(RunId::parse(id).is_some(), "invalid run id `{id}`");
         let path = self.run_path(id);
@@ -209,7 +206,7 @@ impl RunStore {
     /// Save a run whose rows were streamed to its run file during the run
     /// ([`super::runfile::RunFileStream`]): the report is appended and the file moved into
     /// place; `run.ops` / `run.reqs` (the in-memory sample) are not written again.
-    pub fn save_streamed(
+    pub(crate) fn save_streamed(
         &self,
         run: &Run,
         stream: &super::runfile::RunFileStream,
@@ -231,7 +228,7 @@ impl RunStore {
     }
 
     /// Ids of stored runs, oldest first.
-    pub fn ids(&self) -> Result<Vec<String>> {
+    pub(crate) fn ids(&self) -> Result<Vec<String>> {
         let rd = match std::fs::read_dir(&self.dir) {
             Ok(rd) => rd,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -252,7 +249,7 @@ impl RunStore {
     }
 
     /// Summaries of stored runs, newest first (sidecars are rebuilt when missing).
-    pub fn list(&self) -> Result<Vec<RunSummary>> {
+    pub(crate) fn list(&self) -> Result<Vec<RunSummary>> {
         let mut out = Vec::new();
         for id in self.ids()?.into_iter().rev() {
             let side = self.sidecar_path(&id);
@@ -295,7 +292,7 @@ impl RunStore {
 
     /// Resolve a RUNREF: a run id, a unique id prefix, `last`, `last~N`, a label (newest run
     /// with it), or a path to a `.oprobe` / report `.json` file.
-    pub fn resolve(&self, r: &str) -> Result<PathBuf> {
+    pub(crate) fn resolve(&self, r: &str) -> Result<PathBuf> {
         let unknown = |msg: String| -> anyhow::Error {
             OprobeError::new(ErrorCode::UsageUnknownRun, msg)
                 .with_hint("list runs with `oprobe show --list`")
@@ -411,7 +408,7 @@ impl RunStore {
     }
 
     /// Delete a stored run (file and sidecar; stored proves keep standing on their own).
-    pub fn delete(&self, id: &str) -> Result<()> {
+    pub(crate) fn delete(&self, id: &str) -> Result<()> {
         let p = self.run_path(id);
         std::fs::remove_file(&p).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
@@ -428,7 +425,7 @@ impl RunStore {
     }
 
     /// Ids of the runs the user made (not prove trials), oldest first.
-    pub fn top_level_ids(&self) -> Result<Vec<String>> {
+    pub(crate) fn top_level_ids(&self) -> Result<Vec<String>> {
         let mut v: Vec<String> = self
             .list()?
             .into_iter()
@@ -440,7 +437,7 @@ impl RunStore {
     }
 
     /// Ids of the trial runs of prove `parent`.
-    pub fn children(&self, parent: &str) -> Result<Vec<String>> {
+    pub(crate) fn children(&self, parent: &str) -> Result<Vec<String>> {
         Ok(self
             .list()?
             .into_iter()
@@ -454,7 +451,7 @@ impl RunStore {
     }
 
     /// Save the result of a prove (`<id>.prove.json`).
-    pub fn save_prove(&self, id: &str, result: &serde_json::Value) -> Result<PathBuf> {
+    pub(crate) fn save_prove(&self, id: &str, result: &serde_json::Value) -> Result<PathBuf> {
         anyhow::ensure!(RunId::parse(id).is_some(), "invalid prove id `{id}`");
         let path = self.prove_path(id);
         super::atomic_write(&path, serde_json::to_string_pretty(result)?.as_bytes())?;
@@ -482,7 +479,7 @@ impl RunStore {
     }
 
     /// Ids of stored proves, oldest first.
-    pub fn prove_ids(&self) -> Result<Vec<String>> {
+    pub(crate) fn prove_ids(&self) -> Result<Vec<String>> {
         let rd = match std::fs::read_dir(&self.dir) {
             Ok(rd) => rd,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -502,7 +499,7 @@ impl RunStore {
 
     /// Resolve a prove reference: a `.prove.json` path, `last-prove`, an exact `prove_id`, or
     /// an unambiguous `prove_id` prefix (when no stored run matches `r`).
-    pub fn resolve_prove(&self, r: &str) -> Result<Option<PathBuf>> {
+    pub(crate) fn resolve_prove(&self, r: &str) -> Result<Option<PathBuf>> {
         let r = r.trim();
         if r.is_empty() {
             return Ok(None);
@@ -574,7 +571,7 @@ impl RunStore {
     }
 
     /// Delete a stored prove and its trial runs. `false` when `id` is not a prove.
-    pub fn delete_prove(&self, id: &str) -> Result<bool> {
+    pub(crate) fn delete_prove(&self, id: &str) -> Result<bool> {
         let p = self.prove_path(id);
         if !p.is_file() {
             return Ok(false);
@@ -617,7 +614,7 @@ impl RunStore {
 
     /// Move the files of runs `ids` into `trash` (a new directory), where
     /// [`Self::restore_from`] finds them again. Nothing is deleted.
-    pub fn move_to(&self, ids: &[String], trash: &Path) -> Result<()> {
+    pub(crate) fn move_to(&self, ids: &[String], trash: &Path) -> Result<()> {
         super::create_private_dir_all(trash)
             .with_context(|| format!("cannot create `{}`", trash.display()))?;
         // All or nothing: a move that fails puts the files already moved back.
@@ -660,7 +657,7 @@ impl RunStore {
 
     /// Move every file of `trash` (made by [`Self::move_to`]) back into the store, then remove
     /// `trash`. A file the store has again meanwhile is kept and the trashed one dropped.
-    pub fn restore_from(&self, trash: &Path) -> Result<()> {
+    pub(crate) fn restore_from(&self, trash: &Path) -> Result<()> {
         super::create_private_dir_all(&self.dir)?;
         let rd = std::fs::read_dir(trash)
             .with_context(|| format!("cannot read `{}`", trash.display()))?;
@@ -723,7 +720,7 @@ fn json_document(path: &Path) -> Option<(Vec<u8>, String)> {
 
 /// Load a run file, a production trace written by `oprobe-trace` (`oprobe.trace/9`; whatever
 /// its extension: recognised by its content), or a report `.json` (without trace rows).
-pub fn load_path(path: &Path) -> Result<Run> {
+pub(crate) fn load_path(path: &Path) -> Result<Run> {
     let doc = json_document(path);
     let format = doc.as_ref().map(|(_, f)| f.clone());
     if let Some((bytes, f)) = doc.filter(|(_, f)| f.starts_with("oprobe.trace/")) {
@@ -933,7 +930,7 @@ pub(crate) mod tests {
                 super::super::runfile::Block::Segment(_) => "segment",
                 super::super::runfile::Block::Interval(_) => "interval",
                 super::super::runfile::Block::Report(_) => "report",
-                super::super::runfile::Block::Unknown(_) => "unknown",
+                super::super::runfile::Block::Unknown => "unknown",
             });
         }
         assert_eq!(kinds.first(), Some(&"header"));

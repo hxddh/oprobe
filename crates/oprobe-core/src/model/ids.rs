@@ -49,14 +49,14 @@ impl RunId {
     }
 
     /// The id of a run started at `t` with random tag `tag`.
-    pub fn at(t: SystemTime, tag: u16) -> Self {
+    pub(crate) fn at(t: SystemTime, tag: u16) -> Self {
         let rfc = crate::util::fmt_rfc3339(t); // 2026-11-20T14:30:05Z
         let d = rfc.replace(['-', ':'], ""); // 20261120T143005Z
         Self(format!("{}-{}-{tag:04x}", &d[..8], &d[9..15]))
     }
 
     /// Parse an id; `None` unless it has exactly the `YYYYMMDD-HHMMSS-xxxx` shape.
-    pub fn parse(s: &str) -> Option<Self> {
+    pub(crate) fn parse(s: &str) -> Option<Self> {
         let b = s.as_bytes();
         let ok = b.len() == 20
             && b[..8].iter().all(u8::is_ascii_digit)
@@ -69,12 +69,13 @@ impl RunId {
         ok.then(|| Self(s.to_owned()))
     }
 
-    pub fn as_str(&self) -> &str {
+    #[cfg(test)]
+    pub(crate) fn as_str(&self) -> &str {
         &self.0
     }
 
     /// The UTC start time encoded in the id (second precision).
-    pub fn started_at(&self) -> Option<SystemTime> {
+    pub(crate) fn started_at(&self) -> Option<SystemTime> {
         let s = &self.0;
         let n = |r: std::ops::Range<usize>| s.get(r)?.parse::<u32>().ok();
         crate::util::utc_time(
@@ -88,7 +89,7 @@ impl RunId {
     }
 
     /// The object prefix (relative to the target root) this run writes under.
-    pub fn run_prefix(&self) -> String {
+    pub(crate) fn run_prefix(&self) -> String {
         format!("{}{}/", crate::engine::cleanup::RUN_PREFIX, self.0)
     }
 }
@@ -120,7 +121,7 @@ impl From<RunId> for String {
 
 /// Deterministic run prefix for `--idempotency-key K`: a retried command reuses (and cleans
 /// up) the same prefix instead of leaving a second copy of its test data behind.
-pub fn idempotent_run_prefix(key: &str) -> String {
+pub(crate) fn idempotent_run_prefix(key: &str) -> String {
     let slug: String = key
         .chars()
         .map(|c| {
@@ -141,7 +142,7 @@ pub fn idempotent_run_prefix(key: &str) -> String {
 }
 
 /// 64-bit FNV-1a: a small stable hash (not cryptographic) for ids and fingerprints.
-pub fn fnv1a(data: &[u8]) -> u64 {
+pub(crate) fn fnv1a(data: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in data {
         h ^= u64::from(*b);

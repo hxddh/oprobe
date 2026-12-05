@@ -16,7 +16,7 @@ const SECRET_NOTE: &str = "a secret, not written here: your credential chain pro
 
 /// Operations a concurrent-limit layer allows when only the HTTP limit is set (unlimited in
 /// practice; `ConcurrentLimitLayer::new` needs a number).
-pub const UNLIMITED_OPERATIONS: usize = 1 << 20;
+pub(crate) const UNLIMITED_OPERATIONS: usize = 1 << 20;
 
 /// How one part of the operator changed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -54,7 +54,8 @@ pub struct OperatorDiff {
 }
 
 impl OperatorDiff {
-    pub fn is_empty(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
         self.changes.is_empty()
     }
 }
@@ -112,7 +113,7 @@ pub(super) fn values(s: &OperatorSpec) -> BTreeMap<String, String> {
 }
 
 mod erased {
-    pub trait Ser {
+    pub(crate) trait Ser {
         fn toml(&self) -> toml::Value;
     }
     impl<T: serde::Serialize> Ser for T {
@@ -225,7 +226,7 @@ fn rust_arg(a: Arg) -> String {
 /// The builder expression of one layer of `s` (`None`: not in the stack): the constructor and
 /// every applied parameter that differs from OpenDAL's default ([`layer_params`]), so the code
 /// builds the layer that was measured.
-pub fn layer_rust(s: &OperatorSpec, name: &str) -> Option<String> {
+pub(crate) fn layer_rust(s: &OperatorSpec, name: &str) -> Option<String> {
     let params = layer_params(s, name)?;
     let ctor: Vec<String> = params
         .iter()
@@ -296,7 +297,7 @@ fn cache_rust(memory: Arg) -> String {
 /// One wait cannot be moved: the HTTP permit of `concurrent_limit.http` is taken inside the
 /// service (OpenDAL wraps the HTTP transport), so it is always inside `timeout` and
 /// `tail_cut`.
-pub const LAYER_ORDER: [&str; 6] = [
+pub(crate) const LAYER_ORDER: [&str; 6] = [
     "timeout",
     "tail_cut",
     "concurrent_limit",
@@ -694,7 +695,7 @@ fn service_rust(s: &OperatorSpec) -> (String, bool) {
 
 /// The whole operator as Rust that compiles as written: the imports, `build_operator()` (the
 /// service from its URL or its canonical scheme and options, every layer of the stack in
-/// [`LAYER_ORDER`], the HTTP transport), and `reader()` / `writer()` with the `[read]` and
+/// `LAYER_ORDER`, the HTTP transport), and `reader()` / `writer()` with the `[read]` and
 /// `[write]` options. `crates/oprobe-core/tests/codegen/` holds this output for a matrix of
 /// operators, compiled against the workspace's OpenDAL.
 pub fn to_rust(s: &OperatorSpec) -> String {

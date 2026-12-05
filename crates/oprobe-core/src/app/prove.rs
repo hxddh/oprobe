@@ -4,18 +4,18 @@
 //! 1. **Choose the change**: the finding's remedy, or `--with`.
 //! 2. **Size it**: when the remedy is a size (a limit, a gap, a concurrency), a bracket search
 //!    over that one value with short trials picks the objective's knee — the smallest value
-//!    within [`KNEE_RATIO`] of the best — subject to `--max-throttle`.
+//!    within `KNEE_RATIO` of the best — subject to `--max-throttle`.
 //! 3. **A/B test**: interleaved A/B pairs in a balanced order (blocks of one `AB` and one
-//!    `BA`, drawn from the run's seed) with a sequential test ([`AbTest`]) on the objective
+//!    `BA`, drawn from the run's seed) with a sequential test (`AbTest`) on the objective
 //!    against a noise floor learned from each side's trial-to-trial spread, until a decision,
 //!    the pair limit or the wall-time budget (`--max-duration`). A trial that ends throttled
-//!    is followed by a cool-down ([`cool_down`]), so it does not drain the limit the next
+//!    is followed by a cool-down (`cool_down`), so it does not drain the limit the next
 //!    trial — often the other arm — starts against.
 //! 4. **Decide**: `improved | worse | inconclusive` on the objective (goodput = successful
 //!    operations per second, or p99): whether its sequential, order-adjusted 95 % interval
 //!    excludes no change — the one rule every look and the verdict share. A changed operator
 //!    that throttles or fails more than the run allows, and more than the current one, is
-//!    `inconclusive` whatever its objective says ([`throttle_gate`], [`error_gate`]).
+//!    `inconclusive` whatever its objective says (`throttle_gate`, `error_gate`).
 //!    Intervals are log-ratio (never below −100 %) and Wilson/Newcombe for shares; secondary
 //!    metrics are shown, never decisive.
 //! 5. **Save**: every trial is a run whose `parent_id` is this prove (hidden from
@@ -49,7 +49,7 @@ use crate::util::ByteSize;
 pub const PROVE_SCHEMA: &str = "oprobe.prove/9";
 
 /// A value within this share of the best objective is as good: the knee is the smallest one.
-pub const KNEE_RATIO: f64 = 0.03;
+pub(crate) const KNEE_RATIO: f64 = 0.03;
 /// The shortest cool-down after a throttled trial, and the longest when the service named no
 /// `Retry-After` ([`cool_down`]).
 const COOL_DOWN_DEFAULT: (Duration, Duration) =
@@ -82,7 +82,7 @@ impl ProveObjective {
         }
     }
 
-    pub fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Goodput => "goodput",
             Self::P99 => "p99",
@@ -162,20 +162,6 @@ impl Default for ProveRequest {
             trial_duration: None,
             save: None,
             safety: Safety::default(),
-        }
-    }
-}
-
-impl ProveRequest {
-    /// Prove the remedy of finding `code` of run `run` as its `next` command does: sized, on
-    /// the objective it is proved on ([`ProveObjective::of_finding`]), default budget.
-    pub fn for_finding(run: impl Into<String>, code: impl Into<String>) -> Self {
-        let code = code.into();
-        Self {
-            run: run.into(),
-            objective: Some(ProveObjective::of_finding(&code)),
-            finding: Some(code),
-            ..Self::default()
         }
     }
 }
@@ -391,7 +377,7 @@ fn pct(x: f64) -> String {
 
 impl ProveOutput {
     /// The proof as text; with `method`, the note on the proof's method too (`show PROVE`).
-    pub fn render(&self, method: bool) -> String {
+    pub(crate) fn render(&self, method: bool) -> String {
         let d = &self.objective_delta;
         let measured = self.pairs_count > 0;
         let verdict = match self.verdict {
@@ -849,7 +835,7 @@ impl ProofEstimate {
     }
 
     /// `6–20 trials (up to 8 sizing, 3–6 pairs of A and B) · ETA 25s – 1m 10s`.
-    pub fn line(&self) -> String {
+    pub(crate) fn line(&self) -> String {
         let sizing = if self.sizing_trials_max_count > 0 {
             format!("up to {} sizing, ", self.sizing_trials_max_count)
         } else {
@@ -900,7 +886,7 @@ impl ProofEstimate {
     }
 
     /// The proof's plan as text (`prove --dry-run`).
-    pub fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         format!(
             "{} {}\n  {}\n",
             bold("proof"),
@@ -910,7 +896,7 @@ impl ProofEstimate {
     }
 }
 
-/// What [`prove`] produced.
+/// What `prove` produced.
 #[derive(Clone, Debug)]
 pub enum ProveOutcome {
     /// `safety.dry_run`: the plan of one trial (every trial runs the same workload).
@@ -2234,7 +2220,7 @@ fn mean(ts: &[&ProveTrial], f: impl Fn(&ProveTrial) -> f64) -> f64 {
 }
 
 /// The objective's interval after each A/B pair, as the prove saw it grow (the convergence
-/// chart): the estimate, interval and noise floor of the verdict's own test ([`AbTest`]) over
+/// chart): the estimate, interval and noise floor of the verdict's own test (`AbTest`) over
 /// the first 1, 2, … n of `pairs`, of a prove planned for at most `max_pairs`
 /// ([`ProveOutput::planned_pairs`]). Its last point is the verdict's interval.
 pub fn convergence(
@@ -2561,7 +2547,7 @@ fn explain_unstored_secrets(e: anyhow::Error, scheme: &str, unstored: &[String])
 }
 
 /// `oprobe prove`.
-pub async fn prove(ctx: &Ctx, req: ProveRequest, cancel: Cancel) -> Result<ProveOutcome> {
+pub(crate) async fn prove(ctx: &Ctx, req: ProveRequest, cancel: Cancel) -> Result<ProveOutcome> {
     let run = ctx.store().load(&req.run)?;
     let unstored = unstored_secrets(ctx, &run.report.spec);
     let scheme = run.report.spec.profile.operator.scheme();

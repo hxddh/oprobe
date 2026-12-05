@@ -23,7 +23,7 @@ use crate::guard::Guard;
 use crate::trace::{OpCompletion, OpScope, OpenLoopStats, Phase, Recorder, Snapshot, TraceRows};
 
 /// Cooperative cancellation shared with signal handlers, the app and the budget guard.
-/// Cancelling stops new work, and the [`super::gate`] cuts the requests in flight.
+/// Cancelling stops new work, and the `super::gate` cuts the requests in flight.
 #[derive(Clone, Debug, Default)]
 pub struct Cancel(Arc<CancelState>);
 
@@ -48,11 +48,11 @@ impl Cancel {
         self.0.cancelled.load(Ordering::Acquire)
     }
     /// When the run was cancelled (`None`: it was not).
-    pub fn cancelled_at(&self) -> Option<Instant> {
+    pub(crate) fn cancelled_at(&self) -> Option<Instant> {
         self.0.at.get().copied()
     }
     /// Resolves once [`Cancel::cancel`] has been called (at once: every waiter is woken).
-    pub async fn cancelled(&self) {
+    pub(crate) async fn cancelled(&self) {
         let woken = self.0.wake.notified();
         tokio::pin!(woken);
         // Registered before the flag is read: a cancellation in between still wakes it.
@@ -138,7 +138,7 @@ pub struct RunOptions {
 }
 
 impl RunOptions {
-    pub fn from_profile(p: &Profile) -> Self {
+    pub(crate) fn from_profile(p: &Profile) -> Self {
         Self {
             duration: p.workload.duration.get(),
             warmup: p.workload.warmup.get(),
@@ -160,7 +160,7 @@ pub type ProgressFn = Arc<dyn Fn(Progress) + Send + Sync>;
 
 /// How a [`Session`] is opened (safety rails and trace settings).
 #[derive(Clone, Debug)]
-pub struct SessionOptions {
+pub(crate) struct SessionOptions {
     /// Object prefix the run writes under (default: `oprobe-run-<new run id>/`).
     pub run_prefix: Option<String>,
     /// Budgets enforced live (requests, bytes, cost, duration).
@@ -228,7 +228,7 @@ impl Session {
     /// A run that is stopped while it opens (Ctrl-C, a signal, Stop) fails as
     /// `run.interrupted`, whatever the request the gate cut made of it: 9.2 reported the cut
     /// preflight probe, "cannot list the target", with a hint to check the credentials.
-    pub async fn open_with(
+    pub(crate) async fn open_with(
         profile: Profile,
         cancel: Cancel,
         progress: ProgressFn,
@@ -406,12 +406,12 @@ impl Session {
     /// Stream every row of the next [`Session::run`] window to `sink` (the run file, written
     /// while the run is in progress); the in-memory sample then keeps at most
     /// [`crate::store::runfile::STREAM_MEMORY_ROWS`] rows.
-    pub fn stream_rows(&self, sink: Arc<dyn crate::trace::RowSink>) {
+    pub(crate) fn stream_rows(&self, sink: Arc<dyn crate::trace::RowSink>) {
         *self.row_sink.lock().unwrap_or_else(|e| e.into_inner()) = Some(sink);
     }
 
     /// The budget guard, when the session has one.
-    pub fn guard(&self) -> Option<&Arc<Guard>> {
+    pub(crate) fn guard(&self) -> Option<&Arc<Guard>> {
         self.guard.as_ref()
     }
 
@@ -960,7 +960,7 @@ impl Session {
     /// ([`super::upload::SETTLE_GRACE`]); the uploads that could not be aborted, or could not
     /// be waited for, are named in the summary's error.
     /// The paths of the uploads that could not be aborted (named in [`Self::close`]'s error).
-    pub fn unaborted_uploads(&self) -> Vec<String> {
+    pub(crate) fn unaborted_uploads(&self) -> Vec<String> {
         self.aborts.unaborted()
     }
 

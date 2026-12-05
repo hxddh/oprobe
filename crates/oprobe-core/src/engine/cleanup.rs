@@ -8,8 +8,8 @@ use futures::TryStreamExt;
 use opendal::{EntryMode, Operator};
 use serde::{Deserialize, Serialize};
 
-pub const RUN_PREFIX: &str = "oprobe-run-";
-pub const DATASET_PREFIX: &str = "oprobe-dataset/";
+pub(crate) const RUN_PREFIX: &str = "oprobe-run-";
+pub(crate) const DATASET_PREFIX: &str = "oprobe-dataset/";
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CleanupSummary {
@@ -29,7 +29,7 @@ pub struct CleanupSummary {
 }
 
 /// `oprobe-run-<run id>/` for a fresh run id.
-pub fn new_run_prefix() -> String {
+pub(crate) fn new_run_prefix() -> String {
     crate::model::RunId::new().run_prefix()
 }
 
@@ -55,7 +55,7 @@ async fn list_files(op: &Operator, prefix: &str) -> Result<Vec<String>> {
 }
 
 /// Delete every object under `prefix` and verify nothing remains.
-pub async fn delete_prefix(op: &Operator, prefix: &str) -> CleanupSummary {
+pub(crate) async fn delete_prefix(op: &Operator, prefix: &str) -> CleanupSummary {
     let t0 = Instant::now();
     let mut s = CleanupSummary {
         enabled: true,

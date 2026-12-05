@@ -2,7 +2,7 @@
 //! OpenDAL service, its layer stack and its read/write and HTTP options.
 //!
 //! The same value
-//! - builds the operator oprobe measures ([`build`]),
+//! - builds the operator oprobe measures (`build`),
 //! - is what `--set PATH=VALUE` changes ([`OperatorSpec::set`]),
 //! - and renders the difference between two operators as Rust builder code and as TOML
 //!   ([`diff`]).
@@ -35,7 +35,7 @@
 //! `timeout`, off for the others), `false` (or `--set layers.NAME=off`) takes the layer out of
 //! the stack, `true` puts it in with its default parameters.
 
-pub mod build;
+pub(crate) mod build;
 pub mod diff;
 pub mod fields;
 pub mod resolve;
@@ -51,14 +51,11 @@ use crate::errors::{ErrorCode, OprobeError};
 use crate::net::HttpVersion;
 use crate::util::{ByteSize, HumanDuration};
 
-pub use diff::{Change, ChangeKind, OperatorDiff};
-
-/// Format id of an operator spec.
-pub const OPERATOR_FORMAT: &str = "oprobe.operator/6";
+pub(crate) use diff::OperatorDiff;
 
 /// OpenDAL's `TailCutLayer` cuts nothing in its first 10 s: an operator that carries it is
 /// measured only after this warm-up, by `run` and by `prove`'s trials alike (9.10 V1).
-pub const TAIL_CUT_WARMUP: std::time::Duration = std::time::Duration::from_millis(11_500);
+pub(crate) const TAIL_CUT_WARMUP: std::time::Duration = std::time::Duration::from_millis(11_500);
 
 /// One OpenDAL operator: service, layers, read/write options, HTTP client settings.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -159,7 +156,7 @@ impl Default for Layers {
 }
 
 impl Layers {
-    pub fn is_default(&self) -> bool {
+    pub(crate) fn is_default(&self) -> bool {
         *self == Self::default()
     }
 }
@@ -270,7 +267,7 @@ impl TailCut {
     /// ([`OperatorSpec::call_timeout`]): unless `max_deadline` is given, the deadline's ceiling
     /// is that timeout, so the layer never reports a deadline it cannot reach (and never one
     /// below `min_deadline`, which OpenDAL's clamp would panic on).
-    pub fn params(&self, call_timeout: Duration) -> crate::engine::stack::TailCutParams {
+    pub(crate) fn params(&self, call_timeout: Duration) -> crate::engine::stack::TailCutParams {
         let min_deadline = self.min_deadline.get();
         crate::engine::stack::TailCutParams {
             percentile: self.percentile,
@@ -331,7 +328,7 @@ pub struct ReadOptions {
 }
 
 impl ReadOptions {
-    pub fn is_default(&self) -> bool {
+    pub(crate) fn is_default(&self) -> bool {
         *self == Self::default()
     }
 }
@@ -347,7 +344,7 @@ pub struct WriteOptions {
 }
 
 impl WriteOptions {
-    pub fn is_default(&self) -> bool {
+    pub(crate) fn is_default(&self) -> bool {
         *self == Self::default()
     }
 }
@@ -384,7 +381,7 @@ impl Default for HttpOptions {
 }
 
 impl HttpOptions {
-    pub fn is_default(&self) -> bool {
+    pub(crate) fn is_default(&self) -> bool {
         *self == Self::default()
     }
 }
@@ -411,20 +408,23 @@ mod layer {
         })
     }
 
-    pub fn de_on<'de, D: Deserializer<'de>, T: Deserialize<'de> + Default>(
+    pub(crate) fn de_on<'de, D: Deserializer<'de>, T: Deserialize<'de> + Default>(
         d: D,
     ) -> Result<Option<T>, D::Error> {
         de(d)
     }
 
-    pub fn de_off<'de, D: Deserializer<'de>, T: Deserialize<'de> + Default>(
+    pub(crate) fn de_off<'de, D: Deserializer<'de>, T: Deserialize<'de> + Default>(
         d: D,
     ) -> Result<Option<T>, D::Error> {
         de(d)
     }
 
     /// A layer that is on by default: `false` when off.
-    pub fn ser_on<S: Serializer, T: Serialize>(v: &Option<T>, s: S) -> Result<S::Ok, S::Error> {
+    pub(crate) fn ser_on<S: Serializer, T: Serialize>(
+        v: &Option<T>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
         match v {
             Some(t) => t.serialize(s),
             None => s.serialize_bool(false),
@@ -432,18 +432,21 @@ mod layer {
     }
 
     /// A layer that is off by default (only serialized when on).
-    pub fn ser_off<S: Serializer, T: Serialize>(v: &Option<T>, s: S) -> Result<S::Ok, S::Error> {
+    pub(crate) fn ser_off<S: Serializer, T: Serialize>(
+        v: &Option<T>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
         match v {
             Some(t) => t.serialize(s),
             None => s.serialize_bool(false),
         }
     }
 
-    pub fn some_default<T: Default>() -> Option<T> {
+    pub(crate) fn some_default<T: Default>() -> Option<T> {
         Some(T::default())
     }
 
-    pub fn is_some_default<T: Default + PartialEq>(v: &Option<T>) -> bool {
+    pub(crate) fn is_some_default<T: Default + PartialEq>(v: &Option<T>) -> bool {
         v.as_ref().is_some_and(|t| *t == T::default())
     }
 }
@@ -475,7 +478,7 @@ impl OperatorSpec {
     }
 
     /// Load an operator file (`op.toml`).
-    pub fn load(path: &Path) -> Result<Self, OprobeError> {
+    pub(crate) fn load(path: &Path) -> Result<Self, OprobeError> {
         let raw = std::fs::read_to_string(path).map_err(|e| {
             invalid(format!(
                 "cannot read operator file `{}`: {e}",
@@ -504,7 +507,7 @@ impl OperatorSpec {
     /// relative path stays relative (what a result stores and shows), where [`Self::load`]
     /// made it absolute for this machine. Unchanged for a URL, a configured name, or a path
     /// that is not the file's.
-    pub fn as_given(&self, operator_ref: &str) -> Self {
+    pub(crate) fn as_given(&self, operator_ref: &str) -> Self {
         let mut s = self.clone();
         let Some(path) = resolve::operator_file_path(operator_ref) else {
             return s;
@@ -523,12 +526,12 @@ impl OperatorSpec {
     }
 
     /// The `op.toml` form (defaults left out).
-    pub fn to_toml(&self) -> String {
+    pub(crate) fn to_toml(&self) -> String {
         toml::to_string(self).unwrap_or_default()
     }
 
     /// Check every value (the service options are checked when the operator is built).
-    pub fn validate(&self) -> Result<(), OprobeError> {
+    pub(crate) fn validate(&self) -> Result<(), OprobeError> {
         if self.url.trim().is_empty() {
             return Err(invalid("the operator has no `url`"));
         }
@@ -751,7 +754,7 @@ impl OperatorSpec {
     }
 
     /// The service scheme of the URL (`s3`, `lab`, …).
-    pub fn scheme(&self) -> String {
+    pub(crate) fn scheme(&self) -> String {
         self.url
             .split_once("://")
             .map(|(s, _)| s.to_ascii_lowercase())
@@ -759,7 +762,7 @@ impl OperatorSpec {
     }
 
     /// The URL without secrets.
-    pub fn display_url(&self) -> String {
+    pub(crate) fn display_url(&self) -> String {
         crate::util::redact_url(&self.url)
     }
 
@@ -771,22 +774,22 @@ impl OperatorSpec {
 
     /// The warm-up this operator's layers need before they act ([`TAIL_CUT_WARMUP`] with
     /// `layers.tail_cut`), if any.
-    pub fn layer_warmup(&self) -> Option<std::time::Duration> {
+    pub(crate) fn layer_warmup(&self) -> Option<std::time::Duration> {
         self.layers.tail_cut.is_some().then_some(TAIL_CUT_WARMUP)
     }
 
     /// `read.concurrent` as OpenDAL applies it (1 when unset).
-    pub fn read_concurrent(&self) -> usize {
+    pub(crate) fn read_concurrent(&self) -> usize {
         self.read.concurrent.unwrap_or(1).max(1)
     }
 
     /// `write.concurrent` as OpenDAL applies it (1 when unset).
-    pub fn write_concurrent(&self) -> usize {
+    pub(crate) fn write_concurrent(&self) -> usize {
         self.write.concurrent.unwrap_or(1).max(1)
     }
 
     /// The operation timeout (`layers.timeout.op`; OpenDAL's 60 s default without the layer).
-    pub fn op_timeout(&self) -> Duration {
+    pub(crate) fn op_timeout(&self) -> Duration {
         self.layers
             .timeout
             .as_ref()
@@ -797,7 +800,7 @@ impl OperatorSpec {
     /// `TimeoutLayer` gives `stat`-like calls `op` and every read, write, list and delete call
     /// `io`; `TailCutLayer` has one deadline rule for all of them, so the timeout that bounds
     /// every one is the shorter of the two (60 s, OpenDAL's default, without the layer).
-    pub fn call_timeout(&self) -> Duration {
+    pub(crate) fn call_timeout(&self) -> Duration {
         self.layers
             .timeout
             .as_ref()
@@ -805,18 +808,18 @@ impl OperatorSpec {
     }
 
     /// Retries of a failed request (0 without the retry layer).
-    pub fn retries(&self) -> usize {
+    pub(crate) fn retries(&self) -> usize {
         self.layers.retry.as_ref().map_or(0, |r| r.max_times)
     }
 
     /// The HTTP in-flight cap (`layers.concurrent_limit.http`).
-    pub fn http_limit(&self) -> Option<usize> {
+    pub(crate) fn http_limit(&self) -> Option<usize> {
         self.layers.concurrent_limit.as_ref().and_then(|c| c.http)
     }
 }
 
 /// Whether a layer switch value takes the layer out (`off`, `false`, `no`, `none`).
-pub fn is_layer_off(v: &str) -> bool {
+pub(crate) fn is_layer_off(v: &str) -> bool {
     matches!(
         v.trim().to_ascii_lowercase().as_str(),
         "off" | "false" | "no" | "none"
@@ -824,7 +827,7 @@ pub fn is_layer_off(v: &str) -> bool {
 }
 
 /// The layer switch of a layer field (`layers.retry.jitter` → `layers.retry`).
-pub fn layer_switch(path: &str) -> Option<&str> {
+pub(crate) fn layer_switch(path: &str) -> Option<&str> {
     let rest = path.strip_prefix("layers.")?;
     let (name, field) = rest.split_once('.')?;
     (!field.is_empty()).then(|| &path[..7 + name.len()])
@@ -854,7 +857,7 @@ pub fn normalize_edits(edits: &[(String, String)]) -> Vec<(String, String)> {
 
 /// `PATH=VALUE` for display: the value of a secret option (`options.secret_access_key`)
 /// redacted, a URL without credentials.
-pub fn redacted_edit(path: &str, value: &str) -> String {
+pub(crate) fn redacted_edit(path: &str, value: &str) -> String {
     match path.strip_prefix("options.") {
         Some(k) if crate::util::is_secret_key(k) => format!("{path}=<redacted>"),
         Some(_) => format!("{path}={}", crate::util::strip_url_credentials(value)),
@@ -899,7 +902,7 @@ fn to_edit_value(v: toml::Value) -> toml_edit::Value {
 /// Apply `PATH=VALUE` `edits` in place to a [`toml_edit::Table`] representing an operator
 /// (`op.toml` root or `[operators.NAME]` in `config.toml`), preserving comments, whitespace,
 /// key ordering and unedited fields.
-pub fn patch_toml_table(
+pub(crate) fn patch_toml_table(
     root: &mut toml_edit::Table,
     edits: &[(String, String)],
 ) -> Result<(), OprobeError> {

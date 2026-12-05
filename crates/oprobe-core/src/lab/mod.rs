@@ -13,7 +13,7 @@
 //! Faults: added latency, stragglers, bandwidth caps, slow multipart completion, `429`/`503`
 //! throttling (periodic or above a concurrency), `500` errors and connection resets.
 //!
-//! [`Scenario`] names fault presets; `lab://NAME` targets start one in-process ([`shared`]).
+//! [`Scenario`] names fault presets; `lab://NAME` targets start one in-process.
 
 use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
@@ -34,15 +34,15 @@ use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
-pub mod faults;
+pub(crate) mod faults;
 
-pub use faults::{KeyRateLimitFault, QueueFault, RateLimitFault};
+pub(crate) use faults::{KeyRateLimitFault, QueueFault, RateLimitFault};
 
 use crate::config::{DatasetSpec, Preset, Profile};
 use crate::net::tls::build_tls_acceptor;
 
-pub mod caps;
-pub use caps::LabLimits;
+pub(crate) mod caps;
+pub(crate) use caps::LabLimits;
 
 struct LabTls {
     ca_pem: String,
@@ -107,7 +107,7 @@ pub fn lab_ca_pem() -> &'static str {
 
 /// The protocol a lab server speaks (`lab://NAME?proto=…`, design v5 §3, M6).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum LabProto {
+pub(crate) enum LabProto {
     /// Plain HTTP/1.1 and HTTP/2 with prior knowledge (h2c), detected per connection (the
     /// default: `http.version` `h1` and `h2` both work).
     #[default]
@@ -123,9 +123,10 @@ pub enum LabProto {
 }
 
 impl LabProto {
-    pub const ALL: [LabProto; 4] = [LabProto::H2c, LabProto::H1, LabProto::Https, LabProto::H2];
+    pub(crate) const ALL: [LabProto; 4] =
+        [LabProto::H2c, LabProto::H1, LabProto::Https, LabProto::H2];
 
-    pub fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             LabProto::H2c => "h2c",
             LabProto::H1 => "h1",
@@ -134,7 +135,7 @@ impl LabProto {
         }
     }
 
-    pub fn parse(s: &str) -> std::result::Result<Self, crate::errors::OprobeError> {
+    pub(crate) fn parse(s: &str) -> std::result::Result<Self, crate::errors::OprobeError> {
         let l = s.trim().to_ascii_lowercase();
         LabProto::ALL
             .into_iter()
@@ -145,12 +146,12 @@ impl LabProto {
             })
     }
 
-    pub fn tls(self) -> bool {
+    pub(crate) fn tls(self) -> bool {
         matches!(self, LabProto::Https | LabProto::H2)
     }
 
     /// The server settings of this protocol.
-    pub fn apply(self, c: &mut LabConfig) {
+    pub(crate) fn apply(self, c: &mut LabConfig) {
         c.enable_tls = self.tls();
         c.enable_http2 = !matches!(self, LabProto::H1);
     }
@@ -241,13 +242,6 @@ pub struct MultipartCounts {
     pub aborted: u64,
 }
 
-impl MultipartCounts {
-    /// Every multipart request but the aborts (which are cleanup).
-    pub fn requests(&self) -> u64 {
-        self.created + self.parts + self.completed
-    }
-}
-
 #[derive(Default)]
 struct MultipartCounters {
     created: AtomicU64,
@@ -313,7 +307,7 @@ pub enum Scenario {
 }
 
 impl Scenario {
-    pub const ALL: [Scenario; 13] = [
+    pub(crate) const ALL: [Scenario; 13] = [
         Scenario::Clean,
         Scenario::Demo,
         Scenario::Throttle,
@@ -331,7 +325,7 @@ impl Scenario {
 
     /// The scenarios `oprobe lab` and the app offer; the others stay runnable by name (the
     /// tests use them) but are not listed.
-    pub const LISTED: [Scenario; 6] = [
+    pub(crate) const LISTED: [Scenario; 6] = [
         Scenario::Demo,
         Scenario::Throttle,
         Scenario::Stragglers,
@@ -340,7 +334,7 @@ impl Scenario {
         Scenario::RateLimit,
     ];
 
-    pub fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Scenario::Clean => "clean",
             Scenario::Demo => "demo",
@@ -403,7 +397,7 @@ impl Scenario {
     }
 
     /// Typed: see [`crate::input::lab_scenario`].
-    pub fn parse(s: &str) -> Result<Self> {
+    pub(crate) fn parse(s: &str) -> Result<Self> {
         Ok(crate::input::lab_scenario(s)?)
     }
 
@@ -517,11 +511,11 @@ pub const DEMO_THROTTLE_ABOVE: usize = 40;
 /// ran 28 workers (28 + 21.9 = 49.9 at the bound): the proof stayed under the limit only
 /// while the machine was slow enough — it measured 37 in flight at 2 000 operations/s — and
 /// a faster one made the candidate throttle, which `--max-throttle` rightly refuses.
-pub const DEMO_CONCURRENCY: usize = 16;
+pub(crate) const DEMO_CONCURRENCY: usize = 16;
 /// Every Nth request of `lab://demo` is a straggler.
-pub const DEMO_STRAGGLER_EVERY: usize = 40;
+pub(crate) const DEMO_STRAGGLER_EVERY: usize = 40;
 /// Extra delay of a `lab://demo` straggler.
-pub const DEMO_STRAGGLER_MS: u64 = 250;
+pub(crate) const DEMO_STRAGGLER_MS: u64 = 250;
 /// Workers of the `lab://throttle` default workload: six times its in-flight limit of 8. At
 /// the profile default of 16, a few tenths of a percent of the operations met a 503 and its 1 s
 /// backoff, above the p99: the finding's remedy (a cap at the limit) then only queued the
@@ -536,7 +530,7 @@ pub const DEMO_STRAGGLER_MS: u64 = 250;
 /// With 48 a burst rejects 40: 1.25 % of the most a 2 s trial can hold, still near the p99.
 /// With 64 it rejects 56, 1.75 % of those 3 200 and more of any trial a real machine
 /// completes, so the baseline's p99 is the backoff whatever the machine's speed.
-pub const THROTTLE_CONCURRENCY: usize = 64;
+pub(crate) const THROTTLE_CONCURRENCY: usize = 64;
 
 /// `lab://ratelimit`: latency, rate and burst of its token bucket.
 ///
@@ -556,9 +550,9 @@ pub const THROTTLE_CONCURRENCY: usize = 64;
 /// The burst is larger than what a small in-flight cap serves in eight service times
 /// (2 × 8 = 16): after each lull the bucket serves a burst no such cap carries, which is what
 /// tells this lab from an in-flight limit when the workers sleep a second and wake in step.
-pub const RATELIMIT_LATENCY_MS: u64 = 12;
+pub(crate) const RATELIMIT_LATENCY_MS: u64 = 12;
 pub const RATELIMIT_REQUESTS_PER_S: f64 = 100.0;
-pub const RATELIMIT_BURST: u32 = 30;
+pub(crate) const RATELIMIT_BURST: u32 = 30;
 /// Workers of the `lab://parquet` default workload. A scan holds at most 4 requests in
 /// flight (its column ranges, with `read.concurrent = 4`; one at a time on OpenDAL's
 /// defaults), so 6 workers reach the lab's limit of 24 and never cross it: 6 × 4 = 24, and the
@@ -566,12 +560,12 @@ pub const RATELIMIT_BURST: u32 = 30;
 /// 8 (8 × 4 = 32), which crossed the limit whenever the workers scanned in step: on some
 /// machines the same command threw 503s and on others none. The limit has its own test, at
 /// `-c 12` (48 in flight, twice the limit).
-pub const PARQUET_CONCURRENCY: usize = 6;
+pub(crate) const PARQUET_CONCURRENCY: usize = 6;
 
 /// The workload a `lab://NAME` target runs when no flag says otherwise (design v4 §10): what
 /// `oprobe demo` runs is exactly `oprobe run lab://demo`.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct ScenarioDefaults {
+pub(crate) struct ScenarioDefaults {
     pub preset: Option<Preset>,
     pub dataset: Option<DatasetSpec>,
     pub warmup: Option<Duration>,
@@ -585,7 +579,7 @@ pub struct ScenarioDefaults {
 
 impl Scenario {
     /// This scenario's default workload (empty: the profile defaults).
-    pub fn defaults(self) -> ScenarioDefaults {
+    pub(crate) fn defaults(self) -> ScenarioDefaults {
         match self {
             Scenario::Demo => ScenarioDefaults {
                 preset: Some(Preset::SmallFiles),
@@ -624,7 +618,7 @@ impl Scenario {
     }
 
     /// Set this scenario's default workload on `p` (flags applied afterwards win).
-    pub fn apply_defaults(self, p: &mut Profile) {
+    pub(crate) fn apply_defaults(self, p: &mut Profile) {
         let d = self.defaults();
         let w = &mut p.workload;
         if let Some(pr) = d.preset {
@@ -653,7 +647,7 @@ impl Scenario {
     }
 
     /// The scenario a `lab://NAME[/root]` URL names (`None`: not a lab URL, or unknown).
-    pub fn of_url(url: &str) -> Option<Scenario> {
+    pub(crate) fn of_url(url: &str) -> Option<Scenario> {
         let lower = url.trim().to_ascii_lowercase();
         let rest = lower.strip_prefix("lab://")?;
         let name = rest.split(['/', '?', '#']).next().unwrap_or_default();
@@ -687,16 +681,10 @@ fn reads(
 }
 
 /// Bucket name of `lab://` targets.
-pub const LAB_BUCKET: &str = "lab";
-
-/// The process-wide lab server of `scenario`, started on first use on its own runtime thread
-/// (it lives as long as the process; `lab://NAME` targets resolve to it).
-pub fn shared(scenario: Scenario) -> Result<&'static LabHandle> {
-    shared_with(scenario, LabProto::default())
-}
+pub(crate) const LAB_BUCKET: &str = "lab";
 
 /// [`shared`] speaking `proto` (one server per scenario and protocol).
-pub fn shared_with(scenario: Scenario, proto: LabProto) -> Result<&'static LabHandle> {
+pub(crate) fn shared_with(scenario: Scenario, proto: LabProto) -> Result<&'static LabHandle> {
     use std::sync::{Mutex, OnceLock};
     type Servers = HashMap<(Scenario, LabProto), &'static LabHandle>;
     static SERVERS: OnceLock<Mutex<Servers>> = OnceLock::new();
@@ -820,7 +808,7 @@ fn base64(data: &[u8]) -> String {
 }
 
 /// S3's `x-amz-checksum-crc32c` value of `data`.
-pub fn crc32c_b64(data: &[u8]) -> String {
+pub(crate) fn crc32c_b64(data: &[u8]) -> String {
     base64(&crate::util::crc32c(data).to_be_bytes())
 }
 
@@ -2061,7 +2049,8 @@ pub struct LabHandle {
 
 impl LabHandle {
     /// Update fault-injection parameters dynamically at runtime.
-    pub fn update_faults(&self, next: LabConfig) {
+    #[cfg(test)]
+    pub(crate) fn update_faults(&self, next: LabConfig) {
         if let Ok(mut f) = self.store.faults.write() {
             *f = next;
         }
@@ -2104,11 +2093,6 @@ impl LabHandle {
         self.store.emitted_throttles.load(Ordering::Relaxed)
     }
 
-    /// Peak concurrent server-side requests observed.
-    pub fn peak_server_inflight(&self) -> usize {
-        self.store.peak_inflight.load(Ordering::Relaxed)
-    }
-
     /// Profile targeting this lab server (credentials are dummies; TLS trusts the lab CA).
     pub fn profile(&self, bucket: &str) -> Profile {
         let mut opts = BTreeMap::new();
@@ -2147,13 +2131,13 @@ impl Drop for LabHandle {
 pub struct LabServer;
 
 impl LabServer {
-    /// Spawn with the default [`LabLimits`] (loopback only).
+    /// Spawn with the default `LabLimits` (loopback only).
     pub async fn spawn(bind_addr: &str, faults: LabConfig) -> Result<LabHandle> {
         Self::spawn_with(bind_addr, faults, LabLimits::default()).await
     }
 
     /// Spawn with explicit exposure limits.
-    pub async fn spawn_with(
+    pub(crate) async fn spawn_with(
         bind_addr: &str,
         mut faults: LabConfig,
         limits: LabLimits,

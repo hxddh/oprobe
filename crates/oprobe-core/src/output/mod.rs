@@ -11,14 +11,14 @@
 //! Nothing here (or anywhere a run, a prove, cleanup or a signal handler can reach) prints
 //! with `eprintln!`: that macro panics when stderr is gone (the terminal or SSH session closed,
 //! `2>&1 | head`), and a panic skips cleanup. Every line for stderr goes through
-//! [`stderr_line`] / [`stderr_text`], which never fail; the first write a closed stderr
+//! [`stderr_line`] / `stderr_text`, which never fail; the first write a closed stderr
 //! refuses runs the hooks of [`on_stderr_closed`] (the CLI cancels its command there, as a
 //! signal would), and later lines are dropped.
 //! In-process consumers (the app) read the command's events from [`Output::bus`].
 //!
 //! Every JSON result is wrapped in the common envelope ([`Envelope`]): the result's own fields
 //! plus `next` ([`NextStep`]s, each with its CLI command) and `warnings` (the result's own plus
-//! every [`Output::warn`] of the command).
+//! every `Output::warn` of the command).
 
 use std::io::Write;
 
@@ -63,7 +63,7 @@ pub struct NextStep {
 }
 
 impl NextStep {
-    pub fn new(title: impl Into<String>, cli: impl Into<String>) -> Self {
+    pub(crate) fn new(title: impl Into<String>, cli: impl Into<String>) -> Self {
         Self {
             title: title.into(),
             cli: cli.into(),
@@ -85,7 +85,7 @@ pub struct Envelope<T> {
 
 impl<'a, T: CommandOutput> Envelope<&'a T> {
     /// `v` with its own next steps and warnings, plus `extra_warnings`.
-    pub fn of(v: &'a T, extra_warnings: Vec<String>) -> Self {
+    pub(crate) fn of(v: &'a T, extra_warnings: Vec<String>) -> Self {
         let mut warnings = v.warnings();
         for w in extra_warnings {
             if !warnings.contains(&w) {
@@ -101,7 +101,11 @@ impl<'a, T: CommandOutput> Envelope<&'a T> {
 }
 
 /// The JSON of `v` in its envelope (what `-o json` prints).
-pub fn envelope_value<T: CommandOutput>(v: &T, extra_warnings: Vec<String>) -> serde_json::Value {
+#[cfg(test)]
+pub(crate) fn envelope_value<T: CommandOutput>(
+    v: &T,
+    extra_warnings: Vec<String>,
+) -> serde_json::Value {
     if !v.enveloped() {
         return serde_json::to_value(v).unwrap_or_default();
     }
@@ -133,18 +137,6 @@ pub trait CommandOutput: Serialize + JsonSchema {
     /// verbatim, such as a JSON Schema).
     fn enveloped(&self) -> bool {
         true
-    }
-}
-
-/// Plain text that is still a typed result (`{"text": …}` in JSON).
-#[derive(Clone, Debug, Serialize, JsonSchema)]
-pub struct TextOutput {
-    pub text: String,
-}
-
-impl CommandOutput for TextOutput {
-    fn text(&self) -> String {
-        self.text.clone()
     }
 }
 
@@ -205,7 +197,7 @@ impl Output {
     }
 
     /// A warning: stderr (even with `-q`) and a `log` event.
-    pub fn warn(&self, msg: impl Into<String>) {
+    pub(crate) fn warn(&self, msg: impl Into<String>) {
         let msg = crate::util::strip_url_credentials(&msg.into());
         if let Ok(mut w) = self.warned.lock() {
             w.push(crate::report::style::strip_ansi(&msg));
@@ -215,7 +207,7 @@ impl Output {
     }
 
     /// The warnings given so far.
-    pub fn warnings(&self) -> Vec<String> {
+    pub(crate) fn warnings(&self) -> Vec<String> {
         self.warned.lock().map(|w| w.clone()).unwrap_or_default()
     }
 
@@ -390,7 +382,7 @@ static STDERR_QUEUE_TX: std::sync::LazyLock<Option<std::sync::mpsc::SyncSender<E
 /// Write `text` to stderr as it is (no newline added: a live line redraws itself). Never
 /// panics, never fails and never blocks: see the module documentation and
 /// [`STDERR_QUEUE_TX`].
-pub fn stderr_text(text: &str) {
+pub(crate) fn stderr_text(text: &str) {
     match &*STDERR_QUEUE_TX {
         Some(tx) => {
             let _ = tx.try_send(ErrMsg::Text(text.to_owned()));
@@ -647,8 +639,6 @@ mod tests {
         assert_eq!(v["n_count"], 3);
         assert_eq!(v["next"][0]["cli"], "oprobe show last");
         assert_eq!(v["warnings"], serde_json::json!(["own", "warned"]));
-        let t = envelope_value(&TextOutput { text: "x".into() }, vec![]);
-        assert_eq!(t["next"], serde_json::json!([]));
         let o = Output::silent();
         o.warn("careful");
         assert_eq!(o.warnings(), vec!["careful".to_owned()]);

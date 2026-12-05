@@ -67,7 +67,7 @@ pub enum Bottleneck {
 }
 
 impl Bottleneck {
-    pub fn label(&self) -> &'static str {
+    pub(crate) fn label(&self) -> &'static str {
         match self {
             Bottleneck::None => "none",
             Bottleneck::ClientQueue => "client queue",
@@ -100,7 +100,7 @@ pub struct TimeShares {
 
 /// Where a run's operation time went: the dominant layer and a one-line headline.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct Diagnosis {
+pub(crate) struct Diagnosis {
     pub bottleneck: Bottleneck,
     pub headline: String,
     pub shares: TimeShares,
@@ -148,7 +148,7 @@ pub fn time_shares(s: &Snapshot) -> TimeShares {
 /// The bottleneck of a snapshot: the layer with the largest share of operation time
 /// (throttling when more than 1 % of requests were throttled, the client when its CPU is
 /// saturated) and a headline saying so.
-pub fn diagnose(s: &Snapshot, network: bool) -> Diagnosis {
+pub(crate) fn diagnose(s: &Snapshot, network: bool) -> Diagnosis {
     let shares = time_shares(s);
     let requests = s.connections.requests.max(1) as f64;
     let thr = s.resilience.throttled_responses;
@@ -219,19 +219,8 @@ fn capitalize(s: &str) -> String {
     }
 }
 
-/// Throttled responses (429/503) per request of a snapshot.
-pub fn throttled_request_ratio(s: &Snapshot) -> f64 {
-    if s.summary.throttled_request_ratio > 0.0 {
-        return s.summary.throttled_request_ratio;
-    }
-    crate::util::ratio(
-        s.resilience.throttled_responses as f64,
-        s.connections.requests as f64,
-    )
-}
-
 /// The most operations a run may fail before the run itself is a problem (1 %).
-pub const MAX_ERROR_RATIO: f64 = 0.01;
+pub(crate) const MAX_ERROR_RATIO: f64 = 0.01;
 
 /// The run's own problems, one line each: corrupted data, more than [`MAX_ERROR_RATIO`] of the
 /// operations failed, no operation completed, or a stalled open loop. Any problem makes the
@@ -240,7 +229,7 @@ pub const MAX_ERROR_RATIO: f64 = 0.01;
 /// A stalled open loop needs no limit to be judged ([`StalledOpenLoop`]): when more than 1 %
 /// of the scheduled arrivals never completed, the p99 of the arrivals has no upper bound,
 /// however fast the operations that did complete were.
-pub fn run_problems(s: &Snapshot) -> Vec<String> {
+pub(crate) fn run_problems(s: &Snapshot) -> Vec<String> {
     let mut problems = Vec::new();
     if s.integrity.corrupted > 0 {
         problems.push(format!(

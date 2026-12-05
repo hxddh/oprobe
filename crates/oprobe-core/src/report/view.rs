@@ -8,7 +8,7 @@
 //!
 //! | Section | Type |
 //! |---|---|
-//! | verdict | [`VerdictView`] |
+//! | verdict | `VerdictView` |
 //! | findings with their remedy | [`FindingView`] |
 //! | key numbers | [`NumbersView`] |
 //! | where the time went (all operations, and the slowest — T4) | [`TimeView`] |
@@ -16,7 +16,7 @@
 //! | timeline series | [`TimelineView`] |
 //! | connections: dials, the kernel's TCP view, TLS handshakes, the cold start | [`ConnectionView`] |
 //! | the write path: the part size OpenDAL used, the parts uploaded | [`WritePathView`] |
-//! | operator stack beside each finding's remedy | [`OperatorView`] |
+//! | operator stack beside each finding's remedy | `OperatorView` |
 //! | prove: sizing and A/B pairs | [`ProveView`] |
 //! | several operators side by side | [`CompareView`] |
 //! | latency distribution | [`LatencyCdf`] |
@@ -35,7 +35,7 @@ pub use super::range::{OpLine, RangeView, ReqLine, ops_in, slowest_requests};
 
 /// The verdict line.
 #[derive(Clone, Debug, PartialEq)]
-pub struct VerdictView {
+pub(crate) struct VerdictView {
     pub level: VerdictLevel,
     /// One sentence: the top finding's cause, or where the time went.
     pub headline: String,
@@ -54,7 +54,7 @@ pub struct VerdictView {
 }
 
 impl VerdictView {
-    pub fn of(r: &Report) -> Self {
+    pub(crate) fn of(r: &Report) -> Self {
         Self {
             level: r.verdict.level,
             headline: r.verdict.headline.clone(),
@@ -146,7 +146,7 @@ pub enum EvidenceUnit {
 
 impl EvidenceUnit {
     /// The unit of `key` and its value converted to that unit.
-    pub fn of(key: &str, v: f64) -> (Self, f64) {
+    pub(crate) fn of(key: &str, v: f64) -> (Self, f64) {
         let multiple = key.contains("_to_") || key == "overread_ratio";
         if key.ends_with("_ratio") {
             if multiple {
@@ -211,7 +211,7 @@ pub struct FindingView {
 }
 
 impl FindingView {
-    pub fn of(f: &Finding) -> Self {
+    pub(crate) fn of(f: &Finding) -> Self {
         Self {
             severity: f.severity,
             confidence: f.confidence,
@@ -263,7 +263,7 @@ impl FindingView {
     }
 
     /// What the remedy costs besides what it fixes, when it costs something (9.4): `cache`,
-    /// `tail_cut` or `concurrent_chunks`, the key of [`FindingView::trade_off_text`] (and of
+    /// `tail_cut` or `concurrent_chunks`, the key of `FindingView::trade_off_text` (and of
     /// the app's `tradeoff.*` catalog entries). `prove` measures the cost: requests per
     /// operation and bytes moved per byte read.
     pub fn trade_off(&self) -> Option<&'static str> {
@@ -271,12 +271,12 @@ impl FindingView {
     }
 
     /// [`FindingView::trade_off`] in words.
-    pub fn trade_off_text(&self) -> Option<&'static str> {
+    pub(crate) fn trade_off_text(&self) -> Option<&'static str> {
         crate::analysis::findings::trade_off(self.remedy_path.as_deref()?).map(|t| t.1)
     }
 
     /// `layers.concurrent_limit.http + layers.retry.jitter`, or the remedy in words.
-    pub fn remedy_label(&self) -> String {
+    pub(crate) fn remedy_label(&self) -> String {
         match &self.remedy_path {
             Some(p) => std::iter::once(p.as_str())
                 .chain(self.remedy_with.iter().map(String::as_str))
@@ -309,7 +309,7 @@ impl FindingView {
 
     /// The remedy in one line, each part once: `path + with — words`, or only the words when
     /// the remedy is not a layer (`key_limit`, `client_bound`: the label already is the words).
-    pub fn remedy_line(&self) -> String {
+    pub(crate) fn remedy_line(&self) -> String {
         match &self.remedy_path {
             Some(_) => format!("{} — {}", self.remedy_label(), self.remedy),
             None => self.remedy.clone(),
@@ -423,15 +423,10 @@ impl TimeView {
         );
         Self { stages, tail }
     }
-
-    /// The largest share (0 when there is none).
-    pub fn max_ratio(&self) -> f64 {
-        self.stages.iter().map(|s| s.ratio).fold(0.0, f64::max)
-    }
 }
 
 /// A tail split ([`crate::analysis::findings::tail_split`]) as stage shares.
-pub fn tail_shares(split: Vec<(&'static str, f64)>) -> Vec<StageShare> {
+pub(crate) fn tail_shares(split: Vec<(&'static str, f64)>) -> Vec<StageShare> {
     split
         .into_iter()
         .map(|(k, x)| StageShare {
@@ -486,7 +481,7 @@ pub struct WaterfallRow {
     pub server_timing: Option<String>,
     pub request_id: Option<String>,
     /// What the response and the connection said, in the order a front end lists them
-    /// ([`request_signals`]).
+    /// (`request_signals`).
     pub signals: Vec<RequestSignal>,
 }
 
@@ -517,7 +512,7 @@ impl RequestSignal {
     /// Signals that explain a slow request on their own (shown in the compact terminal
     /// report); the others (round trip, kernel timings, `Server-Timing`, region) only with
     /// `--detail`.
-    pub fn explains(&self) -> bool {
+    pub(crate) fn explains(&self) -> bool {
         matches!(
             self.key,
             "code" | "retry_after" | "tail_cut" | "aborted" | "cache_status"
@@ -525,7 +520,7 @@ impl RequestSignal {
     }
 
     /// `upload acked 3.1ms`: the signal in the terminal's words.
-    pub fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         let label = match self.key {
             "retry_after" => "retry-after",
             "tail_cut" => "tail-cut",
@@ -551,7 +546,7 @@ impl RequestSignal {
 /// What one request row recorded beyond its stage timings, in a fixed order (only those the
 /// row has; the request id is not one: front ends show it on its own). The edge PoP, cache
 /// age, storage class and encryption headers stay in the rows and the JSON, not here.
-pub fn request_signals(q: &crate::model::ReqRow) -> Vec<RequestSignal> {
+pub(crate) fn request_signals(q: &crate::model::ReqRow) -> Vec<RequestSignal> {
     let d = q.detail.as_deref();
     let tcp = q.tcp.as_deref();
     let nonzero = |v: Option<u64>| v.filter(|v| *v > 0);
@@ -808,7 +803,7 @@ impl TimelineView {
     /// worst interval's (a merged row never hides a spike). A series this view does not carry
     /// (a verb's requests) stays empty. Returns the series and how many intervals each row
     /// merges.
-    pub fn downsample(&self, max_rows: usize) -> (Self, usize) {
+    pub(crate) fn downsample(&self, max_rows: usize) -> (Self, usize) {
         let n = self.len();
         let k = n.div_ceil(max_rows.max(1)).max(1);
         if k == 1 {
@@ -1158,7 +1153,7 @@ impl TcpView {
     /// 3.0% · sndbuf-limited 0.0% · delivery p50 812 Mbit/s`. The connections are the ones
     /// that carried the window's requests: a connection dialed and left idle (a pool keeps
     /// one more than it uses at a time) is among the dialed, not among these.
-    pub fn line(&self) -> String {
+    pub(crate) fn line(&self) -> String {
         use crate::util::fmt_ms;
         let min = self
             .min_rtt_p50_us
@@ -1250,7 +1245,7 @@ pub struct TlsView {
 
 impl TlsView {
     /// `16 handshakes · 0.0% resumed · 0 HelloRetryRequest`.
-    pub fn line(&self) -> String {
+    pub(crate) fn line(&self) -> String {
         format!(
             "{} handshakes · {:.1}% resumed · {} HelloRetryRequest",
             self.handshakes_count,
@@ -1274,7 +1269,7 @@ pub struct ColdStartView {
 impl ColdStartView {
     /// `connect p50/p99 2.1ms/9.0ms · first operations p50/p99 …` (how many were dialed is
     /// [`ConnectionView::dials_line`]'s).
-    pub fn line(&self) -> String {
+    pub(crate) fn line(&self) -> String {
         use crate::util::fmt_ms;
         format!(
             "connect p50/p99 {}/{} · first operations p50/p99 {}/{}",
@@ -1431,10 +1426,10 @@ impl ConnectionView {
 
     /// What every front end says where a count of connections would stand, when they were
     /// not observed.
-    pub const NOT_OBSERVED: &'static str = "not observed";
+    pub(crate) const NOT_OBSERVED: &'static str = "not observed";
 
     /// `99.6% of requests warm`; `reuse not observed` when the connections were not.
-    pub fn reuse_line(&self) -> String {
+    pub(crate) fn reuse_line(&self) -> String {
         if self.observed {
             format!("{:.1}% of requests warm", self.reuse_ratio * 100.0)
         } else {
@@ -1444,7 +1439,7 @@ impl ConnectionView {
 
     /// Why the connections were not observed and what that does to the stages, for a
     /// profile where they were not.
-    pub fn unobserved_note(&self) -> Option<&'static str> {
+    pub(crate) fn unobserved_note(&self) -> Option<&'static str> {
         (!self.observed).then_some(
             "the requests went through the operator's own HTTP client: connecting and sending are part of ttfb",
         )
@@ -1453,7 +1448,7 @@ impl ConnectionView {
     /// The connections dialed, each count with its window: `28 dialed during warm-up · 1 in
     /// the window` (the window alone when nothing was dialed during a warm-up); `dials not
     /// observed` when the connections were not.
-    pub fn dials_line(&self) -> String {
+    pub(crate) fn dials_line(&self) -> String {
         if !self.observed {
             return format!("dials {}", Self::NOT_OBSERVED);
         }
@@ -1468,7 +1463,7 @@ impl ConnectionView {
     }
 
     /// The run went over the network (not an in-process backend).
-    pub fn networked(&self) -> bool {
+    pub(crate) fn networked(&self) -> bool {
         self.requests_count > 0 && self.http1_requests_count + self.http2_requests_count > 0
     }
 }
@@ -1498,11 +1493,13 @@ pub struct WritePathView {
 
 impl WritePathView {
     /// `None` when the run wrote nothing and recorded no write knobs.
-    pub fn of(r: &Report) -> Option<Self> {
+    #[cfg(test)]
+    pub(crate) fn of(r: &Report) -> Option<Self> {
         Self::of_with(r, None)
     }
 
-    /// [`Self::of`] enriched with per-operation part straggler skew from `run` rows.
+    /// The write path of `r` (`None` when the run wrote nothing and recorded no write knobs),
+    /// enriched with per-operation part straggler skew from `run` rows.
     pub fn of_with(r: &Report, run: Option<&Run>) -> Option<Self> {
         let e = &r.effective_write;
         let parts: Vec<&crate::trace::ApiStats> = r
@@ -1587,7 +1584,7 @@ impl WritePathView {
 
     /// `part size 8 MiB (asked 4 MiB; the service takes 5 MiB–5 GiB) · 12 parts of 8 MiB on
     /// average`.
-    pub fn line(&self) -> String {
+    pub(crate) fn line(&self) -> String {
         use crate::util::{fmt_bytes, fmt_ms};
         let mut s = String::new();
         if self.write_chunk_bytes > 0 {
@@ -1650,7 +1647,7 @@ impl CacheView {
         })
     }
 
-    pub fn line(&self) -> String {
+    pub(crate) fn line(&self) -> String {
         let mut s = format!(
             "{:.1}% hit ({} of {} lookups, mean {})",
             self.hit_ratio * 100.0,
@@ -1724,7 +1721,7 @@ impl ListView {
         })
     }
 
-    pub fn line(&self) -> String {
+    pub(crate) fn line(&self) -> String {
         use crate::util::fmt_ms;
         let mut s = format!(
             "{} pages across {} list ops ({:.2} pages/op) · page p50/p99 {}/{}",
@@ -1743,7 +1740,7 @@ impl ListView {
 
 /// One layer of the operator stack, innermost first.
 #[derive(Clone, Debug, PartialEq)]
-pub struct LayerView {
+pub(crate) struct LayerView {
     /// `concurrent_limit`, `retry`, `timeout`, `tail_cut`, `throttle`, `cache`.
     pub name: String,
     /// In the stack.
@@ -1757,7 +1754,7 @@ pub struct LayerView {
 /// The operator: its service, layer stack (each with the findings it remedies) and the read,
 /// write and HTTP options.
 #[derive(Clone, Debug, PartialEq)]
-pub struct OperatorView {
+pub(crate) struct OperatorView {
     pub url: String,
     pub layers: Vec<LayerView>,
     /// `read.*`, `write.*`, `http.*` values as `path = value`, plus remedies outside layers.
@@ -1767,7 +1764,7 @@ pub struct OperatorView {
 }
 
 impl OperatorView {
-    pub fn of(r: &Report) -> Self {
+    pub(crate) fn of(r: &Report) -> Self {
         let s = &r.spec.profile.operator;
         let mut remedies: Vec<(String, Vec<String>)> = Vec::new();
         for f in &r.findings {
@@ -1841,7 +1838,7 @@ pub const SLOWEST_COUNT: usize = 5;
 
 /// Everything `show` and the app's Profile view draw for one run.
 #[derive(Clone, Debug, PartialEq)]
-pub struct ProfileView {
+pub(crate) struct ProfileView {
     pub verdict: VerdictView,
     pub findings: Vec<FindingView>,
     pub numbers: NumbersView,
@@ -1859,7 +1856,7 @@ pub struct ProfileView {
 impl ProfileView {
     /// The view of a report (`run`: its trace rows, for the tail split, the waterfalls and
     /// the warmup dials).
-    pub fn of(r: &Report, run: Option<&Run>) -> Self {
+    pub(crate) fn of(r: &Report, run: Option<&Run>) -> Self {
         Self {
             verdict: VerdictView::of(r),
             findings: findings(r),
@@ -2281,7 +2278,7 @@ fn compare_apis(reports: &[&Report]) -> Vec<CompareApi> {
 ///    decade, each point at its bin's upper bound) — never biased by row sampling, which
 ///    keeps the slowest and failed operations always and so over-weighs the tail.
 ///
-/// At most [`LatencyCdf::MAX_POINTS`] points.
+/// At most `LatencyCdf::MAX_POINTS` points.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LatencyCdf {
     /// `(latency ms, share 0–1)`, latency ascending, the share reaching 1.
@@ -2291,7 +2288,7 @@ pub struct LatencyCdf {
 }
 
 impl LatencyCdf {
-    pub const MAX_POINTS: usize = 240;
+    pub(crate) const MAX_POINTS: usize = 240;
 
     pub fn of(r: &Report, run: Option<&Run>) -> Self {
         // Sampled rows are not a fair sample of the latencies.
@@ -2361,7 +2358,7 @@ impl LatencyCdf {
     /// The distribution of the operations of several runs together, from their histograms
     /// (fixed log bins: equal bounds are the same bin): a prove's A or B trials pooled (9.9
     /// O5). Empty when none recorded any.
-    pub fn pooled(hists: &[&crate::trace::LatencyHistogram]) -> Self {
+    pub(crate) fn pooled(hists: &[&crate::trace::LatencyHistogram]) -> Self {
         let mut bins: std::collections::BTreeMap<u64, (f64, u64)> = Default::default();
         let mut max_ms = 0.0f64;
         for h in hists {
@@ -2432,7 +2429,7 @@ impl LatencyCdf {
     }
 
     /// The distribution of one verb over the window: exact from the rows when every operation
-    /// was kept, else [`Self::for_verb`]'s buckets (9.10 B1: the app always read the buckets,
+    /// was kept, else `Self::for_verb`'s buckets (9.10 B1: the app always read the buckets,
     /// and marked a p99 of 3.02 s at the 5 s bound beside a table that said 3.02 s).
     pub fn of_verb(run: &Run, verb: &str) -> Option<Self> {
         let s = &run.report.sampling;
@@ -2448,7 +2445,7 @@ impl LatencyCdf {
     /// The distribution of one verb, from the timeline's per-verb latency rows (every
     /// operation of the verb, at the heatmap's row resolution: each point at its row's upper
     /// bound). `None` when the timeline has no rows for `verb`.
-    pub fn for_verb(r: &Report, verb: &str) -> Option<Self> {
+    pub(crate) fn for_verb(r: &Report, verb: &str) -> Option<Self> {
         let bounds = crate::model::HEATMAP_LATENCY_BOUNDS_MS;
         let mut rows = vec![0u64; bounds.len()];
         for p in &r.timeline {
@@ -2481,7 +2478,7 @@ impl LatencyCdf {
 /// `t` with a latency in row `l`.
 ///
 /// When the trace rows hold every operation of the window, the rows are fitted to the data in
-/// 1-1.5-2-3-5-7 steps per decade ([`crate::analysis::segments::fine_heatmap`]: 6.6 ms and
+/// 1-1.5-2-3-5-7 steps per decade (`crate::analysis::segments::fine_heatmap`: 6.6 ms and
 /// 9.9 ms fall in different rows); otherwise (sampled rows over-weigh the tail) it is the
 /// report's heatmap, 20 fixed rows in 1-2-5 steps that count every operation.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -2498,7 +2495,7 @@ pub struct HeatmapView {
 
 impl HeatmapView {
     /// Time columns of the fine heatmap at most.
-    pub const MAX_COLUMNS: usize = 120;
+    pub(crate) const MAX_COLUMNS: usize = 120;
 
     pub fn of(r: &Report, run: Option<&Run>) -> Self {
         let complete = r.sampling.kept_ratio >= 1.0 || r.sampling.seen_ops_count == 0;
@@ -2816,7 +2813,7 @@ pub struct OpenLoopView {
 }
 
 impl OpenLoopView {
-    pub fn of(r: &Report) -> Option<Self> {
+    pub(crate) fn of(r: &Report) -> Option<Self> {
         let o = r.open_loop.as_ref()?;
         let sc = &r.schedule;
         Some(Self {
@@ -3049,7 +3046,7 @@ impl RetryView {
     }
 
     /// What an unlinked trace's retry numbers mean, and how to link them; `None` otherwise.
-    pub fn unlinked_note(&self) -> Option<&'static str> {
+    pub(crate) fn unlinked_note(&self) -> Option<&'static str> {
         self.unlinked.then_some(
             "retries were not linked: each attempt is an operation and none is counted as a retry; pass handle.retry_notify() to RetryLayer::with_notify",
         )
@@ -3058,7 +3055,7 @@ impl RetryView {
     /// The resilience in one line, as the app's Retries section reads it: `12 retries ·
     /// 1.4s waiting · 429 ×10 · 503 ×2 · errors 5xx 2 / 4xx 0 / network 0 · 1 failed op ·
     /// classes: throttled ×10, timeout ×2`.
-    pub fn line(&self) -> String {
+    pub(crate) fn line(&self) -> String {
         if self.quiet()
             && self.server_errors_count + self.client_errors_count + self.network_errors_count == 0
         {
@@ -3237,7 +3234,7 @@ pub struct RemotesSummary {
 
 /// A slice key for people: the object-size buckets (`0`, `<4KiB`, … `>=16MiB`) as ranges,
 /// `cold` / `warm` as first read / re-read of a key.
-pub fn slice_label(key: &str) -> String {
+pub(crate) fn slice_label(key: &str) -> String {
     let range = |a: &str, b: &str| format!("{a} – {b}");
     match key {
         "0" => "0 B".to_owned(),
@@ -3264,9 +3261,9 @@ pub struct SpreadView {
 }
 
 impl SpreadView {
-    pub const TOP: usize = 8;
+    pub(crate) const TOP: usize = 8;
 
-    /// The hottest keys (at most [`Self::TOP`]) as slices: the run's, or a range's
+    /// The hottest keys (at most `Self::TOP`) as slices: the run's, or a range's
     /// ([`super::range::RangeView::hot_keys`]).
     pub fn hot_key_slices(keys: &[crate::model::HotKey]) -> Vec<Slice> {
         keys.iter()
@@ -3371,7 +3368,7 @@ impl SpreadView {
         )
     }
 
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.hot_keys.is_empty()
             && self.sizes.is_empty()
             && self.prefixes.is_empty()

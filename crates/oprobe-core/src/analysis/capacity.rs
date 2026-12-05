@@ -17,7 +17,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::hypothesis::{Hypothesis, HypothesisKind};
-pub use super::limits::FitInputs;
+pub(crate) use super::limits::FitInputs;
 use crate::model::{OpRow, ReqRow};
 
 /// Serialize a whole-number `f64` (an in-flight level) as an integer.
@@ -47,7 +47,8 @@ impl Window {
     }
 
     /// Every row, warmup included.
-    pub fn all() -> Self {
+    #[cfg(test)]
+    pub(crate) fn all() -> Self {
         Self {
             from_us: i64::MIN,
             to_us: i64::MAX,
@@ -193,23 +194,6 @@ pub struct Capacity {
     pub hypotheses: Vec<super::hypothesis::Hypothesis>,
 }
 
-/// What [`Capacity::predict`] expects at a concurrency.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct Prediction {
-    pub concurrency_count: u64,
-    /// Requests in flight at the peak (`concurrency × peak_inflight_per_op`).
-    pub peak_inflight_count: u64,
-    /// Successful operations per second (point estimate and interval).
-    pub ops_per_s: f64,
-    pub ops_lo_per_s: f64,
-    pub ops_hi_per_s: f64,
-    /// Chance that the configuration gets throttled.
-    pub throttle_probability_ratio: f64,
-    /// Peak in-flight stays at or below the ceiling's clean level.
-    pub within_ceiling: bool,
-    pub confidence: Confidence,
-}
-
 /// `[start, end)` of a request as the server sees it: after the client's queue and the
 /// connection setup, until the first response byte (the server is done with it then; the
 /// body transfer is the client's). Rows without a time to first byte end with the request.
@@ -311,7 +295,12 @@ pub fn estimate(reqs: &[ReqRow], ops: &[OpRow], window: Window) -> Capacity {
 }
 
 /// The limit models fitted to the rows of `window` (design v5 §4), the selected one first.
-pub fn fit(reqs: &[ReqRow], ops: &[OpRow], window: Window, inputs: &FitInputs) -> Vec<Hypothesis> {
+pub(crate) fn fit(
+    reqs: &[ReqRow],
+    ops: &[OpRow],
+    window: Window,
+    inputs: &FitInputs,
+) -> Vec<Hypothesis> {
     super::limits::fit(reqs, ops, (window.from_us, window.to_us), inputs)
 }
 
@@ -319,7 +308,7 @@ pub fn fit(reqs: &[ReqRow], ops: &[OpRow], window: Window, inputs: &FitInputs) -
 /// the per-op shape and the fitted limit models. The ceiling (and the rate) are kept only
 /// when the selected hypothesis asserts them: a rate limit is never reported as an in-flight
 /// ceiling (A1), and random throttling sets no rate (A5).
-pub fn estimate_with(
+pub(crate) fn estimate_with(
     reqs: &[ReqRow],
     ops: &[OpRow],
     window: Window,
@@ -665,7 +654,7 @@ fn rate_ceiling(reqs: &[&ReqRow]) -> Option<f64> {
 impl Capacity {
     /// The estimate with its hypotheses filled in (from the 4.x fields when the fit left
     /// none).
-    pub fn finished(mut self) -> Capacity {
+    pub(crate) fn finished(mut self) -> Capacity {
         if self.hypotheses.is_empty() {
             self.hypotheses = super::hypothesis::from_capacity(&self);
         }
@@ -673,12 +662,12 @@ impl Capacity {
     }
 
     /// The selected limit model.
-    pub fn selected(&self) -> Option<&Hypothesis> {
+    pub(crate) fn selected(&self) -> Option<&Hypothesis> {
         super::hypothesis::selected(&self.hypotheses)
     }
 
     /// The selected limit model when its confidence is medium or high.
-    pub fn asserted(&self) -> Option<&Hypothesis> {
+    pub(crate) fn asserted(&self) -> Option<&Hypothesis> {
         super::hypothesis::asserted(&self.hypotheses)
     }
 
