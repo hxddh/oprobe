@@ -26,6 +26,8 @@ accumulate here.
 - **`trade_off` verdict:** an improvement whose other performance metric (goodput on a p99
   objective, the p99 on a goodput one) regresses beyond its own interval is a `trade_off`, with a
   note naming the cost. 9.12 called a rate cap "improved on p99 −78 %" while goodput fell 22 %.
+  A proof whose objective decides while the other metric still leans worse, undecided, runs on
+  until it can tell.
 
 ### Changed
 

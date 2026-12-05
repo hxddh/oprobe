@@ -32,8 +32,8 @@ use super::Ctx;
 use super::input::{OutputOptions, Safety};
 use crate::analysis::stats::Interval;
 use crate::analysis::verdict::{
-    AbDecision, AbTest, AbVerdict, P99_CLIFF_RATIO, candidate_first, count_resolution, log_ratio,
-    noise_floor_of_pairs, p99_on_a_cliff, p99_rank_band, p99_spread, ratio_difference,
+    AbDecision, AbTest, AbVerdict, MIN_EFFECT, P99_CLIFF_RATIO, candidate_first, count_resolution,
+    log_ratio, noise_floor_of_pairs, p99_on_a_cliff, p99_rank_band, p99_spread, ratio_difference,
 };
 pub use crate::analysis::verdict::{AbPair, MAX_PAIRS, MIN_DECISIVE_PAIRS};
 use crate::config::Profile;
@@ -2336,6 +2336,34 @@ fn throttle_gate(
     (ProveVerdict::Inconclusive, Some(note))
 }
 
+/// The other performance metric of an objective, and whether lower is worse for it.
+fn counterpart(obj: ProveObjective) -> (&'static str, bool) {
+    match obj {
+        ProveObjective::P99 => ("goodput_ops_per_s", true),
+        ProveObjective::Goodput => ("p99_ms", false),
+    }
+}
+
+/// Whether the objective's other performance metric still leans worse by more than the
+/// minimum effect while its interval includes no change: the trade-off gate cannot tell yet.
+/// A prove whose objective decided runs on while this holds (v10 P1.5: with 1 s trials the
+/// p99 of a cap under a token bucket decided in 3 pairs, before its goodput cost could show,
+/// and the cap was called `improved`).
+fn counterpart_open(obj: ProveObjective, secondary: &[SecondaryMetric]) -> bool {
+    let (metric, lower_is_worse) = counterpart(obj);
+    secondary.iter().any(|m| {
+        let i = &m.change;
+        m.metric == metric
+            && i.low <= 0.0
+            && i.high >= 0.0
+            && if lower_is_worse {
+                i.estimate < -MIN_EFFECT
+            } else {
+                i.estimate > MIN_EFFECT
+            }
+    })
+}
+
 /// An improvement whose other performance metric regressed beyond its own interval is a
 /// trade-off (design v10 P1.5): 9.12 called a rate cap "improved on p99 −78 %" while goodput
 /// fell 22 % [−26 %, −18 %]. The cost metrics (requests per operation, bytes) are what a
@@ -2348,11 +2376,8 @@ fn trade_off_gate(
     if verdict != ProveVerdict::Improved {
         return (verdict, None);
     }
+    let (metric, lower_is_worse) = counterpart(obj);
     // Goodput regresses downwards, a p99 upwards: the whole interval on that side.
-    let (metric, lower_is_worse) = match obj {
-        ProveObjective::P99 => ("goodput_ops_per_s", true),
-        ProveObjective::Goodput => ("p99_ms", false),
-    };
     let regressed = |i: &Interval| {
         if lower_is_worse {
             i.high < 0.0
@@ -3098,6 +3123,8 @@ async fn prove_run(
     // A pair that ran but cannot be compared (a trial without the objective): why. It ends
     // the proof, and is judged by nothing but the gates.
     let mut unjudged: Option<String> = None;
+    // Whether the proof ran on after its objective decided ([`counterpart_open`]).
+    let mut ran_on = false;
     while decision == AbDecision::Continue {
         // Balanced in blocks of one AB and one BA (W11, 9.2): a drift or a carryover that
         // favours whichever trial runs first or second falls on both arms alike, and the
@@ -3166,6 +3193,20 @@ async fn prove_run(
             break;
         }
         decision = test.push(pair);
+        // The objective decided, but the other metric still leans worse undecided: the
+        // trade-off gate needs it decided too, so the proof runs on (to its last pair).
+        if decision == AbDecision::Decided && test.pairs() < max_pairs {
+            let n = test.pairs() as u64;
+            let (a_so_far, b_so_far) = (
+                paired(&t.out, TrialKind::Baseline, n),
+                paired(&t.out, TrialKind::Candidate, n),
+            );
+            let so_far = secondary(obj, &a_so_far, &b_so_far, &pair_orders(&t.out, n));
+            if counterpart_open(obj, &so_far) {
+                decision = AbDecision::Continue;
+                ran_on = true;
+            }
+        }
         // The first pair corrects the upfront ETA when it was off (K3-2).
         if test.pairs() == 1
             && decision == AbDecision::Continue
@@ -3284,6 +3325,13 @@ async fn prove_run(
     let secondary = secondary(obj, &a_trials, &b_trials, &pair_orders(&t.out, pairs));
     let (verdict, trade_off_note) = trade_off_gate(verdict, obj, &secondary);
     notes.extend(trade_off_note);
+    if ran_on {
+        let (what, _) = counterpart(obj);
+        notes.push(format!(
+            "the objective decided before {}: the proof ran on to {pairs} pairs so that a cost to it could show",
+            if what == "p99_ms" { "the p99" } else { "goodput" }
+        ));
+    }
     let base_spec: &OperatorSpec = &run.report.spec.profile.operator;
     // What the result shows and stores: the operator as its file gives it (a relative
     // `http.ca_cert` stays relative, not this machine's absolute path).
@@ -3464,6 +3512,18 @@ mod tests {
         // A cost metric alone is what the remedy pays by design.
         let (v, _) = trade_off_gate(ProveVerdict::Improved, ProveObjective::P99, &slower);
         assert_eq!(v, ProveVerdict::Improved);
+        // Leaning worse but undecided: the prove runs on. Decided either way, or within
+        // the minimum effect: it does not.
+        let wide = [m("goodput_ops_per_s", -0.074, -0.394, 0.415)];
+        assert!(counterpart_open(ProveObjective::P99, &wide));
+        assert!(!counterpart_open(ProveObjective::P99, &lost));
+        let flat = [m("goodput_ops_per_s", -0.01, -0.3, 0.3)];
+        assert!(!counterpart_open(ProveObjective::P99, &flat));
+        let better = [m("goodput_ops_per_s", 0.2, -0.1, 0.5)];
+        assert!(!counterpart_open(ProveObjective::P99, &better));
+        assert!(!counterpart_open(ProveObjective::Goodput, &wide));
+        let slower_open = [m("p99_ms", 0.2, -0.1, 0.5)];
+        assert!(counterpart_open(ProveObjective::Goodput, &slower_open));
         // Only an improvement becomes a trade-off.
         let (v, _) = trade_off_gate(ProveVerdict::Inconclusive, ProveObjective::P99, &lost);
         assert_eq!(v, ProveVerdict::Inconclusive);

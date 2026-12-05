@@ -123,7 +123,9 @@ An improvement that costs the other performance metric is a `trade_off` (exit 0)
 naming the cost: on a p99 objective, goodput fell beyond its own interval; on a goodput
 objective, the p99 rose beyond its. The diff is shown, as for `improved`; `--save` writes only an
 `improved` one. Requests per operation and bytes moved stay informational: they are what a
-remedy pays by design.
+remedy pays by design. When the objective decides while the other metric still leans worse by
+more than 3 % but its interval includes no change, the proof runs on (up to `--pairs`) until it
+can tell, and a note says so.
 
 When the proof stops early because more pairs would not help, a note names the smallest change
 its planned pairs could have shown at the noise it measured. On `--objective p99`, when the
