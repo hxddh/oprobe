@@ -40,11 +40,17 @@ accumulate here.
   matches the proof" (or how far short it fell) and suggests no further prove; `-o json` gives the
   run's `verified`.
 
+- **Typed output for agents:** a prove's JSON carries its `lead` sentence and the change as
+  `settings` (`[{path, value}]`, numbers and booleans typed; until now the value lived only in
+  strings of Rust and TOML), and every `next` step carries its `argv`.
+
 ### Changed
 
 - **Plain words first.** A prove leads with one sentence: "Set `layers.concurrent_limit.http = 8`:
   p99 ≥ 252ms → 64.0ms, goodput unchanged, high confidence." The interval, pairs, noise, sizing,
-  secondary metrics and notes moved behind the new `prove --detail` (and `show PROVE_ID`).
+  secondary metrics and notes moved behind the new `prove --detail` (and `show PROVE_ID`). A
+  companion setting the operator already has (`layers.retry.jitter` when it is on) is no longer
+  part of the change.
 - **Ctrl-C keeps what the run is sure of.** An interrupted run with a second or more of its window
   keeps its medium- and high-confidence findings, and `prove` takes it, as a budget-stopped run
   already did. 9.x discarded a 4.8 s run of 4 818 operations as `invalid_run`. A partial run of

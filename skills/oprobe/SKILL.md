@@ -75,7 +75,9 @@ race on the same workload. Workload: `--preset small-files|large-objects|range-r
   than it, else none) and `invalid_run`.
 - `prove` (`oprobe.prove/9`): `verdict` (`improved`, `trade_off`, `worse`, `inconclusive`), `objective`,
   `objective_delta` (estimate with interval), `pairs_count`, `secondary[]` (shown, never
-  decisive) and `diff` with the change as `rust` and `toml`. Hand the user the diff only when
+  decisive), `lead` (the result in one sentence), `settings` (the change typed:
+  `[{path, value}]`) and `diff` with the change as `rust` and `toml`. Every result's `next[]`
+  gives each step as `cli` and as `argv`. Hand the user the diff only when
   `verdict` is `improved`: otherwise the change is not proven (the text says so, and the JSON
   keeps the diff for reference). `--objective` defaults to the finding's own (p99 for
   `throttling` and `rate_limit`, goodput otherwise).

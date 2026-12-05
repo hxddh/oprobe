@@ -17,7 +17,7 @@ oprobe lab   [SCENARIO]    # a local S3 with faults
 
 | Flag | Meaning |
 |---|---|
-| `-o, --output text\|json` | the result on stdout as text (default) or one JSON document (env `OPROBE_OUTPUT`); logs and progress always go to stderr |
+| `-o, --output text\|json` | the result on stdout as text (default) or one JSON document (env `OPROBE_OUTPUT`); logs and progress always go to stderr. Every JSON result ends with `next` (each step a `title`, the `cli` line quoted for a POSIX shell, and the same command as `argv` to run without one) and `warnings` |
 | `--color auto\|always\|never` | colors (default: `[defaults] color` in the config file, else `auto`; `NO_COLOR` is honoured) |
 | `-q, --quiet` | no progress or informational messages on stderr |
 | `--non-interactive` | never prompt or redraw (implied when stdin or stdout is not a terminal) |
@@ -113,7 +113,9 @@ unchanged, high confidence."), or why the operator stays as it is. `--detail` ad
 after it: the verdict with its 95 % interval, the pairs and the noise, the sizing, the secondary
 metrics and every note (`oprobe show PROVE_ID` prints them too). Then, when the change is proven
 (`improved`, `trade_off`), the layer diff (Rust and TOML); otherwise `change not proven: …` and no
-code to paste (the JSON keeps the diff). `-o json` prints the prove result (`schemas/prove.json`). Exit 3 when the change
+code to paste (the JSON keeps the diff). For agents, the JSON carries the lead as `lead` and the
+change typed as `settings` (`[{"path": "layers.concurrent_limit.http", "value": 8}]`: numbers
+and booleans as such), beside `diff`. `-o json` prints the prove result (`schemas/prove.json`). Exit 3 when the change
 is worse on the objective.
 
 The proof is made of **trials**: short runs of the current operator (A) and the changed one (B),

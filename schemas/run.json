@@ -1902,8 +1902,15 @@
     "NextStep": {
       "description": "A suggested next step: what it does and the CLI command.",
       "properties": {
+        "argv": {
+          "description": "The same command as arguments, to run without a shell.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "cli": {
-          "description": "The command line (`oprobe …`).",
+          "description": "The command line (`oprobe …`), quoted for a POSIX shell.",
           "type": "string"
         },
         "title": {
@@ -1913,7 +1920,8 @@
       },
       "required": [
         "title",
-        "cli"
+        "cli",
+        "argv"
       ],
       "type": "object"
     },
@@ -2592,6 +2600,11 @@
             "null"
           ]
         },
+        "lead": {
+          "default": "",
+          "description": "The result in one plain sentence (the text's first line).",
+          "type": "string"
+        },
         "max_throttle_ratio": {
           "format": "double",
           "type": "number"
@@ -2667,6 +2680,14 @@
           },
           "type": "array"
         },
+        "settings": {
+          "default": [],
+          "description": "The change, typed: each operator path with its value as a JSON value (a number, a\nboolean or a string).",
+          "items": {
+            "$ref": "#/$defs/Setting"
+          },
+          "type": "array"
+        },
         "sizing": {
           "anyOf": [
             {
@@ -2705,7 +2726,9 @@
         "max_throttle_ratio",
         "secondary",
         "trials",
-        "diff"
+        "diff",
+        "lead",
+        "settings"
       ],
       "type": "object"
     },
@@ -3779,6 +3802,20 @@
       "required": [
         "process",
         "client_saturated"
+      ],
+      "type": "object"
+    },
+    "Setting": {
+      "description": "One operator path and its value (`--with`/`--set PATH=VALUE`, typed).",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "value": true
+      },
+      "required": [
+        "path",
+        "value"
       ],
       "type": "object"
     },

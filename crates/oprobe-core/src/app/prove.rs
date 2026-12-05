@@ -288,6 +288,48 @@ pub struct SecondaryMetric {
     pub change: Interval,
 }
 
+/// One operator path and its value (`--with`/`--set PATH=VALUE`, typed).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Setting {
+    pub path: String,
+    pub value: serde_json::Value,
+}
+
+impl Setting {
+    /// `PATH=VALUE` edits as settings: a value TOML reads as a number or a boolean is one
+    /// (`on`/`off` are booleans, as `--set` takes them); anything else is a string.
+    pub(crate) fn of(edits: &[String]) -> Vec<Self> {
+        edits
+            .iter()
+            .filter_map(|e| e.split_once('='))
+            .map(|(path, raw)| {
+                let value = match raw.trim() {
+                    "on" => serde_json::Value::Bool(true),
+                    "off" => serde_json::Value::Bool(false),
+                    v => format!("v = {v}")
+                        .parse::<toml::Table>()
+                        .ok()
+                        .and_then(|t| t.get("v").cloned())
+                        .filter(|v| {
+                            matches!(
+                                v,
+                                toml::Value::Integer(_)
+                                    | toml::Value::Float(_)
+                                    | toml::Value::Boolean(_)
+                            )
+                        })
+                        .and_then(|v| serde_json::to_value(v).ok())
+                        .unwrap_or_else(|| serde_json::Value::String(v.to_owned())),
+                };
+                Self {
+                    path: path.to_owned(),
+                    value,
+                }
+            })
+            .collect()
+    }
+}
+
 /// Result of `oprobe prove`: the proven layer diff with its evidence.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct ProveOutput {
@@ -343,6 +385,13 @@ pub struct ProveOutput {
     pub run_command: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+    /// The result in one plain sentence (the text's first line).
+    #[serde(default)]
+    pub lead: String,
+    /// The change, typed: each operator path with its value as a JSON value (a number, a
+    /// boolean or a string).
+    #[serde(default)]
+    pub settings: Vec<Setting>,
     /// Print the statistics after the lead sentence (`--detail`; not serialized).
     #[serde(skip)]
     #[schemars(skip)]
@@ -425,7 +474,7 @@ impl ProveOutput {
 
     /// The one sentence that leads the result (10.0 P2.4): the change, the objective from A to
     /// B, the other performance metric, and how sure; or why the operator stays as it is.
-    pub fn lead(&self) -> String {
+    pub fn lead_sentence(&self) -> String {
         let change = self
             .change
             .iter()
@@ -499,7 +548,7 @@ impl ProveOutput {
     pub(crate) fn render(&self, detail: bool) -> String {
         let d = &self.objective_delta;
         let measured = self.pairs_count > 0;
-        let lead = format!("{}\n", bold(&self.lead()));
+        let lead = format!("{}\n", bold(&self.lead_sentence()));
         if !detail {
             let mut o = lead;
             // Nothing was compared: the notes say why.
@@ -1304,6 +1353,18 @@ fn remedy_template(f: &Finding) -> Option<&'static RemedyTemplate> {
 }
 
 fn remedy_change(run: &Run, f: &Finding) -> Result<Change> {
+    let mut c = remedy_change_of(run, f)?;
+    // What the operator already has is not a change (it would lead the result as one).
+    let op = &run.report.spec.profile.operator;
+    c.fixed.retain(|(path, value)| {
+        let mut changed = op.clone();
+        changed.set(path, value).is_err()
+            || !crate::operator::diff::diff(op, &changed).changes.is_empty()
+    });
+    Ok(c)
+}
+
+fn remedy_change_of(run: &Run, f: &Finding) -> Result<Change> {
     // A remedy that is not a layer (the key layout, a cap on reads, the client, a failing
     // request) has nothing to prove: say where to look instead, as the finding's `next` does.
     if !f.remedy.provable() {
@@ -3676,10 +3737,14 @@ async fn prove_run(
         saved_to: None,
         run_command,
         notes: Vec::new(),
+        lead: String::new(),
+        settings: Vec::new(),
     };
     for note in notes {
         out.add_note(note);
     }
+    out.settings = Setting::of(&out.change);
+    out.lead = out.lead_sentence();
     // The proof first: a `--save` that fails after it must not lose it.
     let store_prove = |out: &ProveOutput| -> Result<bool> {
         match ctx
@@ -3902,6 +3967,39 @@ mod tests {
         assert!(why.unwrap().contains("no sizing trial ran"));
         assert_eq!(sizing_outcome((16, false), 3, 8), (16, false, None));
         assert_eq!(sizing_outcome((16, true), 3, 8), (16, true, None));
+    }
+
+    /// A companion setting the run's operator already has is not part of the change: 10.0's
+    /// first lead read "Set `layers.retry.jitter = on`, `layers.concurrent_limit.http = 8`" for
+    /// a run with jitter on.
+    #[test]
+    fn a_setting_the_operator_already_has_is_not_a_change() {
+        let mut run = crate::report::fixture::run();
+        let f = Finding {
+            code: "throttling".into(),
+            remedy: crate::analysis::findings::remedy("throttling", None),
+            ..Default::default()
+        };
+        let jitter = |c: &Change| c.fixed.iter().any(|(p, _)| p == "layers.retry.jitter");
+        run.report
+            .spec
+            .profile
+            .operator
+            .set("layers.retry.jitter", "off")
+            .unwrap();
+        assert!(jitter(&remedy_change(&run, &f).unwrap()));
+        run.report
+            .spec
+            .profile
+            .operator
+            .set("layers.retry.jitter", "on")
+            .unwrap();
+        let c = remedy_change(&run, &f).unwrap();
+        assert!(!jitter(&c), "{:?}", c.fixed);
+        assert_eq!(
+            c.sized.as_ref().unwrap().path,
+            "layers.concurrent_limit.http"
+        );
     }
 
     /// B1: `hung_requests` on an operator without a RetryLayer proves the timeout with a retry
@@ -4162,6 +4260,8 @@ mod tests {
             saved_to: None,
             run_command: None,
             notes: vec!["the budget ran out before one pair of trials could run".into()],
+            lead: String::new(),
+            settings: Vec::new(),
         }
     }
 
@@ -4442,24 +4542,50 @@ mod tests {
             low: -0.10,
             high: -0.006,
         };
-        let lead = o.lead();
+        let lead = o.lead_sentence();
         assert!(
             lead.starts_with("Set `layers.concurrent_limit.http = 8` if p99 matters more: p99 ≥ 252ms → 64.0ms, but goodput -5.4 %"),
             "{lead}"
         );
         o.verdict = ProveVerdict::Worse;
         assert!(
-            o.lead().starts_with("Keep the current operator: "),
+            o.lead_sentence().starts_with("Keep the current operator: "),
             "{}",
-            o.lead()
+            o.lead_sentence()
         );
         o.verdict = ProveVerdict::Inconclusive;
-        assert!(o.lead().starts_with("Not proven: "), "{}", o.lead());
+        assert!(
+            o.lead_sentence().starts_with("Not proven: "),
+            "{}",
+            o.lead_sentence()
+        );
         assert!(
             output(0, ProveVerdict::Inconclusive)
-                .lead()
+                .lead_sentence()
                 .starts_with("Not measured: ")
         );
+    }
+
+    /// 10.0 P2.5: the change typed for agents, not a string inside Rust or TOML.
+    #[test]
+    fn the_change_is_typed() {
+        let s = Setting::of(&[
+            "layers.concurrent_limit.http=8".into(),
+            "layers.retry.jitter=on".into(),
+            "read.gap=1MiB".into(),
+            "layers.timeout.io=2.5".into(),
+        ]);
+        let v: Vec<serde_json::Value> = s.iter().map(|s| s.value.clone()).collect();
+        assert_eq!(
+            v,
+            [
+                serde_json::json!(8),
+                serde_json::json!(true),
+                serde_json::json!("1MiB"),
+                serde_json::json!(2.5)
+            ]
+        );
+        assert_eq!(s[0].path, "layers.concurrent_limit.http");
     }
 
     #[test]

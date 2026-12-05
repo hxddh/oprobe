@@ -711,6 +711,30 @@ fn run_prove_profiles_then_proves_the_remedy() {
     assert_eq!(p["run_id"], run_id, "{p:#}");
     assert_eq!(p["finding"], "throttling", "{p:#}");
     assert!(p["verdict"].is_string(), "{p:#}");
+    // For agents (10.0 P2.5): the lead sentence, the change typed as {path, value} (the value
+    // is a number, not a string inside Rust or TOML), and each next step as argv.
+    assert!(p["lead"].as_str().unwrap().len() > 10, "{p:#}");
+    let set = p["settings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["path"] == "layers.concurrent_limit.http")
+        .unwrap_or_else(|| panic!("{p:#}"));
+    assert!(set["value"].is_u64(), "{set}");
+    for n in v["next"].as_array().unwrap() {
+        let argv: Vec<&str> = n["argv"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_str().unwrap())
+            .collect();
+        assert_eq!(argv[0], "oprobe", "{n}");
+        assert_eq!(
+            argv.join(" "),
+            n["cli"].as_str().unwrap().replace('\'', ""),
+            "{n}"
+        );
+    }
     // The exit code is the proof's: the loop ends on its verdict.
     assert_eq!(code(&o) == 3, p["verdict"] == "worse", "{p:#}");
 

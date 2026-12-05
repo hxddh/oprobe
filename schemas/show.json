@@ -1842,8 +1842,15 @@
     "NextStep": {
       "description": "A suggested next step: what it does and the CLI command.",
       "properties": {
+        "argv": {
+          "description": "The same command as arguments, to run without a shell.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "cli": {
-          "description": "The command line (`oprobe …`).",
+          "description": "The command line (`oprobe …`), quoted for a POSIX shell.",
           "type": "string"
         },
         "title": {
@@ -1853,7 +1860,8 @@
       },
       "required": [
         "title",
-        "cli"
+        "cli",
+        "argv"
       ],
       "type": "object"
     },

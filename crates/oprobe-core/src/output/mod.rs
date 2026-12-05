@@ -58,17 +58,77 @@ impl OutputFormat {
 pub struct NextStep {
     /// What the step does, in a few words.
     pub title: String,
-    /// The command line (`oprobe …`).
+    /// The command line (`oprobe …`), quoted for a POSIX shell.
     pub cli: String,
+    /// The same command as arguments, to run without a shell.
+    pub argv: Vec<String>,
 }
 
 impl NextStep {
     pub(crate) fn new(title: impl Into<String>, cli: impl Into<String>) -> Self {
+        let cli = cli.into();
         Self {
             title: title.into(),
-            cli: cli.into(),
+            argv: shell_words(&cli),
+            cli,
         }
     }
+}
+
+/// Split a POSIX shell command line as `crate::model::spec::shell_quote` quotes it: single
+/// quotes, double quotes and backslashes; no expansion.
+pub(crate) fn shell_words(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut started = false;
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                started = true;
+                for c in chars.by_ref() {
+                    if c == '\'' {
+                        break;
+                    }
+                    cur.push(c);
+                }
+            }
+            '"' => {
+                started = true;
+                while let Some(c) = chars.next() {
+                    match c {
+                        '"' => break,
+                        '\\' => {
+                            if let Some(n) = chars.next() {
+                                cur.push(n);
+                            }
+                        }
+                        c => cur.push(c),
+                    }
+                }
+            }
+            '\\' => {
+                started = true;
+                if let Some(n) = chars.next() {
+                    cur.push(n);
+                }
+            }
+            c if c.is_whitespace() => {
+                if started {
+                    out.push(std::mem::take(&mut cur));
+                    started = false;
+                }
+            }
+            c => {
+                started = true;
+                cur.push(c);
+            }
+        }
+    }
+    if started {
+        out.push(cur);
+    }
+    out
 }
 
 /// The common envelope of every JSON command result: the result's fields, then `next` and
@@ -495,6 +555,28 @@ pub fn interactive_terminal() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `next` as argv (10.0 P2.5): the words a shell would pass, quotes removed.
+    #[test]
+    fn a_next_step_carries_its_argv() {
+        let n = NextStep::new(
+            "x",
+            "oprobe run 'r2://b/x?account_id=A B' --set \"label=a b\" --set k=v\\ w",
+        );
+        assert_eq!(
+            n.argv,
+            [
+                "oprobe",
+                "run",
+                "r2://b/x?account_id=A B",
+                "--set",
+                "label=a b",
+                "--set",
+                "k=v w"
+            ]
+        );
+        assert_eq!(shell_words("  a  ''  b "), ["a", "", "b"]);
+    }
 
     /// A warning that quotes a storage error never prints or keeps (the JSON envelope's
     /// `warnings`, the `log` events) the signature of the URL in it.
