@@ -415,6 +415,23 @@ pub struct Plan {
     /// Things that would run, but probably not as meant (e.g. warmup ≥ window).
     #[serde(default)]
     pub warnings: Vec<String>,
+    /// `run --dry-run`: what the target let the run do (none when it was not checked).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<Access>,
+}
+
+/// The access check of `run --dry-run`: the requests a run opens with (list one key; write and
+/// delete a 1-byte probe under the run prefix, unless the run is read-only).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Access {
+    /// Listing the target worked.
+    pub list: bool,
+    /// A 1-byte probe could be written and deleted (none: not tried, the run writes nothing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_delete: Option<bool>,
+    /// Why the check failed: the error the run would fail with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<crate::errors::ErrorBody>,
 }
 
 /// Build the plan of a run without touching the target.
@@ -592,6 +609,7 @@ pub(crate) fn plan(
             ));
             w
         },
+        access: None,
     }
 }
 

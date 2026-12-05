@@ -88,7 +88,7 @@ oprobe run op.toml --preset range-reads           # your operator, a parquet-lik
 oprobe run s3://a/x r2://b/x fs:///nvme/x         # several operators, one workload: a race
 ```
 
-Writes go under a fresh `oprobe-run-<id>/` prefix and are cleaned up; `--dry-run` prints the plan,
+Writes go under a fresh `oprobe-run-<id>/` prefix and are cleaned up; `--dry-run` prints the plan and checks access (list, write and delete a 1-byte probe),
 `--read-only` refuses every write, and `--max-requests/--max-bytes/--max-duration` are hard budgets
 (for `prove`, `--max-duration` is the wall-time budget of the whole proof).
 
@@ -321,7 +321,7 @@ oprobe uses the credentials your OpenDAL code would use (`AWS_*`, `~/.aws` profi
 `GOOGLE_APPLICATION_CREDENTIALS`, `AZURE_STORAGE_*`), or the options in `op.toml`.
 
 ```bash
-oprobe run s3://my-bucket/oprobe --dry-run      # the plan: requests, bytes, objects, ETA
+oprobe run s3://my-bucket/oprobe --dry-run      # the plan (requests, bytes, objects, ETA) and an access check
 oprobe run s3://my-bucket/oprobe --set options.region=eu-west-1
 ```
 
@@ -941,11 +941,11 @@ suggested; "short of the proof by N points" otherwise. `-o json`: the run's `ver
 
 | Flag | Meaning |
 |---|---|
-| `--dry-run` | print the plan (requests, bytes, objects written and deleted, ETA, budgets; a warning when it would spend one) and exit (`-o json`: `schemas/plan.json`) |
+| `--dry-run` | print the plan (requests, bytes, objects written and deleted, ETA, budgets; a warning when it would spend one) and check access with the requests a run opens with: list one key, then write and delete a 1-byte probe under the run prefix (no write with `--read-only`). Nothing is stored. A target that refuses the check exits with the error the run would fail with (`plans[].access.error`; `-o json`: `schemas/plan.json`) |
 | `--read-only` | refuse every write and delete (exit 5) |
 | `--max-requests N` | send at most this many HTTP requests to the target (calls, for `fs://` and `memory://`), retries and the dataset upload included; the next one is not sent (exit 4) |
 | `--max-bytes SIZE` | transfer at most this many body bytes, up and down, e.g. `10GiB`; a request body that does not fit is not sent, a download is cut where it crosses the budget, and a dataset larger than the budget is refused before it is uploaded (exit 4) |
-| `--max-duration DURATION` | stop after this much wall time, e.g. `5m` (exit 4) |
+| `--max-duration DURATION` | stop after this much wall time, e.g. `5m` (exit 4). The first run on real storage (not `lab://`, `memory://` or `fs://`; no run of that target stored) with no budget given, by flag or `[defaults.budgets]`, gets one: twice the plan's ETA, at least the ETA plus a minute, with a warning. Requests and bytes stay uncapped: a closed loop's count grows with the service's speed |
 
 A budget too small for the run is refused before anything is sent (exit 4), with the size it
 needs: a duration budget shorter than the warmup and a second of the window, a dataset upload
@@ -2212,7 +2212,8 @@ confirm.
 `oprobe run` checks the operator before it measures (a preflight: credentials, the network path,
 list and write permission on the prefix). When something is wrong it stops with an error that
 carries a stable code (`-o json`: `error.code`, plus `error.docs` linking to this page) and usually
-a `hint:` line. `--dry-run` shows the plan without sending a request.
+a `hint:` line. `--dry-run` shows the plan and runs the same checks (list; write and delete a 1-byte probe), without
+uploading anything.
 
 ## Common problems
 
@@ -2364,7 +2365,9 @@ preset.
 ### `safety.budget_exceeded` (exit 4)
 
 A budget (`--max-requests`, `--max-bytes`, `--max-duration`, or `[defaults.budgets]`) stopped the
-command. Budgets cover the whole command: every operator of `run`, every trial of `prove`, and
+command (a first run on real storage with no budget given gets `--max-duration` of twice the
+plan's ETA, at least a minute more, and says so: a run stopped there hung or uploaded far slower
+than planned; pass your own `--max-duration` to go on). Budgets cover the whole command: every operator of `run`, every trial of `prove`, and
 every HTTP request sent to the target before cleanup (the preflight, the dataset upload and
 retries included; for `fs://` and `memory://`, every call of the service). The request the budget had no room for was not sent, the operations in flight
 were cut, their multipart uploads aborted, the partial run saved and the test data cleaned up.

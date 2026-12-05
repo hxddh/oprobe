@@ -233,6 +233,32 @@ pub struct RunPlan {
 }
 
 impl CommandOutput for RunPlan {
+    /// The access check's error, when the target refused it (the exit code of the run that
+    /// would fail on it).
+    fn exit_code(&self) -> u8 {
+        self.plans
+            .iter()
+            .filter_map(|p| p.access.as_ref()?.error.as_ref())
+            .map(|e| e.exit_code())
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn next(&self) -> Vec<crate::output::NextStep> {
+        // A target that refused the check: the run would fail the same way.
+        if self.exit_code() != 0 {
+            return Vec::new();
+        }
+        match self.plans.as_slice() {
+            [p] => PlanOutput {
+                plan: p.clone(),
+                proof: None,
+            }
+            .next(),
+            _ => Vec::new(),
+        }
+    }
+
     fn warnings(&self) -> Vec<String> {
         self.plans.iter().flat_map(|p| p.warnings.clone()).collect()
     }
@@ -320,7 +346,35 @@ impl CommandOutput for PlanOutput {
         for w in &p.warnings {
             o += &format!("  {} {w}\n", crate::report::style::yellow("warning:"));
         }
-        o += &dim("dry run: nothing was sent to the target\n");
+        match &p.access {
+            Some(a) => {
+                o += &a.text();
+                o += &dim("dry run: only the access check was sent; nothing was stored\n");
+            }
+            None => o += &dim("dry run: nothing was sent to the target\n"),
+        }
+        o
+    }
+}
+
+impl crate::guard::Access {
+    /// `access: list ✓ · write + delete ✓`, or the error and its hint.
+    fn text(&self) -> String {
+        use crate::report::style::{green, red};
+        let mark = |ok: bool| if ok { green("✓") } else { red("✗") };
+        let mut parts = vec![format!("list {}", mark(self.list))];
+        match self.write_delete {
+            Some(ok) => parts.push(format!("write + delete {}", mark(ok))),
+            None if self.error.is_none() => parts.push(dim("no writes (read-only)")),
+            None => {}
+        }
+        let mut o = format!("  access: {}\n", parts.join(" · "));
+        if let Some(e) = &self.error {
+            o += &format!("  {} {}\n", red("error:"), e.message);
+            if let Some(h) = &e.hint {
+                o += &format!("  {} {h}\n", dim("hint:"));
+            }
+        }
         o
     }
 }

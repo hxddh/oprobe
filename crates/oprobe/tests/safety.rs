@@ -1039,3 +1039,57 @@ fn a_persisted_dataset_is_reused_whatever_the_byte_budget() {
     assert!(!stderr.contains("does not fit the byte budget"), "{stderr}");
     assert_eq!(o.status.code(), Some(0), "{stderr}");
 }
+
+/// First contact: the first run on real storage with no budget given gets a duration budget
+/// (twice the plan's ETA, at least a minute more) and says so; the next run on that target, or
+/// a run with a budget of its own, does not.
+#[cfg(unix)]
+#[test]
+fn a_first_run_on_real_storage_gets_a_duration_budget() {
+    let rt = binary::runtime();
+    let lab = rt.block_on(lab(None));
+    let home = tempfile::tempdir().unwrap();
+    let cmd = |home: &std::path::Path| {
+        let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_oprobe"));
+        c.env("OPROBE_DATA_DIR", home.join("data"))
+            .env("OPROBE_CONFIG", home.join("config.toml"))
+            .env_remove("OPROBE_OUTPUT")
+            .args(["run", "s3://bkt/x", "-d", "300ms", "--set", "warmup=0s"])
+            .args(["--preset", "small-files", "--objects", "4", "-c", "2"])
+            .args(["--object-size", "16KiB", "-o", "json"])
+            .args(["--set", &format!("options.endpoint={}", lab.endpoint_url)])
+            .args(["--set", "http.proxy=none"])
+            .args(["--set", "options.region=us-east-1"])
+            .args(["--set", "options.access_key_id=x"])
+            .args(["--set", "options.secret_access_key=x"])
+            .stdin(std::process::Stdio::null());
+        c
+    };
+    let run = || cmd(home.path()).output().unwrap();
+    let o = run();
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert_eq!(o.status.code(), Some(0), "{out}\n{stderr}");
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let warnings = v["warnings"].to_string();
+    assert!(
+        warnings.contains("first run on s3://bkt") && warnings.contains("--max-duration"),
+        "{warnings}"
+    );
+    // A small run's ETA is about a second: the budget is the ETA plus a minute.
+    assert!(warnings.contains("--max-duration 6"), "{warnings}");
+    // The target is known now.
+    let o = run();
+    assert_eq!(o.status.code(), Some(0));
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert!(!v["warnings"].to_string().contains("first run"), "{v}");
+    // A budget given is the user's own, on a new target too.
+    let other = tempfile::tempdir().unwrap();
+    let o = cmd(other.path())
+        .args(["--max-requests", "100000"])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(0));
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert!(!v["warnings"].to_string().contains("first run"), "{v}");
+}

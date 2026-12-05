@@ -1,5 +1,36 @@
 {
   "$defs": {
+    "Access": {
+      "description": "The access check of `run --dry-run`: the requests a run opens with (list one key; write and\ndelete a 1-byte probe under the run prefix, unless the run is read-only).",
+      "properties": {
+        "error": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ErrorBody"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Why the check failed: the error the run would fail with."
+        },
+        "list": {
+          "description": "Listing the target worked.",
+          "type": "boolean"
+        },
+        "write_delete": {
+          "description": "A 1-byte probe could be written and deleted (none: not tried, the run writes nothing).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "list"
+      ],
+      "type": "object"
+    },
     "Budgets": {
       "description": "Limits for one command.",
       "properties": {
@@ -28,6 +59,72 @@
         }
       },
       "type": "object"
+    },
+    "ErrorBody": {
+      "description": "Machine form of an error (`{\"type\":\"error\",\"error\":{…}}` in json/ndjson output).",
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/ErrorCode"
+        },
+        "detail": {
+          "description": "The whole error chain as the storage library reported it, when `message` leads with\nthe provider's error code or states the cause plainly instead (machine output only).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "docs": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "hint": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "message": {
+          "type": "string"
+        },
+        "retryable": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "code",
+        "message",
+        "retryable"
+      ],
+      "type": "object"
+    },
+    "ErrorCode": {
+      "description": "Stable error code. Serialized as its dotted string (e.g. `net.timeout`).",
+      "enum": [
+        "usage.invalid_argument",
+        "usage.unknown_target",
+        "usage.unknown_run",
+        "config.invalid",
+        "config.unknown_option",
+        "auth.no_credentials",
+        "auth.denied",
+        "net.unreachable",
+        "net.dns",
+        "net.tls",
+        "net.timeout",
+        "net.rate_limited",
+        "net.http",
+        "storage.not_found",
+        "storage.throttled",
+        "storage.unsupported",
+        "safety.budget_exceeded",
+        "safety.read_only",
+        "safety.refused",
+        "run.interrupted",
+        "internal"
+      ],
+      "type": "string"
     },
     "NextStep": {
       "description": "A suggested next step: what it does and the CLI command.",
@@ -58,6 +155,17 @@
     "Plan": {
       "description": "What a run would do (`--dry-run`).",
       "properties": {
+        "access": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Access"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`run --dry-run`: what the target let the run do (none when it was not checked)."
+        },
         "assumptions": {
           "description": "How the estimates were made.",
           "items": {

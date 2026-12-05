@@ -72,11 +72,11 @@ suggested; "short of the proof by N points" otherwise. `-o json`: the run's `ver
 
 | Flag | Meaning |
 |---|---|
-| `--dry-run` | print the plan (requests, bytes, objects written and deleted, ETA, budgets; a warning when it would spend one) and exit (`-o json`: `schemas/plan.json`) |
+| `--dry-run` | print the plan (requests, bytes, objects written and deleted, ETA, budgets; a warning when it would spend one) and check access with the requests a run opens with: list one key, then write and delete a 1-byte probe under the run prefix (no write with `--read-only`). Nothing is stored. A target that refuses the check exits with the error the run would fail with (`plans[].access.error`; `-o json`: `schemas/plan.json`) |
 | `--read-only` | refuse every write and delete (exit 5) |
 | `--max-requests N` | send at most this many HTTP requests to the target (calls, for `fs://` and `memory://`), retries and the dataset upload included; the next one is not sent (exit 4) |
 | `--max-bytes SIZE` | transfer at most this many body bytes, up and down, e.g. `10GiB`; a request body that does not fit is not sent, a download is cut where it crosses the budget, and a dataset larger than the budget is refused before it is uploaded (exit 4) |
-| `--max-duration DURATION` | stop after this much wall time, e.g. `5m` (exit 4) |
+| `--max-duration DURATION` | stop after this much wall time, e.g. `5m` (exit 4). The first run on real storage (not `lab://`, `memory://` or `fs://`; no run of that target stored) with no budget given, by flag or `[defaults.budgets]`, gets one: twice the plan's ETA, at least the ETA plus a minute, with a warning. Requests and bytes stay uncapped: a closed loop's count grows with the service's speed |
 
 A budget too small for the run is refused before anything is sent (exit 4), with the size it
 needs: a duration budget shorter than the warmup and a second of the window, a dataset upload

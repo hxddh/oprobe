@@ -3,7 +3,8 @@
 `oprobe run` checks the operator before it measures (a preflight: credentials, the network path,
 list and write permission on the prefix). When something is wrong it stops with an error that
 carries a stable code (`-o json`: `error.code`, plus `error.docs` linking to this page) and usually
-a `hint:` line. `--dry-run` shows the plan without sending a request.
+a `hint:` line. `--dry-run` shows the plan and runs the same checks (list; write and delete a 1-byte probe), without
+uploading anything.
 
 ## Common problems
 
@@ -155,7 +156,9 @@ preset.
 ### `safety.budget_exceeded` (exit 4)
 
 A budget (`--max-requests`, `--max-bytes`, `--max-duration`, or `[defaults.budgets]`) stopped the
-command. Budgets cover the whole command: every operator of `run`, every trial of `prove`, and
+command (a first run on real storage with no budget given gets `--max-duration` of twice the
+plan's ETA, at least a minute more, and says so: a run stopped there hung or uploaded far slower
+than planned; pass your own `--max-duration` to go on). Budgets cover the whole command: every operator of `run`, every trial of `prove`, and
 every HTTP request sent to the target before cleanup (the preflight, the dataset upload and
 retries included; for `fs://` and `memory://`, every call of the service). The request the budget had no room for was not sent, the operations in flight
 were cut, their multipart uploads aborted, the partial run saved and the test data cleaned up.

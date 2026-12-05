@@ -2161,3 +2161,74 @@ fn a_run_with_tail_cut_warms_up_past_the_layers_blind_start() {
     let o = env.run(&base);
     assert!(json(&o)["plans"][0]["warmup_s"].as_f64().unwrap() < 1.0);
 }
+
+/// First contact: `--dry-run` checks access, with the requests the run opens with (list one
+/// key; write and delete a 1-byte probe under the run prefix, unless `--read-only`), and
+/// stores nothing. 9.x planned an unreachable endpoint as cheerfully as a reachable one.
+#[test]
+fn a_dry_run_checks_access() {
+    let env = Env::new();
+    let o = env.run(&run_args(&["lab://clean"], &["--dry-run", "-o", "json"]));
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let v = json(&o);
+    validate("plan", &v);
+    let access = &v["plans"][0]["access"];
+    assert_eq!(access["list"], true, "{v}");
+    assert_eq!(access["write_delete"], true, "{v}");
+    assert!(access["error"].is_null(), "{v}");
+    let t = stdout(&env.run(&run_args(&["lab://clean"], &["--dry-run"])));
+    assert!(t.contains("access: list ✓ · write + delete ✓"), "{t}");
+    // --read-only writes nothing, not even the probe.
+    let v = json(&env.run(&run_args(
+        &["lab://clean"],
+        &[
+            "--dry-run",
+            "--read-only",
+            "--existing",
+            "data/",
+            "-o",
+            "json",
+        ],
+    )));
+    assert_eq!(v["plans"][0]["access"]["list"], true, "{v}");
+    assert!(v["plans"][0]["access"]["write_delete"].is_null(), "{v}");
+    assert!(env.runs().is_empty());
+
+    // An endpoint nobody answers: the plan is still printed, with the error and its exit
+    // code.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let endpoint = format!("options.endpoint=http://127.0.0.1:{port}");
+    let refused: Vec<&str> = vec![
+        "run",
+        "s3://bkt/x",
+        "--set",
+        &endpoint,
+        "--set",
+        "http.proxy=none",
+        "--set",
+        "options.access_key_id=x",
+        "--set",
+        "options.secret_access_key=x",
+        "--set",
+        "options.region=us-east-1",
+        "--dry-run",
+    ];
+    let mut args = refused.clone();
+    args.extend(["-o", "json"]);
+    let o = env.run(&args);
+    assert_eq!(code(&o), 1, "{}", stderr(&o));
+    let v = json(&o);
+    validate("plan", &v);
+    let access = &v["plans"][0]["access"];
+    assert_eq!(access["list"], false, "{v}");
+    assert_eq!(access["error"]["code"], "net.unreachable", "{v}");
+    let o = env.run(&refused);
+    assert_eq!(code(&o), 1, "{}", stderr(&o));
+    let t = stdout(&o);
+    assert!(t.contains("access:") && t.contains("refused"), "{t}");
+    assert!(env.runs().is_empty());
+}

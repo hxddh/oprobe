@@ -18,10 +18,13 @@ repository's `schemas/` (`run`, `plan`, `report`, `prove`, `prove-plan`, `show`,
    objects under `<prefix>/oprobe-run-<id>/` and deletes them. Without permission use
    `--existing PREFIX` (read-only, existing objects), `lab://SCENARIO` or `memory://`.
 2. **Plan first**: `oprobe run OPERATOR --dry-run -o json` shows requests, bytes, objects written
-   and deleted, and the ETA. Tell the user before anything non-trivial.
+   and deleted, and the ETA, and checks access (`plans[].access`: list, write + delete of a
+   1-byte probe; a refused check exits non-zero with `access.error`). Tell the user before
+   anything non-trivial.
 3. **Always set budgets** on real storage: `--max-requests`, `--max-bytes`, `--max-duration`
    (exit 4, `safety.budget_exceeded`; the partial run is saved). For `prove`, `--max-duration`
-   is the wall-time budget of the whole proof.
+   is the wall-time budget of the whole proof. Without one, a first run on a target gets only
+   a time budget (twice the plan's ETA).
 4. **Parse JSON, not text**: `-o json`. Branch on exit codes and `error.code`, never on prose.
 5. Never pass credentials in arguments: they come from the environment (`AWS_*`,
    `GOOGLE_APPLICATION_CREDENTIALS`, `AZURE_STORAGE_*`) or from `[options]` in an operator file

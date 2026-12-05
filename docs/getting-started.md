@@ -112,7 +112,7 @@ oprobe uses the credentials your OpenDAL code would use (`AWS_*`, `~/.aws` profi
 `GOOGLE_APPLICATION_CREDENTIALS`, `AZURE_STORAGE_*`), or the options in `op.toml`.
 
 ```bash
-oprobe run s3://my-bucket/oprobe --dry-run      # the plan: requests, bytes, objects, ETA
+oprobe run s3://my-bucket/oprobe --dry-run      # the plan (requests, bytes, objects, ETA) and an access check
 oprobe run s3://my-bucket/oprobe --set options.region=eu-west-1
 ```
 

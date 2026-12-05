@@ -579,12 +579,42 @@ impl App {
         sink: EventSink,
         cancel: Cancel,
     ) -> Result<RunOutcome> {
-        if req.safety.dry_run {
-            return Ok(RunOutcome::Plan(Box::new(self.plan(&req)?)));
-        }
         let resolved = self.resolve(&req)?;
+        if req.safety.dry_run {
+            let mut plan = self.plan(&req)?;
+            // First contact: the requests a run opens with tell whether it can run at all.
+            for (p, r) in plan.plans.iter_mut().zip(&resolved) {
+                let write = !p.read_only
+                    && r.profile
+                        .workload
+                        .effective_dataset()
+                        .existing_prefix
+                        .is_none();
+                let checked = tokio::select! {
+                    c = crate::engine::runner::Session::check_access(&r.profile, &p.run_prefix, write) => c,
+                    () = cancel.cancelled() => return Err(crate::errors::OprobeError::new(
+                        crate::errors::ErrorCode::RunInterrupted,
+                        "run interrupted",
+                    ).into()),
+                };
+                p.access = Some(match checked {
+                    Ok(c) => crate::guard::Access {
+                        list: c.list,
+                        write_delete: c.write_delete,
+                        error: None,
+                    },
+                    Err(e) => crate::guard::Access {
+                        list: false,
+                        write_delete: None,
+                        error: Some(crate::errors::classify(&e, &r.profile.operator.scheme())),
+                    },
+                });
+            }
+            return Ok(RunOutcome::Plan(Box::new(plan)));
+        }
         let ctx = self.ctx(&sink);
-        let budgets = run::budgets(&ctx, &req.safety)?;
+        let mut budgets = run::budgets(&ctx, &req.safety)?;
+        self.first_contact_budget(&ctx, &resolved, &req.safety, &mut budgets)?;
         if let Some(first) = resolved.first() {
             run::refuse_unjudgeable_duration(&first.profile, &budgets)?;
         }
@@ -615,6 +645,55 @@ impl App {
             }
         }
         Ok(RunOutcome::Run(Box::new(RunSet::new(runs))))
+    }
+
+    /// First contact: a run on real storage that has never been measured, with no budget given
+    /// (flags or the config file), gets a duration budget: twice the plan's ETA, at least the
+    /// ETA plus a minute. It stops a run that hangs, or whose dataset uploads far slower than
+    /// planned, before it costs much. Requests and bytes are not capped: a closed loop's count
+    /// grows with the service's speed, and the window bounds it.
+    fn first_contact_budget(
+        &self,
+        ctx: &Ctx,
+        resolved: &[Resolved],
+        safety: &Safety,
+        budgets: &mut crate::guard::Budgets,
+    ) -> Result<()> {
+        if !budgets.is_empty() {
+            return Ok(());
+        }
+        let known: std::collections::HashSet<String> = self
+            .store()
+            .list()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| r.target_id)
+            .collect();
+        let new: Vec<String> = resolved
+            .iter()
+            .filter(|r| {
+                crate::store::TargetId::of(&r.profile.operator.target_spec()).is_ok_and(|t| {
+                    !matches!(t.scheme.as_str(), "lab" | "memory" | "fs")
+                        && !known.contains(&t.to_string())
+                })
+            })
+            .map(|r| r.profile.target().display())
+            .collect();
+        if new.is_empty() {
+            return Ok(());
+        }
+        let eta_s: f64 = resolved
+            .iter()
+            .map(|r| Ok(run::rails(ctx, &r.profile, safety)?.plan(&r.profile).eta_s))
+            .sum::<Result<f64>>()?;
+        let max_s = (2.0 * eta_s).max(eta_s + 60.0).ceil();
+        budgets.max_duration_s = Some(max_s);
+        ctx.out.warn(format!(
+            "first run on {}: --max-duration {} applies (twice the plan's ETA, at least a minute more); pass a budget to set your own",
+            new.join(", "),
+            crate::util::HumanDuration(std::time::Duration::from_secs_f64(max_s)),
+        ));
+        Ok(())
     }
 
     /// `oprobe prove`: A/B-test a change of a run's operator.

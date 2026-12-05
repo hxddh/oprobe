@@ -46,6 +46,15 @@ accumulate here.
 
 ### Changed
 
+- **`--dry-run` checks access.** Besides the plan, it sends the requests a run opens with (the
+  endpoint and its protocol; list one key; write and delete a 1-byte probe under the run prefix,
+  none with `--read-only`) and reports them (`plans[].access`). A target that refuses exits with
+  the error the run would fail with. 9.x planned an unreachable endpoint as cheerfully as a good
+  one.
+- **A first run on real storage has a time budget.** With no budget given (flag or config), the
+  first run on a target never measured gets `--max-duration` of twice the plan's ETA, at least a
+  minute more, and a warning that says so. A run that hangs or uploads far slower than planned
+  stops before it costs much.
 - **Plain words first.** A prove leads with one sentence: "Set `layers.concurrent_limit.http = 8`:
   p99 ≥ 252ms → 64.0ms, goodput unchanged, high confidence." The interval, pairs, noise, sizing,
   secondary metrics and notes moved behind the new `prove --detail` (and `show PROVE_ID`). A

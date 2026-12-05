@@ -270,6 +270,30 @@ impl Session {
         }
     }
 
+    /// `--dry-run`'s access check: the requests a run opens with, and nothing else. The
+    /// target is reached (network targets: the endpoint and its protocol), listed, and, when
+    /// `write`, a 1-byte probe is written and deleted under `run_prefix`. No dataset is
+    /// uploaded and no budget is charged.
+    pub(crate) async fn check_access(
+        profile: &Profile,
+        run_prefix: &str,
+        write: bool,
+    ) -> Result<crate::guard::Preflight> {
+        profile.validate()?;
+        let mut target = profile.operator.target()?;
+        super::operator::prepare_target(&mut target).await?;
+        let base = base_operator(&target)?;
+        if target.is_network() {
+            let http = &profile.operator.http;
+            super::operator::check_reachable(&base, &target, http, None).await?;
+            super::operator::check_protocol(&base, &target, http, None).await?;
+        }
+        let quick = super::operator::preflight_operator(&base, &target, None)?;
+        crate::guard::preflight(&quick, &quick, run_prefix, write)
+            .await
+            .map_err(|e| super::operator::explain_preflight(e, &target))
+    }
+
     async fn open_gated(
         profile: Profile,
         cancel: Cancel,

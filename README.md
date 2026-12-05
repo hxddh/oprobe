@@ -81,7 +81,7 @@ oprobe run op.toml --preset range-reads           # your operator, a parquet-lik
 oprobe run s3://a/x r2://b/x fs:///nvme/x         # several operators, one workload: a race
 ```
 
-Writes go under a fresh `oprobe-run-<id>/` prefix and are cleaned up; `--dry-run` prints the plan,
+Writes go under a fresh `oprobe-run-<id>/` prefix and are cleaned up; `--dry-run` prints the plan and checks access (list, write and delete a 1-byte probe),
 `--read-only` refuses every write, and `--max-requests/--max-bytes/--max-duration` are hard budgets
 (for `prove`, `--max-duration` is the wall-time budget of the whole proof).
 
