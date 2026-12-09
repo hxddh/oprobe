@@ -138,7 +138,7 @@ pub enum Command {
 #[derive(Args, Debug, Clone, Default)]
 #[command(next_help_heading = "Workload")]
 pub struct WorkloadArgs {
-    /// Workload preset: small-files, large-objects, range-reads, list-stat
+    /// Workload preset: small-files, large-objects, range-reads, list-stat, lake, dataset
     #[arg(long, value_parser = parse::preset)]
     pub preset: Option<String>,
     /// Concurrent operations

@@ -112,6 +112,10 @@ accumulate here.
   RetryLayer) or `layers.retry.max_times` (attempts ran out; prove sizes it). A reset the retries
   gave up on, which OpenDAL marks permanent, counts as transient. 10.0 said "fix credentials,
   permissions" of a flaky service behind `max_times = 0`.
+- **Presets `lake` and `dataset`.** `lake` is a table in a lake: parquet scans that read the
+  footer by suffix range, manifest stats and small manifest reads. `dataset` is a training scan:
+  whole reads of medium files, every file once per epoch in a shuffled order. The order is the new
+  access `shuffle` (`--set access=shuffle`), which `dataset` uses unless another access is given.
 - **A large write sent as one PUT is named.** Writes of 16 MiB or more that go up in one request,
   most of whose time is the upload, are a `slow_multipart` that names `write.chunk` (with
   `write.concurrent`): prove splits the write into parts, four at once, and sizes the part.

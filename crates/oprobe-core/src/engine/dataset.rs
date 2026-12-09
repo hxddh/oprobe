@@ -473,6 +473,26 @@ pub(crate) struct Picker {
     n: usize,
     access: Access,
     zipf_cdf: Vec<f64>,
+    /// `shuffle`: the next position in the epoch, and the step through the keys (coprime with
+    /// `n`, so `n` steps visit every key once).
+    cursor: std::sync::atomic::AtomicUsize,
+    stride: usize,
+}
+
+/// A step through `n` keys that visits each once in `n` steps (coprime with `n`) and lands far
+/// from its neighbours: near `n` × 0.618.
+fn shuffle_stride(n: usize) -> usize {
+    fn gcd(a: usize, b: usize) -> usize {
+        if b == 0 { a } else { gcd(b, a % b) }
+    }
+    if n <= 2 {
+        return 1;
+    }
+    let start = ((n as f64 * 0.618) as usize).max(2);
+    (start..n)
+        .chain(2..start)
+        .find(|s| gcd(*s, n) == 1)
+        .unwrap_or(1)
 }
 
 impl Picker {
@@ -496,6 +516,8 @@ impl Picker {
             n,
             access,
             zipf_cdf,
+            cursor: std::sync::atomic::AtomicUsize::new(0),
+            stride: shuffle_stride(n),
         })
     }
 
@@ -505,6 +527,12 @@ impl Picker {
         }
         match self.access {
             Access::Uniform => rng.random_range(0..self.n),
+            Access::Shuffle => {
+                let i = self
+                    .cursor
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                (i % self.n) * self.stride % self.n
+            }
             Access::Zipf(_) => {
                 let u: f64 = rng.random();
                 self.zipf_cdf.partition_point(|&c| c < u).min(self.n - 1)
@@ -573,6 +601,25 @@ mod tests {
         assert!((8500..9500).contains(&hot), "{hot}");
         let u = Picker::new(10, Access::Uniform);
         assert!((0..1000).all(|_| u.pick(&mut rng) < 10));
+    }
+
+    /// A shuffled scan reads every object once per epoch, in an order that is not the
+    /// dataset's, whichever worker asks.
+    #[test]
+    fn a_shuffle_reads_each_object_once_per_epoch() {
+        let mut rng = SmallRng::seed_from_u64(7);
+        for n in [2usize, 7, 64, 100, 128] {
+            let p = Picker::new(n, Access::Shuffle);
+            for _epoch in 0..3 {
+                let mut seen: Vec<usize> = (0..n).map(|_| p.pick(&mut rng)).collect();
+                let order = seen.clone();
+                seen.sort_unstable();
+                assert_eq!(seen, (0..n).collect::<Vec<_>>(), "n {n}");
+                if n > 2 {
+                    assert_ne!(order, (0..n).collect::<Vec<_>>(), "n {n}: not shuffled");
+                }
+            }
+        }
     }
 
     fn spec() -> DatasetSpec {

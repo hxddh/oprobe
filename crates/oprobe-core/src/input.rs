@@ -319,9 +319,12 @@ pub(crate) fn preset(raw: &str) -> Result<Preset, OprobeError> {
 /// A key popularity pattern: `uniform`, `zipf[:S]`, `hotset[:F/P]`.
 pub(crate) fn access(raw: &str) -> Result<Access, OprobeError> {
     let s = raw.trim().to_ascii_lowercase();
-    let hint = "uniform | zipf:1.1 | hotset:0.2/0.8";
+    let hint = "uniform | zipf:1.1 | hotset:0.2/0.8 | shuffle";
     if s == "uniform" {
         return Ok(Access::Uniform);
+    }
+    if s == "shuffle" {
+        return Ok(Access::Shuffle);
     }
     if let Some(v) = s.strip_prefix("zipf") {
         let v = v.trim_start_matches([':', '=']);
@@ -823,6 +826,10 @@ mod tests {
         assert_eq!(preset("small_files").unwrap(), Preset::SmallFiles);
         assert!(preset("parquet").is_err());
         assert_eq!(preset("large-objects").unwrap(), Preset::LargeObjects);
+        assert_eq!(preset("lake").unwrap(), Preset::Lake);
+        assert_eq!(preset("dataset").unwrap(), Preset::Dataset);
+        assert_eq!(access("shuffle").unwrap(), Access::Shuffle);
+        assert_eq!(Access::Shuffle.to_string(), "shuffle");
         let (c, h) = code(preset("range-raeds"));
         assert_eq!(c, ErrorCode::UsageInvalidArgument);
         assert!(h.contains("did you mean `range-reads`"), "{h}");

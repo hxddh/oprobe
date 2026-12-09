@@ -61,7 +61,7 @@ suggested; "short of the proof by N points" otherwise. `-o json`: the run's `ver
 
 | Flag | Meaning |
 |---|---|
-| `--preset NAME` | `small-files` (default), `large-objects`, `range-reads`, `list-stat` |
+| `--preset NAME` | `small-files` (default), `large-objects`, `range-reads`, `list-stat`, `lake` (parquet scans, manifest stats and reads), `dataset` (each file read once per epoch, shuffled) |
 | `-c, --concurrency N` | concurrent operations |
 | `-d, --duration DURATION` | the measurement window (`30s`, `2m`) |
 | `--objects N` | dataset objects to generate |

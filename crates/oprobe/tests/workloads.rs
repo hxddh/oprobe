@@ -294,6 +294,38 @@ async fn conditional_and_metadata_writes() {
     assert!(o.warnings.is_empty(), "{:?}", o.warnings);
 }
 
+/// `dataset`: every file is read once per epoch, whichever worker reads it, so after any number
+/// of reads the files' counts differ by at most one. `lake`: suffix-range scans, stats and
+/// small manifest reads, and no HEAD before a scan.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_lake_and_dataset_presets() {
+    let o = run_mix("lab://clean/dataset", Preset::Dataset.defaults(), |p| {
+        p.workload.preset = Preset::Dataset;
+    })
+    .await;
+    assert!(o.failed().is_empty(), "{:?}", o.failed());
+    let mut per_key: BTreeMap<&str, usize> = BTreeMap::new();
+    for x in o.ops.iter().filter(|x| x.verb == "read.full") {
+        *per_key.entry(x.key.as_str()).or_default() += 1;
+    }
+    assert_eq!(per_key.len(), 32, "every file is read: {per_key:?}");
+    let (lo, hi) = (
+        per_key.values().min().unwrap(),
+        per_key.values().max().unwrap(),
+    );
+    assert!(hi - lo <= 1, "read once per epoch: {per_key:?}");
+
+    let o = run_mix("lab://clean/lake", Preset::Lake.defaults(), |p| {
+        p.workload.preset = Preset::Lake;
+    })
+    .await;
+    assert!(o.failed().is_empty(), "{:?}", o.failed());
+    let verbs: std::collections::BTreeSet<&str> = o.ops.iter().map(|x| x.verb.as_ref()).collect();
+    for v in ["parquet.scan.suffix", "stat", "read.range"] {
+        assert!(verbs.contains(v), "{v}: {verbs:?}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn unsupported_operations_are_adapted_on_memory() {
     let o = run_legacy("memory://", "presign", |_| {}).await;

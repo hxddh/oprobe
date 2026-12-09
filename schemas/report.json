@@ -1,7 +1,7 @@
 {
   "$defs": {
     "Access": {
-      "description": "Key popularity: `uniform`, `zipf:S` (e.g. `zipf:1.1`) or `hotset:F/P` (e.g. `hotset:0.2/0.8`).",
+      "description": "Key popularity: `uniform`, `zipf:S` (e.g. `zipf:1.1`), `hotset:F/P` (e.g. `hotset:0.2/0.8`) or `shuffle` (every key once per epoch).",
       "type": "string"
     },
     "Api": {
@@ -2169,6 +2169,16 @@
         {
           "const": "list-stat",
           "description": "Metadata: list and stat over a partitioned prefix.",
+          "type": "string"
+        },
+        {
+          "const": "lake",
+          "description": "A table in a lake: parquet scans (footer by suffix range, column chunks), manifest\nstats and small manifest reads.",
+          "type": "string"
+        },
+        {
+          "const": "dataset",
+          "description": "A training dataset: whole reads of medium files, each read once per epoch in a shuffled\norder (`access = shuffle` unless another is given).",
           "type": "string"
         }
       ]

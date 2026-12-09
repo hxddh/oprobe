@@ -341,7 +341,7 @@ pub(crate) fn workload_info(p: &Profile) -> WorkloadInfo {
         warmup_s: w.warmup.get().as_secs_f64(),
         max_ops_count: w.max_ops,
         rate_per_s: w.peak_rate(),
-        access: w.access.to_string(),
+        access: w.effective_access().to_string(),
         dataset: DatasetInfo {
             objects_count: ds.objects as u64,
             object_size_bytes: ds.object_size.0,

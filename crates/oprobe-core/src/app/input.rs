@@ -47,7 +47,7 @@ pub struct Safety {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, Default)]
 #[serde(default)]
 pub struct WorkloadInput {
-    /// Workload preset: small-files, large-objects, range-reads, list-stat
+    /// Workload preset: small-files, large-objects, range-reads, list-stat, lake, dataset
     pub preset: Option<String>,
     /// Concurrent operations
     pub concurrency: Option<usize>,

@@ -55,7 +55,7 @@ oprobe show prod.oprobe -o json                       # a profile written by opr
 `OPERATOR` is a URL (`s3://bucket/prefix`, `gcs://…`, `azblob://…`, `fs:///path`, `memory://`,
 `lab://demo`), an operator file (`op.toml`: `url`, `[options]`, `[layers]`, `[read]`, `[write]`,
 `[http]`) or a name from the config file's `[operators.NAME]`. Several operators in one `run`
-race on the same workload. Workload: `--preset small-files|large-objects|range-reads|list-stat`,
+race on the same workload. Workload: `--preset small-files|large-objects|range-reads|list-stat|lake|dataset`,
 `-c`, `-d`, `--objects`, `--object-size`, `--rate`, `--seed`, `--existing PREFIX`.
 
 `RUN` is a run id, an id prefix, `last`, `last~N` or a run's `.oprobe` file.

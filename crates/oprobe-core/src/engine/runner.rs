@@ -528,7 +528,10 @@ impl Session {
         .await?;
         let ctx = Arc::new(OpCtx {
             op,
-            picker: Picker::new(self.dataset.objects.len(), self.profile.workload.access),
+            picker: Picker::new(
+                self.dataset.objects.len(),
+                self.profile.workload.effective_access(),
+            ),
             dataset: self.dataset.clone(),
             spec,
             pool: self.pool.clone(),

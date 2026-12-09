@@ -30,7 +30,7 @@ feature.
 
 ## Workload
 
-A workload is an OpenDAL access pattern. Four presets cover the common ones:
+A workload is an OpenDAL access pattern. Six presets cover the common ones:
 
 | Preset | What it does | Default dataset |
 |---|---|---|
@@ -38,6 +38,8 @@ A workload is an OpenDAL access pattern. Four presets cover the common ones:
 | `large-objects` | multipart writes (80 %) and full reads (20 %) | 2 × 32 MiB |
 | `range-reads` | parquet-like: a stat, the footer, then vectored column-chunk ranges | 8 × 16 MiB |
 | `list-stat` | lists (40 %) and stats (60 %) over a partitioned prefix | 512 × 4 KiB in 16 partitions |
+| `lake` | a table in a lake: parquet scans with the footer by suffix range (60 %), manifest stats (25 %) and 16 KiB manifest reads (15 %) | 16 × 16 MiB in 4 partitions |
+| `dataset` | a training scan: whole reads, every file once per epoch in a shuffled order (`--set access=shuffle` unless another is given) | 128 × 2 MiB |
 
 Shape it with `-c/--concurrency`, `-d/--duration`, `--objects`, `--object-size`, `--rate`
 (open loop: operations start on a schedule and latency counts from the intended start, so a slow

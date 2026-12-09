@@ -125,14 +125,22 @@ pub enum Preset {
     RangeReads,
     /// Metadata: list and stat over a partitioned prefix.
     ListStat,
+    /// A table in a lake: parquet scans (footer by suffix range, column chunks), manifest
+    /// stats and small manifest reads.
+    Lake,
+    /// A training dataset: whole reads of medium files, each read once per epoch in a shuffled
+    /// order (`access = shuffle` unless another is given).
+    Dataset,
 }
 
 impl Preset {
-    pub const ALL: [Preset; 4] = [
+    pub const ALL: [Preset; 6] = [
         Preset::SmallFiles,
         Preset::LargeObjects,
         Preset::RangeReads,
         Preset::ListStat,
+        Preset::Lake,
+        Preset::Dataset,
     ];
 
     pub fn slug(&self) -> &'static str {
@@ -141,6 +149,8 @@ impl Preset {
             Preset::LargeObjects => "large-objects",
             Preset::RangeReads => "range-reads",
             Preset::ListStat => "list-stat",
+            Preset::Lake => "lake",
+            Preset::Dataset => "dataset",
         }
     }
 
@@ -220,6 +230,42 @@ impl Preset {
                         op: OpKind::Stat,
                     },
                 ],
+            ),
+            Preset::Lake => (
+                DatasetSpec {
+                    objects: 16,
+                    object_size: ByteSize::mib(16),
+                    partitions: 4,
+                    ..DatasetSpec::default()
+                },
+                vec![
+                    OpSpec {
+                        weight: 60,
+                        op: OpKind::ParquetScan {
+                            columns: 4,
+                            column_size: ByteSize::kib(256),
+                            footer_size: ByteSize::kib(32),
+                            suffix: true,
+                        },
+                    },
+                    OpSpec {
+                        weight: 25,
+                        op: OpKind::Stat,
+                    },
+                    OpSpec {
+                        weight: 15,
+                        op: OpKind::Read {
+                            size: Some(ByteSize::kib(16)),
+                        },
+                    },
+                ],
+            ),
+            Preset::Dataset => (
+                ds(128, ByteSize::mib(2)),
+                vec![OpSpec {
+                    weight: 100,
+                    op: OpKind::Read { size: None },
+                }],
             ),
         }
     }
@@ -333,6 +379,8 @@ pub enum Access {
     Zipf(f64),
     /// `fraction` of keys receive `probability` of accesses (e.g. 0.2/0.8).
     Hotset { fraction: f64, probability: f64 },
+    /// Every key once per epoch, in a shuffled order shared by the workers (a training scan).
+    Shuffle,
 }
 
 impl std::str::FromStr for Access {
@@ -347,6 +395,7 @@ impl std::fmt::Display for Access {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Access::Uniform => write!(f, "uniform"),
+            Access::Shuffle => write!(f, "shuffle"),
             Access::Zipf(s) => write!(f, "zipf:{s}"),
             Access::Hotset {
                 fraction,
@@ -363,7 +412,7 @@ impl schemars::JsonSchema for Access {
     fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
         schemars::json_schema!({
             "type": "string",
-            "description": "Key popularity: `uniform`, `zipf:S` (e.g. `zipf:1.1`) or `hotset:F/P` (e.g. `hotset:0.2/0.8`)."
+            "description": "Key popularity: `uniform`, `zipf:S` (e.g. `zipf:1.1`), `hotset:F/P` (e.g. `hotset:0.2/0.8`) or `shuffle` (every key once per epoch)."
         })
     }
 }
@@ -526,6 +575,15 @@ impl WorkloadSpec {
         self.dataset
             .clone()
             .unwrap_or_else(|| self.preset.defaults().0)
+    }
+
+    /// The access order: the `dataset` preset scans in a shuffled order unless another is given.
+    pub(crate) fn effective_access(&self) -> Access {
+        if self.preset == Preset::Dataset && self.access == Access::Uniform {
+            Access::Shuffle
+        } else {
+            self.access
+        }
     }
 
     pub(crate) fn effective_mix(&self) -> Vec<OpSpec> {

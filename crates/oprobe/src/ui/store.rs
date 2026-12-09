@@ -90,7 +90,14 @@ pub enum PlanState {
 }
 
 /// The four workload presets (design v6 §8).
-pub const PRESETS: [&str; 4] = ["small-files", "large-objects", "range-reads", "list-stat"];
+pub const PRESETS: [&str; 6] = [
+    "small-files",
+    "large-objects",
+    "range-reads",
+    "list-stat",
+    "lake",
+    "dataset",
+];
 
 /// The lab scenarios the Runs view offers for a first, offline run.
 pub const LAB: [&str; 6] = [
