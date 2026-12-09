@@ -212,6 +212,10 @@ pub struct LabConfig {
     /// Every n-th object GET sends half its body, then stalls (a hung connection mid-body: only
     /// an I/O timeout ends it early).
     pub get_stall: Option<GetStall>,
+    /// Read each upload body (`PutObject`, `UploadPart`) at most this fast (KiB/s, per
+    /// stream): the client's send backs up behind it, as on a link that limits each
+    /// connection.
+    pub upload_stream_kib_s: Option<u64>,
 }
 
 /// A stalled GET: every `every_n`-th object GET (HEADs excluded) stops halfway through its body
@@ -318,10 +322,13 @@ pub enum Scenario {
     /// One object GET in 100 stalls 3 s halfway through its body (20 ms latency: 16 workers
     /// leave the client idle, so a hung worker is goodput lost).
     Hang,
+    /// Every upload stream is read at 32 MiB/s (a link that limits each connection): parts sent
+    /// one after another add up.
+    Uplink,
 }
 
 impl Scenario {
-    pub(crate) const ALL: [Scenario; 14] = [
+    pub(crate) const ALL: [Scenario; 15] = [
         Scenario::Clean,
         Scenario::Demo,
         Scenario::Throttle,
@@ -336,6 +343,7 @@ impl Scenario {
         Scenario::TimeVarying,
         Scenario::Noisy,
         Scenario::Hang,
+        Scenario::Uplink,
     ];
 
     /// The scenarios `oprobe lab` and the app offer; the others stay runnable by name (the
@@ -365,6 +373,7 @@ impl Scenario {
             Scenario::TimeVarying => "timevarying",
             Scenario::Noisy => "noisy",
             Scenario::Hang => "hang",
+            Scenario::Uplink => "uplink",
         }
     }
 
@@ -412,6 +421,10 @@ impl Scenario {
             Scenario::Hang => {
                 "20 ms latency, one object GET in 100 stalls 3 s halfway through its body; \
                  default workload: reads of 64 × 64 KiB, 16 workers"
+            }
+            Scenario::Uplink => {
+                "5 ms latency, every upload stream is read at 32 MiB/s; \
+                 default workload: the large-objects preset, 4 workers"
             }
         }
     }
@@ -518,9 +531,17 @@ impl Scenario {
                 }),
                 ..base
             },
+            Scenario::Uplink => LabConfig {
+                base_ttfb_delay: ms(5),
+                upload_stream_kib_s: Some(UPLINK_STREAM_KIB_S),
+                ..base
+            },
         }
     }
 }
+
+/// The per-stream upload rate of `lab://uplink` (KiB/s).
+pub const UPLINK_STREAM_KIB_S: u64 = 32 * 1024;
 
 /// Requests in flight above which `lab://demo` answers `503 SlowDown`. Above its workers with
 /// room for the stragglers' re-issues: the server still counts a request the client cut until it
@@ -642,6 +663,11 @@ impl Scenario {
             Scenario::Noisy => reads(64, crate::util::ByteSize::kib(16), 8, None),
             Scenario::Hang => reads(64, crate::util::ByteSize::kib(64), 16, None),
             Scenario::Bandwidth => reads(32, crate::util::ByteSize::kib(512), 8, None),
+            Scenario::Uplink => ScenarioDefaults {
+                preset: Some(Preset::LargeObjects),
+                concurrency: Some(4),
+                ..Default::default()
+            },
             _ => ScenarioDefaults::default(),
         }
     }
@@ -1152,6 +1178,33 @@ async fn build_shaped_body(
     StreamBody::new(stream).boxed()
 }
 
+/// The whole body of an upload, read no faster than `kib_s` (none: at once). Frames are taken
+/// as they come and the next is awaited only once the bytes so far are due, so the client's
+/// send backs up behind the server's reads.
+async fn read_upload(body: Incoming, kib_s: Option<u64>) -> Bytes {
+    let Some(rate) = kib_s.filter(|&r| r > 0) else {
+        return body
+            .collect()
+            .await
+            .map(|c| c.to_bytes())
+            .unwrap_or_default();
+    };
+    let bytes_per_s = rate as f64 * 1024.0;
+    let start = tokio::time::Instant::now();
+    let mut body = body;
+    let mut buf = BytesMut::new();
+    while let Some(Ok(frame)) = body.frame().await {
+        if let Ok(data) = frame.into_data() {
+            buf.extend_from_slice(&data);
+            tokio::time::sleep_until(
+                start + Duration::from_secs_f64(buf.len() as f64 / bytes_per_s),
+            )
+            .await;
+        }
+    }
+    buf.freeze()
+}
+
 /// Half of `payload`, a stall, then the rest.
 fn stalled_body(payload: Bytes, stall: Duration) -> BoxBody {
     let half = payload.len() / 2;
@@ -1606,12 +1659,7 @@ async fn handle_s3_request<'a>(
                 .get("partNumber")
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(1);
-            let part_bytes = req
-                .into_body()
-                .collect()
-                .await
-                .map(|c| c.to_bytes())
-                .unwrap_or_default();
+            let part_bytes = read_upload(req.into_body(), faults.upload_stream_kib_s).await;
             store.multipart.parts.fetch_add(1, Ordering::Relaxed);
             store
                 .multipart
@@ -1791,7 +1839,19 @@ async fn handle_s3_request<'a>(
 
     // Standard Single-Object CRUD
     match method {
-        Method::PUT => put_object(req, store, upload_guard, &bucket, store_key, &req_id).await,
+        Method::PUT => {
+            let upload_kib_s = faults.upload_stream_kib_s;
+            put_object(
+                req,
+                store,
+                upload_guard,
+                &bucket,
+                store_key,
+                &req_id,
+                upload_kib_s,
+            )
+            .await
+        }
         Method::HEAD | Method::GET => {
             let is_head = method == Method::HEAD;
             let h = req.headers();
@@ -1931,18 +1991,14 @@ async fn put_object<'a>(
     bucket: &str,
     store_key: String,
     req_id: &str,
+    upload_kib_s: Option<u64>,
 ) -> std::result::Result<Response<BoxBody>, std::io::Error> {
     let h = req.headers().clone();
     let if_none_match = header(&h, "if-none-match");
     let if_match = header(&h, "if-match");
     let copy_source = header(&h, "x-amz-copy-source");
     let checksum = header(&h, "x-amz-checksum-crc32c");
-    let body_bytes = req
-        .into_body()
-        .collect()
-        .await
-        .map(|c| c.to_bytes())
-        .unwrap_or_default();
+    let body_bytes = read_upload(req.into_body(), upload_kib_s).await;
     let fail = |status, code: &str, msg: &str| Ok(s3_error(status, code, msg, req_id));
 
     // Reserve store quota for CopyObject BEFORE taking `objects.write()` so a scan never deadlocks.

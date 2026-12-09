@@ -62,6 +62,42 @@ const RETRY_MIN_DELAY_MS: (u64, u64) = (20, 500);
 /// OpenDAL's TailCutLayer ignores its first 10 s: trials of a tail-cut change warm up longer.
 use crate::operator::TAIL_CUT_WARMUP;
 
+/// Operations each worker should finish in a default trial window, at the run's median.
+const TRIAL_OPS_PER_WORKER: f64 = 4.0;
+
+/// The trial window, and why it is longer than the default: the user's `--trial`, else the
+/// default lengthened to [`TRIAL_OPS_PER_WORKER`] operations at the run's median latency
+/// (`op_p50_ms`); never longer than the run (`run_window`), never under half a second.
+fn trial_window(
+    given: Option<&str>,
+    default: Duration,
+    run_window: Duration,
+    op_p50_ms: f64,
+) -> Result<(Duration, Option<String>)> {
+    let cap = run_window.max(Duration::from_millis(500));
+    if let Some(d) = given {
+        return Ok((crate::input::positive_duration(d)?.min(cap), None));
+    }
+    let need = if op_p50_ms.is_finite() && op_p50_ms > 0.0 {
+        Duration::from_secs_f64(op_p50_ms * TRIAL_OPS_PER_WORKER / 1000.0)
+    } else {
+        Duration::ZERO
+    };
+    if need <= default {
+        return Ok((default.min(cap), None));
+    }
+    let w = need.min(cap);
+    Ok((
+        w,
+        Some(format!(
+            "each trial lasts {}, not the default {}: the run's operations took {} at the median, and a shorter trial finishes too few of them to compare (--trial sets it)",
+            crate::util::fmt_ms(w.as_secs_f64() * 1000.0),
+            crate::util::fmt_ms(default.as_secs_f64() * 1000.0),
+            crate::util::fmt_ms(op_p50_ms)
+        )),
+    ))
+}
+
 /// What prove judges a change on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -3457,11 +3493,12 @@ async fn prove_run(
     }
     // The base profile, with credentials resolved again, on a short trial window.
     let mut base = super::profile::spec_profile(ctx, run.report.spec.clone())?;
-    let trial_window = match &req.trial_duration {
-        Some(d) => crate::input::positive_duration(d)?,
-        None => defaults.trial_duration.get(),
-    }
-    .min(base.workload.duration.get().max(Duration::from_millis(500)));
+    let (trial_window, window_note) = trial_window(
+        req.trial_duration.as_deref(),
+        defaults.trial_duration.get(),
+        base.workload.duration.get(),
+        run.report.summary.latency.p50,
+    )?;
     base.workload.duration = crate::util::HumanDuration(trial_window);
     let mut warmup = defaults
         .trial_warmup
@@ -3600,6 +3637,7 @@ async fn prove_run(
     ctx.out.info(dim(&estimate.line()));
     // Step 2: size.
     let mut notes = change.notes.clone();
+    notes.extend(window_note);
     let (sizing, value) = size_step(
         &mut t,
         &change,
@@ -3830,6 +3868,31 @@ fn profile_command(spec: &crate::model::RunSpec, sets: &[(String, String)]) -> S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 10.0: on a link that takes 2 s per 32 MiB write, the default 1 s trial finished no
+    /// operation, and the prove judged nothing ("the current operator's trial has no goodput").
+    /// The default window holds a few operations per worker at the run's median, within the
+    /// run's own duration; a window the user gave is theirs.
+    #[test]
+    fn the_default_trial_holds_a_few_operations() {
+        let s = Duration::from_secs;
+        let ms = Duration::from_millis;
+        // Fast operations: the default.
+        assert_eq!(trial_window(None, s(1), s(10), 5.0).unwrap(), (s(1), None));
+        // 2 s operations: four of them, within the run's 10 s.
+        let (w, why) = trial_window(None, s(1), s(10), 2000.0).unwrap();
+        assert_eq!(w, s(8));
+        let why = why.unwrap();
+        assert!(why.contains("2.00s at the median"), "{why}");
+        // Never longer than the run.
+        assert_eq!(trial_window(None, s(1), s(3), 2000.0).unwrap().0, s(3));
+        // The user's window stands, and a run shorter than half a second still gets that.
+        assert_eq!(
+            trial_window(Some("1s"), s(1), s(10), 2000.0).unwrap(),
+            (s(1), None)
+        );
+        assert_eq!(trial_window(None, s(1), ms(100), 5.0).unwrap().0, ms(500));
+    }
 
     /// v10 P1.5 (defect 1): an improvement that costs the other performance metric beyond its
     /// interval is a trade-off; within the interval, or on the good side, it stays improved.

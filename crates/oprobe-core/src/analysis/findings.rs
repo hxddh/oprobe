@@ -1662,6 +1662,10 @@ fn repeated_reads(c: &Ctx) -> Option<Finding> {
     })
 }
 
+/// Below this share of requests on a reused connection, `cold_connections` holds whatever the
+/// time setup took (a pool that does not hold its connections).
+const REUSE_FLOOR_RATIO: f64 = 0.8;
+
 fn cold_connections(c: &Ctx) -> Option<Finding> {
     if !c.network {
         return None;
@@ -1688,7 +1692,7 @@ fn cold_connections(c: &Ctx) -> Option<Finding> {
     let connect: f64 = cold.iter().map(|q| q.connect_us() as f64 * weight(q)).sum();
     let share = connect * 100.0 / total.max(1.0);
     let reuse = (reqs.len() - cold.len()) as f64 * 100.0 / reqs.len() as f64;
-    if share < 10.0 && !(reuse < 80.0 && reqs.len() > 50) {
+    if share < 10.0 && !(reuse < REUSE_FLOOR_RATIO * 100.0 && reqs.len() > 50) {
         return None;
     }
     let spec = c.spec();
@@ -1881,12 +1885,26 @@ fn excess_latency_ms(f: &Finding) -> Option<f64> {
 /// delay it reports dwarfs the lag. `small_ranges` needs only that the first byte take half of
 /// each range request's time: a lag below half the mean time to first byte cannot have made it
 /// (macOS CI: a lag of 5.38 ms at 9 % CPU dropped ranges whose first byte took ~20 ms).
+/// Findings that count stand: a pool that reused few connections, reads a cache would answer.
 fn survives_saturated_client(f: &Finding, lag_ms: f64) -> bool {
     if matches!(
         f.code.as_str(),
         "errors" | "throttling" | "rate_limit" | "key_limit"
     ) {
         return true;
+    }
+    match f.code.as_str() {
+        // Counts, which a busy client cannot inflate: the share of requests that opened a
+        // connection, the reads a cache would have answered.
+        "cold_connections" => {
+            return f
+                .evidence
+                .values
+                .get("reuse_ratio")
+                .is_some_and(|r| *r < REUSE_FLOOR_RATIO);
+        }
+        "repeated_reads" => return true,
+        _ => {}
     }
     if f.code == "small_ranges" {
         return f
@@ -2121,6 +2139,36 @@ pub(crate) mod tests {
         assert_eq!(throttle_severity(0.001, 0.0, max), Severity::Warning);
         assert_eq!(throttle_severity(0.02, 0.0, max), Severity::Critical);
         assert_eq!(throttle_severity(0.0, 0.7, max), Severity::Critical);
+    }
+
+    /// A saturated client distorts timing, not counts: a run that opened a connection for
+    /// most requests, or read the same bytes again and again, says so however busy the client
+    /// was (10.0: `--set http.keep_alive=false` on the lab found only `client_bound`, at 0 %
+    /// reuse — opening a connection per request is itself what kept the client busy).
+    #[test]
+    fn counted_findings_survive_a_saturated_client() {
+        let f = |code: &str, vals: &[(&str, f64)]| Finding {
+            code: code.into(),
+            evidence: Evidence {
+                values: values(vals),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let lag = 5.0;
+        assert!(survives_saturated_client(
+            &f("cold_connections", &[("reuse_ratio", 0.0)]),
+            lag
+        ));
+        // A share of time alone is timing: it falls with the rest.
+        assert!(!survives_saturated_client(
+            &f(
+                "cold_connections",
+                &[("reuse_ratio", 0.95), ("connect_ratio", 0.3)]
+            ),
+            lag
+        ));
+        assert!(survives_saturated_client(&f("repeated_reads", &[]), lag));
     }
 
     #[test]

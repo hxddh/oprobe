@@ -400,6 +400,72 @@ fn hung_gets_are_cut_by_an_io_timeout() {
     improved(&p);
 }
 
+/// An operator with keep-alive off opens a connection for every request: `cold_connections`
+/// names `http.keep_alive`, even though the dials keep the client busy (10.0 dropped it beside
+/// `client_bound`), and turning it on proves out.
+#[test]
+fn a_pool_without_keep_alive_is_cold() {
+    let env = Env::new();
+    let r = env.run_finding(
+        &["lab://clean", "-d", "2s", "--set", "http.keep_alive=false"],
+        "cold_connections",
+    );
+    let f = check_finding(&r, "cold_connections", Some("http.keep_alive"));
+    assert!(
+        f["evidence"]["values"]["reuse_ratio"].as_f64().unwrap() < 0.1,
+        "{f:#}"
+    );
+    let p = env.prove(r["run"]["id"].as_str().unwrap(), "cold_connections", &[]);
+    assert_eq!(
+        p["change"],
+        serde_json::json!(["http.keep_alive=on"]),
+        "{p:#}"
+    );
+    improved(&p);
+}
+
+/// Small objects read with a Zipf skew: most reads hit a few keys again. `repeated_reads`
+/// names `layers.cache` beside the busy client (it counts reads, it does not time them), and
+/// prove sizes a memory cache from the reads and proves it.
+#[test]
+fn re_read_objects_are_cached() {
+    let env = Env::new();
+    let r = env.run_finding(
+        &[
+            "lab://clean",
+            "--preset",
+            "small-files",
+            "-d",
+            "2s",
+            "--set",
+            "access=zipf:1.2",
+        ],
+        "repeated_reads",
+    );
+    check_finding(&r, "repeated_reads", Some("layers.cache"));
+    let p = env.prove(r["run"]["id"].as_str().unwrap(), "repeated_reads", &[]);
+    let change = p["change"].to_string();
+    assert!(change.contains("layers.cache.memory="), "{p:#}");
+    improved(&p);
+}
+
+/// Every upload stream is read at 32 MiB/s: a 32 MiB write sent part after part takes a second.
+/// `slow_multipart` names `write.concurrent`, and prove sizes it and proves it. The trials run
+/// prove's own window, which grows to hold a few of these slow writes (10.0: a 1 s trial
+/// finished none, and nothing was judged).
+#[test]
+fn parts_uploaded_one_by_one_go_concurrent() {
+    let env = Env::new();
+    let r = env.run_finding(&["lab://uplink", "-d", "4s"], "slow_multipart");
+    check_finding(&r, "slow_multipart", Some("write.concurrent"));
+    let id = r["run"]["id"].as_str().unwrap();
+    let p = env.json(&["prove", id, "slow_multipart", "--pairs", "4"]);
+    let notes = p["notes"].to_string();
+    assert!(notes.contains("each trial lasts"), "{notes}");
+    assert!(sized(&p).parse::<u64>().unwrap() >= 2, "{p:#}");
+    improved(&p);
+}
+
 /// `250ms`, `2s` → milliseconds.
 fn millis(v: &str) -> u64 {
     match v.strip_suffix("ms") {

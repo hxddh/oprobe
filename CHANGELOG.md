@@ -100,6 +100,18 @@ accumulate here.
   worker as long as the hang, and the timeout alone could not show a gain. `lab://hang` (one GET
   in 100 stalls 3 s mid-body) proves it in a convergence test.
 
+- **Counted findings stand beside a busy client.** `cold_connections` (when fewer than 80 % of
+  requests reused a connection) and `repeated_reads` count requests rather than time them, so a
+  saturated client no longer drops them. An operator with keep-alive off found only
+  `client_bound`, at 0 % reuse: opening a connection per request was what kept the client busy.
+- **Prove's default trial holds the run's operations.** Without `--trial`, a trial lasts long
+  enough for four operations at the run's median latency (within the run's own duration), with a
+  note. On a link that takes a second per 32 MiB write, the 1 s default finished no operation and
+  the prove judged nothing.
+- **Convergence for every remedy so far:** `http.keep_alive` (keep-alive off on the lab),
+  `layers.cache` (Zipf reads of small objects) and `write.concurrent` (the new `lab://uplink`:
+  every upload stream is read at 32 MiB/s) are now proved end to end, like the rest.
+
 - **Serial ranges beside a lagging client:** a scheduling lag just over the saturation threshold
   (5.38 ms at 9 % CPU on macOS CI) dropped `small_ranges` whose first bytes took about 20 ms. It
   stands now while the lag is below half its mean time to first byte.
