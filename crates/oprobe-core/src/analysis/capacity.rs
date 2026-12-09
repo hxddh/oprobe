@@ -372,7 +372,7 @@ fn estimate_ceiling(all: &[ReqRow], ops: &[OpRow], window: Window) -> Capacity {
     // The arrival levels. A burst (starts chained within `BURST_GAP_US`, over at most
     // `BURST_SPAN_US`) reaches the server in an order its stamps do not show, and an in-flight
     // limit throttles whichever arrive last: its requests arrive together, the clean ones
-    // before the throttled. Read in the client's order, a throttle stamped early in a burst
+    // before the throttled. A burst holds only requests in flight together (see below). Read in the client's order, a throttle stamped early in a burst
     // sat far below the limit (the 10.0 release: 9 and 12–15 on a lab limited at 24, in a
     // window's first wave and a wave of retries). Moving a start back to its burst's first
     // only counts more in flight: the client's level still leads the server's.
@@ -380,10 +380,35 @@ fn estimate_ceiling(all: &[ReqRow], ops: &[OpRow], window: Window) -> Capacity {
         let mut order: Vec<usize> = (0..iv.len()).collect();
         order.sort_unstable_by_key(|&i| iv[i].0);
         let mut key = vec![0i64; iv.len()];
+        // Every end, and every clean end, in order: a start moves back only past no end.
+        let mut ends_all: Vec<i64> = iv.iter().map(|x| x.1).collect();
+        let mut ends_clean: Vec<i64> = iv
+            .iter()
+            .zip(&reqs)
+            .filter(|(_, q)| !q.is_throttle())
+            .map(|(x, _)| x.1)
+            .collect();
+        ends_all.sort_unstable();
+        ends_clean.sort_unstable();
+        let ended_within = |ends: &[i64], from: i64, to: i64| {
+            let i = ends.partition_point(|e| *e <= from);
+            ends.get(i).is_some_and(|e| *e <= to)
+        };
         let (mut first, mut prev) = (i64::MIN, i64::MIN);
         for i in order {
             let s = iv[i].0;
-            if prev == i64::MIN || s - prev > BURST_GAP_US || s - first > BURST_SPAN_US {
+            // A burst holds only requests in flight together: a clean request that ended
+            // since the burst's first start closes it (fast sequential requests are no
+            // burst, and moving a start back past an end would count what had ended), and so
+            // does any ended request before a throttled one. A refused request ending first
+            // is what a burst against a limit looks like: its 503 comes back while the
+            // admitted requests it raced still run.
+            if prev == i64::MIN
+                || s - prev > BURST_GAP_US
+                || s - first > BURST_SPAN_US
+                || ended_within(&ends_clean, first, s)
+                || (reqs[i].is_throttle() && ended_within(&ends_all, first, s))
+            {
                 first = s;
             }
             key[i] = first;
@@ -962,6 +987,24 @@ mod tests {
             "a throttle at {lowest} in flight, the cap is 24: {:?}",
             c.observed.levels
         );
+    }
+
+    /// A burst holds only requests that were in flight together: fast sequential requests
+    /// (one every 200 µs, each done in 100 µs) never had two in flight, and chaining their
+    /// starts into one burst read levels 1–6.
+    #[test]
+    fn requests_done_before_the_next_started_are_no_burst() {
+        let reqs: Vec<ReqRow> = (0..6)
+            .map(|i| {
+                let mut q = test_req(1_000 + i * 200, 100);
+                q.ttfb_us = 90;
+                q
+            })
+            .collect();
+        let c = estimate(&reqs, &[], Window::all());
+        let levels: Vec<u64> = c.observed.levels.iter().map(|l| l.inflight_count).collect();
+        assert_eq!(levels, vec![1], "{:?}", c.observed.levels);
+        assert_eq!(c.observed.max_clean_inflight_count, Some(1));
     }
 
     #[test]
