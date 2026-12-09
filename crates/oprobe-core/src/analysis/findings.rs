@@ -652,8 +652,18 @@ fn errors(c: &Ctx, random_throttle: bool) -> Option<Finding> {
         }
         + class_count("unexpected").min(network);
     let retry = c.spec().layers.retry.as_ref();
-    let exhausted =
-        !burst && cut_by.is_none() && !recovered && failed > 0 && transient_failed * 2 >= failed;
+    // Independent failures at the requests' failure rate leave about `ops × rate^attempts`
+    // operations out of attempts; many more than that keep failing however often they are sent
+    // (a key the service cannot serve), and more attempts would not help them.
+    let rate = retried as f64 / requests as f64;
+    let expected_out = r.summary.ops as f64 * rate.powi(attempts.min(64) as i32);
+    let independent = failed as f64 <= 4.0 * expected_out + MIN_ERRORS as f64;
+    let exhausted = !burst
+        && cut_by.is_none()
+        && !recovered
+        && failed > 0
+        && transient_failed * 2 >= failed
+        && independent;
     let mut text = if failed > 0 {
         format!("{failed} of {} operations failed", r.summary.ops)
     } else {
@@ -2790,6 +2800,40 @@ pub(crate) mod tests {
         run.report.resilience.throttled_responses = 900;
         assert_eq!(refused_by_client(&run.report), 0);
         assert_eq!(non_throttle_failures(&run.report), 0);
+    }
+
+    /// Independent transient failures that ran out of attempts name more attempts; as many
+    /// failures as requests, behind `max_times = 0`, are exactly that (10.0: "fix credentials").
+    #[test]
+    fn transient_failures_out_of_attempts_name_max_times() {
+        let mut run = base();
+        let mut retry = crate::operator::Retry::default();
+        retry.max_times = 0;
+        run.report.spec.profile.operator.layers.retry = Some(retry);
+        run.report.summary.ops = 1000;
+        run.report.connections.requests = 1000;
+        run.report.resilience.server_errors = 40;
+        run.report.resilience.network_errors = 20;
+        run.report.summary.failed_ops = 60;
+        let classes = &mut run.report.resilience.error_classes;
+        classes.insert("server_error".into(), 40);
+        classes.insert("unexpected".into(), 20);
+        let f = derive(&run);
+        let e = f.iter().find(|x| x.code == "errors").unwrap();
+        assert_eq!(
+            e.remedy.path.as_deref(),
+            Some("layers.retry.max_times"),
+            "{e:#?}"
+        );
+        assert!(
+            e.cause.contains("ran out of the operator's 0 retries"),
+            "{}",
+            e.cause
+        );
+        run.report.spec.profile.operator.layers.retry = None;
+        let f = derive(&run);
+        let e = f.iter().find(|x| x.code == "errors").unwrap();
+        assert_eq!(e.remedy.path.as_deref(), Some("layers.retry"), "{e:#?}");
     }
 
     /// K2-4: 1 of 4 default `lab://flaky` runs had one operation run out of retries, and the
