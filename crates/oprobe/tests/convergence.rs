@@ -416,14 +416,21 @@ fn millis(v: &str) -> u64 {
     }
 }
 
-/// An operator with keep-alive off opens a connection for every request: `cold_connections`
-/// names `http.keep_alive`, even though the dials keep the client busy (10.0 dropped it beside
-/// `client_bound`), and turning it on proves out.
+/// An operator with keep-alive off opens a connection for every request, and each one costs
+/// a 20 ms handshake: `cold_connections` names `http.keep_alive`, and turning it on proves out.
+/// The handshake keeps the dials to a few hundred a second: against `lab://clean` thousands a
+/// second ran macOS out of ephemeral ports (TIME_WAIT), and a baseline trial finished nothing.
 #[test]
 fn a_pool_without_keep_alive_is_cold() {
     let env = Env::new();
     let r = env.run_finding(
-        &["lab://clean", "-d", "2s", "--set", "http.keep_alive=false"],
+        &[
+            "lab://dial?proto=https",
+            "-d",
+            "2s",
+            "--set",
+            "http.keep_alive=false",
+        ],
         "cold_connections",
     );
     let f = check_finding(&r, "cold_connections", Some("http.keep_alive"));

@@ -216,6 +216,9 @@ pub struct LabConfig {
     /// stream): the client's send backs up behind it, as on a link that limits each
     /// connection.
     pub upload_stream_kib_s: Option<u64>,
+    /// Every new connection waits this long before the server starts it (TLS: before the
+    /// handshake, so the client counts it as connection setup): a handshake across a WAN.
+    pub handshake_delay: Duration,
 }
 
 /// A stalled GET: every `every_n`-th object GET (HEADs excluded) stops halfway through its body
@@ -325,10 +328,12 @@ pub enum Scenario {
     /// Every upload stream is read at 32 MiB/s (a link that limits each connection): parts sent
     /// one after another add up.
     Uplink,
+    /// Every new connection costs a 20 ms handshake (TLS across a WAN), 5 ms latency.
+    Dial,
 }
 
 impl Scenario {
-    pub(crate) const ALL: [Scenario; 15] = [
+    pub(crate) const ALL: [Scenario; 16] = [
         Scenario::Clean,
         Scenario::Demo,
         Scenario::Throttle,
@@ -344,6 +349,7 @@ impl Scenario {
         Scenario::Noisy,
         Scenario::Hang,
         Scenario::Uplink,
+        Scenario::Dial,
     ];
 
     /// The scenarios `oprobe lab` and the app offer; the others stay runnable by name (the
@@ -374,6 +380,7 @@ impl Scenario {
             Scenario::Noisy => "noisy",
             Scenario::Hang => "hang",
             Scenario::Uplink => "uplink",
+            Scenario::Dial => "dial",
         }
     }
 
@@ -425,6 +432,10 @@ impl Scenario {
             Scenario::Uplink => {
                 "5 ms latency, every upload stream is read at 32 MiB/s; \
                  default workload: the large-objects preset, 4 workers"
+            }
+            Scenario::Dial => {
+                "5 ms latency, every new connection waits 20 ms before its handshake; \
+                 default workload: reads of 64 × 16 KiB, 4 workers"
             }
         }
     }
@@ -534,6 +545,11 @@ impl Scenario {
             Scenario::Uplink => LabConfig {
                 base_ttfb_delay: ms(5),
                 upload_stream_kib_s: Some(UPLINK_STREAM_KIB_S),
+                ..base
+            },
+            Scenario::Dial => LabConfig {
+                base_ttfb_delay: ms(5),
+                handshake_delay: ms(20),
                 ..base
             },
         }
@@ -663,6 +679,7 @@ impl Scenario {
             Scenario::Noisy => reads(64, crate::util::ByteSize::kib(16), 8, None),
             Scenario::Hang => reads(64, crate::util::ByteSize::kib(64), 16, None),
             Scenario::Bandwidth => reads(32, crate::util::ByteSize::kib(512), 8, None),
+            Scenario::Dial => reads(64, crate::util::ByteSize::kib(16), 4, None),
             Scenario::Uplink => ScenarioDefaults {
                 preset: Some(Preset::LargeObjects),
                 concurrency: Some(4),
@@ -2321,6 +2338,7 @@ impl LabServer {
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
         let store_bg = store.clone();
         let allow_h2 = faults.enable_http2;
+        let handshake_delay = faults.handshake_delay;
 
         tokio::spawn(async move {
             loop {
@@ -2341,8 +2359,12 @@ impl LabServer {
                         let st = store_bg.clone();
                         let tls_acc = tls_acceptor.clone();
 
+                        let handshake = handshake_delay;
                         tokio::spawn(async move {
                             let _permit = permit;
+                            if !handshake.is_zero() {
+                                tokio::time::sleep(handshake).await;
+                            }
                             let svc = service_fn(move |req| serve_s3_request(req, st.clone()));
                             let mut builder = AutoServerBuilder::new(TokioExecutor::new());
                             builder.http2().adaptive_window(true);

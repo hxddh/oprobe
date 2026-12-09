@@ -120,7 +120,8 @@ accumulate here.
   enough for four operations at the run's median latency (within the run's own duration), with a
   note. On a link that takes a second per 32 MiB write, the 1 s default finished no operation and
   the prove judged nothing.
-- **Convergence for every remedy so far:** `http.keep_alive` (keep-alive off on the lab),
+- **Convergence for every remedy so far:** `http.keep_alive` (keep-alive off on the new
+  `lab://dial`, where every new connection costs a 20 ms handshake),
   `layers.cache` (Zipf reads of small objects), `write.concurrent` (the new `lab://uplink`:
   every upload stream is read at 32 MiB/s) and `read.gap` (column chunks 2 MiB apart) are now
   proved end to end, like the rest.
