@@ -163,10 +163,10 @@ pub(crate) fn remedy(code: &str, variant: Option<&str>) -> Remedy {
         ),
         ("hung_requests", _) => r(
             Some("layers.timeout.io"),
-            &[],
-            "TimeoutLayer::with_io_timeout",
+            &["layers.retry.min_delay"],
+            "TimeoutLayer::with_io_timeout + RetryLayer::with_min_delay",
             true,
-            "bound every I/O call with TimeoutLayer so a hung request is retried instead of waited on",
+            "bound every I/O call with TimeoutLayer so a hung request is retried at once instead of waited on",
         ),
         ("small_ranges", Some("concurrent")) => r(
             Some("read.concurrent"),

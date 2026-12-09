@@ -384,6 +384,30 @@ fn stragglers_are_cut() {
     improved(&p);
 }
 
+/// One object GET in 100 stalls 3 s halfway through its body: hung requests, cut by an I/O
+/// timeout and retried at once (OpenDAL's first backoff, 1 s, is as long as a trial: the cut
+/// alone frees no worker within it).
+#[test]
+fn hung_gets_are_cut_by_an_io_timeout() {
+    let env = Env::new();
+    let r = env.run_finding(&["lab://hang", "-d", "2s"], "hung_requests");
+    check_finding(&r, "hung_requests", Some("layers.timeout.io"));
+    let p = env.prove(r["run"]["id"].as_str().unwrap(), "hung_requests", &[]);
+    let change = p["change"].to_string();
+    assert!(change.contains("layers.retry.min_delay="), "{p:#}");
+    let ms = crate::millis(&sized(&p));
+    assert!(ms < 3000, "sized {ms} ms: a timeout must cut the 3 s stall");
+    improved(&p);
+}
+
+/// `250ms`, `2s` → milliseconds.
+fn millis(v: &str) -> u64 {
+    match v.strip_suffix("ms") {
+        Some(n) => n.parse().unwrap(),
+        None => (v.trim_end_matches('s').parse::<f64>().unwrap() * 1000.0) as u64,
+    }
+}
+
 /// Every response stream shares 16 MiB/s: a bandwidth cap, named as such, with the fitted cap
 /// in its evidence. OpenDAL's ThrottleLayer shapes writes only, so on this read workload the
 /// cap is not a layer (K16: 7.0 named `layers.throttle.bandwidth`, which cannot help reads)

@@ -209,6 +209,17 @@ pub struct LabConfig {
     /// Carry out and answer `AbortMultipartUpload` only after this long (a slow abort: a
     /// client that gives up on it first leaves the upload).
     pub abort_delay: Duration,
+    /// Every n-th object GET sends half its body, then stalls (a hung connection mid-body: only
+    /// an I/O timeout ends it early).
+    pub get_stall: Option<GetStall>,
+}
+
+/// A stalled GET: every `every_n`-th object GET (HEADs excluded) stops halfway through its body
+/// for `stall`, then finishes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GetStall {
+    pub every_n: u64,
+    pub stall: Duration,
 }
 
 /// A fault on `UploadPart` requests: parts numbered `from_part` and above (1-based, as S3
@@ -304,10 +315,13 @@ pub enum Scenario {
     TimeVarying,
     /// 5% random 5xx unrelated to the load (half 503 SlowDown, half 500 InternalError).
     Noisy,
+    /// One object GET in 100 stalls 3 s halfway through its body (20 ms latency: 16 workers
+    /// leave the client idle, so a hung worker is goodput lost).
+    Hang,
 }
 
 impl Scenario {
-    pub(crate) const ALL: [Scenario; 13] = [
+    pub(crate) const ALL: [Scenario; 14] = [
         Scenario::Clean,
         Scenario::Demo,
         Scenario::Throttle,
@@ -321,6 +335,7 @@ impl Scenario {
         Scenario::Queueing,
         Scenario::TimeVarying,
         Scenario::Noisy,
+        Scenario::Hang,
     ];
 
     /// The scenarios `oprobe lab` and the app offer; the others stay runnable by name (the
@@ -349,6 +364,7 @@ impl Scenario {
             Scenario::Queueing => "queueing",
             Scenario::TimeVarying => "timevarying",
             Scenario::Noisy => "noisy",
+            Scenario::Hang => "hang",
         }
     }
 
@@ -392,6 +408,10 @@ impl Scenario {
             Scenario::Noisy => {
                 "5 ms latency, 5% random 5xx (half 503 SlowDown, half 500) unrelated to the load; \
                  default workload: reads of 64 × 16 KiB, 8 workers"
+            }
+            Scenario::Hang => {
+                "20 ms latency, one object GET in 100 stalls 3 s halfway through its body; \
+                 default workload: reads of 64 × 64 KiB, 16 workers"
             }
         }
     }
@@ -488,6 +508,14 @@ impl Scenario {
             Scenario::Noisy => LabConfig {
                 base_ttfb_delay: ms(5),
                 server_error_ratio: Some(0.05),
+                ..base
+            },
+            Scenario::Hang => LabConfig {
+                base_ttfb_delay: ms(20),
+                get_stall: Some(GetStall {
+                    every_n: 100,
+                    stall: ms(3000),
+                }),
                 ..base
             },
         }
@@ -612,6 +640,7 @@ impl Scenario {
                 Some(crate::config::Access::Zipf(1.2)),
             ),
             Scenario::Noisy => reads(64, crate::util::ByteSize::kib(16), 8, None),
+            Scenario::Hang => reads(64, crate::util::ByteSize::kib(64), 16, None),
             Scenario::Bandwidth => reads(32, crate::util::ByteSize::kib(512), 8, None),
             _ => ScenarioDefaults::default(),
         }
@@ -878,6 +907,8 @@ struct S3Store {
     completed_uploads: RwLock<CompletedUploads>,
     multipart: MultipartCounters,
     req_seq: AtomicU64,
+    /// Object GETs served (for [`LabConfig::get_stall`]).
+    get_seq: AtomicU64,
     upload_seq: AtomicU64,
     active_inflight: AtomicUsize,
     peak_inflight: AtomicUsize,
@@ -1116,6 +1147,26 @@ async fn build_shaped_body(
                 tokio::time::sleep(wait).await;
             }
             Some((Ok::<_, Infallible>(Frame::data(slice)), (buf, end)))
+        }
+    });
+    StreamBody::new(stream).boxed()
+}
+
+/// Half of `payload`, a stall, then the rest.
+fn stalled_body(payload: Bytes, stall: Duration) -> BoxBody {
+    let half = payload.len() / 2;
+    let (first, rest) = (payload.slice(..half), payload.slice(half..));
+    let stream = futures::stream::unfold(0u8, move |step| {
+        let (first, rest) = (first.clone(), rest.clone());
+        async move {
+            match step {
+                0 => Some((Ok::<_, Infallible>(Frame::data(first)), 1)),
+                1 => {
+                    tokio::time::sleep(stall).await;
+                    Some((Ok(Frame::data(rest)), 2))
+                }
+                _ => None,
+            }
         }
     });
     StreamBody::new(stream).boxed()
@@ -1824,8 +1875,15 @@ async fn handle_s3_request<'a>(
             if let Some(cr) = content_range {
                 b = b.header("content-range", cr);
             }
+            let stall = faults.get_stall.filter(|g| {
+                !is_head
+                    && g.every_n > 0
+                    && (store.get_seq.fetch_add(1, Ordering::Relaxed) + 1).is_multiple_of(g.every_n)
+            });
             let body = if is_head {
                 full_body(Bytes::new())
+            } else if let Some(g) = stall {
+                stalled_body(slice, g.stall)
             } else {
                 build_shaped_body(
                     slice,
@@ -2193,6 +2251,7 @@ impl LabServer {
             completed_uploads: RwLock::new(CompletedUploads::default()),
             multipart: MultipartCounters::default(),
             req_seq: AtomicU64::new(0),
+            get_seq: AtomicU64::new(0),
             upload_seq: AtomicU64::new(0),
             active_inflight: AtomicUsize::new(0),
             peak_inflight: AtomicUsize::new(0),
@@ -2324,6 +2383,7 @@ mod cert_tests {
             completed_uploads: RwLock::new(CompletedUploads::default()),
             multipart: MultipartCounters::default(),
             req_seq: AtomicU64::new(0),
+            get_seq: AtomicU64::new(0),
             upload_seq: AtomicU64::new(0),
             active_inflight: AtomicUsize::new(0),
             peak_inflight: AtomicUsize::new(0),

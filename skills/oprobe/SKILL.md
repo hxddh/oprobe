@@ -72,7 +72,7 @@ race on the same workload. Workload: `--preset small-files|large-objects|range-r
   429/503), `rate_limit` → `layers.concurrent_limit.http`, `key_limit` → key layout
   (advice), `bandwidth_cap` → `layers.throttle.bandwidth` (writes; on reads not a layer),
   `tail_stragglers` → `layers.tail_cut`,
-  `hung_requests` → `layers.timeout.io`, `small_ranges` → `read.gap` / `read.concurrent`,
+  `hung_requests` → `layers.timeout.io` (with a short `layers.retry.min_delay`), `small_ranges` → `read.gap` / `read.concurrent`,
   `slow_multipart` → `write.chunk` / `write.concurrent`, `repeated_reads` → `layers.cache`,
   `cold_connections` → `http.keep_alive` / `http.version`, `client_bound` → none (the client is
   the bottleneck); also `errors` (→ `layers.retry.min_delay` + `layers.retry.jitter` when retries

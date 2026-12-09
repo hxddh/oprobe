@@ -1527,6 +1527,11 @@ fn remedy_change_of(run: &Run, f: &Finding) -> Result<Change> {
             if !retry_on {
                 c.fixed.push(("layers.retry".into(), "on".into()));
             }
+            // A cut request is retried at once: OpenDAL's first backoff (1 s) holds the worker
+            // about as long as many hangs, and a hang does not follow the load.
+            let us = crate::analysis::findings::TAIL_CUT_REISSUE_US;
+            c.fixed
+                .push(("layers.retry.min_delay".into(), format!("{}ms", us / 1000)));
             let median = evidence(f, "median_request_ms").unwrap_or(100.0);
             let start = ((median * 20.0) as u64).clamp(200, 30_000);
             c.sized = Some(SizedPath {

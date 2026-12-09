@@ -95,6 +95,11 @@ accumulate here.
 
 ### Fixed
 
+- **`hung_requests` proves its timeout.** A cut request is now retried at once
+  (`layers.retry.min_delay` beside `layers.timeout.io`): OpenDAL's first backoff, 1 s, held a
+  worker as long as the hang, and the timeout alone could not show a gain. `lab://hang` (one GET
+  in 100 stalls 3 s mid-body) proves it in a convergence test.
+
 - **Serial ranges beside a lagging client:** a scheduling lag just over the saturation threshold
   (5.38 ms at 9 % CPU on macOS CI) dropped `small_ranges` whose first bytes took about 20 ms. It
   stands now while the lag is below half its mean time to first byte.

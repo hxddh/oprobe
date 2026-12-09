@@ -125,7 +125,7 @@ operators renders as Rust and as TOML. [The reference →](docs/operator.md)
 | `key_limit` | a hot prefix or key | the key layout (advice, not a layer) |
 | `bandwidth_cap` | a bytes-per-second ceiling | `layers.throttle.bandwidth` on a capped uplink (writes); on a capped downlink not a layer |
 | `tail_stragglers` | a few very slow server responses | `layers.tail_cut` |
-| `hung_requests` | requests that never finish | `layers.timeout.io` |
+| `hung_requests` | requests that never finish | `layers.timeout.io`, plus a short `layers.retry.min_delay` |
 | `small_ranges` | many small range reads | `read.gap` / `read.concurrent` |
 | `slow_multipart` | multipart uploads that crawl | `write.chunk` / `write.concurrent` |
 | `repeated_reads` | the same bytes read again and again | `layers.cache` (`FoyerLayer`) |
