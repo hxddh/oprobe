@@ -517,7 +517,11 @@ fn prove_state(s: Store, st: crate::ui::jobs::State, p99: bool, has_file: bool) 
     };
     let mut v = view().gap_1();
     if st.outcome.is_none() {
-        v = v.child(small(fill("operator.trials", &[&st.trials.len()])));
+        v = v.child(
+            small(st.prove_progress())
+                .tabular_nums()
+                .test_id("prove-progress"),
+        );
     }
     // The pairs as the prove recorded them once it ends, else as they stream in.
     // The interval is the one of the prove's plan (its sequential boundary).

@@ -89,6 +89,7 @@ fn content(s: Store, m: Rc<ProfileModel>) -> View {
     let mut v = view()
         .test_id("profile")
         .child(head(s, &m))
+        .child(case_strip(s, &m))
         .child(trust_notice(&m))
         .child(range_bar(&m, cx))
         .child(tiles(&m, cx))
@@ -244,6 +245,79 @@ fn head(_s: Store, m: &ProfileModel) -> View {
                 .flex_1()
                 .min_w(px(0.0)),
         )
+}
+
+/// The run's case (10.0 P4): where it stands, what that stands on, and its next step —
+/// Verify for as long as a change is saved, and a production trace once it is verified.
+fn case_strip(s: Store, m: &ProfileModel) -> Option<View> {
+    use crate::app::{CaseState, Held};
+    use crate::ui::kit::{Kind, btn};
+    let c = m.case.as_ref()?;
+    let pct = |r: f64| format!("{:+.1} %", r * 100.0);
+    let rec = &c.record;
+    let line = if let Some(o) = &rec.observed {
+        fill(
+            "case.observed_line",
+            &[&o.objective.label(), &pct(o.observed_ratio)],
+        )
+    } else if let Some(v) = &rec.verified {
+        fill(
+            if v.held == Held::Short {
+                "case.short_line"
+            } else {
+                "case.verified_line"
+            },
+            &[&v.run_id, &pct(v.observed_ratio)],
+        )
+    } else if let Some(sv) = &rec.saved {
+        fill("case.saved_line", &[&sv.to])
+    } else {
+        match c.state {
+            CaseState::Found => tr("case.found_line").to_owned(),
+            CaseState::Proved => tr("case.proved_line").to_owned(),
+            _ => tr("case.not_holding_line").to_owned(),
+        }
+    };
+    let key = match c.state {
+        CaseState::Found => "case.found",
+        CaseState::Proved => "case.proved",
+        CaseState::NotHolding => "case.not_holding",
+        CaseState::Saved => "case.saved",
+        CaseState::Verified => "case.verified",
+        CaseState::Observed => "case.observed",
+    };
+    let can_verify = rec.saved.as_ref().is_some_and(|x| x.operator_ref.is_some());
+    let can_observe = matches!(c.state, CaseState::Verified | CaseState::Observed);
+    Some(
+        view()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_3()
+            .test_id("case")
+            .child(
+                small(fill("case.label", &[&tr(key)]))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .test_id("case-state"),
+            )
+            .child(small(line).selectable(true).flex_1().min_w(px(0.0)))
+            .child(can_verify.then(|| {
+                btn(
+                    tr("operator.run_saved"),
+                    || Kind::Plain,
+                    move || s.verify_saved(),
+                )
+                .test_id("case-verify")
+            }))
+            .child(can_observe.then(|| {
+                btn(
+                    tr("case.observe"),
+                    || Kind::Plain,
+                    move || s.pick_trace_to_observe(),
+                )
+                .test_id("case-observe")
+            })),
+    )
 }
 
 /// The key numbers: of the whole run, or of the selected range.

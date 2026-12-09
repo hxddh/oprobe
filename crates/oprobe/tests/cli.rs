@@ -714,6 +714,29 @@ fn a_run_of_the_proven_operator_is_verified_against_the_proof() {
     assert!(observed < -0.3, "{ver:#}");
     let held = ver["held"].as_str().unwrap();
     assert!(["within", "beyond", "short"].contains(&held), "{ver:#}");
+    // 10.0 P4: the verification is stored on the case of the run the prove changed, which
+    // `show` and the list (the app's sidebar) both read.
+    let baseline = p["run_id"].as_str().unwrap();
+    let state = if held == "short" {
+        "not_holding"
+    } else {
+        "verified"
+    };
+    let o = env.run(&["show", baseline, "-o", "json"]);
+    let shown = json(&o);
+    validate("show", &shown);
+    assert_eq!(shown["case"]["state"], state, "{:#}", shown["case"]);
+    assert_eq!(shown["case"]["verified"]["run_id"], run["run_id"]);
+    assert_eq!(shown["case"]["prove_id"], p["prove_id"]);
+    let o = env.run(&["show", "--list", "-o", "json"]);
+    let listed = json(&o);
+    let row = listed["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == baseline)
+        .unwrap();
+    assert_eq!(row["case"], state, "{row:#}");
     if held != "short" {
         let nexts = v["next"].as_array().unwrap();
         assert!(

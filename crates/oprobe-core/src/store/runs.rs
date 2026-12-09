@@ -12,6 +12,49 @@ use serde::{Deserialize, Serialize};
 use crate::errors::{ErrorCode, OprobeError};
 use crate::model::{Report, Run, RunId, VerdictLevel};
 
+/// What became of a run's case after its prove (`runs/<id>.case.json`): where the proven
+/// change was saved, the run that verified it, and a production trace that observed it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CaseRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved: Option<CaseSaved>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified: Option<CaseVerified>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed: Option<CaseObserved>,
+}
+
+/// The change was saved (`prove --save`, the app's Save).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CaseSaved {
+    /// Where, for people: the file, or `[operators.NAME] in FILE`.
+    pub to: String,
+    /// The OPERATOR argument that runs the saved operator (absent for an entry of another
+    /// config file).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator_ref: Option<String>,
+}
+
+/// A run of the proven operator on the same workload, checked against the proof.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CaseVerified {
+    pub run_id: String,
+    pub prove_id: String,
+    pub held: crate::app::Held,
+    pub observed_ratio: f64,
+}
+
+/// A production trace taken after the change was deployed (`.oprobe` of oprobe-trace): the
+/// objective it observed against the run's, with no interval (a trace has no A/B).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CaseObserved {
+    /// The trace file.
+    pub file: String,
+    pub objective: crate::app::ProveObjective,
+    /// The trace's objective against the run's: 0.1 is 10 % higher.
+    pub observed_ratio: f64,
+}
+
 /// Sidecar summary of a run (`runs/<id>.json`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct RunSummary {
@@ -44,6 +87,11 @@ pub struct RunSummary {
     pub target_id: String,
     /// `report.spec.workload_hash()`: runs with the same target and workload hash compare.
     pub workload_hash: String,
+    /// Findings that name an operator remedy (a case to work on, 10.0 P4).
+    pub remedies_count: u64,
+    /// The run's case state (filled in when listing; not stored).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub case: Option<crate::app::CaseState>,
     /// The workload preset (absent in summaries written before 5.0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preset: Option<String>,
@@ -78,6 +126,12 @@ impl From<&Report> for RunSummary {
             workload_hash: r.spec.workload_hash(),
             preset: Some(r.workload.preset.clone()),
             throttled_request_ratio: Some(r.summary.throttled_request_ratio),
+            remedies_count: r
+                .findings
+                .iter()
+                .filter(|f| f.remedy.path.is_some())
+                .count() as u64,
+            case: None,
         }
     }
 }
@@ -187,6 +241,31 @@ impl RunStore {
 
     fn sidecar_path(&self, id: &str) -> PathBuf {
         self.dir.join(format!("{id}.json"))
+    }
+
+    /// The case record of run `id` (`<id>.case.json`, 10.0 P4): what became of its finding
+    /// after the prove, which the prove result alone does not say.
+    fn case_path(&self, id: &str) -> PathBuf {
+        self.dir.join(format!("{id}.case.json"))
+    }
+
+    /// The case record of run `id` (empty when none is stored).
+    pub(crate) fn case(&self, id: &str) -> CaseRecord {
+        std::fs::read(self.case_path(id))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+
+    /// Change the case record of stored run `id`.
+    pub(crate) fn update_case(&self, id: &str, f: impl FnOnce(&mut CaseRecord)) -> Result<()> {
+        anyhow::ensure!(RunId::parse(id).is_some(), "invalid run id `{id}`");
+        let mut c = self.case(id);
+        f(&mut c);
+        super::atomic_write(
+            &self.case_path(id),
+            serde_json::to_string_pretty(&c)?.as_bytes(),
+        )
     }
 
     /// Save a run (file + sidecar). Returns the run file path.
@@ -421,6 +500,7 @@ impl RunStore {
             }
         })?;
         let _ = std::fs::remove_file(self.sidecar_path(id));
+        let _ = std::fs::remove_file(self.case_path(id));
         Ok(())
     }
 
@@ -608,6 +688,10 @@ impl RunStore {
         let sidecar = self.sidecar_path(id);
         if sidecar.is_file() {
             push(sidecar);
+        }
+        let case = self.case_path(id);
+        if case.is_file() {
+            push(case);
         }
         Ok(v)
     }

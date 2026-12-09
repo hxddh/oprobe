@@ -209,6 +209,10 @@ pub struct State {
     pub trials: Vec<crate::app::prove::ProveTrial>,
     /// The A/B pairs the running prove planned at most (`--pairs`).
     pub prove_pairs: usize,
+    /// The running prove's plan (core's `ProofEstimate`), once it is made.
+    pub estimate: Option<crate::app::prove::ProofEstimate>,
+    /// Trials the running prove finished, sizing trials included.
+    pub trials_done: usize,
     /// Operators measured so far (a run of several operators).
     pub done_count: usize,
     pub outcome: Option<Outcome>,
@@ -231,12 +235,41 @@ pub struct Job {
     kind: JobKind,
     /// What it works on: a run's operators, a prove's run.
     label: Arc<str>,
+    started: std::time::Instant,
+}
+
+impl State {
+    /// A running prove's progress, for people: its plan first, then trials against the
+    /// plan's most and the clock against its ETA (10.0 P4).
+    pub fn prove_progress(&self) -> String {
+        use crate::ui::fmt::clock_s;
+        use crate::ui::i18n::{tr, trf};
+        match &self.estimate {
+            None => tr("operator.prove_planning").to_owned(),
+            Some(e) => trf(
+                "operator.prove_progress",
+                &[
+                    &self.trials_done,
+                    &(e.sizing_trials_max_count + e.trials_max_count),
+                    &clock_s(self.elapsed_s),
+                    &clock_s(e.eta_max_s),
+                ],
+            ),
+        }
+    }
 }
 
 impl Job {
     /// The state now (a copy).
     pub fn peek(&self) -> State {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        // A prove's clock is the whole proof's, in whole seconds (its trials' snapshots are
+        // not shown), against the plan's longest ETA.
+        if self.kind == JobKind::Prove && s.outcome.is_none() {
+            s.elapsed_s = self.started.elapsed().as_secs() as f64;
+            s.total_s = s.estimate.as_ref().map_or(0.0, |e| e.eta_max_s);
+        }
+        s
     }
 
     /// Ask the job to stop (it still removes its test data).
@@ -296,6 +329,7 @@ impl Job {
                 cancel: Cancel::new(),
                 kind,
                 label: label.into(),
+                started: std::time::Instant::now(),
             },
             sink,
         )
@@ -370,12 +404,18 @@ impl Job {
         sink.bus()
             .subscribe(Arc::new(move |e: &crate::events::Event| {
                 use crate::app::prove::TrialKind;
-                // Sizing sweeps are never A/B pairs.
-                if let crate::events::EventKind::Trial { trial } = &e.kind
-                    && trial.kind != TrialKind::Sizing
-                {
-                    let mut s = st_trials.lock().unwrap_or_else(|e| e.into_inner());
-                    s.trials.push(trial.clone());
+                use crate::events::EventKind;
+                let mut s = st_trials.lock().unwrap_or_else(|e| e.into_inner());
+                match &e.kind {
+                    EventKind::Estimate { proof } => s.estimate = Some(proof.clone()),
+                    EventKind::Trial { trial } => {
+                        s.trials_done += 1;
+                        // Sizing sweeps are never A/B pairs.
+                        if trial.kind != TrialKind::Sizing {
+                            s.trials.push(trial.clone());
+                        }
+                    }
+                    _ => {}
                 }
             }));
         let (state, cancel) = (job.state.clone(), job.cancel.clone());

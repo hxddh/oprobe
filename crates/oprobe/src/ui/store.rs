@@ -222,6 +222,8 @@ pub struct Store {
     run_job: Stored<Option<Job>>,
     prove_job: Stored<Option<Job>>,
     prove_run_id: Stored<Option<String>>,
+    /// The run store's files when [`Self::watch_store`] last looked.
+    store_print: Stored<Option<u64>>,
     /// The run a verifying run (`verify_saved`) is compared with when it ends.
     verify_origin: Stored<Option<String>>,
     /// The origin of the run going (`verify_origin`, taken when it started).
@@ -327,6 +329,7 @@ impl Store {
             run_job: stored(None),
             prove_job: stored(None),
             prove_run_id: stored(None),
+            store_print: stored(None),
             verify_origin: stored(None),
             run_origin: stored(None),
             replay: stored(None),
@@ -347,6 +350,9 @@ impl Store {
             }
         }
         set_interval(Duration::from_millis(100), move || s.poll());
+        // The store is watched: runs the CLI makes (or removes) show without a restart
+        // (9.x defect 4).
+        set_interval(Duration::from_secs(1), move || s.watch_store());
         // What is remembered follows the signals; the width is saved once a drag ends.
         effect(move || {
             let _ = (
@@ -450,6 +456,36 @@ impl Store {
     /// The `.oprobe` file of stored run `id`.
     pub fn run_file(&self, id: &str) -> std::path::PathBuf {
         self.app().store().run_path(id)
+    }
+
+    /// Reload the run history when the run store changed on disk (another process ran or
+    /// removed runs): its files' names and modification times, compared to the last look.
+    fn watch_store(&self) {
+        let dir = self.app().store().run_path("x");
+        let Some(dir) = dir.parent() else {
+            return;
+        };
+        let mut seen: Vec<(String, std::time::SystemTime)> = std::fs::read_dir(dir)
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .filter_map(|e| {
+                        let name = e.file_name().to_string_lossy().into_owned();
+                        // Runs being written are `.tmp`: they show once stored.
+                        (name.ends_with(".json") || name.ends_with(".oprobe")).then_some(())?;
+                        Some((name, e.metadata().ok()?.modified().ok()?))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        seen.sort();
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        std::hash::Hash::hash(&seen, &mut h);
+        let print = std::hash::Hasher::finish(&h);
+        let before = self.store_print.with(|p| *p);
+        self.store_print.replace(Some(print));
+        if before.is_some_and(|b| b != print) {
+            self.refresh();
+        }
     }
 
     /// Reload the run history.
@@ -1020,15 +1056,21 @@ impl Store {
     /// Run the operator file a proven change was saved to with the workload of the run it was
     /// proved on (`App::verifying`); when it ends, the two runs open side by side (9.10).
     pub fn verify_saved(&self) {
-        let Some((file, origin)) = self.saved_offer.get_untracked() else {
-            return;
-        };
         let Some(cur) = self.current.get_untracked() else {
             return;
         };
-        if cur.id != origin {
+        // The notice's offer, else the case's saved operator: Verify stays offered for as long
+        // as the case is saved (9.x defect 2: a later notice took the offer away).
+        let saved = self
+            .saved_offer
+            .get_untracked()
+            .filter(|(_, origin)| *origin == cur.id)
+            .map(|(file, _)| file)
+            .or_else(|| self.saved_operator_of(&cur));
+        let Some(file) = saved else {
             return;
-        }
+        };
+        let origin = cur.id.clone();
         let f = self.form;
         let request = self.app().verifying(&cur.rows.0.report.spec, &file);
         let shown = RunForm::of(&request);
@@ -1054,6 +1096,31 @@ impl Store {
             self.dialog.set(Some(Dialog::NewRun));
             self.plan_run();
         }
+    }
+
+    /// The OPERATOR argument of the operator the case of run `m` saved its change to.
+    pub fn saved_operator_of(&self, m: &data::ProfileModel) -> Option<String> {
+        m.case.as_ref()?.record.saved.as_ref()?.operator_ref.clone()
+    }
+
+    /// Record a save on the case of run `id` (`App::record_saved`), and show it.
+    fn record_saved(&self, id: &str, saved: &crate::app::SavedOperator) {
+        let app = self.app();
+        if let Err(e) = app.record_saved(id, saved) {
+            self.say(format!("{e:#}"), Tone::Warn);
+            return;
+        }
+        let case = app.case(&RunRef::from(id)).ok().flatten();
+        self.current.update(|cur| {
+            if let Some(m) = cur
+                && m.id == id
+            {
+                let mut next = (**m).clone();
+                next.case = case;
+                *cur = Some(Rc::new(next));
+            }
+        });
+        self.refresh();
     }
 
     /// Run the selected run again, as it ran: its operator and its whole workload
@@ -1174,6 +1241,50 @@ impl Store {
                 }
             })
         });
+    }
+
+    /// Ask for a production trace taken after the change was deployed, and mark the selected
+    /// run's case observed in production by it (`App::observe`, 10.0 Theme C).
+    pub fn pick_trace_to_observe(&self) {
+        use nsh_core::file_dialog::{FileFilter, OpenDialog};
+        let s = *self;
+        let dialog =
+            OpenDialog::files().filter(FileFilter::new(i18n::tr("open.filter"), ["oprobe"]));
+        self.root.run(|| {
+            spawn(async move {
+                if let Ok(Some(paths)) = pick_paths(dialog).await
+                    && let Some(p) = paths.first()
+                {
+                    s.observe_trace(&p.to_string_lossy());
+                }
+            })
+        });
+    }
+
+    /// Mark the selected run's case observed in production by trace file `path`.
+    pub fn observe_trace(&self, path: &str) {
+        let Some(cur) = self.current.get_untracked() else {
+            return;
+        };
+        match self
+            .app()
+            .observe(&RunRef::from(cur.id.as_str()), &RunRef::from(path))
+        {
+            Ok(case) => {
+                self.current.update(|c| {
+                    if let Some(m) = c
+                        && m.id == cur.id
+                    {
+                        let mut next = (**m).clone();
+                        next.case = Some(case);
+                        *c = Some(Rc::new(next));
+                    }
+                });
+                self.refresh();
+                self.say(i18n::tr("case.observed_done"), Tone::Ok);
+            }
+            Err(e) => self.say(format!("{e:#}"), Tone::Crit),
+        }
     }
 
     /// Ask for an operator file (`op.toml`) for the New Run form.
@@ -1380,7 +1491,19 @@ impl Store {
                 }
                 s.loading.set(false);
                 match res {
-                    Some(Ok(ms)) => s.compared.set(ms.into_iter().map(Rc::new).collect()),
+                    Some(Ok(mut ms)) => {
+                        // By time, oldest first, whatever the selection's order: the first is
+                        // the baseline the others change from (9.x defect 5).
+                        ms.sort_by(|a, b| {
+                            a.rows
+                                .0
+                                .report
+                                .run
+                                .started_at
+                                .cmp(&b.rows.0.report.run.started_at)
+                        });
+                        s.compared.set(ms.into_iter().map(Rc::new).collect())
+                    }
                     Some(Err(e)) => s.say(e, Tone::Crit),
                     None => s.say(i18n::tr("app.failed"), Tone::Crit),
                 }
@@ -1481,6 +1604,13 @@ impl Store {
         self.prove_run_id.replace(Some(run_id));
         self.prove_state.set(Some(job.peek()));
         self.prove_job.replace(Some(job));
+        // The sidebar shows the case as proving.
+        self.refresh();
+    }
+
+    /// A prove of run `id` is running (its case is *proving*).
+    pub fn proving_run(&self, id: &str) -> bool {
+        self.prove_job.with(|j| j.is_some()) && self.prove_run_id.with(|r| r.as_deref() == Some(id))
     }
 
     pub fn stop_prove(&self) {
@@ -1506,7 +1636,8 @@ impl Store {
             &cur.operator_ref,
             edits,
         ) {
-            Ok(_) => {
+            Ok(saved) => {
+                self.record_saved(&cur.id, &saved);
                 let name = path
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
@@ -1553,6 +1684,7 @@ impl Store {
                             .save_operator(&dest, &base_spec, &cur.operator_ref, &edits)
                         {
                             Ok(saved) => {
+                                s.record_saved(&cur.id, &saved);
                                 let name = match &saved.file {
                                     Some(f) => f
                                         .file_name()

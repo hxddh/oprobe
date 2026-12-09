@@ -133,7 +133,7 @@ impl ProveObjective {
         }
     }
 
-    pub(crate) fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::Goodput => "goodput",
             Self::P99 => "p99",
@@ -3742,6 +3742,9 @@ async fn prove_run(
         prove_id
     ));
     ctx.out.info(dim(&estimate.line()));
+    ctx.out.bus().emit(crate::events::EventKind::Estimate {
+        proof: estimate.clone(),
+    });
     // Step 2: size.
     let mut notes = change.notes.clone();
     notes.extend(window_note);
@@ -3920,7 +3923,7 @@ async fn prove_run(
             Ok(saved) => {
                 // The next run is of the saved operator itself, not of the change as `--set`
                 // pairs (9.7: `next` still said `--set`).
-                if let Some(op) = saved.operator_ref {
+                if let Some(op) = saved.operator_ref.clone() {
                     let mut spec = r.spec.clone();
                     spec.operator_ref = op;
                     // The saved operator is what runs: only what it does not say is repeated
@@ -3929,6 +3932,14 @@ async fn prove_run(
                     out.run_command = Some(crate::model::spec::command_line(
                         &spec.args_on(&saved.operator),
                     ));
+                }
+                if let Err(e) = super::case::saved(
+                    ctx.app(),
+                    &run.report.run.id,
+                    &saved.to,
+                    saved.operator_ref.as_deref(),
+                ) {
+                    ctx.out.warn(format!("cannot record the save: {e:#}"));
                 }
                 out.saved_to = Some(saved.to);
             }

@@ -87,6 +87,12 @@ pub enum EventKind {
         #[serde(flatten)]
         trial: crate::app::prove::ProveTrial,
     },
+    /// A prove's plan, before its first trial: how many trials and how long (as
+    /// `prove --dry-run`).
+    Estimate {
+        #[serde(flatten)]
+        proof: crate::app::prove::ProofEstimate,
+    },
     Log {
         level: LogLevel,
         message: String,

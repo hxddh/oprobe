@@ -438,7 +438,14 @@ fn row(
                                 .opacity(0.7)
                                 .flex_1()
                                 .min_w(px(0.0)),
-                        ),
+                        )
+                        .child(case_key(s, &r).map(|key| {
+                            text(tr(key))
+                                .text_size(px(kit::metrics().small))
+                                .number_of_lines(1)
+                                .opacity(0.85)
+                                .test_id(&format!("case-{}", r.id))
+                        })),
                 )
                 .child((!term).then(|| {
                     text(format!(
@@ -454,6 +461,22 @@ fn row(
                     .opacity(0.7)
                 })),
         )
+}
+
+/// The i18n key of a run's case state (10.0 P4), *proving* while its prove runs.
+fn case_key(s: Store, r: &RunRow) -> Option<&'static str> {
+    use crate::app::CaseState;
+    if s.proving_run(&r.id) {
+        return Some("case.proving");
+    }
+    Some(match r.case? {
+        CaseState::Found => "case.found",
+        CaseState::Proved => "case.proved",
+        CaseState::NotHolding => "case.not_holding",
+        CaseState::Saved => "case.saved",
+        CaseState::Verified => "case.verified",
+        CaseState::Observed => "case.observed",
+    })
 }
 
 /// No runs yet: what to do first.

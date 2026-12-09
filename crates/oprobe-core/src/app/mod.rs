@@ -30,6 +30,7 @@
 //! The other modules hold the commands' work: `run` and `runs` (measuring and the run
 //! history), [`prove`], `lab`, `profile` (profile assembly).
 
+mod case;
 pub mod input;
 pub(crate) mod lab;
 pub(crate) mod live;
@@ -53,6 +54,7 @@ use crate::errors::{ErrorCode, OprobeError};
 pub(crate) use crate::lab::LabHandle;
 use crate::model::RunSpec;
 use crate::store::{ConfigFile, Paths};
+pub use case::{Case, CaseState};
 pub use input::*;
 pub use lab::LabOutput;
 pub use prove::{ProveObjective, ProveOutcome, ProveOutput, ProveRequest, ProveVerdict};
@@ -60,7 +62,8 @@ pub use run::{
     BriefFinding, BriefNumbers, BriefRemedy, BriefVerdict, PlanOutput, RunBrief, RunPlan, RunSet,
 };
 pub(crate) use runs::Comparison;
-pub use runs::{Profile, RemovedRuns, RunList, TrashedRuns};
+pub use runs::{Held, Profile, RemovedRuns, RunList, TrashedRuns};
+pub use save::SavedOperator;
 
 /// How long a front end waits for a job it cancelled before it gives up on it (the app
 /// quitting): the abort of one multipart upload may take 30 s to give up on a service that
@@ -638,6 +641,13 @@ impl App {
             )
             .await?;
             o.verified = runs::verification(self, &o.report);
+            // The verifying run is stored on the case of the run it verifies (10.0 P4).
+            if let Some(v) = &o.verified
+                && let Err(e) = case::verified(self, &o.run_id, v)
+            {
+                ctx.out
+                    .warn(format!("cannot record the verification: {e:#}"));
+            }
             // A spent budget covers the whole command: the operators after it do not run
             // (K10: what ran is printed, then the error, exit 4).
             let stop = o.breach.is_some();
@@ -727,6 +737,23 @@ impl App {
     /// The stored prove `r` names (`oprobe show PROVE_ID`), or `None` when it names no prove.
     pub fn show_prove(&self, r: &RunRef) -> Result<Option<runs::ShownProve>> {
         runs::show_prove(self, r)
+    }
+
+    /// The case of stored run `r` (10.0 P4); `None` when it has no finding with a remedy.
+    pub fn case(&self, r: &RunRef) -> Result<Option<Case>> {
+        case::case(self, r)
+    }
+
+    /// Record that the proven change of run `run_id` was saved (the app's Save; `prove
+    /// --save` records its own).
+    pub fn record_saved(&self, run_id: &str, saved: &save::SavedOperator) -> Result<()> {
+        case::saved(self, run_id, &saved.to, saved.operator_ref.as_deref())
+    }
+
+    /// Mark the case of run `r` observed in production by a trace taken after the change was
+    /// deployed (10.0 Theme C).
+    pub fn observe(&self, r: &RunRef, trace: &RunRef) -> Result<Case> {
+        case::observe(self, r, trace)
     }
 
     /// The stored runs you made, newest first, and the proves (trials hidden).

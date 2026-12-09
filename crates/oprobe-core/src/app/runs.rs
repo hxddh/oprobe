@@ -196,7 +196,7 @@ pub(crate) fn list(app: &App, all: bool) -> Result<RunList> {
     let store = app.store();
     let every = store.list()?;
     let trials = every.iter().filter(|r| r.parent_id.is_some()).count() as u64;
-    let runs: Vec<RunSummary> = every
+    let mut runs: Vec<RunSummary> = every
         .into_iter()
         .filter(|r| all || r.parent_id.is_none())
         .collect();
@@ -215,6 +215,11 @@ pub(crate) fn list(app: &App, all: bool) -> Result<RunList> {
             })
         })
         .collect();
+    // Each run's case (10.0 P4): proves are newest first, so the first of a run is its newest.
+    for r in &mut runs {
+        let verdict = proves.iter().find(|p| p.run_id == r.id).map(|p| p.verdict);
+        r.case = super::case::state(r.remedies_count, verdict, &store.case(&r.id));
+    }
     Ok(RunList {
         total_count: runs.len() as u64,
         hidden_trials_count: if all { 0 } else { trials },
@@ -245,6 +250,9 @@ pub struct Profile {
     /// `--since/--until`: the numbers of that time range, recomputed from the trace rows.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub range: Option<crate::report::range::RangeView>,
+    /// The run's case (10.0 P4): found, proved, saved, verified, observed in production.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub case: Option<super::Case>,
 }
 
 /// `show --by`: the request rows grouped (and, by stage, the per-stage latency per API).
@@ -428,6 +436,9 @@ impl CommandOutput for Profile {
                 o.push('\n');
             }
             o += &dim(&format!("file: {}\n", self.path));
+        }
+        if let Some(c) = &self.case {
+            o += &dim(&format!("case: {}\n", c.line()));
         }
         o
     }
@@ -794,7 +805,7 @@ pub(crate) fn expectations(app: &App, reports: &[&crate::model::Report]) -> Vec<
 }
 
 /// Where a run of a proven operator landed against the proof's interval.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Held {
     /// Inside the proven interval: the proof holds here.
@@ -931,6 +942,7 @@ pub(crate) fn show(app: &App, r: &RunRef) -> Result<Profile> {
         full: Some(Box::new(run)),
         detail: false,
         range: None,
+        case: super::case::case(app, r).ok().flatten(),
     })
 }
 

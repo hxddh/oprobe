@@ -26,6 +26,8 @@ pub struct RunRow {
     pub ops_per_s: f64,
     pub p99_ms: f64,
     pub partial: bool,
+    /// The run's case (10.0 P4): found, proved, saved, verified…
+    pub case: Option<crate::app::CaseState>,
 }
 
 /// The stored runs, newest first (`App::list`).
@@ -69,6 +71,7 @@ fn row(r: crate::store::RunSummary) -> RunRow {
         headline: r.headline,
         ops_per_s: r.ops_per_s,
         p99_ms: r.p99_ms,
+        case: r.case,
     }
 }
 
@@ -240,6 +243,8 @@ pub struct ProfileModel {
     pub list_path: Option<view::ListView>,
     /// Stored proves for this run (`<id>.prove.json`), newest first.
     pub proves: Vec<super::jobs::Proved>,
+    /// The run's case (`App::case`): its state, where the change was saved, its verification.
+    pub case: Option<crate::app::Case>,
     pub warnings: Vec<String>,
     /// The run and its rows: what a range, a filter or a drill-down is recomputed from.
     pub rows: Rows,
@@ -358,6 +363,7 @@ pub fn profile(app: &App, id: &str) -> Result<ProfileModel> {
             .map(|p| super::jobs::Proved::from_output(p.clone()).with_tails(app, &p))
             .collect();
     }
+    m.case = app.case(&RunRef::from(id)).ok().flatten();
     Ok(m)
 }
 
@@ -462,6 +468,7 @@ fn of_rows(rows: Arc<Run>) -> ProfileModel {
         cache: view::CacheView::of(r),
         list_path: view::ListView::of(r, Some(run)),
         proves: Vec::new(),
+        case: None,
         warnings: r.warnings.clone(),
         rows: Rows(rows.clone()),
     }

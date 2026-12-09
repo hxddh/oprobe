@@ -528,6 +528,98 @@
       "type": "object"
     },
     {
+      "description": "A prove's plan, before its first trial: how many trials and how long (as\n`prove --dry-run`).",
+      "properties": {
+        "budget_s": {
+          "description": "The wall-time budget, when one is set (`--max-duration`).",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "change": {
+          "description": "The change, as `PATH=VALUE` pairs (a sized value at its starting point).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "command": {
+          "description": "The command that runs this proof.",
+          "type": "string"
+        },
+        "eta_max_s": {
+          "format": "double",
+          "type": "number"
+        },
+        "eta_min_s": {
+          "description": "Wall time of the whole proof: at least (the fewest trials) and at most (every trial,\nwithin the budget).",
+          "format": "double",
+          "type": "number"
+        },
+        "pairs_max_count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "pairs_min_count": {
+          "description": "The fewest and the most A/B pairs (a pair is two trials: A and B, in either order).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sizing_trials_max_count": {
+          "description": "Sizing trials at most (0 when the change has no size to search).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "trial_eta_s": {
+          "description": "Wall time of one baseline trial (warmup, window, dataset and cleanup).",
+          "format": "double",
+          "type": "number"
+        },
+        "trials_max_count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "trials_min_count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "type": {
+          "const": "estimate",
+          "type": "string"
+        },
+        "unbudgeted_trials_max_count": {
+          "description": "Trials the proof would run without the budget, when the budget leaves some out (the\ncounts above are those that fit in it).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "type",
+        "command",
+        "change",
+        "sizing_trials_max_count",
+        "pairs_min_count",
+        "pairs_max_count",
+        "trials_min_count",
+        "trials_max_count",
+        "trial_eta_s",
+        "eta_min_s",
+        "eta_max_s"
+      ],
+      "type": "object"
+    },
+    {
       "properties": {
         "level": {
           "$ref": "#/$defs/LogLevel"

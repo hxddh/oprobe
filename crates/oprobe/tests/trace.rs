@@ -708,3 +708,54 @@ async fn a_trace_of_the_operators_own_client_says_its_connections_were_not_obser
         "{findings:#?}"
     );
 }
+
+/// 10.0 Theme C: verify in production. A trace taken after the change was deployed marks the
+/// case of the run it was proved on *observed in production*: the trace's objective against
+/// the run's, with no interval. A run file is no production trace.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_production_trace_marks_the_case_observed() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("prod.oprobe");
+    traced_workload(
+        &file,
+        LabConfig::default(),
+        oprobe::trace::Config::default(),
+        1,
+    )
+    .await;
+    let o = oprobe(
+        dir.path(),
+        &["run", "lab://demo", "-d", "1s", "-q", "-o", "json"],
+    );
+    assert!(
+        matches!(o.status.code(), Some(0 | 3)),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let run_id = json(&o)["runs"][0]["run_id"].as_str().unwrap().to_owned();
+    let app = oprobe::app::App::new(oprobe::store::Paths {
+        config_file: dir.path().join("config.toml"),
+        data_dir: dir.path().join("data"),
+    });
+    let run = oprobe::app::RunRef::from(run_id.as_str());
+    let run_file = app.store().run_path(&run_id);
+    let refused = app
+        .observe(&run, &oprobe::app::RunRef::from(run_file.to_str().unwrap()))
+        .unwrap_err();
+    assert!(
+        format!("{refused:#}").contains("not a production trace"),
+        "{refused:#}"
+    );
+    let case = app
+        .observe(&run, &oprobe::app::RunRef::from(file.to_str().unwrap()))
+        .unwrap();
+    assert_eq!(case.state, oprobe::app::CaseState::Observed);
+    let seen = case.record.observed.as_ref().unwrap();
+    assert!(seen.observed_ratio.is_finite() && seen.observed_ratio > -1.0);
+    // The CLI shows the same case.
+    let o = oprobe(dir.path(), &["show", &run_id, "-o", "json"]);
+    let v = json(&o);
+    validate("show", &v);
+    assert_eq!(v["case"]["state"], "observed", "{:#}", v["case"]);
+    assert_eq!(v["case"]["observed"]["objective"], "p99");
+}

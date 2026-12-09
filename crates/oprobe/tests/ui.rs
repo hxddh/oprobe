@@ -281,7 +281,7 @@ fn operator_toggles_a_layer_and_proves_it_against_the_lab() {
     app.clear("id:prove-budget").unwrap();
     app.type_text("id:prove-budget", "3m").unwrap();
     app.press("id:prove-start").unwrap();
-    wait_long(&mut app, "text:/trials finished/");
+    wait_long(&mut app, "text:/of at most/");
     wait_long(&mut app, "id:prove-result");
     // 9.9 O5: A's and B's whole tails, pooled over their trials.
     wait_long(&mut app, "id:prove-tail");
@@ -316,7 +316,7 @@ fn proven_change_saves_back_to_op_toml() {
     )
     .unwrap();
     let id = cx.seed(op_file.to_str().unwrap());
-    cx.launch(Some(id));
+    cx.launch(Some(id.clone()));
     let mut app = cx.start();
     choose(&mut app, "English");
     wait_long(&mut app, "id:profile");
@@ -332,9 +332,16 @@ fn proven_change_saves_back_to_op_toml() {
     let saved = std::fs::read_to_string(&op_file).unwrap();
     assert!(saved.contains("jitter = true"), "{saved}");
     assert!(saved.contains("root = \"/keep\""), "{saved}");
-    // Verify (9.10): the notice runs the saved file on the run's workload, planned first as a
-    // file's run is; it then opens beside the run it was proved on.
-    app.press("id:notice-verify").unwrap();
+    // 10.0 P4: the case is saved (the sidebar says so), and Verify stays on the case after the
+    // notice is gone (9.x defect 2: a later notice took the only offer away).
+    wait_long(&mut app, &format!("id:case-{id}"));
+    app.press("text:Dismiss").unwrap();
+    app.press_key("ctrl+1").unwrap();
+    wait_long(&mut app, "id:case-verify");
+    assert!(app.shows("Case: saved"), "{:?}", app.screen().texts());
+    // Verify (9.10): it runs the saved file on the run's workload, planned first as a file's
+    // run is; it then opens beside the run it was proved on.
+    app.press("id:case-verify").unwrap();
     wait_long(&mut app, "id:new-run-dialog");
     let texts = app.screen().texts();
     assert!(
@@ -683,6 +690,27 @@ fn the_sidebar_is_a_keyboard_listbox() {
     drop(app);
     let mut app = cx.start_without_sidebar();
     wait_long(&mut app, "id:sidebar-show");
+}
+
+/// 9.x defects 4 and 5: a run the CLI made while the app is open appears in the sidebar, and
+/// Compare orders runs by time whatever the order they were selected in (newest first made a
+/// fix look like +3864 %).
+#[test]
+fn cli_runs_appear_and_compare_orders_by_time() {
+    let cx = Ctx::new();
+    let a = cx.seed("lab://demo");
+    let mut app = cx.start();
+    choose(&mut app, "English");
+    wait_long(&mut app, &format!("id:run-{a}"));
+    // Made by another process (the CLI) while the app is open.
+    let b = cx.seed("lab://demo");
+    wait_long(&mut app, &format!("id:run-{b}"));
+    // Newest first in the sidebar: select b, then extend to a.
+    app.press(&format!("id:run-{b}")).unwrap();
+    app.press_key("shift+down").unwrap();
+    wait_long(&mut app, "text:2 runs compared");
+    wait_long(&mut app, &format!("id:compare-col0-{a}"));
+    wait_long(&mut app, &format!("id:compare-col1-{b}"));
 }
 
 /// T6. The menu bar is rebuilt only when something it shows changes. 9.2 rebuilt it whenever

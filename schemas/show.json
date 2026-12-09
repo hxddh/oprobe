@@ -147,6 +147,182 @@
       ],
       "type": "object"
     },
+    "Case": {
+      "description": "A run's case: its state and what it stands on.",
+      "properties": {
+        "objective": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProveObjective"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "observed": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CaseObserved"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "prove_id": {
+          "description": "The newest prove of the run.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_id": {
+          "type": "string"
+        },
+        "saved": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CaseSaved"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/CaseState"
+        },
+        "verdict": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProveVerdict"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "verified": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CaseVerified"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "run_id",
+        "state"
+      ],
+      "type": "object"
+    },
+    "CaseObserved": {
+      "description": "A production trace taken after the change was deployed (`.oprobe` of oprobe-trace): the\nobjective it observed against the run's, with no interval (a trace has no A/B).",
+      "properties": {
+        "file": {
+          "description": "The trace file.",
+          "type": "string"
+        },
+        "objective": {
+          "$ref": "#/$defs/ProveObjective"
+        },
+        "observed_ratio": {
+          "description": "The trace's objective against the run's: 0.1 is 10 % higher.",
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "file",
+        "objective",
+        "observed_ratio"
+      ],
+      "type": "object"
+    },
+    "CaseSaved": {
+      "description": "The change was saved (`prove --save`, the app's Save).",
+      "properties": {
+        "operator_ref": {
+          "description": "The OPERATOR argument that runs the saved operator (absent for an entry of another\nconfig file).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "to": {
+          "description": "Where, for people: the file, or `[operators.NAME] in FILE`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "to"
+      ],
+      "type": "object"
+    },
+    "CaseState": {
+      "description": "Where a run's case stands.",
+      "oneOf": [
+        {
+          "const": "found",
+          "description": "A finding names an operator remedy; nothing proved yet.",
+          "type": "string"
+        },
+        {
+          "const": "proved",
+          "description": "A prove improved the objective (or traded it off).",
+          "type": "string"
+        },
+        {
+          "const": "not_holding",
+          "description": "The prove found no gain, or the verifying run fell short of the proof.",
+          "type": "string"
+        },
+        {
+          "const": "saved",
+          "description": "The proven change was saved to an operator file or entry.",
+          "type": "string"
+        },
+        {
+          "const": "verified",
+          "description": "A run of the saved operator on the same workload matched the proof.",
+          "type": "string"
+        },
+        {
+          "const": "observed",
+          "description": "A production trace was taken with the change deployed.",
+          "type": "string"
+        }
+      ]
+    },
+    "CaseVerified": {
+      "description": "A run of the proven operator on the same workload, checked against the proof.",
+      "properties": {
+        "held": {
+          "$ref": "#/$defs/Held"
+        },
+        "observed_ratio": {
+          "format": "double",
+          "type": "number"
+        },
+        "prove_id": {
+          "type": "string"
+        },
+        "run_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "prove_id",
+        "held",
+        "observed_ratio"
+      ],
+      "type": "object"
+    },
     "GroupRow": {
       "description": "One group of a `--by` table.",
       "properties": {
@@ -227,6 +403,26 @@
       ],
       "type": "object"
     },
+    "Held": {
+      "description": "Where a run of a proven operator landed against the proof's interval.",
+      "oneOf": [
+        {
+          "const": "within",
+          "description": "Inside the proven interval: the proof holds here.",
+          "type": "string"
+        },
+        {
+          "const": "beyond",
+          "description": "Better than the whole interval.",
+          "type": "string"
+        },
+        {
+          "const": "short",
+          "description": "Short of the interval: another load, or the gain did not hold here.",
+          "type": "string"
+        }
+      ]
+    },
     "HotKey": {
       "description": "A hot key: its share of the traffic and of the throttling.",
       "properties": {
@@ -282,6 +478,39 @@
         "argv"
       ],
       "type": "object"
+    },
+    "ProveObjective": {
+      "description": "What prove judges a change on.",
+      "oneOf": [
+        {
+          "const": "goodput",
+          "description": "Successful operations per second.",
+          "type": "string"
+        },
+        {
+          "const": "p99",
+          "description": "The p99 operation latency.",
+          "type": "string"
+        }
+      ]
+    },
+    "ProveVerdict": {
+      "description": "The verdict on the objective.",
+      "oneOf": [
+        {
+          "enum": [
+            "improved",
+            "worse",
+            "inconclusive"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "trade_off",
+          "description": "The objective improved, and the other performance metric (goodput for a p99 objective,\np99 for a goodput one) regressed beyond its own interval: a choice, not a fix\n(design v10 P1.5).",
+          "type": "string"
+        }
+      ]
     },
     "RangeView": {
       "description": "The numbers of a time range of a run, from its trace rows.",
@@ -685,6 +914,17 @@
         }
       ],
       "description": "`--by`: the request rows grouped."
+    },
+    "case": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Case"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The run's case (10.0 P4): found, proved, saved, verified, observed in production."
     },
     "next": {
       "description": "Suggested next steps.",
