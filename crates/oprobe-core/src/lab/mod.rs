@@ -153,7 +153,8 @@ impl LabProto {
     /// The server settings of this protocol.
     pub(crate) fn apply(self, c: &mut LabConfig) {
         c.enable_tls = self.tls();
-        c.enable_http2 = !matches!(self, LabProto::H1);
+        // `Connection: close` is HTTP/1.1's: over h2 the close would not happen.
+        c.enable_http2 = !matches!(self, LabProto::H1) && !c.close_connections;
     }
 }
 
@@ -219,6 +220,9 @@ pub struct LabConfig {
     /// Every new connection waits this long before the server starts it (TLS: before the
     /// handshake, so the client counts it as connection setup): a handshake across a WAN.
     pub handshake_delay: Duration,
+    /// Close every connection after one response (`Connection: close`, HTTP/1.1 only): a
+    /// service or a proxy in front of it that does not keep connections alive.
+    pub close_connections: bool,
 }
 
 /// A stalled GET: every `every_n`-th object GET (HEADs excluded) stops halfway through its body
@@ -330,10 +334,12 @@ pub enum Scenario {
     Uplink,
     /// Every new connection costs a 20 ms handshake (TLS across a WAN), 5 ms latency.
     Dial,
+    /// As `Dial`, and every connection closes after one response (`Connection: close`).
+    Churn,
 }
 
 impl Scenario {
-    pub(crate) const ALL: [Scenario; 16] = [
+    pub(crate) const ALL: [Scenario; 17] = [
         Scenario::Clean,
         Scenario::Demo,
         Scenario::Throttle,
@@ -350,6 +356,7 @@ impl Scenario {
         Scenario::Hang,
         Scenario::Uplink,
         Scenario::Dial,
+        Scenario::Churn,
     ];
 
     /// The scenarios `oprobe lab` and the app offer; the others stay runnable by name (the
@@ -381,6 +388,7 @@ impl Scenario {
             Scenario::Hang => "hang",
             Scenario::Uplink => "uplink",
             Scenario::Dial => "dial",
+            Scenario::Churn => "churn",
         }
     }
 
@@ -435,6 +443,11 @@ impl Scenario {
             }
             Scenario::Dial => {
                 "5 ms latency, every new connection waits 20 ms before its handshake; \
+                 default workload: reads of 64 × 16 KiB, 4 workers"
+            }
+            Scenario::Churn => {
+                "5 ms latency, every new connection waits 20 ms before its handshake, and every \
+                 connection closes after one response (HTTP/1.1 only); \
                  default workload: reads of 64 × 16 KiB, 4 workers"
             }
         }
@@ -550,6 +563,13 @@ impl Scenario {
             Scenario::Dial => LabConfig {
                 base_ttfb_delay: ms(5),
                 handshake_delay: ms(20),
+                ..base
+            },
+            Scenario::Churn => LabConfig {
+                base_ttfb_delay: ms(5),
+                handshake_delay: ms(20),
+                close_connections: true,
+                enable_http2: false,
                 ..base
             },
         }
@@ -679,7 +699,7 @@ impl Scenario {
             Scenario::Noisy => reads(64, crate::util::ByteSize::kib(16), 8, None),
             Scenario::Hang => reads(64, crate::util::ByteSize::kib(64), 16, None),
             Scenario::Bandwidth => reads(32, crate::util::ByteSize::kib(512), 8, None),
-            Scenario::Dial => reads(64, crate::util::ByteSize::kib(16), 4, None),
+            Scenario::Dial | Scenario::Churn => reads(64, crate::util::ByteSize::kib(16), 4, None),
             Scenario::Uplink => ScenarioDefaults {
                 preset: Some(Preset::LargeObjects),
                 concurrency: Some(4),
@@ -2339,6 +2359,7 @@ impl LabServer {
         let store_bg = store.clone();
         let allow_h2 = faults.enable_http2;
         let handshake_delay = faults.handshake_delay;
+        let keep_alive = !faults.close_connections;
 
         tokio::spawn(async move {
             loop {
@@ -2377,14 +2398,14 @@ impl LabServer {
                                     if let Ok(tls_s) = acc.accept(tcp).await {
                                         let _ = hyper::server::conn::http1::Builder::new()
                                             .timer(hyper_util::rt::TokioTimer::new())
-                                            .keep_alive(true)
+                                            .keep_alive(keep_alive)
                                             .serve_connection(TokioIo::new(tls_s), svc)
                                             .await;
                                     }
                                 } else {
                                     let _ = hyper::server::conn::http1::Builder::new()
                                         .timer(hyper_util::rt::TokioTimer::new())
-                                        .keep_alive(true)
+                                        .keep_alive(keep_alive)
                                         .serve_connection(TokioIo::new(tcp), svc)
                                         .await;
                                 }

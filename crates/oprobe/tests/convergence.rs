@@ -447,6 +447,40 @@ fn a_pool_without_keep_alive_is_cold() {
     improved(&p);
 }
 
+/// The service closes every connection after one response (`Connection: close`) while the
+/// client keeps them alive: the pool churns, and no client setting holds a connection the
+/// server drops. `cold_connections` says so instead of naming HTTP/2 (the lab would serve h2
+/// and hide the close), and `prove` refuses it.
+#[test]
+fn a_service_that_closes_connections_is_not_a_layer() {
+    let env = Env::new();
+    let r = env.run_finding(&["lab://churn?proto=https", "-d", "2s"], "cold_connections");
+    let f = finding(&r, "cold_connections").unwrap();
+    assert!(f["remedy"]["path"].is_null(), "{f:#}");
+    let text = f["remedy"]["text"].as_str().unwrap();
+    assert!(
+        text.contains("not a layer") && text.contains("closes"),
+        "{text}"
+    );
+    assert!(
+        f["evidence"]["values"]["reuse_ratio"].as_f64().unwrap() < 0.1,
+        "{f:#}"
+    );
+    let id = r["run"]["id"].as_str().unwrap();
+    assert_eq!(
+        f["remedy"]["next"].as_str().unwrap(),
+        format!("oprobe show {id} --detail")
+    );
+    let e = refused(&env, id, "cold_connections");
+    assert!(
+        e["message"]
+            .as_str()
+            .unwrap()
+            .contains("no operator remedy to prove"),
+        "{e:#}"
+    );
+}
+
 /// Small objects read with a Zipf skew: most reads hit a few keys again. `repeated_reads`
 /// names `layers.cache` beside the busy client (it counts reads, it does not time them), and
 /// prove sizes a memory cache from the reads and proves it.

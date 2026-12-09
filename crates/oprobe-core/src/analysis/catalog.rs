@@ -126,9 +126,10 @@ const ENTRIES: &[Entry] = &[
         code: "cold_connections",
         title: "Connection setup takes a large share of request time",
         severity: Severity::Warning,
-        meaning: "Requests open new connections (DNS, TCP, TLS), warmup included: keep-alive is off, or HTTP/1.1 needs one connection per request in flight.",
+        meaning: "Requests open new connections (DNS, TCP, TLS), warmup included: keep-alive is off, HTTP/1.1 needs one connection per request in flight, or the service closes the connections the client keeps alive (then the remedy is on the service's side, not a layer).",
         causes: &[
             "keep-alive switched off",
+            "the service or a proxy closes connections after each response (`Connection: close`)",
             "response bodies not drained, so connections are not reused",
             "HTTP/1.1 with many requests in flight",
         ],

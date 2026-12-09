@@ -112,6 +112,14 @@ accumulate here.
   RetryLayer) or `layers.retry.max_times` (attempts ran out; prove sizes it). A reset the retries
   gave up on, which OpenDAL marks permanent, counts as transient. 10.0 said "fix credentials,
   permissions" of a flaky service behind `max_times = 0`.
+- **A service that closes its connections is named, not blamed on the client.** When keep-alive
+  is on but most requests still open a connection, far more than were ever in flight,
+  `cold_connections` says the service (or a proxy in front of it) closes them, which is not a
+  layer, and `prove` refuses it. 10.0 named `http.version`, a remedy that would not hold a
+  connection the server drops. The new `lab://churn` (`Connection: close` after every response)
+  proves it in a convergence test. `http.pool_idle_timeout` and `http.pool_max_idle` (planned)
+  were not added: the client's pool keeps idle connections without limit for 90 s, longer than a
+  run, so only the service churns them.
 - **Counted findings stand beside a busy client.** `cold_connections` (when fewer than 80 % of
   requests reused a connection) and `repeated_reads` count requests rather than time them, so a
   saturated client no longer drops them. An operator with keep-alive off found only

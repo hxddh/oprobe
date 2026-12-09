@@ -210,6 +210,13 @@ pub(crate) fn remedy(code: &str, variant: Option<&str>) -> Remedy {
             false,
             "turn keep-alive on so requests reuse their connections",
         ),
+        ("cold_connections", Some("server_close")) => r(
+            None,
+            &[],
+            "",
+            false,
+            "keep connections alive on the service's side: the service or a proxy in front of it closes them after each response, which no client setting holds open, so this is not a layer",
+        ),
         ("cold_connections", _) => r(
             Some("http.version"),
             &[],
@@ -1778,6 +1785,22 @@ fn repeated_reads(c: &Ctx) -> Option<Finding> {
 /// time setup took (a pool that does not hold its connections).
 const REUSE_FLOOR_RATIO: f64 = 0.8;
 
+/// The service (or a proxy in front of it) closes the connections the client keeps alive: far
+/// more connections were opened than requests were ever in flight, and most requests found no
+/// connection to reuse. A pool that holds its connections opens about one per request in
+/// flight and reuses them from then on.
+fn server_closes(c: &Ctx, cold: usize, reuse_pct: f64) -> bool {
+    let workers = c.r.spec.profile.workload.concurrency.max(1);
+    let spec = c.spec();
+    let fanout = spec
+        .read
+        .concurrent
+        .unwrap_or(1)
+        .max(spec.write.concurrent.unwrap_or(1))
+        .max(1);
+    reuse_pct < 50.0 && cold > 4 * workers * fanout
+}
+
 fn cold_connections(c: &Ctx) -> Option<Finding> {
     if !c.network {
         return None;
@@ -1810,6 +1833,8 @@ fn cold_connections(c: &Ctx) -> Option<Finding> {
     let spec = c.spec();
     let variant = if !spec.http.keep_alive {
         "keep_alive"
+    } else if server_closes(c, cold.len(), reuse) {
+        "server_close"
     } else if spec.http.version == crate::net::HttpVersion::H2 {
         return None;
     } else {
