@@ -77,7 +77,7 @@ fn legacy(name: &str) -> (DatasetSpec, Vec<OpSpec>) {
                 partitions: 4,
                 ..DatasetSpec::default()
             },
-            one(OpKind::ListPaged { limit: 32 }),
+            one(OpKind::List { recursive: false }),
         ),
         "presign" => (ds(32, ByteSize::kib(256)), one(OpKind::PresignedRead)),
         "conditional" => (
@@ -246,8 +246,9 @@ async fn copies_paged_listings_and_presigned_reads() {
         });
         p.workload.mix = vec![OpSpec {
             weight: 1,
-            op: OpKind::ListPaged { limit: 8 },
+            op: OpKind::List { recursive: false },
         }];
+        p.operator.list.limit = Some(8);
     })
     .await;
     assert!(o.failed().is_empty(), "{:?}", o.failed());

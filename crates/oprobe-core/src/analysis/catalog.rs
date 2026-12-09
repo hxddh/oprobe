@@ -112,8 +112,21 @@ const ENTRIES: &[Entry] = &[
         code: "slow_multipart",
         title: "Multipart parts upload one after another",
         severity: Severity::Warning,
-        meaning: "Multipart writes upload several parts sequentially (`write.concurrent` is 1), so a write takes the sum of its parts.",
-        causes: &["the writer's default concurrency of one"],
+        meaning: "Multipart writes upload several parts sequentially (`write.concurrent` is 1), so a write takes the sum of its parts; or large writes go up as one PUT, on one stream (`write.chunk` unset), so a link that limits each stream limits the write.",
+        causes: &[
+            "the writer's default concurrency of one",
+            "a large object written in one call with no part size",
+        ],
+    },
+    Entry {
+        code: "metadata_cost",
+        title: "Requests that carry no data cost the operations time",
+        severity: Severity::Warning,
+        meaning: "Listings walk more pages than the service needs (`list.limit` below the service's own page, and every page is a request), or reads stat each object before they read it (a HEAD before the GET: skipping it is the application's, not a layer).",
+        causes: &[
+            "a small page size copied from a paging UI",
+            "a reader that asks for the length before it reads a footer",
+        ],
     },
     Entry {
         code: "repeated_reads",
@@ -237,8 +250,8 @@ mod tests {
                 "the engine emits `{c}`, which is not documented"
             );
         }
-        // The design's table: the eleven remedy codes plus `errors` and `invalid_run`.
-        assert_eq!(engine.len(), 13);
+        // The design's table: the twelve remedy codes plus `errors` and `invalid_run`.
+        assert_eq!(engine.len(), 14);
     }
 
     #[test]

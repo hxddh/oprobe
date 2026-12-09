@@ -1805,6 +1805,10 @@ impl OperatorView {
                 "write.chunk".to_owned(),
                 s.write.chunk.map_or("auto".into(), |c| c.to_string()),
             ),
+            (
+                "list.limit".to_owned(),
+                s.list.limit.map_or("auto".into(), |l| l.to_string()),
+            ),
             ("http.keep_alive".to_owned(), s.http.keep_alive.to_string()),
         ];
         options.push((

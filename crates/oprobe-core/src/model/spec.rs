@@ -512,7 +512,7 @@ pub(crate) fn is_operator_set(pair: &str) -> bool {
 /// Whether `name` is an operator path (`url`, `options.KEY`, `layers.…`, `read.…`, …).
 pub(crate) fn is_operator_path(name: &str) -> bool {
     name == "url"
-        || ["options.", "layers.", "read.", "write.", "http."]
+        || ["options.", "layers.", "read.", "write.", "list.", "http."]
             .iter()
             .any(|p| name.starts_with(p))
 }

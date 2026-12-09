@@ -509,9 +509,6 @@ pub struct MixEntry {
     /// `delete`: keys per batch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch_count: Option<u32>,
-    /// `list_paged`: keys per page.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub limit_count: Option<u32>,
     /// `metadata_write`: user-metadata pairs per object.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata_entries_count: Option<u32>,

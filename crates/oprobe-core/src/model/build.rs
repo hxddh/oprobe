@@ -312,10 +312,6 @@ fn mix_entry(m: &crate::config::OpSpec) -> MixEntry {
             e.op = "list".into();
             e.recursive = Some(*recursive);
         }
-        OpKind::ListPaged { limit } => {
-            e.op = "list_paged".into();
-            e.limit_count = Some(*limit);
-        }
         OpKind::Delete { batch } => {
             e.op = "delete".into();
             e.batch_count = Some(*batch);

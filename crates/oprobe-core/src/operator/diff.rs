@@ -108,6 +108,7 @@ pub(super) fn values(s: &OperatorSpec) -> BTreeMap<String, String> {
     layer("cache", l.cache.as_ref().map(|v| doc(v)));
     flatten("read", &doc(&s.read), &mut out);
     flatten("write", &doc(&s.write), &mut out);
+    flatten("list", &doc(&s.list), &mut out);
     flatten("http", &doc(&s.http), &mut out);
     out
 }
@@ -331,6 +332,14 @@ fn write_rust(s: &OperatorSpec) -> String {
     e
 }
 
+fn list_rust(s: &OperatorSpec) -> String {
+    let mut e = "op.lister_with(path)".to_owned();
+    if let Some(l) = s.list.limit {
+        let _ = write!(e, ".limit({l})");
+    }
+    e
+}
+
 fn need_http_client(s: &OperatorSpec) -> bool {
     s.http.version != HttpVersion::Auto
         || !s.http.keep_alive
@@ -446,6 +455,9 @@ fn rust_diff(a: &OperatorSpec, b: &OperatorSpec, changes: &[Change]) -> String {
     if touched("write") {
         let _ = writeln!(out, "~ {}", write_rust(b));
     }
+    if touched("list") {
+        let _ = writeln!(out, "~ {}", list_rust(b));
+    }
     if touched("http") {
         let _ = writeln!(out, "~ {}", http_rust(b));
     }
@@ -476,7 +488,7 @@ fn toml_diff(b: &OperatorSpec, changes: &[Change]) -> String {
             "url" => {
                 doc.insert("url".into(), toml::Value::String(b.display_url()));
             }
-            "options" | "read" | "write" | "http" => {
+            "options" | "read" | "write" | "list" | "http" => {
                 // Every arm reads the redacted operator: a secret option, and a proxy's
                 // password (9.9 wrote it here), never reach the TOML.
                 let rb = b.redacted();
@@ -487,6 +499,7 @@ fn toml_diff(b: &OperatorSpec, changes: &[Change]) -> String {
                         .map(|v| toml::Value::String(v.clone())),
                     "read" => rb.read.toml().get(parts[1]).cloned(),
                     "write" => rb.write.toml().get(parts[1]).cloned(),
+                    "list" => rb.list.toml().get(parts[1]).cloned(),
                     _ => rb.http.toml().get(parts[1]).cloned(),
                 };
                 match value {
@@ -745,6 +758,9 @@ pub fn to_rust(s: &OperatorSpec) -> String {
     if !s.write.is_default() {
         types.push("Writer");
     }
+    if !s.list.is_default() {
+        types.push("Lister");
+    }
     types.sort_unstable();
     out += &import("opendal", &types);
     if need_http {
@@ -813,6 +829,13 @@ pub fn to_rust(s: &OperatorSpec) -> String {
             out,
             "\n/// A writer to `path` with the measured `[write]` options.\npub async fn writer(op: &Operator, path: &str) -> opendal::Result<Writer> {{\n    {}.await\n}}\n",
             write_rust(s)
+        );
+    }
+    if !s.list.is_default() {
+        let _ = write!(
+            out,
+            "\n/// A lister of `path` with the measured `[list]` options.\npub async fn lister(op: &Operator, path: &str) -> opendal::Result<Lister> {{\n    {}.await\n}}\n",
+            list_rust(s)
         );
     }
     out

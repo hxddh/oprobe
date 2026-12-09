@@ -13,3 +13,5 @@ gap = "64KiB"
 [write]
 chunk = "8MiB"
 concurrent = 4
+[list]
+limit = 250

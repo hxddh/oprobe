@@ -120,8 +120,9 @@ operators renders as Rust and as TOML. [The reference →](docs/operator.md)
 | `tail_stragglers` | a few very slow server responses | `layers.tail_cut` |
 | `hung_requests` | requests that never finish | `layers.timeout.io`, plus a short `layers.retry.min_delay` |
 | `small_ranges` | many small range reads | `read.gap` / `read.concurrent` |
-| `slow_multipart` | multipart uploads that crawl | `write.chunk` / `write.concurrent` |
+| `slow_multipart` | multipart uploads that crawl, or a large write in one PUT | `write.concurrent`; for one PUT `write.chunk` with `write.concurrent` |
 | `repeated_reads` | the same bytes read again and again | `layers.cache` (`FoyerLayer`) |
+| `metadata_cost` | listings in small pages, a stat before every read | `list.limit`; skipping the stat is the application's (not a layer) |
 | `cold_connections` | handshakes on the critical path, HTTP version | `http.keep_alive` / `http.version` (a service that closes connections: not a layer) |
 | `client_bound` | your process is the bottleneck | none in storage; reported as such |
 | `errors` | 5xx or lost connections that retries recovered | `layers.retry.min_delay`, plus `layers.retry.jitter` |

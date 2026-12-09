@@ -14,6 +14,7 @@
 //! | `small_ranges` | `read.gap` / `read.concurrent` |
 //! | `slow_multipart` | `write.concurrent` (with `write.chunk`) |
 //! | `repeated_reads` | `layers.cache` |
+//! | `metadata_cost` | `list.limit`; a stat before each read is the application's (not a layer) |
 //! | `cold_connections` | `http.keep_alive` / `http.version` |
 //! | `client_bound` | none (reported) |
 //!
@@ -45,6 +46,7 @@ pub const CODES: &[&str] = &[
     "hung_requests",
     "small_ranges",
     "slow_multipart",
+    "metadata_cost",
     "repeated_reads",
     "cold_connections",
     "client_bound",
@@ -181,6 +183,27 @@ pub(crate) fn remedy(code: &str, variant: Option<&str>) -> Remedy {
             "reader_with().gap()",
             true,
             "coalesce nearby small ranges into fewer range requests",
+        ),
+        ("metadata_cost", Some("stat")) => r(
+            None,
+            &[],
+            "",
+            false,
+            "skip the stat: read with a suffix range (`bytes=-N`) or a length the application already knows, one request fewer per read; this is the application's, not a layer",
+        ),
+        ("metadata_cost", _) => r(
+            Some("list.limit"),
+            &[],
+            "lister_with().limit()",
+            false,
+            "list with the service's own page size: every page is a request",
+        ),
+        ("slow_multipart", Some("single_put")) => r(
+            Some("write.chunk"),
+            &["write.concurrent"],
+            "writer_with().chunk().concurrent()",
+            true,
+            "split each large write into parts uploaded at once",
         ),
         ("slow_multipart", _) => r(
             Some("write.concurrent"),
@@ -1681,12 +1704,64 @@ fn small_ranges(c: &Ctx, have_cap: bool) -> Option<Finding> {
     None
 }
 
+/// A single PUT at least this large is worth splitting into parts (twice S3's smallest part).
+const SINGLE_PUT_MIN_BYTES: u64 = 16 << 20;
+
+/// Large writes sent as one PUT, most of whose time is the upload: one stream carries them.
+fn single_put(c: &Ctx) -> Option<Finding> {
+    if c.spec().write.chunk.is_some() {
+        return None;
+    }
+    let puts: Vec<&ReqRow> = c
+        .reqs()
+        .filter(|q| {
+            q.api == crate::trace::Api::PutObject
+                && !q.is_error()
+                && q.op_id != 0
+                && q.bytes_up >= SINGLE_PUT_MIN_BYTES
+        })
+        .collect();
+    if puts.len() < 5 {
+        return None;
+    }
+    let up: f64 = puts.iter().map(|q| q.send_us as f64).sum();
+    let total: f64 = puts.iter().map(|q| q.total_us as f64).sum::<f64>().max(1.0);
+    if up / total < 0.5 {
+        return None;
+    }
+    let mean_mib =
+        puts.iter().map(|q| q.bytes_up as f64).sum::<f64>() / puts.len() as f64 / (1 << 20) as f64;
+    Some(Finding {
+        code: "slow_multipart".into(),
+        severity: Severity::Warning,
+        confidence: Confidence::Medium,
+        cause: "Large writes go up as one PUT, on one stream.".into(),
+        evidence: Evidence {
+            text: format!(
+                "{} writes of {mean_mib:.0} MiB on average sent in one request each; {:.0}% of their time is the upload",
+                puts.len(),
+                up * 100.0 / total
+            ),
+            values: values(&[
+                ("single_put_mib_mean", mean_mib),
+                ("upload_time_ratio", up / total),
+            ]),
+            op_ids: slowest_ops(c.run, puts.iter().map(|q| q.op_id)),
+            windows: Vec::new(),
+        },
+        remedy: remedy("slow_multipart", Some("single_put")),
+    })
+}
+
 fn slow_multipart(c: &Ctx) -> Option<Finding> {
     let parts: Vec<&ReqRow> = c
         .reqs()
         .filter(|q| q.api == crate::trace::Api::UploadPart && !q.is_error())
         .collect();
-    if parts.len() < 10 || c.spec().write_concurrent() > 1 {
+    if parts.len() < 10 {
+        return single_put(c);
+    }
+    if c.spec().write_concurrent() > 1 {
         return None;
     }
     let part_ops: std::collections::HashSet<u64> = parts
@@ -1735,6 +1810,115 @@ fn slow_multipart(c: &Ctx) -> Option<Finding> {
             windows: Vec::new(),
         },
         remedy: remedy("slow_multipart", None),
+    })
+}
+
+/// `metadata_cost`: requests that carry no data cost the operations their time. Listings walk
+/// more pages than the service needs (`list.limit` below its page), or reads stat each object
+/// first (a HEAD before the GET).
+fn metadata_cost(c: &Ctx) -> Option<Finding> {
+    list_pages(c).or_else(|| stat_before_read(c))
+}
+
+/// Ops of the window by id, with the requests of each by API.
+fn ops_with<'a>(c: &Ctx<'a>, api: crate::trace::Api) -> HashMap<u64, Vec<&'a ReqRow>> {
+    let mut m: HashMap<u64, Vec<&ReqRow>> = HashMap::new();
+    for q in c
+        .run
+        .reqs
+        .iter()
+        .filter(|q| q.t_us >= 0 && q.op_id != 0 && q.api == api)
+    {
+        m.entry(q.op_id).or_default().push(q);
+    }
+    m
+}
+
+fn list_pages(c: &Ctx) -> Option<Finding> {
+    let limit = c.spec().list.limit?;
+    let pages = ops_with(c, crate::trace::Api::ListObjects);
+    let lists: Vec<&crate::model::OpRow> = c
+        .run
+        .ops
+        .iter()
+        .filter(|o| o.t_us >= 0 && o.ok && pages.contains_key(&o.op_id))
+        .collect();
+    if lists.len() < 10 {
+        return None;
+    }
+    let n: usize = lists.iter().map(|o| pages[&o.op_id].len()).sum();
+    let per_op = n as f64 / lists.len() as f64;
+    if per_op < 2.0 {
+        return None;
+    }
+    Some(Finding {
+        code: "metadata_cost".into(),
+        severity: Severity::Warning,
+        confidence: Confidence::High,
+        cause: "Listings walk many small pages, one request each.".into(),
+        evidence: Evidence {
+            text: format!("{per_op:.1} pages per listing at {limit} keys a page (list.limit)"),
+            values: values(&[
+                ("pages_per_list_mean", per_op),
+                ("list_limit_count", limit as f64),
+            ]),
+            op_ids: slowest_ops(c.run, lists.iter().map(|o| o.op_id)),
+            windows: Vec::new(),
+        },
+        remedy: remedy("metadata_cost", Some("list")),
+    })
+}
+
+/// Share of a read's time below which a stat before it is not worth a finding.
+const STAT_SHARE_RATIO: f64 = 0.1;
+
+fn stat_before_read(c: &Ctx) -> Option<Finding> {
+    let heads = ops_with(c, crate::trace::Api::HeadObject);
+    let gets = ops_with(c, crate::trace::Api::GetObject);
+    let reads: Vec<&crate::model::OpRow> = c
+        .run
+        .ops
+        .iter()
+        .filter(|o| {
+            o.t_us >= 0 && o.ok && heads.contains_key(&o.op_id) && gets.contains_key(&o.op_id)
+        })
+        .collect();
+    if reads.len() < 20 {
+        return None;
+    }
+    let head_us: f64 = reads
+        .iter()
+        .flat_map(|o| heads[&o.op_id].iter())
+        .map(|q| q.total_us as f64)
+        .sum();
+    let op_us: f64 = reads
+        .iter()
+        .map(|o| o.latency_us as f64)
+        .sum::<f64>()
+        .max(1.0);
+    let share = head_us / op_us;
+    if share < STAT_SHARE_RATIO {
+        return None;
+    }
+    Some(Finding {
+        code: "metadata_cost".into(),
+        severity: Severity::Info,
+        confidence: Confidence::High,
+        cause: "Reads stat each object before they read it.".into(),
+        evidence: Evidence {
+            text: format!(
+                "{} reads sent a HEAD before their GET; the HEAD took {:.0}% of their time",
+                reads.len(),
+                share * 100.0
+            ),
+            values: values(&[
+                ("stat_reads_count", reads.len() as f64),
+                ("stat_time_ratio", share),
+            ]),
+            op_ids: slowest_ops(c.run, reads.iter().map(|o| o.op_id)),
+            windows: Vec::new(),
+        },
+        remedy: remedy("metadata_cost", Some("stat")),
     })
 }
 
@@ -2088,6 +2272,7 @@ pub(crate) fn derive(run: &Run) -> Vec<Finding> {
     out.extend(tail_stragglers(&c));
     out.extend(small_ranges(&c, have_cap));
     out.extend(slow_multipart(&c));
+    out.extend(metadata_cost(&c));
     out.extend(cold_connections(&c));
     out.extend(repeated_reads(&c));
     // A saturated client makes latency findings unreliable (T7): it leads, and the findings

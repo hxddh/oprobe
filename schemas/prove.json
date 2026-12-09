@@ -239,6 +239,22 @@
       },
       "type": "object"
     },
+    "ListOptions": {
+      "additionalProperties": false,
+      "description": "`lister_with` options (unset: OpenDAL's default, the service's largest page).",
+      "properties": {
+        "limit": {
+          "description": "Keys per page: every page is a request.",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "NextStep": {
       "description": "A suggested next step: what it does and the CLI command.",
       "properties": {
@@ -305,6 +321,10 @@
         "layers": {
           "$ref": "#/$defs/Layers",
           "description": "The layer stack."
+        },
+        "list": {
+          "$ref": "#/$defs/ListOptions",
+          "description": "`lister_with(path)` options."
         },
         "options": {
           "additionalProperties": {

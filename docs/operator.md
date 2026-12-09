@@ -156,6 +156,14 @@ The options of `read_with` / `reader_with` and `writer_with`; unset means OpenDA
 | `write.chunk` | multipart part size (OpenDAL clamps it to the service's limits; the profile shows the effective value). Unset, OpenDAL fixes no part size: it buffers up to the service's minimum and sends each write as it comes, so the parts are as large as the caller's writes, and the profile shows the parts that were uploaded |
 | `write.concurrent` | parts uploaded at once |
 
+## `[list]`
+
+`lister_with(path)` options (unset: OpenDAL's default, the service's own page).
+
+| Key | Meaning |
+|---|---|
+| `list.limit` | keys per page; every page is a request |
+
 ## `[http]`
 
 OpenDAL's HTTP transport (`ReqwestTransport`, installed with
@@ -174,7 +182,7 @@ OpenDAL's HTTP transport (`ReqwestTransport`, installed with
 `--set PATH=VALUE` (repeatable) changes one value of the operator before a run; `prove --with`
 takes the same paths. The paths: `url`, `options.KEY`, `layers.NAME` (`on`/`off`),
 `layers.NAME.FIELD`, `read.chunk`, `read.concurrent`, `read.gap`, `write.chunk`,
-`write.concurrent`, `http.version`, `http.keep_alive`, `http.proxy`, `http.ca_cert`,
+`write.concurrent`, `list.limit`, `http.version`, `http.keep_alive`, `http.proxy`, `http.ca_cert`,
 `http.insecure`. `none` removes an optional value, except for `http.proxy`, where it means no proxy
 (`unset` goes back to the environment's).
 

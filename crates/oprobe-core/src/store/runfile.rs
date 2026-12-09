@@ -909,7 +909,7 @@ impl Segment {
 
 /// The names oprobe itself records as static strings (HTTP methods, the workloads' verbs),
 /// sorted: a row naming one of them borrows it instead of owning a copy.
-const STATIC_NAMES: [&str; 21] = [
+const STATIC_NAMES: [&str; 20] = [
     "DELETE",
     "GET",
     "HEAD",
@@ -920,7 +920,6 @@ const STATIC_NAMES: [&str; 21] = [
     "copy",
     "delete.batch",
     "list",
-    "list.paged",
     "parquet.scan",
     "parquet.scan.suffix",
     "read.full",
@@ -2481,7 +2480,6 @@ mod tests {
             K::MultipartWrite { size },
             K::Stat,
             K::List { recursive: false },
-            K::ListPaged { limit: 1 },
             K::Delete { batch: 1 },
             K::Copy,
             K::PresignedRead,
@@ -2497,7 +2495,6 @@ mod tests {
                 K::MultipartWrite { .. } => 3,
                 K::Stat => 4,
                 K::List { .. } => 5,
-                K::ListPaged { .. } => 6,
                 K::Delete { .. } => 7,
                 K::Copy => 8,
                 K::PresignedRead => 9,
@@ -2507,7 +2504,7 @@ mod tests {
             .collect();
         assert_eq!(
             listed.len(),
-            12,
+            11,
             "a kind of the match above has no operation here"
         );
         kinds
@@ -2521,7 +2518,7 @@ mod tests {
         assert!(STATIC_NAMES.is_sorted(), "binary search needs them sorted");
         let verbs: std::collections::BTreeSet<&str> =
             every_kind().iter().map(crate::engine::ops::verb).collect();
-        assert_eq!(verbs.len(), 14, "{verbs:?}");
+        assert_eq!(verbs.len(), 13, "{verbs:?}");
         let methods = ["DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT"];
         let labels = crate::trace::Api::ALL.iter().map(|a| a.label());
         for name in verbs.iter().copied().chain(methods).chain(labels) {

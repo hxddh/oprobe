@@ -77,6 +77,9 @@ pub struct OperatorSpec {
     /// `writer_with(path)` options.
     #[serde(default, skip_serializing_if = "WriteOptions::is_default")]
     pub write: WriteOptions,
+    /// `lister_with(path)` options.
+    #[serde(default, skip_serializing_if = "ListOptions::is_default")]
+    pub list: ListOptions,
     /// The `HttpFetch` client's settings.
     #[serde(default, skip_serializing_if = "HttpOptions::is_default")]
     pub http: HttpOptions,
@@ -349,6 +352,21 @@ impl WriteOptions {
     }
 }
 
+/// `lister_with` options (unset: OpenDAL's default, the service's largest page).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ListOptions {
+    /// Keys per page: every page is a request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+impl ListOptions {
+    pub(crate) fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// The HTTP client (OpenDAL's reqwest `HttpFetch`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, default)]
@@ -464,6 +482,7 @@ impl OperatorSpec {
             layers: Layers::default(),
             read: ReadOptions::default(),
             write: WriteOptions::default(),
+            list: ListOptions::default(),
             http: HttpOptions::default(),
         }
     }
@@ -611,6 +630,7 @@ impl OperatorSpec {
         for (what, v) in [
             ("read.concurrent", self.read.concurrent),
             ("write.concurrent", self.write.concurrent),
+            ("list.limit", self.list.limit),
         ] {
             if v == Some(0) {
                 return Err(invalid(format!("{what} must be at least 1")));

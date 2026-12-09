@@ -30,13 +30,7 @@ pub(crate) fn adapt_mix(mix: &mut Vec<OpSpec>, cap: &Capability, scheme: &str) -
                     "`{scheme}` cannot read suffix ranges: parquet scans stat each file and read the footer by offset"
                 ));
             }
-            OpKind::ListPaged { .. } if !cap.list_with_limit => {
-                m.op = OpKind::List { recursive: false };
-                warn(format!(
-                    "`{scheme}` lists without a page size: measured plain listings instead of paged ones"
-                ));
-            }
-            OpKind::ListPaged { .. } | OpKind::List { .. } if !cap.list => {
+            OpKind::List { .. } if !cap.list => {
                 warn(format!("`{scheme}` cannot list: list operations were removed"));
                 return false;
             }
@@ -91,16 +85,6 @@ pub(crate) fn adapt_mix(mix: &mut Vec<OpSpec>, cap: &Capability, scheme: &str) -
 #[cfg(test)]
 pub(crate) fn delete_requests(cap: &Capability, batch: u32) -> u64 {
     (batch as u64).div_ceil(cap.delete_max_size.unwrap_or(1).max(1) as u64)
-}
-
-/// Requests one paged listing of `objects` keys takes with `limit` keys per page.
-#[cfg(test)]
-pub(crate) fn list_pages(cap: &Capability, objects: u64, limit: u32) -> u64 {
-    if cap.list_with_limit {
-        objects.div_ceil(limit.max(1) as u64).max(1)
-    } else {
-        1
-    }
 }
 
 /// Mutable state of one measurement window's newer operations.
@@ -190,7 +174,7 @@ mod tests {
         let mut mix = vec![
             spec(OpKind::Copy),
             spec(OpKind::PresignedRead),
-            spec(OpKind::ListPaged { limit: 10 }),
+            spec(OpKind::List { recursive: false }),
             spec(OpKind::ConditionalWrite {
                 size: ByteSize::kib(1),
             }),
@@ -207,7 +191,7 @@ mod tests {
             spec(OpKind::Delete { batch: 10 }),
         ];
         let w = adapt_mix(&mut mix, &cap, "x");
-        assert_eq!(w.len(), 6, "{w:#?}");
+        assert_eq!(w.len(), 5, "{w:#?}");
         assert_eq!(mix.len(), 7);
         assert_eq!(mix[0].op, OpKind::Read { size: None });
         assert_eq!(mix[2].op, OpKind::List { recursive: false });
@@ -232,17 +216,6 @@ mod tests {
         let mut mix = vec![spec(OpKind::Delete { batch: 10 }), spec(OpKind::Stat)];
         adapt_mix(&mut mix, &no_delete, "z");
         assert_eq!(mix.len(), 1);
-    }
-
-    #[test]
-    fn list_pages_follow_the_limit() {
-        let cap = Capability {
-            list_with_limit: true,
-            ..Default::default()
-        };
-        assert_eq!(list_pages(&cap, 128, 32), 4);
-        assert_eq!(list_pages(&cap, 0, 32), 1);
-        assert_eq!(list_pages(&Capability::default(), 128, 32), 1);
     }
 
     #[test]

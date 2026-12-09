@@ -117,7 +117,6 @@ pub(crate) fn verb(kind: &OpKind) -> &'static str {
         OpKind::MultipartWrite { .. } => "write.multipart",
         OpKind::Stat => "stat",
         OpKind::List { .. } => "list",
-        OpKind::ListPaged { .. } => "list.paged",
         OpKind::Delete { .. } => "delete.batch",
         OpKind::Copy => "copy",
         OpKind::PresignedRead => "read.presigned",
@@ -139,7 +138,6 @@ pub(crate) fn payload_size(kind: &OpKind) -> Option<usize> {
         | OpKind::ParquetScan { .. }
         | OpKind::Stat
         | OpKind::List { .. }
-        | OpKind::ListPaged { .. }
         | OpKind::Delete { .. }
         | OpKind::Copy
         | OpKind::PresignedRead => None,
@@ -368,15 +366,18 @@ pub(crate) async fn execute(
                 parts[rng.random_range(0..parts.len())].clone()
             };
             key.clone_from(&prefix);
-            let mut lister = ctx.op.lister_with(&prefix).recursive(*recursive).await?;
+            let mut list = ctx.op.lister_with(&prefix).recursive(*recursive);
+            if let Some(l) = ctx.spec.list.limit {
+                list = list.limit(l.max(1));
+            }
+            let mut lister = list.await?;
             while lister.try_next().await?.is_some() {}
             Ok(OpOutcome {
                 logical_read: 0,
                 logical_write: 0,
             })
         }
-        OpKind::ListPaged { .. }
-        | OpKind::Delete { .. }
+        OpKind::Delete { .. }
         | OpKind::Copy
         | OpKind::PresignedRead
         | OpKind::ConditionalWrite { .. }
@@ -405,22 +406,6 @@ async fn execute_more(
         logical_write: 0,
     };
     match kind {
-        OpKind::ListPaged { limit } => {
-            let parts = &ds.partitions;
-            let prefix = if parts.is_empty() {
-                ds.prefix.clone()
-            } else {
-                parts[rng.random_range(0..parts.len())].clone()
-            };
-            key.clone_from(&prefix);
-            let mut lister = ctx
-                .op
-                .lister_with(&prefix)
-                .limit((*limit).max(1) as usize)
-                .await?;
-            while lister.try_next().await?.is_some() {}
-            Ok(none)
-        }
         OpKind::Delete { batch } => {
             let n = (*batch).max(1) as usize;
             let mut keys = ctx.state.take_deletable(n);

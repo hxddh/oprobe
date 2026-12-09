@@ -97,6 +97,7 @@ pub(crate) const FIELDS: &[Field] = &[
     f("read.gap", Size, "read_with().gap()"),
     f("write.chunk", Size, "writer_with().chunk()"),
     f("write.concurrent", Count, "writer_with().concurrent()"),
+    f("list.limit", Count, "lister_with().limit()"),
     f(
         "http.version",
         Choice(&["auto", "h1", "h2"]),
@@ -243,7 +244,7 @@ mod tests {
     fn sections_hold_the_editable_fields_in_order() {
         let s = sections();
         let names: Vec<&str> = s.iter().map(|(n, _)| *n).collect();
-        assert_eq!(names, ["layers", "read", "write", "http"]);
+        assert_eq!(names, ["layers", "read", "write", "list", "http"]);
         assert!(s.iter().flat_map(|(_, f)| f).all(|f| f.editable));
         assert!(
             s.iter()

@@ -481,6 +481,48 @@ fn a_service_that_closes_connections_is_not_a_layer() {
     );
 }
 
+/// Listings of 128 keys a partition, 16 keys a page, on a service where a page costs 25 ms
+/// more than a GET: eight pages a listing. `metadata_cost` names `list.limit`, and prove
+/// returns it to the service's own page (one page a listing).
+#[test]
+fn small_list_pages_are_raised() {
+    let env = Env::new();
+    let r = env.run_finding(
+        &["lab://listing", "-d", "2s", "--set", "list.limit=16"],
+        "metadata_cost",
+    );
+    let f = check_finding(&r, "metadata_cost", Some("list.limit"));
+    let pages = f["evidence"]["values"]["pages_per_list_mean"]
+        .as_f64()
+        .unwrap();
+    assert!((6.0..=10.0).contains(&pages), "{f:#}");
+    let p = env.prove(r["run"]["id"].as_str().unwrap(), "metadata_cost", &[]);
+    assert_eq!(p["change"], serde_json::json!(["list.limit=none"]), "{p:#}");
+    improved(&p);
+}
+
+/// The parquet preset stats each file for its length before it reads the footer: a HEAD
+/// before every scan. Skipping it is the application's (a suffix range, a known length), not
+/// a layer: `metadata_cost` says so, and `prove` refuses it.
+#[test]
+fn a_stat_before_every_read_is_named() {
+    let env = Env::new();
+    let r = env.run_finding(&["lab://parquet", "-d", "2s"], "metadata_cost");
+    let f = finding(&r, "metadata_cost").unwrap();
+    assert!(f["remedy"]["path"].is_null(), "{f:#}");
+    let text = f["remedy"]["text"].as_str().unwrap();
+    assert!(
+        text.contains("suffix") && text.contains("not a layer"),
+        "{text}"
+    );
+    let id = r["run"]["id"].as_str().unwrap();
+    assert_eq!(
+        f["remedy"]["next"].as_str().unwrap(),
+        format!("oprobe show {id} --detail")
+    );
+    refused(&env, id, "metadata_cost");
+}
+
 /// Small objects read with a Zipf skew: most reads hit a few keys again. `repeated_reads`
 /// names `layers.cache` beside the busy client (it counts reads, it does not time them), and
 /// prove sizes a memory cache from the reads and proves it.
@@ -520,6 +562,36 @@ fn parts_uploaded_one_by_one_go_concurrent() {
     let notes = p["notes"].to_string();
     assert!(notes.contains("each trial lasts"), "{notes}");
     assert!(sized(&p).parse::<u64>().unwrap() >= 2, "{p:#}");
+    improved(&p);
+}
+
+/// The same link, 32 MiB written in one PUT: one stream, a second a write. `slow_multipart`
+/// names `write.chunk` (the write is split into parts, uploaded at once), and prove sizes the
+/// part and proves it.
+#[test]
+fn a_large_single_put_is_split_into_concurrent_parts() {
+    let env = Env::new();
+    let mix = r#"[{"op":"write","weight":1,"size":"32MiB"}]"#;
+    let r = env.run_finding(
+        &["lab://uplink", "-d", "4s", "--set", &format!("mix={mix}")],
+        "slow_multipart",
+    );
+    let f = check_finding(&r, "slow_multipart", Some("write.chunk"));
+    assert_eq!(
+        f["remedy"]["with"],
+        serde_json::json!(["write.concurrent"]),
+        "{f:#}"
+    );
+    let id = r["run"]["id"].as_str().unwrap();
+    let p = env.json(&["prove", id, "slow_multipart", "--pairs", "4"]);
+    assert!(
+        p["change"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c == "write.concurrent=4"),
+        "{p:#}"
+    );
     improved(&p);
 }
 

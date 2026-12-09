@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use foyer::HybridCacheBuilder;
 use opendal::layers::{ConcurrentLimitLayer, FoyerKey, FoyerLayer, FoyerValue, RetryLayer, TailCutLayer, ThrottleLayer, TimeoutLayer};
-use opendal::{Operator, Reader, Writer};
+use opendal::{Lister, Operator, Reader, Writer};
 
 /// The operator as oprobe measured it.
 pub async fn build_operator() -> Result<Operator, Box<dyn std::error::Error + Send + Sync>> {
@@ -28,4 +28,9 @@ pub async fn reader(op: &Operator, path: &str) -> opendal::Result<Reader> {
 /// A writer to `path` with the measured `[write]` options.
 pub async fn writer(op: &Operator, path: &str) -> opendal::Result<Writer> {
     op.writer_with(path).chunk(8 * 1024 * 1024).concurrent(4).await
+}
+
+/// A lister of `path` with the measured `[list]` options.
+pub async fn lister(op: &Operator, path: &str) -> opendal::Result<Lister> {
+    op.lister_with(path).limit(250).await
 }

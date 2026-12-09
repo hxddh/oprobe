@@ -262,13 +262,12 @@ pub enum OpKind {
     MultipartWrite { size: ByteSize },
     /// HEAD a dataset object.
     Stat,
-    /// LIST one dataset partition.
+    /// LIST one dataset partition, the operator's `list.limit` keys per page (each page is a
+    /// billed request).
     List {
         #[serde(default)]
         recursive: bool,
     },
-    /// LIST one dataset partition `limit` keys per page (each page is a billed request).
-    ListPaged { limit: u32 },
     /// Delete up to `batch` objects the workload wrote, in one batch (OpenDAL `Deleter`:
     /// `DeleteObjects` where the service batches).
     Delete {
@@ -319,7 +318,6 @@ impl OpKind {
                 | OpKind::ParquetScan { .. }
                 | OpKind::Stat
                 | OpKind::List { .. }
-                | OpKind::ListPaged { .. }
                 | OpKind::Copy
                 | OpKind::PresignedRead
         )

@@ -112,6 +112,18 @@ accumulate here.
   RetryLayer) or `layers.retry.max_times` (attempts ran out; prove sizes it). A reset the retries
   gave up on, which OpenDAL marks permanent, counts as transient. 10.0 said "fix credentials,
   permissions" of a flaky service behind `max_times = 0`.
+- **A large write sent as one PUT is named.** Writes of 16 MiB or more that go up in one request,
+  most of whose time is the upload, are a `slow_multipart` that names `write.chunk` (with
+  `write.concurrent`): prove splits the write into parts, four at once, and sizes the part.
+  Proved on `lab://uplink` with 32 MiB single PUTs.
+- **New finding `metadata_cost`: requests that carry no data.** Listings that walk more pages
+  than the service needs name `list.limit` (prove returns it to the service's own page); reads
+  that stat each object before reading it are named as the application's to change (a suffix
+  range, a known length), not a layer. `list.limit` is a new `[list]` section of the operator
+  (`lister_with().limit()`), and the `list_paged` operation is gone: `list` pages by
+  `list.limit`. The new `lab://listing` (a list page costs 25 ms more than a GET) proves it.
+  Recursive against per-directory walks (planned) was not added: it changes what a listing
+  returns, so it is the application's choice, not a setting to size.
 - **A service that closes its connections is named, not blamed on the client.** When keep-alive
   is on but most requests still open a connection, far more than were ever in flight,
   `cold_connections` says the service (or a proxy in front of it) closes them, which is not a

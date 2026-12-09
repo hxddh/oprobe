@@ -487,14 +487,11 @@ pub(crate) fn plan(
                 )
             }
             OpKind::Stat => (1.0, 0.0, false),
-            OpKind::List { .. } => (1.0, 4096.0, false),
-            OpKind::ListPaged { limit } => {
+            // A page per `list.limit` keys (unset: the service's page, 1 000 keys on S3).
+            OpKind::List { .. } => {
                 let per_part = (ds.objects / ds.partitions.max(1)).max(1) as f64;
-                (
-                    (per_part / (*limit).max(1) as f64).ceil().max(1.0),
-                    4096.0,
-                    false,
-                )
+                let limit = profile.operator.list.limit.unwrap_or(1000).max(1) as f64;
+                ((per_part / limit).ceil().max(1.0), 4096.0, false)
             }
             // One batch request (or one request per key where the service has no batches).
             OpKind::Delete { .. } => (1.0, 0.0, true),

@@ -1497,6 +1497,22 @@
       },
       "type": "object"
     },
+    "ListOptions": {
+      "additionalProperties": false,
+      "description": "`lister_with` options (unset: OpenDAL's default, the service's largest page).",
+      "properties": {
+        "limit": {
+          "description": "Keys per page: every page is a request.",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "MixEntry": {
       "description": "One weighted operation of the mix.",
       "properties": {
@@ -1527,15 +1543,6 @@
         },
         "footer_bytes": {
           "format": "uint64",
-          "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "limit_count": {
-          "description": "`list_paged`: keys per page.",
-          "format": "uint32",
           "minimum": 0,
           "type": [
             "integer",
@@ -1884,7 +1891,7 @@
           "type": "object"
         },
         {
-          "description": "LIST one dataset partition.",
+          "description": "LIST one dataset partition, the operator's `list.limit` keys per page (each page is a\nbilled request).",
           "properties": {
             "op": {
               "const": "list",
@@ -1898,25 +1905,6 @@
           "required": [
             "op",
             "recursive"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "LIST one dataset partition `limit` keys per page (each page is a billed request).",
-          "properties": {
-            "limit": {
-              "format": "uint32",
-              "minimum": 0,
-              "type": "integer"
-            },
-            "op": {
-              "const": "list_paged",
-              "type": "string"
-            }
-          },
-          "required": [
-            "op",
-            "limit"
           ],
           "type": "object"
         },
@@ -2092,6 +2080,10 @@
         "layers": {
           "$ref": "#/$defs/Layers",
           "description": "The layer stack."
+        },
+        "list": {
+          "$ref": "#/$defs/ListOptions",
+          "description": "`lister_with(path)` options."
         },
         "options": {
           "additionalProperties": {

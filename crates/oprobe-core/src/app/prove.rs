@@ -1343,6 +1343,22 @@ const REMEDY_TEMPLATES: &[RemedyTemplate] = &[
             start_why: "twice OpenDAL's 1 MiB default coalescing gap",
         }),
     },
+    // One PUT on one stream: split it in parts, four at once, and size the part.
+    RemedyTemplate {
+        code: "slow_multipart",
+        remedy_path: Some("write.chunk"),
+        needs_retry: false,
+        fixed: &[("write.concurrent", "4")],
+        sized: Some(SizedTemplate {
+            path: "write.chunk",
+            domain: Domain::Bytes {
+                min: 5 << 20,
+                max: 64 << 20,
+            },
+            start: 8 << 20,
+            start_why: "S3's common part size",
+        }),
+    },
     RemedyTemplate {
         code: "slow_multipart",
         remedy_path: None,
@@ -1354,6 +1370,14 @@ const REMEDY_TEMPLATES: &[RemedyTemplate] = &[
             start: 4,
             start_why: "four parts in flight per write",
         }),
+    },
+    // Every page is a request: the service's own page (unset) is the fewest.
+    RemedyTemplate {
+        code: "metadata_cost",
+        remedy_path: Some("list.limit"),
+        needs_retry: false,
+        fixed: &[("list.limit", "none")],
+        sized: None,
     },
     RemedyTemplate {
         code: "cold_connections",

@@ -223,6 +223,9 @@ pub struct LabConfig {
     /// Close every connection after one response (`Connection: close`, HTTP/1.1 only): a
     /// service or a proxy in front of it that does not keep connections alive.
     pub close_connections: bool,
+    /// Every `ListObjects` page waits this long more than other requests (a listing walks the
+    /// service's index).
+    pub list_delay: Duration,
 }
 
 /// A stalled GET: every `every_n`-th object GET (HEADs excluded) stops halfway through its body
@@ -336,10 +339,12 @@ pub enum Scenario {
     Dial,
     /// As `Dial`, and every connection closes after one response (`Connection: close`).
     Churn,
+    /// Every list page costs 25 ms more than a GET; the default workload lists partitions.
+    Listing,
 }
 
 impl Scenario {
-    pub(crate) const ALL: [Scenario; 17] = [
+    pub(crate) const ALL: [Scenario; 18] = [
         Scenario::Clean,
         Scenario::Demo,
         Scenario::Throttle,
@@ -357,6 +362,7 @@ impl Scenario {
         Scenario::Uplink,
         Scenario::Dial,
         Scenario::Churn,
+        Scenario::Listing,
     ];
 
     /// The scenarios `oprobe lab` and the app offer; the others stay runnable by name (the
@@ -389,6 +395,7 @@ impl Scenario {
             Scenario::Uplink => "uplink",
             Scenario::Dial => "dial",
             Scenario::Churn => "churn",
+            Scenario::Listing => "listing",
         }
     }
 
@@ -449,6 +456,10 @@ impl Scenario {
                 "5 ms latency, every new connection waits 20 ms before its handshake, and every \
                  connection closes after one response (HTTP/1.1 only); \
                  default workload: reads of 64 × 16 KiB, 4 workers"
+            }
+            Scenario::Listing => {
+                "5 ms latency, every list page 25 ms more; \
+                 default workload: listings of 4 partitions of 128 keys, 4 workers"
             }
         }
     }
@@ -570,6 +581,11 @@ impl Scenario {
                 handshake_delay: ms(20),
                 close_connections: true,
                 enable_http2: false,
+                ..base
+            },
+            Scenario::Listing => LabConfig {
+                base_ttfb_delay: ms(5),
+                list_delay: ms(25),
                 ..base
             },
         }
@@ -700,6 +716,21 @@ impl Scenario {
             Scenario::Hang => reads(64, crate::util::ByteSize::kib(64), 16, None),
             Scenario::Bandwidth => reads(32, crate::util::ByteSize::kib(512), 8, None),
             Scenario::Dial | Scenario::Churn => reads(64, crate::util::ByteSize::kib(16), 4, None),
+            Scenario::Listing => ScenarioDefaults {
+                dataset: Some(DatasetSpec {
+                    objects: 512,
+                    object_size: crate::util::ByteSize::kib(1),
+                    partitions: 4,
+                    ..DatasetSpec::default()
+                }),
+                warmup: Some(Duration::from_millis(300)),
+                concurrency: Some(4),
+                mix: Some(vec![crate::config::OpSpec {
+                    weight: 1,
+                    op: crate::config::OpKind::List { recursive: false },
+                }]),
+                ..Default::default()
+            },
             Scenario::Uplink => ScenarioDefaults {
                 preset: Some(Preset::LargeObjects),
                 concurrency: Some(4),
@@ -1549,6 +1580,9 @@ async fn handle_s3_request<'a>(
         }
 
         if method == Method::GET {
+            if !faults.list_delay.is_zero() {
+                tokio::time::sleep(faults.list_delay).await;
+            }
             let prefix = qmap.get("prefix").cloned().unwrap_or_default();
             let delimiter = qmap.get("delimiter").cloned().filter(|d| !d.is_empty());
             let max_keys: usize = qmap

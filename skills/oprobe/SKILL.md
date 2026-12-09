@@ -74,6 +74,7 @@ race on the same workload. Workload: `--preset small-files|large-objects|range-r
   `tail_stragglers` → `layers.tail_cut`,
   `hung_requests` → `layers.timeout.io` (with a short `layers.retry.min_delay`), `small_ranges` → `read.gap` / `read.concurrent`,
   `slow_multipart` → `write.chunk` / `write.concurrent`, `repeated_reads` → `layers.cache`,
+  `metadata_cost` → `list.limit` (a stat before each read: the application's, not a layer),
   `cold_connections` → `http.keep_alive` / `http.version`, `client_bound` → none (the client is
   the bottleneck); also `errors` (→ `layers.retry.min_delay` + `layers.retry.jitter` when retries
   recovered the failures, raise `layers.throttle.burst` when ThrottleLayer refused writes larger
