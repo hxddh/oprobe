@@ -328,36 +328,77 @@ fn estimate_ceiling(all: &[ReqRow], ops: &[OpRow], window: Window) -> Capacity {
     // a cap's throttles there read as throttles far below it). They are in flight; they are
     // not arrivals of the window.
     let iv: Vec<(i64, i64)> = reqs.iter().map(|q| interval(q)).collect();
-    let mut ev: Vec<(i64, i32, usize)> = Vec::with_capacity(iv.len() * 2);
-    for (i, (s, e)) in iv.iter().enumerate() {
-        ev.push((*s, 1, i));
-        ev.push((*e, -1, i));
-    }
     let from = iv.iter().map(|x| x.0).min().unwrap_or(0);
     // Counted from the window's first arrival (9.8 A3: issued before the window, reaching the
     // server after it opened, a request was dropped).
-    for (s, e) in super::limits::carried_intervals(all, &reqs, |t| window.contains(t)) {
-        ev.push((s.max(from), 1, usize::MAX));
-        ev.push((e, -1, usize::MAX));
-    }
-    // At the same instant, ends (-1) come before starts (+1), and what was carried before the
-    // window's own arrivals.
-    ev.sort_unstable_by_key(|e| (e.0, e.1, e.2 != usize::MAX));
-    let mut levels: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
+    let carried = super::limits::carried_intervals(all, &reqs, |t| window.contains(t));
+    // The events of a sweep, each own start at `start(i)`. At the same instant, ends (-1) come
+    // before starts (+1), what was carried before the window's own arrivals, and then the
+    // clean before the throttled.
+    let events = |start: &dyn Fn(usize) -> i64| {
+        let mut ev: Vec<(i64, i32, usize)> = Vec::with_capacity(iv.len() * 2 + carried.len() * 2);
+        for (i, (_, e)) in iv.iter().enumerate() {
+            ev.push((start(i), 1, i));
+            ev.push((*e, -1, i));
+        }
+        for (s, e) in &carried {
+            ev.push(((*s).max(from), 1, usize::MAX));
+            ev.push((*e, -1, usize::MAX));
+        }
+        ev.sort_unstable_by_key(|e| {
+            let own = e.2 != usize::MAX;
+            let (throttled, at) = if own {
+                (reqs[e.2].is_throttle(), iv[e.2].0)
+            } else {
+                (false, e.0)
+            };
+            (e.0, e.1, own, throttled, at)
+        });
+        ev
+    };
+    // The in-flight count over time (peak, mean): every request from its own start.
+    let ev = events(&|i| iv[i].0);
     let (mut cur, mut peak) = (0i64, 0i64);
     let (mut area, mut last) = (0f64, ev[0].0);
     let first = ev[0].0;
     let mut end_t = first;
-    for (t, d, i) in &ev {
+    for (t, d, _) in &ev {
         area += cur as f64 * (t - last) as f64;
         last = *t;
         end_t = *t;
         cur += i64::from(*d);
         peak = peak.max(cur);
-        if *d > 0 && *i != usize::MAX {
+    }
+    // The arrival levels. A burst (starts chained within `BURST_GAP_US`, over at most
+    // `BURST_SPAN_US`) reaches the server in an order its stamps do not show, and an in-flight
+    // limit throttles whichever arrive last: its requests arrive together, the clean ones
+    // before the throttled. Read in the client's order, a throttle stamped early in a burst
+    // sat far below the limit (the 10.0 release: 9 and 12–15 on a lab limited at 24, in a
+    // window's first wave and a wave of retries). Moving a start back to its burst's first
+    // only counts more in flight: the client's level still leads the server's.
+    let burst = {
+        let mut order: Vec<usize> = (0..iv.len()).collect();
+        order.sort_unstable_by_key(|&i| iv[i].0);
+        let mut key = vec![0i64; iv.len()];
+        let (mut first, mut prev) = (i64::MIN, i64::MIN);
+        for i in order {
+            let s = iv[i].0;
+            if prev == i64::MIN || s - prev > BURST_GAP_US || s - first > BURST_SPAN_US {
+                first = s;
+            }
+            key[i] = first;
+            prev = s;
+        }
+        key
+    };
+    let mut levels: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
+    let mut cur = 0i64;
+    for (_, d, i) in events(&|i| burst[i]) {
+        cur += i64::from(d);
+        if d > 0 && i != usize::MAX {
             let e = levels.entry(cur.max(1) as u64).or_default();
             e.0 += 1;
-            if reqs[*i].is_throttle() {
+            if reqs[i].is_throttle() {
                 e.1 += 1;
             }
         }
@@ -463,6 +504,13 @@ const MAX_SPLIT_COST: f64 = 0.75;
 
 /// Log-likelihood within which a split is as plausible as the best (≈ a 95 % interval).
 const PLAUSIBLE_SPLIT_LL: f64 = 2.0;
+
+/// Starts this close together (µs, chained) are one burst: the requests of a wave (a window's
+/// first, retries after one backoff) start within tens of microseconds of each other.
+const BURST_GAP_US: i64 = 250;
+
+/// The longest a burst spans (µs): a steady stream of starts never chains into one.
+const BURST_SPAN_US: i64 = 1_000;
 
 /// The level at or below which throttling is rarest and above which it is most common: the
 /// split of `lv` (`(level, clean, throttled)`, in level order) that maximises the likelihood of
@@ -884,6 +932,36 @@ mod tests {
         );
         let ce = c.inflight_ceiling.expect("ceiling");
         assert!(ce.lo <= 24.0 && 24.0 < ce.hi, "{ce:?}");
+    }
+
+    /// 10.0 release: a burst started within one millisecond (the first wave of a window, a
+    /// wave of retries after one backoff) reaches the server in an order the client's stamps
+    /// do not show, and the in-flight limit throttles whichever arrive last. Read in the
+    /// client's order, a throttle stamped early in the burst sat at a level far below the
+    /// limit (9 and 12–15 on a lab limited at 24), and the bracket closed below it.
+    #[test]
+    fn a_burst_within_a_millisecond_reads_its_throttles_last() {
+        // 30 requests stamped 20 µs apart, 6 of them throttled: the limit of 24 admitted the
+        // first 24 the server saw, but the client stamped the 6 it refused first.
+        let reqs: Vec<ReqRow> = (0..30)
+            .map(|i| {
+                let mut q = test_req(1_000 + i * 20, 8_000);
+                q.op_id = i as u64 + 1;
+                if i < 6 {
+                    q.status = 503;
+                    q.ttfb_us = 200;
+                    q.total_us = 210;
+                }
+                q
+            })
+            .collect();
+        let c = estimate(&reqs, &[], Window::all());
+        let lowest = c.observed.min_throttled_inflight_count.unwrap();
+        assert!(
+            lowest > 24,
+            "a throttle at {lowest} in flight, the cap is 24: {:?}",
+            c.observed.levels
+        );
     }
 
     #[test]

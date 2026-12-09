@@ -141,6 +141,13 @@ stored 9.x runs are viewed with 9.x.
   took a difference beyond z = 2 as the change's doing: on `lab://noisy` (random 503s) the
   baseline's 1.37 % against the candidate's 3.02 % (both average 3 %) overturned an
   `improved` in CI, about one prove in 40. It asks z > 3 now (one in 700).
+- **A burst's throttles read at the level the server saw.** Requests started within the same
+  fraction of a millisecond (a window's first wave, retries after one backoff) reach the server
+  in an order their stamps do not show, and an in-flight limit throttles whichever arrive last.
+  Read in the client's order, a throttle stamped early in a burst sat far below the limit (9 and
+  12–15 on a lab limited at 24), and the ceiling's bracket closed below it about one run in 20
+  (9.x as much as 10.0). A burst's requests now arrive together, the clean before the
+  throttled.
 - **A run stored as the app starts shows.** The app took its first fingerprint of the run store
   on its first one-second tick, after it had listed the runs: a run the CLI stored in between
   was taken into the fingerprint and never listed until the next change. The fingerprint is
