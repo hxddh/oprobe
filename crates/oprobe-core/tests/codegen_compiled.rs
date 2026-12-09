@@ -99,7 +99,7 @@ async fn the_generated_cache_builds_and_takes_an_object_of_its_budget() {
 }
 
 #[tokio::test]
-async fn the_generated_reader_and_writer_apply_their_options() {
+async fn the_generated_reader_writer_and_lister_apply_their_options() {
     let op = every_layer::build_operator().await.unwrap();
     let data = vec![3u8; 256 * 1024];
     let mut w = every_layer::writer(&op, "a").await.unwrap();
@@ -107,6 +107,16 @@ async fn the_generated_reader_and_writer_apply_their_options() {
     w.close().await.unwrap();
     let r = every_layer::reader(&op, "a").await.unwrap();
     assert_eq!(r.read(..).await.unwrap().to_vec(), data);
+    let mut l = every_layer::lister(&op, "").await.unwrap();
+    let mut listed = 0;
+    while futures::TryStreamExt::try_next(&mut l)
+        .await
+        .unwrap()
+        .is_some()
+    {
+        listed += 1;
+    }
+    assert!(listed >= 1);
 
     let op = write_options::build_operator().unwrap();
     let mut w = write_options::writer(&op, "b").await.unwrap();
