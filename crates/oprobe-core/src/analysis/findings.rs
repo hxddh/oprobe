@@ -2807,9 +2807,10 @@ pub(crate) mod tests {
     #[test]
     fn transient_failures_out_of_attempts_name_max_times() {
         let mut run = base();
-        let mut retry = crate::operator::Retry::default();
-        retry.max_times = 0;
-        run.report.spec.profile.operator.layers.retry = Some(retry);
+        run.report.spec.profile.operator.layers.retry = Some(crate::operator::Retry {
+            max_times: 0,
+            ..Default::default()
+        });
         run.report.summary.ops = 1000;
         run.report.connections.requests = 1000;
         run.report.resilience.server_errors = 40;
