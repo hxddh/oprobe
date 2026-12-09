@@ -482,6 +482,47 @@ fn parts_uploaded_one_by_one_go_concurrent() {
     improved(&p);
 }
 
+/// Sixteen 16 KiB column chunks in each 32 MiB file, read four at a time: the chunks sit 2 MiB
+/// apart, beyond OpenDAL's default 1 MiB coalescing gap, so each scan sends about sixteen range
+/// requests. `small_ranges` names `read.gap`; prove sizes it and proves it, and says what the
+/// fewer requests cost in bytes.
+#[test]
+fn far_apart_small_ranges_are_coalesced() {
+    let env = Env::new();
+    let mix = r#"[{"op":"parquet_scan","weight":1,"columns":16,"column_size":"16KiB","footer_size":"16KiB"}]"#;
+    let r = env.run_finding(
+        &[
+            "lab://parquet",
+            "--set",
+            &format!("mix={mix}"),
+            "--set",
+            "objects=8",
+            "--set",
+            "object_size=32MiB",
+            "--set",
+            "read.concurrent=4",
+            "-c",
+            "4",
+            "-d",
+            "2s",
+        ],
+        "small_ranges",
+    );
+    check_finding(&r, "small_ranges", Some("read.gap"));
+    let p = env.prove(r["run"]["id"].as_str().unwrap(), "small_ranges", &[]);
+    assert!(p["change"].to_string().contains("read.gap="), "{p:#}");
+    let secondary = p["secondary"].as_array().unwrap();
+    let per_op = secondary
+        .iter()
+        .find(|m| m["metric"] == "requests_per_op")
+        .unwrap();
+    assert!(
+        per_op["change"]["high"].as_f64().unwrap() < 0.0,
+        "{per_op:#}"
+    );
+    improved(&p);
+}
+
 /// Every response stream shares 16 MiB/s: a bandwidth cap, named as such, with the fitted cap
 /// in its evidence. OpenDAL's ThrottleLayer shapes writes only, so on this read workload the
 /// cap is not a layer (K16: 7.0 named `layers.throttle.bandwidth`, which cannot help reads)

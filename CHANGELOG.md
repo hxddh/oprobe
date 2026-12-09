@@ -110,8 +110,9 @@ accumulate here.
   note. On a link that takes a second per 32 MiB write, the 1 s default finished no operation and
   the prove judged nothing.
 - **Convergence for every remedy so far:** `http.keep_alive` (keep-alive off on the lab),
-  `layers.cache` (Zipf reads of small objects) and `write.concurrent` (the new `lab://uplink`:
-  every upload stream is read at 32 MiB/s) are now proved end to end, like the rest.
+  `layers.cache` (Zipf reads of small objects), `write.concurrent` (the new `lab://uplink`:
+  every upload stream is read at 32 MiB/s) and `read.gap` (column chunks 2 MiB apart) are now
+  proved end to end, like the rest.
 
 - **Serial ranges beside a lagging client:** a scheduling lag just over the saturation threshold
   (5.38 ms at 9 % CPU on macOS CI) dropped `small_ranges` whose first bytes took about 20 ms. It
