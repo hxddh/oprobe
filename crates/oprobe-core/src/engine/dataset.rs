@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 /// Where persisted datasets live, relative to the target's root.
-pub const DATASET_ROOT: &str = "oprobe-dataset/";
+pub(crate) const DATASET_ROOT: &str = "oprobe-dataset/";
 
 use anyhow::{Context, Result, bail};
 use bytes::{Bytes, BytesMut};
@@ -18,7 +18,7 @@ use crate::config::{Access, DatasetSpec};
 use crate::errors::OprobeError;
 
 /// Incompressible, de-duplication-proof payload with a CRC32C digest.
-pub fn generate_payload(seed: u64, size: usize) -> (Bytes, u32) {
+pub(crate) fn generate_payload(seed: u64, size: usize) -> (Bytes, u32) {
     let mut g = PayloadGen::new(seed, size);
     let mut buf = BytesMut::with_capacity(size);
     while let Some(piece) = g.next_piece(size.max(8)) {
@@ -32,7 +32,7 @@ pub fn generate_payload(seed: u64, size: usize) -> (Bytes, u32) {
 /// `--object-size 64GiB` aborted the process before any budget applied). The bytes are the
 /// same as [`generate_payload`]'s: the random stream is drawn in multiples of 8 bytes, which is
 /// how the generator consumes it.
-pub struct PayloadGen {
+pub(crate) struct PayloadGen {
     rng: SmallRng,
     seed: u64,
     size: usize,
@@ -41,7 +41,7 @@ pub struct PayloadGen {
 }
 
 impl PayloadGen {
-    pub fn new(seed: u64, size: usize) -> Self {
+    pub(crate) fn new(seed: u64, size: usize) -> Self {
         Self {
             rng: SmallRng::seed_from_u64(seed ^ 0x9E37_79B9_7F4A_7C15),
             seed,
@@ -53,7 +53,7 @@ impl PayloadGen {
 
     /// The next piece, of at most `max` bytes (rounded down to a multiple of 8, at least 8);
     /// `None` at the end.
-    pub fn next_piece(&mut self, max: usize) -> Option<Bytes> {
+    pub(crate) fn next_piece(&mut self, max: usize) -> Option<Bytes> {
         if self.pos >= self.size {
             return None;
         }
@@ -80,7 +80,7 @@ impl PayloadGen {
     }
 
     /// The CRC-32C of what was generated so far (the whole payload at the end).
-    pub fn crc(&self) -> u32 {
+    pub(crate) fn crc(&self) -> u32 {
         self.crc
     }
 }
@@ -90,14 +90,14 @@ const PAYLOAD_PIECE: usize = 8 << 20;
 
 /// Pre-generated random pool that write operations slice from (zero-copy), so that
 /// measured writes don't spend client CPU generating data.
-pub struct PayloadPool {
+pub(crate) struct PayloadPool {
     buf: Bytes,
 }
 
 impl PayloadPool {
     /// A pool that [`PayloadPool::slice`] cuts payloads of up to `max_len` bytes from
     /// ([`super::ops::max_payload`] of the workload's operations).
-    pub fn new(max_len: usize) -> Self {
+    pub(crate) fn new(max_len: usize) -> Self {
         let len = max_len.max(64 * 1024) + 1024 * 1024;
         Self {
             buf: generate_payload(0xC0FFEE, len).0,
@@ -106,7 +106,7 @@ impl PayloadPool {
 
     /// `len` bytes of the pool, at a random offset. A pool smaller than `len` is an error,
     /// never a shorter payload: the operation would report a size it did not write.
-    pub fn slice(&self, rng: &mut impl Rng, len: usize) -> Result<Bytes> {
+    pub(crate) fn slice(&self, rng: &mut impl Rng, len: usize) -> Result<Bytes> {
         anyhow::ensure!(
             len <= self.buf.len(),
             "the payload pool holds {} B, less than the {len} B an operation writes",
@@ -227,7 +227,7 @@ fn persisted_manifest(
 
 /// What a dataset is prepared through.
 #[derive(Clone, Copy)]
-pub struct Via<'a> {
+pub(crate) struct Via<'a> {
     /// Reads and uploads: behind the run's gate (budgets, cancellation).
     pub admin: &'a Operator,
     /// Removes a failed upload: outside the gate that stopped it.
@@ -246,11 +246,11 @@ impl Dataset {
     /// further object starts once `cancel` fired. When the upload fails or is stopped, every
     /// multipart upload it left is aborted and every object it started is deleted again
     /// before the error is returned: no test data is left behind.
-    pub async fn prepare(
+    pub(crate) async fn prepare(
         via: Via<'_>,
         spec: &DatasetSpec,
         seed: u64,
-        run_prefix: &str,
+        (run_prefix, shared_root): (&str, Option<&str>),
         needs_objects: bool,
         cancel: &crate::engine::Cancel,
         progress: &(dyn Fn(String) + Send + Sync),
@@ -274,8 +274,12 @@ impl Dataset {
                 ..Default::default()
             });
         }
+        // A shared root (one prove's trials) keeps it as a persisted dataset is kept, under the
+        // root's owner, who deletes it.
         let (base, persisted) = if spec.persist {
             (format!("{DATASET_ROOT}{}/", fingerprint(spec, seed)), true)
+        } else if let Some(root) = shared_root {
+            (format!("{root}{}/", fingerprint(spec, seed)), true)
         } else {
             (format!("{run_prefix}data/"), false)
         };
@@ -465,14 +469,34 @@ impl Dataset {
 }
 
 /// Picks object indices according to the configured popularity distribution.
-pub struct Picker {
+pub(crate) struct Picker {
     n: usize,
     access: Access,
     zipf_cdf: Vec<f64>,
+    /// `shuffle`: the next position in the epoch, and the step through the keys (coprime with
+    /// `n`, so `n` steps visit every key once).
+    cursor: std::sync::atomic::AtomicUsize,
+    stride: usize,
+}
+
+/// A step through `n` keys that visits each once in `n` steps (coprime with `n`) and lands far
+/// from its neighbours: near `n` × 0.618.
+fn shuffle_stride(n: usize) -> usize {
+    fn gcd(a: usize, b: usize) -> usize {
+        if b == 0 { a } else { gcd(b, a % b) }
+    }
+    if n <= 2 {
+        return 1;
+    }
+    let start = ((n as f64 * 0.618) as usize).max(2);
+    (start..n)
+        .chain(2..start)
+        .find(|s| gcd(*s, n) == 1)
+        .unwrap_or(1)
 }
 
 impl Picker {
-    pub fn new(n: usize, access: Access) -> Arc<Self> {
+    pub(crate) fn new(n: usize, access: Access) -> Arc<Self> {
         let zipf_cdf = match access {
             Access::Zipf(s) if n > 0 => {
                 let mut acc = 0.0;
@@ -492,15 +516,23 @@ impl Picker {
             n,
             access,
             zipf_cdf,
+            cursor: std::sync::atomic::AtomicUsize::new(0),
+            stride: shuffle_stride(n),
         })
     }
 
-    pub fn pick<R: Rng + ?Sized>(&self, rng: &mut R) -> usize {
+    pub(crate) fn pick<R: Rng + ?Sized>(&self, rng: &mut R) -> usize {
         if self.n <= 1 {
             return 0;
         }
         match self.access {
             Access::Uniform => rng.random_range(0..self.n),
+            Access::Shuffle => {
+                let i = self
+                    .cursor
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                (i % self.n) * self.stride % self.n
+            }
             Access::Zipf(_) => {
                 let u: f64 = rng.random();
                 self.zipf_cdf.partition_point(|&c| c < u).min(self.n - 1)
@@ -571,6 +603,25 @@ mod tests {
         assert!((0..1000).all(|_| u.pick(&mut rng) < 10));
     }
 
+    /// A shuffled scan reads every object once per epoch, in an order that is not the
+    /// dataset's, whichever worker asks.
+    #[test]
+    fn a_shuffle_reads_each_object_once_per_epoch() {
+        let mut rng = SmallRng::seed_from_u64(7);
+        for n in [2usize, 7, 64, 100, 128] {
+            let p = Picker::new(n, Access::Shuffle);
+            for _epoch in 0..3 {
+                let mut seen: Vec<usize> = (0..n).map(|_| p.pick(&mut rng)).collect();
+                let order = seen.clone();
+                seen.sort_unstable();
+                assert_eq!(seen, (0..n).collect::<Vec<_>>(), "n {n}");
+                if n > 2 {
+                    assert_ne!(order, (0..n).collect::<Vec<_>>(), "n {n}: not shuffled");
+                }
+            }
+        }
+    }
+
     fn spec() -> DatasetSpec {
         DatasetSpec {
             objects: 3,
@@ -588,7 +639,16 @@ mod tests {
             cleaner: op,
             aborts: &aborts,
         };
-        Dataset::prepare(via, &spec(), 7, "oprobe-run-x/", true, cancel, &|_| {}).await
+        Dataset::prepare(
+            via,
+            &spec(),
+            7,
+            ("oprobe-run-x/", None),
+            true,
+            cancel,
+            &|_| {},
+        )
+        .await
     }
 
     /// 9.7 E3: a stopped upload of a persisted dataset leaves it alone once another process

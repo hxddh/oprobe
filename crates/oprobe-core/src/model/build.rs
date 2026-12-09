@@ -6,7 +6,7 @@ use std::time::SystemTime;
 use super::report::*;
 use super::{ReqRow, Run, RunId};
 use crate::analysis::censoring::StalledOpenLoop;
-use crate::analysis::diagnosis::{Severity, check_sla, diagnose};
+use crate::analysis::diagnosis::{Severity, diagnose, run_problems};
 use crate::analysis::hypothesis::HypothesisKind;
 use crate::config::{Knobs, OpKind, Profile};
 use crate::engine::CleanupSummary;
@@ -36,13 +36,15 @@ pub struct ReportInput<'a> {
 /// the operation rows, so the report and its findings read the same estimator (design v4
 /// §4). Only when the rows are complete: not sampled, the rows of the window are the
 /// operations the recorder counted (within 1 %, for operations straddling the end), and no
-/// open-loop arrival was censored: a missed arrival has no row, and its lower bound must stay
-/// in the percentiles (T3: no coordinated omission), so the recorder's histogram is kept.
+/// latency was censored: a missed open-loop arrival and an operation cut at the end of a prove
+/// trial have no row, and their lower bounds must stay in the percentiles (T3: no coordinated
+/// omission), so the recorder's histogram is kept.
 fn exact_latency(snapshot: &mut Snapshot, ops: &[super::OpRow], sampled: bool) {
-    let censored = snapshot
-        .open_loop
-        .as_ref()
-        .is_some_and(|ol| ol.censored_count > 0 || ol.missed > 0);
+    let censored = snapshot.summary.censored_ops > 0
+        || snapshot
+            .open_loop
+            .as_ref()
+            .is_some_and(|ol| ol.censored_count > 0 || ol.missed > 0);
     if sampled || ops.is_empty() || censored {
         return;
     }
@@ -75,14 +77,20 @@ fn exact_latency(snapshot: &mut Snapshot, ops: &[super::OpRow], sampled: bool) {
 }
 
 /// The warning a partial run carries in `report.warnings`.
-fn partial_warning(p: &PartialInfo, configured_s: f64, suppressed: bool) -> String {
+fn partial_warning(
+    p: &PartialInfo,
+    configured_s: f64,
+    v: &crate::analysis::findings::Validity,
+) -> String {
     format!(
         "partial run: {} after {:.1} s of the {:.1} s window{}",
         p.reason.describe(),
         p.measured_s,
         configured_s,
-        if suppressed {
+        if v.suppress {
             "; performance findings are suppressed"
+        } else if v.confident_only {
+            "; low-confidence findings are dropped"
         } else {
             ""
         }
@@ -91,14 +99,15 @@ fn partial_warning(p: &PartialInfo, configured_s: f64, suppressed: bool) -> Stri
 
 /// Apply the run's validity to its findings, warnings, headline and verdict (after the
 /// findings are derived, and again when [`mark_partial`] learns more).
-pub(super) fn finish(run: &mut Run, breached: bool) {
+pub(super) fn finish(run: &mut Run) {
+    let breached = !run.report.verdict.problems.is_empty();
     let findings = std::mem::take(&mut run.report.findings);
     let (findings, validity) = crate::analysis::findings::validity(&run.report, findings);
     let r = &mut run.report;
     r.findings = findings;
     r.warnings.retain(|w| !w.starts_with("partial run: "));
     if let Some(p) = &r.run.partial {
-        let w = partial_warning(p, r.workload.duration_s, validity.suppress);
+        let w = partial_warning(p, r.workload.duration_s, &validity);
         r.warnings.push(w);
     }
     r.verdict.headline = headline(r);
@@ -116,11 +125,11 @@ pub(super) fn finish(run: &mut Run, breached: bool) {
     // numbers cover part of the window (docs/reading-the-profile.md).
     r.verdict.level = if r.is_partial() {
         VerdictLevel::Review
-    } else if (breached && r.verdict.sla.enforced) || worst == Severity::Critical {
+    } else if breached || worst == Severity::Critical {
         VerdictLevel::Critical
-    } else if worst == Severity::Warning || breached {
+    } else if worst == Severity::Warning {
         VerdictLevel::Attention
-    } else if r.is_partial() || !r.warnings.is_empty() {
+    } else if !r.warnings.is_empty() {
         VerdictLevel::Review
     } else {
         VerdictLevel::Ok
@@ -135,7 +144,7 @@ const VARY_THE_LOAD: &str = "`--set shape=ramp:FROM..TO/D` (arrivals per second,
 /// went — and when nothing throttled, that a run at a steady load shows no limit, and how to
 /// vary the load (N2). An open loop that stalled says so first, with its arithmetic
 /// ([`StalledOpenLoop`]): its latencies are lower bounds, whatever the findings say.
-pub fn headline(r: &Report) -> String {
+pub(crate) fn headline(r: &Report) -> String {
     let what = what_happened(r);
     match StalledOpenLoop::of(r.open_loop.as_ref(), r.summary.latency.p99) {
         Some(stalled) if r.summary.ops > 0 => format!("{}. {what}", stalled.describe()),
@@ -186,7 +195,7 @@ fn what_happened(r: &Report) -> String {
 /// Mark a built run as partial (a budget stopped it, it was cancelled after the window, …):
 /// `run.partial`, the warning, suppressed findings and the verdict follow. A budget stop is
 /// kept over a plain interruption (the budget is why it was interrupted).
-pub fn mark_partial(run: &mut Run, reason: PartialReason) {
+pub(crate) fn mark_partial(run: &mut Run, reason: PartialReason) {
     let r = &mut run.report;
     let reason = match &r.run.partial {
         Some(p) if p.reason == PartialReason::Budget => PartialReason::Budget,
@@ -196,8 +205,7 @@ pub fn mark_partial(run: &mut Run, reason: PartialReason) {
         reason,
         measured_s: r.run.window_s,
     });
-    let breached = !r.verdict.sla.passed;
-    finish(run, breached);
+    finish(run);
 }
 
 fn request_p99(reqs: &[ReqRow], weights: &HashMap<u64, f64>) -> RequestStagesP99 {
@@ -304,10 +312,6 @@ fn mix_entry(m: &crate::config::OpSpec) -> MixEntry {
             e.op = "list".into();
             e.recursive = Some(*recursive);
         }
-        OpKind::ListPaged { limit } => {
-            e.op = "list_paged".into();
-            e.limit_count = Some(*limit);
-        }
         OpKind::Delete { batch } => {
             e.op = "delete".into();
             e.batch_count = Some(*batch);
@@ -328,7 +332,7 @@ fn mix_entry(m: &crate::config::OpSpec) -> MixEntry {
 }
 
 /// The workload of a profile in report form (preset defaults applied).
-pub fn workload_info(p: &Profile) -> WorkloadInfo {
+pub(crate) fn workload_info(p: &Profile) -> WorkloadInfo {
     let w = &p.workload;
     let ds = w.effective_dataset();
     WorkloadInfo {
@@ -337,7 +341,7 @@ pub fn workload_info(p: &Profile) -> WorkloadInfo {
         warmup_s: w.warmup.get().as_secs_f64(),
         max_ops_count: w.max_ops,
         rate_per_s: w.peak_rate(),
-        access: w.access.to_string(),
+        access: w.effective_access().to_string(),
         dataset: DatasetInfo {
             objects_count: ds.objects as u64,
             object_size_bytes: ds.object_size.0,
@@ -430,8 +434,7 @@ pub fn build_run(i: ReportInput<'_>) -> Run {
     let t = &profile.target();
     let endpoint = t.endpoint();
     let diagnosis = diagnose(&snapshot, t.is_network());
-    let sla_verdict = check_sla(&snapshot, &profile.sla);
-    let breached = !sla_verdict.passed;
+    let problems = run_problems(&snapshot);
     let mut options = crate::util::redact_options(&t.options);
     options.remove("ca_cert_pem");
     let interrupted = snapshot.interrupted;
@@ -453,17 +456,7 @@ pub fn build_run(i: ReportInput<'_>) -> Run {
             crate::util::ByteSize(effective.write_chunk_size)
         ));
     }
-    if knobs.tail_cut {
-        let blind = (crate::engine::stack::TAIL_CUT_BLIND_START.as_secs_f64() - workload.warmup_s)
-            .clamp(0.0, snapshot.elapsed_s.max(0.0));
-        if blind > 0.0 {
-            warnings.push(format!(
-                "tail-cut cut nothing during the first {blind:.1} s of the {:.1} s window: OpenDAL's TailCutLayer ignores the latencies of its first 10 s (a long-lived client is unaffected; measure longer to see its effect)",
-                snapshot.elapsed_s
-            ));
-        }
-    }
-    // A breached SLA is reported, not an exit code (design v6 §8: 3 is Prove's "refuted").
+    // A problem of the run is reported, not an exit code (design v6 §8: 3 is Prove's "refuted").
     let exit_code = if interrupted {
         exit::INTERRUPTED
     } else {
@@ -515,7 +508,7 @@ pub fn build_run(i: ReportInput<'_>) -> Run {
         crate::analysis::capacity::Window::measured(snapshot.elapsed_s),
         &crate::analysis::capacity::FitInputs {
             client_cpu_busy_ratio: Some(
-                snapshot.client.cpu_pct / 100.0 / snapshot.client.cpu_cores.max(1) as f64,
+                snapshot.client.cpu_ratio / snapshot.client.cpu_cores.max(1) as f64,
             ),
             client_saturated: snapshot
                 .self_obs
@@ -560,13 +553,12 @@ pub fn build_run(i: ReportInput<'_>) -> Run {
         },
         workload,
         effective_write: effective,
-        sla: (&profile.sla).into(),
         verdict: Verdict {
             level: VerdictLevel::Ok,
             headline: diagnosis.headline.clone(),
             exit_code,
             bottleneck: diagnosis.bottleneck,
-            sla: sla_verdict,
+            problems,
         },
         summary: snapshot.summary.clone(),
         stages,
@@ -604,7 +596,7 @@ pub fn build_run(i: ReportInput<'_>) -> Run {
     };
     // Findings read the finished report and the trace rows (stream B3: analysis::findings).
     run.report.findings = crate::analysis::findings::derive(&run);
-    finish(&mut run, breached);
+    finish(&mut run);
     run
 }
 
@@ -618,6 +610,32 @@ mod tests {
     use super::*;
     use crate::analysis::diagnosis::Bottleneck;
     use crate::analysis::hypothesis::Hypothesis;
+
+    /// v10 P1.1: an operation cut at the end of a prove trial has no row; its censored lower
+    /// bound is only in the recorder's histogram, which the rows must then not replace.
+    #[test]
+    fn censored_operations_keep_the_histogram_percentiles() {
+        let mut run = crate::report::fixture::run();
+        let ops = std::mem::take(&mut run.ops);
+        let mut snap = Snapshot {
+            elapsed_s: 10.0,
+            ..Default::default()
+        };
+        snap.summary.ops = ops.len() as u64;
+        snap.summary.latency.p99 = 2_000.0;
+        let mut exact = snap.clone();
+        exact_latency(&mut exact, &ops, false);
+        assert_eq!(
+            exact.summary.latency.p99, 900.0,
+            "the rows replace the histogram"
+        );
+        snap.summary.censored_ops = 1;
+        exact_latency(&mut snap, &ops, false);
+        assert_eq!(
+            snap.summary.latency.p99, 2_000.0,
+            "a censored lower bound is kept"
+        );
+    }
 
     fn report() -> Report {
         let mut r: Report =
@@ -701,8 +719,8 @@ mod tests {
         };
         run.report.summary.latency.p99 = 1805.0;
         run.report.open_loop = Some(stalled(1808));
-        run.report.verdict.sla.enforced = true;
-        finish(&mut run, true);
+        run.report.verdict.problems = vec!["stalled".into()];
+        finish(&mut run);
         let h = &run.report.verdict.headline;
         assert!(
             h.starts_with(
@@ -718,7 +736,7 @@ mod tests {
             cause: "The client process set the pace.".into(),
             ..Default::default()
         }];
-        finish(&mut run, true);
+        finish(&mut run);
         let h = &run.report.verdict.headline;
         assert!(
             h.ends_with("has no upper bound. The client process set the pace."),
@@ -726,7 +744,8 @@ mod tests {
         );
         // Within 1 % of the arrivals the p99 is still bounded: the headline is the finding's.
         run.report.open_loop = Some(stalled(30));
-        finish(&mut run, false);
+        run.report.verdict.problems.clear();
+        finish(&mut run);
         assert_eq!(
             run.report.verdict.headline,
             "The client process set the pace."

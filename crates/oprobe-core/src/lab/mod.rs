@@ -13,7 +13,7 @@
 //! Faults: added latency, stragglers, bandwidth caps, slow multipart completion, `429`/`503`
 //! throttling (periodic or above a concurrency), `500` errors and connection resets.
 //!
-//! [`Scenario`] names fault presets; `lab://NAME` targets start one in-process ([`shared`]).
+//! [`Scenario`] names fault presets; `lab://NAME` targets start one in-process.
 
 use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
@@ -34,15 +34,15 @@ use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
-pub mod faults;
+pub(crate) mod faults;
 
-pub use faults::{KeyRateLimitFault, QueueFault, RateLimitFault};
+pub(crate) use faults::{KeyRateLimitFault, QueueFault, RateLimitFault};
 
 use crate::config::{DatasetSpec, Preset, Profile};
 use crate::net::tls::build_tls_acceptor;
 
-pub mod caps;
-pub use caps::LabLimits;
+pub(crate) mod caps;
+pub(crate) use caps::LabLimits;
 
 struct LabTls {
     ca_pem: String,
@@ -107,7 +107,7 @@ pub fn lab_ca_pem() -> &'static str {
 
 /// The protocol a lab server speaks (`lab://NAME?proto=…`, design v5 §3, M6).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum LabProto {
+pub(crate) enum LabProto {
     /// Plain HTTP/1.1 and HTTP/2 with prior knowledge (h2c), detected per connection (the
     /// default: `http.version` `h1` and `h2` both work).
     #[default]
@@ -123,9 +123,10 @@ pub enum LabProto {
 }
 
 impl LabProto {
-    pub const ALL: [LabProto; 4] = [LabProto::H2c, LabProto::H1, LabProto::Https, LabProto::H2];
+    pub(crate) const ALL: [LabProto; 4] =
+        [LabProto::H2c, LabProto::H1, LabProto::Https, LabProto::H2];
 
-    pub fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             LabProto::H2c => "h2c",
             LabProto::H1 => "h1",
@@ -134,7 +135,7 @@ impl LabProto {
         }
     }
 
-    pub fn parse(s: &str) -> std::result::Result<Self, crate::errors::OprobeError> {
+    pub(crate) fn parse(s: &str) -> std::result::Result<Self, crate::errors::OprobeError> {
         let l = s.trim().to_ascii_lowercase();
         LabProto::ALL
             .into_iter()
@@ -145,14 +146,15 @@ impl LabProto {
             })
     }
 
-    pub fn tls(self) -> bool {
+    pub(crate) fn tls(self) -> bool {
         matches!(self, LabProto::Https | LabProto::H2)
     }
 
     /// The server settings of this protocol.
-    pub fn apply(self, c: &mut LabConfig) {
+    pub(crate) fn apply(self, c: &mut LabConfig) {
         c.enable_tls = self.tls();
-        c.enable_http2 = !matches!(self, LabProto::H1);
+        // `Connection: close` is HTTP/1.1's: over h2 the close would not happen.
+        c.enable_http2 = !matches!(self, LabProto::H1) && !c.close_connections;
     }
 }
 
@@ -208,6 +210,30 @@ pub struct LabConfig {
     /// Carry out and answer `AbortMultipartUpload` only after this long (a slow abort: a
     /// client that gives up on it first leaves the upload).
     pub abort_delay: Duration,
+    /// Every n-th object GET sends half its body, then stalls (a hung connection mid-body: only
+    /// an I/O timeout ends it early).
+    pub get_stall: Option<GetStall>,
+    /// Read each upload body (`PutObject`, `UploadPart`) at most this fast (KiB/s, per
+    /// stream): the client's send backs up behind it, as on a link that limits each
+    /// connection.
+    pub upload_stream_kib_s: Option<u64>,
+    /// Every new connection waits this long before the server starts it (TLS: before the
+    /// handshake, so the client counts it as connection setup): a handshake across a WAN.
+    pub handshake_delay: Duration,
+    /// Close every connection after one response (`Connection: close`, HTTP/1.1 only): a
+    /// service or a proxy in front of it that does not keep connections alive.
+    pub close_connections: bool,
+    /// Every `ListObjects` page waits this long more than other requests (a listing walks the
+    /// service's index).
+    pub list_delay: Duration,
+}
+
+/// A stalled GET: every `every_n`-th object GET (HEADs excluded) stops halfway through its body
+/// for `stall`, then finishes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GetStall {
+    pub every_n: u64,
+    pub stall: Duration,
 }
 
 /// A fault on `UploadPart` requests: parts numbered `from_part` and above (1-based, as S3
@@ -239,13 +265,6 @@ pub struct MultipartCounts {
     pub completed: u64,
     /// `AbortMultipartUpload` requests.
     pub aborted: u64,
-}
-
-impl MultipartCounts {
-    /// Every multipart request but the aborts (which are cleanup).
-    pub fn requests(&self) -> u64 {
-        self.created + self.parts + self.completed
-    }
 }
 
 #[derive(Default)]
@@ -310,10 +329,22 @@ pub enum Scenario {
     TimeVarying,
     /// 5% random 5xx unrelated to the load (half 503 SlowDown, half 500 InternalError).
     Noisy,
+    /// One object GET in 100 stalls 2.5 s halfway through its body (20 ms latency: 16 workers
+    /// leave the client idle, so a hung worker is goodput lost).
+    Hang,
+    /// Every upload stream is read at 32 MiB/s (a link that limits each connection): parts sent
+    /// one after another add up.
+    Uplink,
+    /// Every new connection costs a 20 ms handshake (TLS across a WAN), 5 ms latency.
+    Dial,
+    /// As `Dial`, and every connection closes after one response (`Connection: close`).
+    Churn,
+    /// Every list page costs 25 ms more than a GET; the default workload lists partitions.
+    Listing,
 }
 
 impl Scenario {
-    pub const ALL: [Scenario; 13] = [
+    pub(crate) const ALL: [Scenario; 18] = [
         Scenario::Clean,
         Scenario::Demo,
         Scenario::Throttle,
@@ -327,11 +358,16 @@ impl Scenario {
         Scenario::Queueing,
         Scenario::TimeVarying,
         Scenario::Noisy,
+        Scenario::Hang,
+        Scenario::Uplink,
+        Scenario::Dial,
+        Scenario::Churn,
+        Scenario::Listing,
     ];
 
     /// The scenarios `oprobe lab` and the app offer; the others stay runnable by name (the
     /// tests use them) but are not listed.
-    pub const LISTED: [Scenario; 6] = [
+    pub(crate) const LISTED: [Scenario; 6] = [
         Scenario::Demo,
         Scenario::Throttle,
         Scenario::Stragglers,
@@ -340,7 +376,7 @@ impl Scenario {
         Scenario::RateLimit,
     ];
 
-    pub fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Scenario::Clean => "clean",
             Scenario::Demo => "demo",
@@ -355,6 +391,11 @@ impl Scenario {
             Scenario::Queueing => "queueing",
             Scenario::TimeVarying => "timevarying",
             Scenario::Noisy => "noisy",
+            Scenario::Hang => "hang",
+            Scenario::Uplink => "uplink",
+            Scenario::Dial => "dial",
+            Scenario::Churn => "churn",
+            Scenario::Listing => "listing",
         }
     }
 
@@ -399,11 +440,32 @@ impl Scenario {
                 "5 ms latency, 5% random 5xx (half 503 SlowDown, half 500) unrelated to the load; \
                  default workload: reads of 64 × 16 KiB, 8 workers"
             }
+            Scenario::Hang => {
+                "20 ms latency, one object GET in 100 stalls 2.5 s halfway through its body; \
+                 default workload: reads of 64 × 64 KiB, 16 workers"
+            }
+            Scenario::Uplink => {
+                "5 ms latency, every upload stream is read at 32 MiB/s; \
+                 default workload: the large-objects preset, 4 workers"
+            }
+            Scenario::Dial => {
+                "5 ms latency, every new connection waits 20 ms before its handshake; \
+                 default workload: reads of 64 × 16 KiB, 4 workers"
+            }
+            Scenario::Churn => {
+                "5 ms latency, every new connection waits 20 ms before its handshake, and every \
+                 connection closes after one response (HTTP/1.1 only); \
+                 default workload: reads of 64 × 16 KiB, 4 workers"
+            }
+            Scenario::Listing => {
+                "5 ms latency, every list page 25 ms more; \
+                 default workload: listings of 4 partitions of 128 keys, 4 workers"
+            }
         }
     }
 
     /// Typed: see [`crate::input::lab_scenario`].
-    pub fn parse(s: &str) -> Result<Self> {
+    pub(crate) fn parse(s: &str) -> Result<Self> {
         Ok(crate::input::lab_scenario(s)?)
     }
 
@@ -496,9 +558,42 @@ impl Scenario {
                 server_error_ratio: Some(0.05),
                 ..base
             },
+            Scenario::Hang => LabConfig {
+                base_ttfb_delay: ms(20),
+                get_stall: Some(GetStall {
+                    every_n: 100,
+                    stall: ms(2500),
+                }),
+                ..base
+            },
+            Scenario::Uplink => LabConfig {
+                base_ttfb_delay: ms(5),
+                upload_stream_kib_s: Some(UPLINK_STREAM_KIB_S),
+                ..base
+            },
+            Scenario::Dial => LabConfig {
+                base_ttfb_delay: ms(5),
+                handshake_delay: ms(20),
+                ..base
+            },
+            Scenario::Churn => LabConfig {
+                base_ttfb_delay: ms(5),
+                handshake_delay: ms(20),
+                close_connections: true,
+                enable_http2: false,
+                ..base
+            },
+            Scenario::Listing => LabConfig {
+                base_ttfb_delay: ms(5),
+                list_delay: ms(25),
+                ..base
+            },
         }
     }
 }
+
+/// The per-stream upload rate of `lab://uplink` (KiB/s).
+pub const UPLINK_STREAM_KIB_S: u64 = 32 * 1024;
 
 /// Requests in flight above which `lab://demo` answers `503 SlowDown`. Above its workers with
 /// room for the stragglers' re-issues: the server still counts a request the client cut until it
@@ -517,11 +612,11 @@ pub const DEMO_THROTTLE_ABOVE: usize = 40;
 /// ran 28 workers (28 + 21.9 = 49.9 at the bound): the proof stayed under the limit only
 /// while the machine was slow enough — it measured 37 in flight at 2 000 operations/s — and
 /// a faster one made the candidate throttle, which `--max-throttle` rightly refuses.
-pub const DEMO_CONCURRENCY: usize = 16;
+pub(crate) const DEMO_CONCURRENCY: usize = 16;
 /// Every Nth request of `lab://demo` is a straggler.
-pub const DEMO_STRAGGLER_EVERY: usize = 40;
+pub(crate) const DEMO_STRAGGLER_EVERY: usize = 40;
 /// Extra delay of a `lab://demo` straggler.
-pub const DEMO_STRAGGLER_MS: u64 = 250;
+pub(crate) const DEMO_STRAGGLER_MS: u64 = 250;
 /// Workers of the `lab://throttle` default workload: six times its in-flight limit of 8. At
 /// the profile default of 16, a few tenths of a percent of the operations met a 503 and its 1 s
 /// backoff, above the p99: the finding's remedy (a cap at the limit) then only queued the
@@ -536,7 +631,7 @@ pub const DEMO_STRAGGLER_MS: u64 = 250;
 /// With 48 a burst rejects 40: 1.25 % of the most a 2 s trial can hold, still near the p99.
 /// With 64 it rejects 56, 1.75 % of those 3 200 and more of any trial a real machine
 /// completes, so the baseline's p99 is the backoff whatever the machine's speed.
-pub const THROTTLE_CONCURRENCY: usize = 64;
+pub(crate) const THROTTLE_CONCURRENCY: usize = 64;
 
 /// `lab://ratelimit`: latency, rate and burst of its token bucket.
 ///
@@ -556,9 +651,9 @@ pub const THROTTLE_CONCURRENCY: usize = 64;
 /// The burst is larger than what a small in-flight cap serves in eight service times
 /// (2 × 8 = 16): after each lull the bucket serves a burst no such cap carries, which is what
 /// tells this lab from an in-flight limit when the workers sleep a second and wake in step.
-pub const RATELIMIT_LATENCY_MS: u64 = 12;
+pub(crate) const RATELIMIT_LATENCY_MS: u64 = 12;
 pub const RATELIMIT_REQUESTS_PER_S: f64 = 100.0;
-pub const RATELIMIT_BURST: u32 = 30;
+pub(crate) const RATELIMIT_BURST: u32 = 30;
 /// Workers of the `lab://parquet` default workload. A scan holds at most 4 requests in
 /// flight (its column ranges, with `read.concurrent = 4`; one at a time on OpenDAL's
 /// defaults), so 6 workers reach the lab's limit of 24 and never cross it: 6 × 4 = 24, and the
@@ -566,12 +661,12 @@ pub const RATELIMIT_BURST: u32 = 30;
 /// 8 (8 × 4 = 32), which crossed the limit whenever the workers scanned in step: on some
 /// machines the same command threw 503s and on others none. The limit has its own test, at
 /// `-c 12` (48 in flight, twice the limit).
-pub const PARQUET_CONCURRENCY: usize = 6;
+pub(crate) const PARQUET_CONCURRENCY: usize = 6;
 
 /// The workload a `lab://NAME` target runs when no flag says otherwise (design v4 §10): what
 /// `oprobe demo` runs is exactly `oprobe run lab://demo`.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct ScenarioDefaults {
+pub(crate) struct ScenarioDefaults {
     pub preset: Option<Preset>,
     pub dataset: Option<DatasetSpec>,
     pub warmup: Option<Duration>,
@@ -585,7 +680,7 @@ pub struct ScenarioDefaults {
 
 impl Scenario {
     /// This scenario's default workload (empty: the profile defaults).
-    pub fn defaults(self) -> ScenarioDefaults {
+    pub(crate) fn defaults(self) -> ScenarioDefaults {
         match self {
             Scenario::Demo => ScenarioDefaults {
                 preset: Some(Preset::SmallFiles),
@@ -618,13 +713,35 @@ impl Scenario {
                 Some(crate::config::Access::Zipf(1.2)),
             ),
             Scenario::Noisy => reads(64, crate::util::ByteSize::kib(16), 8, None),
+            Scenario::Hang => reads(64, crate::util::ByteSize::kib(64), 16, None),
             Scenario::Bandwidth => reads(32, crate::util::ByteSize::kib(512), 8, None),
+            Scenario::Dial | Scenario::Churn => reads(64, crate::util::ByteSize::kib(16), 4, None),
+            Scenario::Listing => ScenarioDefaults {
+                dataset: Some(DatasetSpec {
+                    objects: 512,
+                    object_size: crate::util::ByteSize::kib(1),
+                    partitions: 4,
+                    ..DatasetSpec::default()
+                }),
+                warmup: Some(Duration::from_millis(300)),
+                concurrency: Some(4),
+                mix: Some(vec![crate::config::OpSpec {
+                    weight: 1,
+                    op: crate::config::OpKind::List { recursive: false },
+                }]),
+                ..Default::default()
+            },
+            Scenario::Uplink => ScenarioDefaults {
+                preset: Some(Preset::LargeObjects),
+                concurrency: Some(4),
+                ..Default::default()
+            },
             _ => ScenarioDefaults::default(),
         }
     }
 
     /// Set this scenario's default workload on `p` (flags applied afterwards win).
-    pub fn apply_defaults(self, p: &mut Profile) {
+    pub(crate) fn apply_defaults(self, p: &mut Profile) {
         let d = self.defaults();
         let w = &mut p.workload;
         if let Some(pr) = d.preset {
@@ -653,7 +770,7 @@ impl Scenario {
     }
 
     /// The scenario a `lab://NAME[/root]` URL names (`None`: not a lab URL, or unknown).
-    pub fn of_url(url: &str) -> Option<Scenario> {
+    pub(crate) fn of_url(url: &str) -> Option<Scenario> {
         let lower = url.trim().to_ascii_lowercase();
         let rest = lower.strip_prefix("lab://")?;
         let name = rest.split(['/', '?', '#']).next().unwrap_or_default();
@@ -687,16 +804,10 @@ fn reads(
 }
 
 /// Bucket name of `lab://` targets.
-pub const LAB_BUCKET: &str = "lab";
-
-/// The process-wide lab server of `scenario`, started on first use on its own runtime thread
-/// (it lives as long as the process; `lab://NAME` targets resolve to it).
-pub fn shared(scenario: Scenario) -> Result<&'static LabHandle> {
-    shared_with(scenario, LabProto::default())
-}
+pub(crate) const LAB_BUCKET: &str = "lab";
 
 /// [`shared`] speaking `proto` (one server per scenario and protocol).
-pub fn shared_with(scenario: Scenario, proto: LabProto) -> Result<&'static LabHandle> {
+pub(crate) fn shared_with(scenario: Scenario, proto: LabProto) -> Result<&'static LabHandle> {
     use std::sync::{Mutex, OnceLock};
     type Servers = HashMap<(Scenario, LabProto), &'static LabHandle>;
     static SERVERS: OnceLock<Mutex<Servers>> = OnceLock::new();
@@ -820,7 +931,7 @@ fn base64(data: &[u8]) -> String {
 }
 
 /// S3's `x-amz-checksum-crc32c` value of `data`.
-pub fn crc32c_b64(data: &[u8]) -> String {
+pub(crate) fn crc32c_b64(data: &[u8]) -> String {
     base64(&crate::util::crc32c(data).to_be_bytes())
 }
 
@@ -890,6 +1001,8 @@ struct S3Store {
     completed_uploads: RwLock<CompletedUploads>,
     multipart: MultipartCounters,
     req_seq: AtomicU64,
+    /// Object GETs served (for [`LabConfig::get_stall`]).
+    get_seq: AtomicU64,
     upload_seq: AtomicU64,
     active_inflight: AtomicUsize,
     peak_inflight: AtomicUsize,
@@ -1128,6 +1241,53 @@ async fn build_shaped_body(
                 tokio::time::sleep(wait).await;
             }
             Some((Ok::<_, Infallible>(Frame::data(slice)), (buf, end)))
+        }
+    });
+    StreamBody::new(stream).boxed()
+}
+
+/// The whole body of an upload, read no faster than `kib_s` (none: at once). Frames are taken
+/// as they come and the next is awaited only once the bytes so far are due, so the client's
+/// send backs up behind the server's reads.
+async fn read_upload(body: Incoming, kib_s: Option<u64>) -> Bytes {
+    let Some(rate) = kib_s.filter(|&r| r > 0) else {
+        return body
+            .collect()
+            .await
+            .map(|c| c.to_bytes())
+            .unwrap_or_default();
+    };
+    let bytes_per_s = rate as f64 * 1024.0;
+    let start = tokio::time::Instant::now();
+    let mut body = body;
+    let mut buf = BytesMut::new();
+    while let Some(Ok(frame)) = body.frame().await {
+        if let Ok(data) = frame.into_data() {
+            buf.extend_from_slice(&data);
+            tokio::time::sleep_until(
+                start + Duration::from_secs_f64(buf.len() as f64 / bytes_per_s),
+            )
+            .await;
+        }
+    }
+    buf.freeze()
+}
+
+/// Half of `payload`, a stall, then the rest.
+fn stalled_body(payload: Bytes, stall: Duration) -> BoxBody {
+    let half = payload.len() / 2;
+    let (first, rest) = (payload.slice(..half), payload.slice(half..));
+    let stream = futures::stream::unfold(0u8, move |step| {
+        let (first, rest) = (first.clone(), rest.clone());
+        async move {
+            match step {
+                0 => Some((Ok::<_, Infallible>(Frame::data(first)), 1)),
+                1 => {
+                    tokio::time::sleep(stall).await;
+                    Some((Ok(Frame::data(rest)), 2))
+                }
+                _ => None,
+            }
         }
     });
     StreamBody::new(stream).boxed()
@@ -1420,6 +1580,9 @@ async fn handle_s3_request<'a>(
         }
 
         if method == Method::GET {
+            if !faults.list_delay.is_zero() {
+                tokio::time::sleep(faults.list_delay).await;
+            }
             let prefix = qmap.get("prefix").cloned().unwrap_or_default();
             let delimiter = qmap.get("delimiter").cloned().filter(|d| !d.is_empty());
             let max_keys: usize = qmap
@@ -1567,12 +1730,7 @@ async fn handle_s3_request<'a>(
                 .get("partNumber")
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(1);
-            let part_bytes = req
-                .into_body()
-                .collect()
-                .await
-                .map(|c| c.to_bytes())
-                .unwrap_or_default();
+            let part_bytes = read_upload(req.into_body(), faults.upload_stream_kib_s).await;
             store.multipart.parts.fetch_add(1, Ordering::Relaxed);
             store
                 .multipart
@@ -1752,7 +1910,19 @@ async fn handle_s3_request<'a>(
 
     // Standard Single-Object CRUD
     match method {
-        Method::PUT => put_object(req, store, upload_guard, &bucket, store_key, &req_id).await,
+        Method::PUT => {
+            let upload_kib_s = faults.upload_stream_kib_s;
+            put_object(
+                req,
+                store,
+                upload_guard,
+                &bucket,
+                store_key,
+                &req_id,
+                upload_kib_s,
+            )
+            .await
+        }
         Method::HEAD | Method::GET => {
             let is_head = method == Method::HEAD;
             let h = req.headers();
@@ -1836,8 +2006,15 @@ async fn handle_s3_request<'a>(
             if let Some(cr) = content_range {
                 b = b.header("content-range", cr);
             }
+            let stall = faults.get_stall.filter(|g| {
+                !is_head
+                    && g.every_n > 0
+                    && (store.get_seq.fetch_add(1, Ordering::Relaxed) + 1).is_multiple_of(g.every_n)
+            });
             let body = if is_head {
                 full_body(Bytes::new())
+            } else if let Some(g) = stall {
+                stalled_body(slice, g.stall)
             } else {
                 build_shaped_body(
                     slice,
@@ -1885,18 +2062,14 @@ async fn put_object<'a>(
     bucket: &str,
     store_key: String,
     req_id: &str,
+    upload_kib_s: Option<u64>,
 ) -> std::result::Result<Response<BoxBody>, std::io::Error> {
     let h = req.headers().clone();
     let if_none_match = header(&h, "if-none-match");
     let if_match = header(&h, "if-match");
     let copy_source = header(&h, "x-amz-copy-source");
     let checksum = header(&h, "x-amz-checksum-crc32c");
-    let body_bytes = req
-        .into_body()
-        .collect()
-        .await
-        .map(|c| c.to_bytes())
-        .unwrap_or_default();
+    let body_bytes = read_upload(req.into_body(), upload_kib_s).await;
     let fail = |status, code: &str, msg: &str| Ok(s3_error(status, code, msg, req_id));
 
     // Reserve store quota for CopyObject BEFORE taking `objects.write()` so a scan never deadlocks.
@@ -2061,7 +2234,8 @@ pub struct LabHandle {
 
 impl LabHandle {
     /// Update fault-injection parameters dynamically at runtime.
-    pub fn update_faults(&self, next: LabConfig) {
+    #[cfg(test)]
+    pub(crate) fn update_faults(&self, next: LabConfig) {
         if let Ok(mut f) = self.store.faults.write() {
             *f = next;
         }
@@ -2104,11 +2278,6 @@ impl LabHandle {
         self.store.emitted_throttles.load(Ordering::Relaxed)
     }
 
-    /// Peak concurrent server-side requests observed.
-    pub fn peak_server_inflight(&self) -> usize {
-        self.store.peak_inflight.load(Ordering::Relaxed)
-    }
-
     /// Profile targeting this lab server (credentials are dummies; TLS trusts the lab CA).
     pub fn profile(&self, bucket: &str) -> Profile {
         let mut opts = BTreeMap::new();
@@ -2147,13 +2316,13 @@ impl Drop for LabHandle {
 pub struct LabServer;
 
 impl LabServer {
-    /// Spawn with the default [`LabLimits`] (loopback only).
+    /// Spawn with the default `LabLimits` (loopback only).
     pub async fn spawn(bind_addr: &str, faults: LabConfig) -> Result<LabHandle> {
         Self::spawn_with(bind_addr, faults, LabLimits::default()).await
     }
 
     /// Spawn with explicit exposure limits.
-    pub async fn spawn_with(
+    pub(crate) async fn spawn_with(
         bind_addr: &str,
         mut faults: LabConfig,
         limits: LabLimits,
@@ -2209,6 +2378,7 @@ impl LabServer {
             completed_uploads: RwLock::new(CompletedUploads::default()),
             multipart: MultipartCounters::default(),
             req_seq: AtomicU64::new(0),
+            get_seq: AtomicU64::new(0),
             upload_seq: AtomicU64::new(0),
             active_inflight: AtomicUsize::new(0),
             peak_inflight: AtomicUsize::new(0),
@@ -2222,6 +2392,8 @@ impl LabServer {
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
         let store_bg = store.clone();
         let allow_h2 = faults.enable_http2;
+        let handshake_delay = faults.handshake_delay;
+        let keep_alive = !faults.close_connections;
 
         tokio::spawn(async move {
             loop {
@@ -2242,8 +2414,12 @@ impl LabServer {
                         let st = store_bg.clone();
                         let tls_acc = tls_acceptor.clone();
 
+                        let handshake = handshake_delay;
                         tokio::spawn(async move {
                             let _permit = permit;
+                            if !handshake.is_zero() {
+                                tokio::time::sleep(handshake).await;
+                            }
                             let svc = service_fn(move |req| serve_s3_request(req, st.clone()));
                             let mut builder = AutoServerBuilder::new(TokioExecutor::new());
                             builder.http2().adaptive_window(true);
@@ -2256,14 +2432,14 @@ impl LabServer {
                                     if let Ok(tls_s) = acc.accept(tcp).await {
                                         let _ = hyper::server::conn::http1::Builder::new()
                                             .timer(hyper_util::rt::TokioTimer::new())
-                                            .keep_alive(true)
+                                            .keep_alive(keep_alive)
                                             .serve_connection(TokioIo::new(tls_s), svc)
                                             .await;
                                     }
                                 } else {
                                     let _ = hyper::server::conn::http1::Builder::new()
                                         .timer(hyper_util::rt::TokioTimer::new())
-                                        .keep_alive(true)
+                                        .keep_alive(keep_alive)
                                         .serve_connection(TokioIo::new(tcp), svc)
                                         .await;
                                 }
@@ -2340,6 +2516,7 @@ mod cert_tests {
             completed_uploads: RwLock::new(CompletedUploads::default()),
             multipart: MultipartCounters::default(),
             req_seq: AtomicU64::new(0),
+            get_seq: AtomicU64::new(0),
             upload_seq: AtomicU64::new(0),
             active_inflight: AtomicUsize::new(0),
             peak_inflight: AtomicUsize::new(0),

@@ -17,7 +17,7 @@ oprobe lab   [SCENARIO]    # a local S3 with faults
 
 | Flag | Meaning |
 |---|---|
-| `-o, --output text\|json` | the result on stdout as text (default) or one JSON document (env `OPROBE_OUTPUT`); logs and progress always go to stderr |
+| `-o, --output text\|json` | the result on stdout as text (default) or one JSON document (env `OPROBE_OUTPUT`); logs and progress always go to stderr. Every JSON result ends with `next` (each step a `title`, the `cli` line quoted for a POSIX shell, and the same command as `argv` to run without one) and `warnings` |
 | `--color auto\|always\|never` | colors (default: `[defaults] color` in the config file, else `auto`; `NO_COLOR` is honoured) |
 | `-q, --quiet` | no progress or informational messages on stderr |
 | `--non-interactive` | never prompt or redraw (implied when stdin or stdout is not a terminal) |
@@ -30,19 +30,38 @@ oprobe lab   [SCENARIO]    # a local S3 with faults
 Profile one or more operators on the same workload. Several operators run one after another on
 the same workload and form one comparison. Prints the brief: the verdict, at most three findings
 with their remedy, and the next command. The run is saved; `-o json` prints the runs, each
-with its report, and the comparison when there are several (`schemas/run.json`; the report alone
-is `schemas/report.json`).
+with its `brief`, and the comparison when there are several (`schemas/run.json`). The brief holds
+the target, the verdict, the key numbers and every finding: its cause, its remedy's operator path
+(`remedy.path`, `remedy.with`; prove sizes the value) and its next step (`next.cli`,
+`next.argv`). `--detail` adds each run's full `report` (`schemas/report.json`, as `show -o json`).
 
 `OPERATOR` is a URL (`s3://bucket/prefix`, `lab://demo`, `fs:///tmp/x`, `memory://`) or an
 operator file ([`op.toml`](operator.md), the recommended way to describe your operator). A name
 from the config file's `[operators.NAME]` also works. A URL's path is the root, percent-decoded
 (`s3://bucket/my%20data` is the prefix `my data`); a `?root=` beside a path is refused.
 
+**The loop in one command**
+
+| Flag | Meaning |
+|---|---|
+| `--detail` | the whole profile instead of the brief, as `show RUN --detail` (`-o json`: each run's full `report` beside its brief) |
+| `--prove` | after the run, prove the remedy of its first provable finding (the finding its `next` names) with the defaults of [`prove`](#oprobe-prove-run-finding), and print the proof and the diff; one operator only (exit 2 for several). The exit code is the proof's. With nothing to prove, a warning says so and the run stands alone. `-o json` prints one document: the run set with the proof as its `prove` |
+
+In a terminal, a plain `run` whose run has a provable finding asks "prove it now? [Y/n]" after
+the brief (not with `--non-interactive`, `-q` or `-o json`).
+
+**The loop's end.** A run of an operator that a stored prove proved (`improved` or `trade_off`),
+on the workload of the prove's baseline run, is checked against the proof: "verified: matches the
+proof" (inside the proven interval) or "better than the proof", and no further prove is
+suggested; "short of the proof by N points" otherwise. `-o json`: the run's `verified`
+(`prove_id`, `baseline_run_id`, `objective`, `expected`, `observed_ratio`, `held`: `within`,
+`beyond` or `short`, and `short_by_ratio`).
+
 **Workload** ([concepts](concepts.md#workload))
 
 | Flag | Meaning |
 |---|---|
-| `--preset NAME` | `small-files` (default), `large-objects`, `range-reads`, `list-stat` |
+| `--preset NAME` | `small-files` (default), `large-objects`, `range-reads`, `list-stat`, `lake` (parquet scans, manifest stats and reads), `dataset` (each file read once per epoch, shuffled) |
 | `-c, --concurrency N` | concurrent operations |
 | `-d, --duration DURATION` | the measurement window (`30s`, `2m`) |
 | `--objects N` | dataset objects to generate |
@@ -56,11 +75,15 @@ from the config file's `[operators.NAME]` also works. A URL's path is the root, 
 
 | Flag | Meaning |
 |---|---|
-| `--dry-run` | print the plan (requests, bytes, objects written and deleted, ETA, budgets; a warning when it would spend one) and exit (`-o json`: `schemas/plan.json`) |
+| `--dry-run` | print the plan (requests, bytes, objects written and deleted, ETA, budgets; a warning when it would spend one) and check access with the requests a run opens with: list one key, then write and delete a 1-byte probe under the run prefix (no write with `--read-only`). Nothing is stored. A target that refuses the check exits with the error the run would fail with (`plans[].access.error`; `-o json`: `schemas/plan.json`) |
 | `--read-only` | refuse every write and delete (exit 5) |
 | `--max-requests N` | send at most this many HTTP requests to the target (calls, for `fs://` and `memory://`), retries and the dataset upload included; the next one is not sent (exit 4) |
 | `--max-bytes SIZE` | transfer at most this many body bytes, up and down, e.g. `10GiB`; a request body that does not fit is not sent, a download is cut where it crosses the budget, and a dataset larger than the budget is refused before it is uploaded (exit 4) |
-| `--max-duration DURATION` | stop after this much wall time, e.g. `5m` (exit 4) |
+| `--max-duration DURATION` | stop after this much wall time, e.g. `5m` (exit 4). The first run on real storage (not `lab://`, `memory://` or `fs://`; no run of that target stored) with no budget given, by flag or `[defaults.budgets]`, gets one: twice the plan's ETA, at least the ETA plus a minute, with a warning. Requests and bytes stay uncapped: a closed loop's count grows with the service's speed |
+
+A budget too small for the run is refused before anything is sent (exit 4), with the size it
+needs: a duration budget shorter than the warmup and a second of the window, a dataset upload
+that alone would spend the request budget, or a dataset larger than the byte budget.
 
 A budget that stops a run cuts what is in flight, aborts the multipart uploads it interrupted,
 saves the partial run and cleans up. Budgets cover the whole command: every operator of the
@@ -69,6 +92,7 @@ config file sets defaults. Ctrl-C, SIGTERM and SIGHUP stop a run the same way (e
 
 ```bash
 oprobe run s3://bucket/oprobe
+oprobe run lab://throttle --prove
 oprobe run op.toml --preset range-reads -c 16 -d 1m
 oprobe run s3://a/x 'r2://b/x?account_id=ACCOUNT_ID' --set layers.concurrent_limit.http=32
 oprobe run prod --existing data/2026/ --max-requests 50000
@@ -86,9 +110,15 @@ the top finding's remedy in about a minute.
 A/B-test a change of a run's operator. The change is the remedy of `FINDING` (default: the top
 finding), or `--with`. When the remedy has a size, short trials pick it first. Then the current
 operator and the changed one run interleaved until a sequential test decides on the objective, or
-the budget ends. Prints the verdict with its evidence and, when it is `improved`, the proven layer
-diff (Rust and TOML); otherwise it prints `change not proven: …` and no code to paste (the JSON
-keeps the diff). `-o json` prints the prove result (`schemas/prove.json`). Exit 3 when the change
+the budget ends. One sentence leads, in plain words: the change, the objective from A to B, the
+other metric and how sure ("Set `layers.concurrent_limit.http = 8`: p99 ≥ 252ms → 64.0ms, goodput
+unchanged, high confidence."), or why the operator stays as it is. `--detail` adds the statistics
+after it: the verdict with its 95 % interval, the pairs and the noise, the sizing, the secondary
+metrics and every note (`oprobe show PROVE_ID` prints them too). Then, when the change is proven
+(`improved`, `trade_off`), the layer diff (Rust and TOML); otherwise `change not proven: …` and no
+code to paste (the JSON keeps the diff). For agents, the JSON carries the lead as `lead` and the
+change typed as `settings` (`[{"path": "layers.concurrent_limit.http", "value": 8}]`: numbers
+and booleans as such), beside `diff`. `-o json` prints the prove result (`schemas/prove.json`). Exit 3 when the change
 is worse on the objective.
 
 The proof is made of **trials**: short runs of the current operator (A) and the changed one (B),
@@ -110,13 +140,22 @@ Sizing follows the same bound. A remedy for throttling (`throttling`, `rate_limi
 among the values whose trials stay within `--max-throttle`; any other remedy among the values
 that add no more than `--max-throttle` to what the run already had. When no value qualifies,
 the least throttled one is tested and a note says so ("no value met --max-throttle"); the rule
-above still decides the verdict.
+above still decides the verdict. A trial is over `--max-throttle` only beyond chance (as the
+rule above judges): a few throttled answers in a 1 s trial do not refuse its value.
 
 The same holds for failures, on either objective: a changed operator whose operations fail more
 than the run allows (1 %), and more than the current operator's, is `inconclusive` with a note
 (a timeout that fails the slow operations lowers the p99 and improves nothing). A pair in which
 a trial has no objective to compare (no successful operation, or nothing measured) is not
 judged: the proof stops there and a note says so.
+
+An improvement that costs the other performance metric is a `trade_off` (exit 0), with a note
+naming the cost: on a p99 objective, goodput fell beyond its own interval; on a goodput
+objective, the p99 rose beyond its. The diff is shown, as for `improved`; `--save` writes only an
+`improved` one. Requests per operation and bytes moved stay informational: they are what a
+remedy pays by design. When the objective decides while the other metric still leans worse by
+more than 3 % but its interval includes no change, the proof runs on (up to `--pairs`) until it
+can tell, and a note says so.
 
 When the proof stops early because more pairs would not help, a note names the smallest change
 its planned pairs could have shown at the noise it measured. On `--objective p99`, when the
@@ -182,10 +221,11 @@ the service at its limit). The objective's change prints with its 95 % interval
 | `--with PATH=VALUE` | the change to prove instead of the finding's remedy, repeatable |
 | `--objective goodput\|p99` | what the change is judged on: successful operations (or bytes) per second, or the worst per-operation p99 latency. Default: the finding's objective (`p99` for `throttling` and `rate_limit`), else goodput |
 | `--max-throttle RATIO` | share of throttled requests a change may cause, e.g. `0.1%` or `0.001` |
-| `--trial DURATION` | measurement window of one trial (default `2s`, at most the run's own window) |
-| `--pairs N` | A/B pairs at most, 3 to 12 (default 6); a value outside that range is a usage error (exit 2) |
+| `--trial DURATION` | measurement window of one trial (default `1s`, lengthened to hold four operations at the run's median latency, with a note; at most the run's own window) |
+| `--pairs N` | A/B pairs at most, 3 to 12 (default 12); a value outside that range is a usage error (exit 2) |
 | `--max-duration DURATION` | wall-time budget of the whole proof, e.g. `5m` |
 | `--save FILE\|OPERATOR` | when the verdict is `improved`, write the proven change to an `op.toml` file or to `[operators.OPERATOR]` in the config file. A new file gets the operator with its `${ENV}` references and without secret values; the run's own `op.toml` (or another of the same service) is patched in place; the config file's path saves to the run's `[operators.NAME]`. Any other existing file is refused before a trial runs. The proof is saved first: a save that fails is a note |
+| `--detail` | after the lead sentence, the statistics: the verdict's interval, the pairs and the noise, the sizing, the secondary metrics, every note. "high confidence" in the lead means the whole interval is at least half the estimate; "moderate" that it is beyond chance only |
 | `--dry-run` | print the number of trials and the ETA of the whole proof, and exit (`-o json`: `schemas/prove-plan.json`) |
 | `--read-only` | refuse every write and delete (exit 5) |
 | `--max-requests N`, `--max-bytes SIZE` | send at most this many HTTP requests or body bytes, over every trial (exit 4) |
@@ -206,7 +246,7 @@ Print a profile: a stored run, or a file (`.oprobe` from `run` or from
 [`oprobe-trace`](embedding.md), or a report `.json`). Without an argument, the last run.
 Pass two or more runs or files to compare them side by side on goodput, bandwidth, latency,
 retries, throttling and stage split (`-o json`: the `run` document, `schemas/run.json`, `--detail` adds the per-API
-comparison table). The differences say what a stored prove of one of the runs expected of
+comparison table and each run's full `report`). The differences say what a stored prove of one of the runs expected of
 another that runs its proven operator, and what that run observed (`prove … expected goodput
 +30.5 % [+18.1, +44.2]; this run observed +27.0 %`): `prove --save op.toml` ends with the command
 that runs the file on the run's workload, then `show RUN last`. A trace and its reproduction: which

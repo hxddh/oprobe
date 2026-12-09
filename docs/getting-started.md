@@ -36,7 +36,7 @@ with 16 workers for 8 seconds:
         one had started its body
       next: oprobe prove 20261130-102347-bb72 tail_stragglers
   1001.7 ops/s · 56.4 MiB/s · p50 9.71ms · p99 261ms · errors 0.00%
-  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v9.12.0/docs/concepts.md#glossary
+  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v10.0.0/docs/concepts.md#glossary
 ```
 
 The brief that `run` prints has three parts:
@@ -67,24 +67,24 @@ out. It starts with the
 number of trials and the ETA of the whole proof, and prints each trial as it ends (on stderr):
 
 ```text
-prove tail_stragglers · goodput · run 20261130-102347-bb72 · prove 20261130-102358-5c1e
-6–12 trials (3–6 pairs of A and B) · ETA 57s – 1m 53s
-· A #1 : 1757.9 ops/s · p99 261ms · 0.00 % throttled
-· B #1 : 2354.5 ops/s · p99 82.2ms · 0.00 % throttled
-· A #2 : 1747.9 ops/s · p99 261ms · 0.00 % throttled
-· B #2 : 2330.5 ops/s · p99 82.2ms · 0.00 % throttled
-· A #3 : 1765.4 ops/s · p99 261ms · 0.00 % throttled
-· B #3 : 2343.0 ops/s · p99 82.1ms · 0.00 % throttled
+prove tail_stragglers · goodput · run 20261205-030601-72eb · prove 20261205-030611-2e6c
+6–24 trials (3–12 pairs of A and B) · ETA 22s – 54s
+· B #1 : 1369.9 ops/s · p99 ≥ 82.0ms · 0.00 % throttled
+· A #1 : 1044.9 ops/s · p99 ≥ 261ms · 0.00 % throttled
+· A #2 : 1041.0 ops/s · p99 ≥ 261ms · 0.00 % throttled
+· B #2 : 1379.0 ops/s · p99 ≥ 82.0ms · 0.00 % throttled
+· A #3 : 1048.0 ops/s · p99 ≥ 261ms · 0.00 % throttled
+· B #3 : 1388.0 ops/s · p99 ≥ 81.8ms · 0.00 % throttled
 ```
 
-The verdict is `improved`, `worse` (exit 3) or `inconclusive`, on the finding's objective (p99
-for `throttling` and `rate_limit`, goodput otherwise; `--objective` overrides it). Only an
-`improved` result ends with the diff:
+The verdict is `improved`, `trade_off` (improved at a cost a note names), `worse` (exit 3) or
+`inconclusive`, on the finding's objective (p99
+for `throttling` and `rate_limit`, goodput otherwise; `--objective` overrides it). One sentence
+leads, and only a proven change (`improved`, `trade_off`) ends with the diff; `--detail` adds the
+interval, the pairs, the noise and the notes between them:
 
 ```text
-improved on goodput: +35.0 %, 95 % interval [+22.2, +49.2] (3 pairs of trials, noise ±2.0 %) · lab://demo (local lab)
-secondary (not decisive; 95 % intervals): p99 -68.4 % [-70.0, -66.8] · requests/op +2.6 % [-2.4, +7.8] · bytes moved/byte +0.8 % [-4.1, +6.0] · throttled 0.00 % → 0.00 % · errors 0.00 % → 0.00 %
-note: TailCutLayer re-issues through RetryLayer: its first backoff is shortened so a cut request is retried at once; trials warm up 11.5 s because the layer ignores its first 10 s
+Set `layers.tail_cut = on`, `layers.retry.min_delay = 20ms`: goodput 1007 ops/s → 1296 ops/s, p99 -68.4 %, moderate confidence.
 + TailCutLayer::builder().safety_factor(1.5).min_samples(32).min_deadline(Duration::from_millis(50)).max_deadline(Duration::from_secs(10)).build()
 ~ RetryLayer::new().with_min_delay(Duration::from_millis(20))
 op.toml:
@@ -94,8 +94,8 @@ tail_cut = true
 ```
 
 The diff is Rust you can paste into your operator, and the same change as `op.toml`. TailCutLayer
-ignores its first 10 seconds, so its candidate trials warm up for 11.5 s: this proof took a
-minute. To prove a change of your own: `oprobe prove last --with layers.retry.jitter=on`.
+sets no deadline before its first samples, so the first candidate trial warms it up for 2 s and
+the later ones reuse it. To prove a change of your own: `oprobe prove last --with layers.retry.jitter=on`.
 
 ## 4. Open the app
 
@@ -112,7 +112,7 @@ oprobe uses the credentials your OpenDAL code would use (`AWS_*`, `~/.aws` profi
 `GOOGLE_APPLICATION_CREDENTIALS`, `AZURE_STORAGE_*`), or the options in `op.toml`.
 
 ```bash
-oprobe run s3://my-bucket/oprobe --dry-run      # the plan: requests, bytes, objects, ETA
+oprobe run s3://my-bucket/oprobe --dry-run      # the plan (requests, bytes, objects, ETA) and an access check
 oprobe run s3://my-bucket/oprobe --set options.region=eu-west-1
 ```
 
@@ -136,7 +136,7 @@ EOF
 oprobe run op.toml --preset range-reads
 ```
 
-The four presets are `small-files`, `large-objects`, `range-reads` and `list-stat`
+The six presets are `small-files`, `large-objects`, `range-reads`, `list-stat`, `lake` and `dataset`
 ([concepts](concepts.md#workload)). Several operators run one after another on the same workload
 and form one comparison: `oprobe run op.toml 'r2://bucket/x?account_id=ACCOUNT_ID'` (R2 needs the Cloudflare account id, or an endpoint).
 

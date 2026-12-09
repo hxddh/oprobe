@@ -16,6 +16,7 @@
 //! limit.) Aborting a write is cleanup, and is never charged or refused; the run's cleaner is
 //! a separate operator that this layer is not on.
 
+use opendal::Hints;
 use opendal::raw::oio;
 use opendal::raw::{
     Layer, OpCompose, OpCopy, OpCreateDir, OpList, OpPresign, OpRead, OpRename, OpRestore, OpStat,
@@ -29,7 +30,7 @@ use super::gate::Gate;
 
 /// Charges every call of the service beneath it to `gate`.
 #[derive(Clone)]
-pub struct ChargeLayer {
+pub(crate) struct ChargeLayer {
     gate: Gate,
 }
 
@@ -40,7 +41,7 @@ impl std::fmt::Debug for ChargeLayer {
 }
 
 impl ChargeLayer {
-    pub fn new(gate: Gate) -> Self {
+    pub(crate) fn new(gate: Gate) -> Self {
         Self { gate }
     }
 }
@@ -79,6 +80,10 @@ impl Service for ChargeService {
 
     fn capability(&self) -> Capability {
         self.inner.capability()
+    }
+
+    fn hints(&self) -> Hints {
+        self.inner.hints()
     }
 
     async fn create_dir(
@@ -181,10 +186,10 @@ impl Service for ChargeService {
 
 /// The entries of one list page, as an object store returns them (S3's `ListObjectsV2`
 /// default): an in-process listing is charged one request per page of this many.
-pub const LIST_PAGE: u64 = 1000;
+pub(crate) const LIST_PAGE: u64 = 1000;
 
 /// A deleter whose paths are charged, one request each.
-pub struct ChargeDeleter {
+pub(crate) struct ChargeDeleter {
     inner: oio::Deleter,
     gate: Gate,
 }
@@ -201,7 +206,7 @@ impl oio::Delete for ChargeDeleter {
 }
 
 /// A lister charged one request per page of [`LIST_PAGE`] entries.
-pub struct ChargeLister {
+pub(crate) struct ChargeLister {
     inner: oio::Lister,
     gate: Gate,
     /// Entries returned so far.
@@ -224,7 +229,7 @@ impl oio::List for ChargeLister {
 }
 
 /// A writer whose writes are charged, one request each with their bytes.
-pub struct ChargeWriter {
+pub(crate) struct ChargeWriter {
     inner: oio::Writer,
     gate: Gate,
     /// A write or copy was charged: the close is part of it.
@@ -261,7 +266,7 @@ impl oio::Write for ChargeWriter {
 }
 
 /// A reader whose reads are charged: one request each, and the bytes they return.
-pub struct ChargeReader {
+pub(crate) struct ChargeReader {
     inner: oio::Reader,
     gate: Gate,
 }

@@ -32,9 +32,9 @@
 
 | Crate | Published | Promise |
 |---|---|---|
-| `oprobe-trace` | yes, when the release has `CARGO_REGISTRY_TOKEN` | semver for the documented API; an `oprobe.trace/9` file is read by the version that wrote it, with no promise across versions |
+| `oprobe-trace` | yes, when the release has `CARGO_REGISTRY_TOKEN` | semver for the documented API; an `oprobe.trace/10` file is read by the version that wrote it, with no promise across versions |
 | `oprobe-core` | no (`publish = false`) | none: internal, documented as such |
-| `oprobe` | no (`publish = false`): release assets, or `cargo install --git` | the CLI and the JSON output are stable across 9.x; `.oprobe` / `.prove.json` files are read by the version that wrote them, with no promise across versions |
+| `oprobe` | no (`publish = false`): release assets, or `cargo install --git` | the CLI and the JSON output are stable across 10.x; `.oprobe` / `.prove.json` files are read by the version that wrote them, with no promise across versions |
 
 The crates-io job publishes `oprobe-trace` only; a version already on crates.io is skipped, so a
 re-run is safe. CI runs `cargo package -p oprobe-trace` on every pull request.

@@ -1,4 +1,4 @@
-//! A production trace as a [`Run`]: the `oprobe.trace/9` file an application writes with the
+//! A production trace as a [`Run`]: the `oprobe.trace/10` file an application writes with the
 //! embedded `oprobe-trace` layer (`Handle::save`, `Snapshot::save`), built into a report by the
 //! same builder as a run ([`super::build_run`]), and marked for what it is (design v6 §2: the
 //! workbench opens it like any other profile).
@@ -42,7 +42,7 @@ pub const OP_TRACE_FINDINGS: &[&str] = &["small_ranges", "slow_multipart", "repe
 
 /// The operator URL of the service a trace recorded (`s3://bucket/root`); `unknown://` when
 /// the file does not say (a bare `Snapshot::save`).
-pub fn operator_url(s: Option<&ServiceRecord>) -> String {
+pub(crate) fn operator_url(s: Option<&ServiceRecord>) -> String {
     let Some(s) = s else {
         return "unknown://".into();
     };
@@ -83,7 +83,11 @@ fn is_non_public_ip(ip: std::net::IpAddr) -> bool {
 /// `gcs`, Azure for `azblob`), which `oprobe run URL` finds by itself. A host that starts with
 /// the bucket's name addressed it virtual-host style: the endpoint is the rest, with
 /// `enable_virtual_host_style`.
-pub fn service_endpoint(scheme: &str, bucket: &str, endpoint: &str) -> Vec<(&'static str, String)> {
+pub(crate) fn service_endpoint(
+    scheme: &str,
+    bucket: &str,
+    endpoint: &str,
+) -> Vec<(&'static str, String)> {
     let Some((proto, rest)) = endpoint.split_once("://") else {
         return Vec::new();
     };
@@ -125,7 +129,7 @@ pub fn service_endpoint(scheme: &str, bucket: &str, endpoint: &str) -> Vec<(&'st
 /// on loopback, private, link-local or CGNAT/Tailscale addresses (a lab, MinIO, a gateway), as
 /// `http://ip:port` (`https` when the requests used TLS). `None` otherwise: a public address is
 /// taken for the service's own endpoint, which `oprobe run URL` finds by itself.
-pub fn custom_endpoint(r: &Report) -> Option<String> {
+pub(crate) fn custom_endpoint(r: &Report) -> Option<String> {
     if let Some(e) = r.spec.profile.operator.options.get("endpoint") {
         return Some(e.clone());
     }
@@ -151,7 +155,7 @@ pub fn custom_endpoint(r: &Report) -> Option<String> {
 /// s3://bucket/root`, with `--set options.endpoint=…` when the requests went to a custom
 /// endpoint, then [`reproduction`]'s settings: `--preset`, `-c`, `--object-size` and the
 /// other keys as `--set`); `None` when the file does not name the service.
-pub fn run_command(r: &Report) -> Option<String> {
+pub(crate) fn run_command(r: &Report) -> Option<String> {
     let (url, sets) = reproduction(r)?;
     let mut c = format!("oprobe run {}", super::spec::shell_quote(&url));
     for (key, value) in sets {
@@ -185,7 +189,7 @@ pub fn run_command(r: &Report) -> Option<String> {
 ///   `repeated_reads`): the keys it read, and the share its hottest took.
 ///
 /// `None` when the file does not name the service.
-pub fn reproduction(r: &Report) -> Option<(String, Vec<(&'static str, String)>)> {
+pub(crate) fn reproduction(r: &Report) -> Option<(String, Vec<(&'static str, String)>)> {
     let url = &r.spec.operator_ref;
     if url.is_empty() || url.starts_with("unknown://") {
         return None;
@@ -509,7 +513,7 @@ const MAX_ROW_BYTES: u64 = 1 << 50;
 /// Check that every value of a trace file is in range: finite, non-negative where it must be,
 /// and within sane bounds, so building the report cannot overflow or panic. The error names
 /// the first value out of range.
-pub fn validate(s: &Snapshot, rows: &crate::trace::TraceRows) -> Result<(), String> {
+pub(crate) fn validate(s: &Snapshot, rows: &crate::trace::TraceRows) -> Result<(), String> {
     if !(s.elapsed_s.is_finite() && (0.0..=MAX_ELAPSED_S).contains(&s.elapsed_s)) {
         return Err(format!(
             "snapshot.elapsed_s = {} is not a duration between 0 and {MAX_ELAPSED_S} s",
@@ -595,7 +599,10 @@ fn check_value(at: &str, v: &serde_json::Value) -> Result<(), String> {
 
 /// Build the run of a trace file `path` (already read). Fails, as a usage error, on a file
 /// whose values are out of range ([`validate`]).
-pub fn trace_run(mut file: TraceFile, path: &Path) -> Result<Run, crate::errors::OprobeError> {
+pub(crate) fn trace_run(
+    mut file: TraceFile,
+    path: &Path,
+) -> Result<Run, crate::errors::OprobeError> {
     let has_rows = file.has_rows();
     let rows = file.take_rows();
     validate(&file.snapshot, &rows).map_err(|why| {
@@ -726,8 +733,7 @@ pub fn trace_run(mut file: TraceFile, path: &Path) -> Result<Run, crate::errors:
         f.remedy.next = Some(next_command(&file_ref, run_cmd.as_deref(), f));
     }
     run.report.findings = findings;
-    let breached = !run.report.verdict.sla.passed;
-    super::build::finish(&mut run, breached);
+    super::build::finish(&mut run);
     for f in &mut run.report.findings {
         if f.code == "invalid_run" {
             f.remedy.next = Some(format!("oprobe show {file_ref} --detail"));

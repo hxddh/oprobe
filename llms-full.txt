@@ -64,16 +64,14 @@ each with its remedy as an `op.toml` path, and the next command:
         one had started its body
       next: oprobe prove 20261130-102347-bb72 tail_stragglers
   1001.7 ops/s · 56.4 MiB/s · p50 9.71ms · p99 261ms · errors 0.00%
-  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v9.12.0/docs/concepts.md#glossary
+  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v10.0.0/docs/concepts.md#glossary
 ```
 
 `prove last` runs trials of the current operator (A) and of the remedy (B), interleaved, and ends
-with the diff (this run took 31 s):
+with one sentence and the diff (this run took 22 s; `--detail` adds the statistics):
 
 ```text
-improved on goodput: +35.0 %, 95 % interval [+22.2, +49.2] (3 pairs of trials, noise ±2.0 %) · lab://demo (local lab)
-secondary (not decisive; 95 % intervals): p99 -68.4 % [-70.0, -66.8] · requests/op +2.6 % [-2.4, +7.8] · bytes moved/byte +0.8 % [-4.1, +6.0] · throttled 0.00 % → 0.00 % · errors 0.00 % → 0.00 %
-note: TailCutLayer re-issues through RetryLayer: its first backoff is shortened so a cut request is retried at once; trials warm up 11.5 s because the layer ignores its first 10 s
+Set `layers.tail_cut = on`, `layers.retry.min_delay = 20ms`: goodput 1007 ops/s → 1296 ops/s, p99 -68.4 %, moderate confidence.
 + TailCutLayer::builder().safety_factor(1.5).min_samples(32).min_deadline(Duration::from_millis(50)).max_deadline(Duration::from_secs(10)).build()
 ~ RetryLayer::new().with_min_delay(Duration::from_millis(20))
 op.toml:
@@ -90,7 +88,7 @@ oprobe run op.toml --preset range-reads           # your operator, a parquet-lik
 oprobe run s3://a/x r2://b/x fs:///nvme/x         # several operators, one workload: a race
 ```
 
-Writes go under a fresh `oprobe-run-<id>/` prefix and are cleaned up; `--dry-run` prints the plan,
+Writes go under a fresh `oprobe-run-<id>/` prefix and are cleaned up; `--dry-run` prints the plan and checks access (list, write and delete a 1-byte probe),
 `--read-only` refuses every write, and `--max-requests/--max-bytes/--max-duration` are hard budgets
 (for `prove`, `--max-duration` is the wall-time budget of the whole proof).
 
@@ -127,14 +125,17 @@ operators renders as Rust and as TOML. [The reference →](docs/operator.md)
 | `key_limit` | a hot prefix or key | the key layout (advice, not a layer) |
 | `bandwidth_cap` | a bytes-per-second ceiling | `layers.throttle.bandwidth` on a capped uplink (writes); on a capped downlink not a layer |
 | `tail_stragglers` | a few very slow server responses | `layers.tail_cut` |
-| `hung_requests` | requests that never finish | `layers.timeout.io` |
+| `hung_requests` | requests that never finish | `layers.timeout.io`, plus a short `layers.retry.min_delay` |
 | `small_ranges` | many small range reads | `read.gap` / `read.concurrent` |
-| `slow_multipart` | multipart uploads that crawl | `write.chunk` / `write.concurrent` |
-| `repeated_reads` | the same bytes read again and again | `layers.cache` (`FoyerLayer`) |
-| `cold_connections` | handshakes on the critical path, HTTP version | `http.keep_alive` / `http.version` |
+| `slow_multipart` | multipart uploads that crawl, or a large write in one PUT | `write.concurrent`; for one PUT `write.chunk` with `write.concurrent` |
+| `repeated_reads` | the same bytes read again and again | `layers.cache` (`CacheLayer`) |
+| `metadata_cost` | listings in small pages, a stat before every read | `list.limit`; skipping the stat is the application's (not a layer) |
+| `cold_connections` | handshakes on the critical path, HTTP version | `http.keep_alive` / `http.version` (a service that closes connections: not a layer) |
 | `client_bound` | your process is the bottleneck | none in storage; reported as such |
 | `errors` | 5xx or lost connections that retries recovered | `layers.retry.min_delay`, plus `layers.retry.jitter` |
 | `errors` | writes larger than `layers.throttle.burst`, refused by `ThrottleLayer` | raise `layers.throttle.burst` |
+| `errors` | requests cut by the operator's own timeout | `layers.timeout.io` (or `layers.timeout.op`) |
+| `errors` | transient failures no retry recovered | `layers.retry`, or `layers.retry.max_times` |
 | `errors` | other failures that reached the application | none: fix their cause (`show RUN --by api`) |
 
 `run` names the remedy; only `prove` puts a number on it.
@@ -145,7 +146,7 @@ Add one layer to your own operator and save a profile the workbench opens like a
 
 ```toml
 [dependencies]
-oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v9.12.0" }   # not on crates.io yet
+oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v10.0.0" }   # not on crates.io yet
 ```
 
 ```rust
@@ -181,7 +182,7 @@ shared storage varies from run to run, so gate on one with care. Two patterns:
 ```sh
 # Stop when a profile is critical.
 oprobe run s3://bucket/bench --existing data/ --max-requests 20000 -o json \
-  | jq -e '.runs[0].report.verdict.level != "critical"'
+  | jq -e '.runs[0].brief.verdict.level != "critical"'
 # Stop when a change makes the operator worse: prove exits 3.
 oprobe prove last --with layers.retry.max_times=5 --max-duration 5m -o json > prove.json
 ```
@@ -193,7 +194,7 @@ oprobe prove last --with layers.retry.max_times=5 --max-duration 5m -o json > pr
 | macOS / Linux | `curl -fsSL https://github.com/hxddh/oprobe/releases/latest/download/install.sh \| sh` (`-s -- --cli` for the CLI without the app) |
 | Windows | `irm https://github.com/hxddh/oprobe/releases/latest/download/install.ps1 \| iex` or the `.msi` |
 | Debian / Ubuntu, Fedora / RHEL | `.deb` / `.rpm` from the release page |
-| Rust (from source) | `cargo install --locked --git https://github.com/hxddh/oprobe --tag v9.12.0 oprobe` (`--no-default-features --features cli` for the CLI only, `--features gui` for native windows on Linux) |
+| Rust (from source) | `cargo install --locked --git https://github.com/hxddh/oprobe --tag v10.0.0 oprobe` (`--no-default-features --features cli` for the CLI only, `--features gui` for native windows on Linux) |
 
 The macOS and Windows packages are **not code-signed**: the first open needs one confirmation
 ([how](docs/install.md#first-open-of-unsigned-packages)). Every asset has a SHA-256 in `SHA256SUMS`
@@ -247,7 +248,7 @@ with 16 workers for 8 seconds:
         one had started its body
       next: oprobe prove 20261130-102347-bb72 tail_stragglers
   1001.7 ops/s · 56.4 MiB/s · p50 9.71ms · p99 261ms · errors 0.00%
-  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v9.12.0/docs/concepts.md#glossary
+  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v10.0.0/docs/concepts.md#glossary
 ```
 
 The brief that `run` prints has three parts:
@@ -278,24 +279,24 @@ out. It starts with the
 number of trials and the ETA of the whole proof, and prints each trial as it ends (on stderr):
 
 ```text
-prove tail_stragglers · goodput · run 20261130-102347-bb72 · prove 20261130-102358-5c1e
-6–12 trials (3–6 pairs of A and B) · ETA 57s – 1m 53s
-· A #1 : 1757.9 ops/s · p99 261ms · 0.00 % throttled
-· B #1 : 2354.5 ops/s · p99 82.2ms · 0.00 % throttled
-· A #2 : 1747.9 ops/s · p99 261ms · 0.00 % throttled
-· B #2 : 2330.5 ops/s · p99 82.2ms · 0.00 % throttled
-· A #3 : 1765.4 ops/s · p99 261ms · 0.00 % throttled
-· B #3 : 2343.0 ops/s · p99 82.1ms · 0.00 % throttled
+prove tail_stragglers · goodput · run 20261205-030601-72eb · prove 20261205-030611-2e6c
+6–24 trials (3–12 pairs of A and B) · ETA 22s – 54s
+· B #1 : 1369.9 ops/s · p99 ≥ 82.0ms · 0.00 % throttled
+· A #1 : 1044.9 ops/s · p99 ≥ 261ms · 0.00 % throttled
+· A #2 : 1041.0 ops/s · p99 ≥ 261ms · 0.00 % throttled
+· B #2 : 1379.0 ops/s · p99 ≥ 82.0ms · 0.00 % throttled
+· A #3 : 1048.0 ops/s · p99 ≥ 261ms · 0.00 % throttled
+· B #3 : 1388.0 ops/s · p99 ≥ 81.8ms · 0.00 % throttled
 ```
 
-The verdict is `improved`, `worse` (exit 3) or `inconclusive`, on the finding's objective (p99
-for `throttling` and `rate_limit`, goodput otherwise; `--objective` overrides it). Only an
-`improved` result ends with the diff:
+The verdict is `improved`, `trade_off` (improved at a cost a note names), `worse` (exit 3) or
+`inconclusive`, on the finding's objective (p99
+for `throttling` and `rate_limit`, goodput otherwise; `--objective` overrides it). One sentence
+leads, and only a proven change (`improved`, `trade_off`) ends with the diff; `--detail` adds the
+interval, the pairs, the noise and the notes between them:
 
 ```text
-improved on goodput: +35.0 %, 95 % interval [+22.2, +49.2] (3 pairs of trials, noise ±2.0 %) · lab://demo (local lab)
-secondary (not decisive; 95 % intervals): p99 -68.4 % [-70.0, -66.8] · requests/op +2.6 % [-2.4, +7.8] · bytes moved/byte +0.8 % [-4.1, +6.0] · throttled 0.00 % → 0.00 % · errors 0.00 % → 0.00 %
-note: TailCutLayer re-issues through RetryLayer: its first backoff is shortened so a cut request is retried at once; trials warm up 11.5 s because the layer ignores its first 10 s
+Set `layers.tail_cut = on`, `layers.retry.min_delay = 20ms`: goodput 1007 ops/s → 1296 ops/s, p99 -68.4 %, moderate confidence.
 + TailCutLayer::builder().safety_factor(1.5).min_samples(32).min_deadline(Duration::from_millis(50)).max_deadline(Duration::from_secs(10)).build()
 ~ RetryLayer::new().with_min_delay(Duration::from_millis(20))
 op.toml:
@@ -305,8 +306,8 @@ tail_cut = true
 ```
 
 The diff is Rust you can paste into your operator, and the same change as `op.toml`. TailCutLayer
-ignores its first 10 seconds, so its candidate trials warm up for 11.5 s: this proof took a
-minute. To prove a change of your own: `oprobe prove last --with layers.retry.jitter=on`.
+sets no deadline before its first samples, so the first candidate trial warms it up for 2 s and
+the later ones reuse it. To prove a change of your own: `oprobe prove last --with layers.retry.jitter=on`.
 
 ## 4. Open the app
 
@@ -323,7 +324,7 @@ oprobe uses the credentials your OpenDAL code would use (`AWS_*`, `~/.aws` profi
 `GOOGLE_APPLICATION_CREDENTIALS`, `AZURE_STORAGE_*`), or the options in `op.toml`.
 
 ```bash
-oprobe run s3://my-bucket/oprobe --dry-run      # the plan: requests, bytes, objects, ETA
+oprobe run s3://my-bucket/oprobe --dry-run      # the plan (requests, bytes, objects, ETA) and an access check
 oprobe run s3://my-bucket/oprobe --set options.region=eu-west-1
 ```
 
@@ -347,7 +348,7 @@ EOF
 oprobe run op.toml --preset range-reads
 ```
 
-The four presets are `small-files`, `large-objects`, `range-reads` and `list-stat`
+The six presets are `small-files`, `large-objects`, `range-reads`, `list-stat`, `lake` and `dataset`
 ([concepts](concepts.md#workload)). Several operators run one after another on the same workload
 and form one comparison: `oprobe run op.toml 'r2://bucket/x?account_id=ACCOUNT_ID'` (R2 needs the Cloudflare account id, or an endpoint).
 
@@ -394,7 +395,7 @@ feature.
 
 ## Workload
 
-A workload is an OpenDAL access pattern. Four presets cover the common ones:
+A workload is an OpenDAL access pattern. Six presets cover the common ones:
 
 | Preset | What it does | Default dataset |
 |---|---|---|
@@ -402,6 +403,8 @@ A workload is an OpenDAL access pattern. Four presets cover the common ones:
 | `large-objects` | multipart writes (80 %) and full reads (20 %) | 2 × 32 MiB |
 | `range-reads` | parquet-like: a stat, the footer, then vectored column-chunk ranges | 8 × 16 MiB |
 | `list-stat` | lists (40 %) and stats (60 %) over a partitioned prefix | 512 × 4 KiB in 16 partitions |
+| `lake` | a table in a lake: parquet scans with the footer by suffix range (60 %), manifest stats (25 %) and 16 KiB manifest reads (15 %) | 16 × 16 MiB in 4 partitions |
+| `dataset` | a training scan: whole reads, every file once per epoch in a shuffled order (`--set access=shuffle` unless another is given) | 128 × 2 MiB |
 
 Shape it with `-c/--concurrency`, `-d/--duration`, `--objects`, `--object-size`, `--rate`
 (open loop: operations start on a schedule and latency counts from the intended start, so a slow
@@ -502,6 +505,12 @@ measured). The remedy of `errors` follows what failed:
 - writes that OpenDAL's `ThrottleLayer` refused because they are larger than
   `layers.throttle.burst` (they fail as rate-limited with no 429/503 from the service): raise
   the burst to at least the largest write;
+- requests the operator's own `TimeoutLayer` cut while the service was still answering (they
+  fail as `timeout`): raise the shorter of `layers.timeout.io` and `layers.timeout.op`, which
+  prove sizes upward from the one that fired (a run that failed more than 1 % of its operations
+  is `invalid_run` first: correct the timeout and run again);
+- transient failures that reached the application because no `RetryLayer` sent them again
+  (`layers.retry`) or its attempts ran out (`layers.retry.max_times`, sized by prove);
 - anything else (credentials, permissions, the endpoint): not a layer.
 
 ## Remedy
@@ -533,10 +542,10 @@ large a limit should be or how much it would help; claiming so would be a guess.
    when the wall-time budget (`--max-duration`) would be exceeded. A trial that ends throttled
    is followed by a short cool-down, so the next trial (often the other side) does not start
    against a limit the last one drained.
-4. **Decide**: `improved`, `worse` (exit 3) or `inconclusive` on the objective: **goodput**
+4. **Decide**: `improved`, `trade_off`, `worse` (exit 3) or `inconclusive` on the objective: **goodput**
    (successful operations per second) or **p99**. By default it is the finding's: p99 for
    `throttling` and `rate_limit`, goodput for the others. The verdict is whether the
-   objective's interval excludes no change, and nothing else:
+   objective's interval excludes no change, after the gates below:
    - The estimate is the mean of the paired log ratios (B over A, pair by pair), taken as the
      mean of the `AB` pairs' mean and the `BA` pairs' mean. An effect of the order itself (the
      second trial of a pair running warmer, or against a refilled limit) cancels in it.
@@ -564,6 +573,9 @@ large a limit should be or how much it would help; claiming so would be a guess.
      fail fast lower a p99, and that is no improvement. A pair in which a trial has no
      objective at all (no successful operation, nothing measured) is not judged, and ends
      the proof.
+   - **An improvement states its cost.** When the other performance metric (goodput for a
+     p99 objective, the p99 for a goodput one) regresses beyond its own interval, the verdict
+     is `trade_off`, with a note naming the cost ("goodput −21.7 % [−25.5 %, −17.8 %]").
    - **A p99 needs enough operations.** The p99 of a trial is one order statistic: its
      resolution is the spread of the latencies at the ranks 0.99·n ± 2·√(0.0099·n) of the
      trial's n operations, and the noise floor is never below it. When those latencies
@@ -628,8 +640,9 @@ concurrent_limit = { http = 24 }                    # ConcurrentLimitLayer
 retry = { max_times = 3, jitter = true, min_delay = "50ms", max_delay = "5s" }   # RetryLayer
 timeout = { op = "30s", io = "10s" }                # TimeoutLayer
 tail_cut = { percentile = 95 }                      # TailCutLayer
+aimd = { max_rate = 500 }                           # AimdLayer
 throttle = { bandwidth = "100MiB", burst = "16MiB" }  # ThrottleLayer
-cache = { memory = "256MiB" }                       # FoyerLayer (in-memory)
+cache = { memory = "256MiB" }                       # CacheLayer (in-memory foyer)
 [read]
 chunk = "8MiB"
 concurrent = 4
@@ -678,8 +691,9 @@ OpenDAL recommends:
 | `retry` | `RetryLayer` | `max_times` (3), `jitter` (false), `min_delay` ("1s"), `max_delay` ("60s"), `factor` (2.0) |
 | `timeout` | `TimeoutLayer` | `op`: one operation ("60s"); `io`: one read or write call ("10s") |
 | `tail_cut` | `TailCutLayer` | cancel and re-issue requests slower than `percentile` (95, within 50..99) of the recent latencies × `safety_factor` (1.5, within 1..5), once `min_samples` (32) latencies are recorded within `window` ("60s", at most 120 s); the deadline is clamped to `min_deadline` ("50ms") .. `max_deadline` (unset: the shorter of `layers.timeout.op` and `layers.timeout.io`, the timeouts that sever the same calls, so the ceiling is one the layer can reach; 60 s without the timeout layer). These defaults are oprobe's, not OpenDAL's (1.3, 200, "500ms", "30s"); generated Rust spells out every value that differs from OpenDAL's, so pasted code behaves as measured |
+| `aimd` | `AimdLayer` | request rates that follow the service's throttling: each category (reads and stats, writes, deletes, lists) has a token bucket whose rate is halved after a second with a 429 or 503 and raised by `additive_increment` (300) after a busy second without one, within `min_rate` (1) .. `max_rate` (5000) requests per second; `burst` (100) requests are admitted at once. The defaults are OpenDAL's. No finding proposes it: on `lab://ratelimit` (a fixed 100 requests/s) it ran at 38 operations/s where the sized `concurrent_limit.http` ran at 71; prove it for a quota that moves with `--with layers.aimd=on` |
 | `throttle` | `ThrottleLayer` | `bandwidth` ("100MiB" per second), `burst` ("16MiB") |
-| `cache` | `FoyerLayer` over an in-memory foyer cache, each entry weighed by its size | `memory` ("256MiB" of cached data): any object no larger than `memory` is cached whole; a larger one is read through |
+| `cache` | `CacheLayer` over the `foyer` service, an in-memory foyer cache with each entry weighed by its size | `memory` ("256MiB" of cached data): a read caches the aligned 1 MiB chunks it touches |
 
 ### The order of the stack
 
@@ -687,7 +701,7 @@ The layers are stacked in one fixed order, whatever the order of the keys. A cal
 from the outside in:
 
 ```text
-cache → retry → throttle → concurrent_limit → tail_cut → timeout → service
+cache → retry → throttle → aimd → concurrent_limit → tail_cut → timeout → service
 ```
 
 The operator oprobe measures and the Rust it generates are both built from this one list, so
@@ -699,6 +713,10 @@ pasted code stacks the layers exactly as they were measured.
 - **Waiting for an operation permit is not timed.** `concurrent_limit` is outside both timers: a
   call that queues for `operations` neither runs into a timeout nor counts as a slow call that
   `tail_cut` would cut and re-issue into the same queue.
+- **`aimd` sees every attempt.** It is inside `retry` and `throttle`, as OpenDAL asks: each
+  retried attempt is admitted again, its 429 or 503 cuts the rate, and a bandwidth throttle's
+  own `rate_limited` errors do not. Its token is taken in the HTTP transport, before the HTTP
+  permit of `concurrent_limit.http`; the profile shows the wait as queue time.
 - **A throttled write waits before it takes a permit.** `throttle` is outside the limiter and the
   timers, so its wait is neither a held permit nor a slow call.
 - **A write larger than `throttle.burst` fails; it does not wait.** `ThrottleLayer` refuses a
@@ -722,40 +740,33 @@ Two things OpenDAL's design leaves as they are:
 
 ### The cache
 
-`cache = { memory = "256MiB" }` is one byte budget. The foyer cache behind it has a single
-shard, weighs each entry by its object's size and admits any object no larger than `memory`;
-`FoyerLayer` gets the same size limit, so a larger object is read through with ordinary ranged
-requests and is never fetched or buffered whole. (Foyer's default of 8 shards splits the budget
-by key hash: an object above an eighth of it could not be cached, and a budget that covers the
-objects read still evicted whenever one shard filled first.) The generated Rust builds the
-same cache: `.with_shards(1)`, the weighter, and `.with_size_limit(..=memory)`.
+`cache = { memory = "256MiB" }` is one byte budget. OpenDAL 0.60's `CacheLayer` stores what it
+caches in another operator; oprobe gives it the `foyer` service over an in-memory foyer cache
+with a single shard, each entry weighed by its size. (Foyer's default of 8 shards splits the
+budget by key hash, and a budget that covers the chunks read still evicts whenever one shard
+fills first.) The generated Rust builds the same cache: `Foyer::new().cache(..)` with
+`.with_shards(1)` and the weighter, under `CacheLayer::new`.
 
-What `FoyerLayer` costs, as OpenDAL 0.59 implements it:
+What `CacheLayer` does, as OpenDAL 0.60 implements it:
 
-- **A ranged read caches the whole object.** The first read of an object, of any range, fetches
-  the object whole and keeps it; later reads are slices of it. A cache therefore pays off for
-  objects that are read again, and costs more than it saves for a few small ranges of large
-  objects.
-- **A `HEAD` before every read that misses.** The layer asks for the object's size first. An
-  object larger than `memory` is then read through, and the next read of it asks again: one
-  extra `HEAD` per read of an oversize object.
-- **A write is buffered until it is closed.** A write through the layer is also kept in memory,
-  up to `memory`, and enters the cache when the writer closes. A writer of a larger object
-  stops buffering once it passes `memory`.
-- **Nothing expires.** An entry stays until the budget evicts it. An object that another client
-  changes or deletes is served from the cache as it was.
+- **It caches chunks, not objects.** A read fetches and keeps the aligned 1 MiB chunks it
+  touches (a budget under 1 MiB is its own chunk size). A small range of a large object costs
+  one chunk, and later reads of the same bytes are served from memory. (9.x's `FoyerLayer`
+  fetched the whole object on its first read.)
+- **Only objects with an identity are cached.** The source must return an etag, a version, or
+  a modification time with a length: S3, GCS and Azure do. Reads of a service without one (the
+  `memory` service) pass through.
+- **Metadata is trusted for a minute.** A change written by another process is seen once the
+  cached metadata expires (60 s). A write, delete or rename through the same operator
+  invalidates the path at once.
+- **Concurrent misses share one fetch.** Reads of a chunk that is being fetched wait for it;
+  the profile counts them as misses (they waited on the backend).
+- **The budget also holds the metadata entries.** `prove` sizes a quarter of headroom.
 
-`prove` sizes `memory` from the distinct objects the run read, with a quarter of headroom, up to
-1 GiB. It sizes no cache at all, and says why, when the largest object read is above 1 GiB, or
-when the reads are ranges of objects that hold more bytes than the run read of them: the layer
-would fetch more than it could save. `--with layers.cache.memory=SIZE` still tests any cache.
-
-**Known issue (OpenDAL 0.59, versioned buckets): a stale read after a write.** The layer keys a
-written object by the version the service returns for the write, and an ordinary read by no
-version. On a bucket with versioning on, an object that was read, then overwritten through the
-same operator, is still served as it was before the write, until the old entry is evicted. On a
-bucket without versioning the write replaces the entry. Do not put `cache` on an operator that
-overwrites objects it also reads in a versioned bucket.
+`prove` sizes `memory` from the chunks the run's reads touched, with a quarter of headroom, up
+to 1 GiB. It sizes no cache at all, and says why, when one object read is above 1 GiB: an
+in-memory cache that size streams the object through and keeps none of it.
+`--with layers.cache.memory=SIZE` still tests any cache.
 
 ## `[read]` and `[write]`
 
@@ -768,6 +779,14 @@ The options of `read_with` / `reader_with` and `writer_with`; unset means OpenDA
 | `read.gap` | merge ranges closer than this into one request |
 | `write.chunk` | multipart part size (OpenDAL clamps it to the service's limits; the profile shows the effective value). Unset, OpenDAL fixes no part size: it buffers up to the service's minimum and sends each write as it comes, so the parts are as large as the caller's writes, and the profile shows the parts that were uploaded |
 | `write.concurrent` | parts uploaded at once |
+
+## `[list]`
+
+`lister_with(path)` options (unset: OpenDAL's default, the service's own page).
+
+| Key | Meaning |
+|---|---|
+| `list.limit` | keys per page; every page is a request |
 
 ## `[http]`
 
@@ -787,7 +806,7 @@ OpenDAL's HTTP transport (`ReqwestTransport`, installed with
 `--set PATH=VALUE` (repeatable) changes one value of the operator before a run; `prove --with`
 takes the same paths. The paths: `url`, `options.KEY`, `layers.NAME` (`on`/`off`),
 `layers.NAME.FIELD`, `read.chunk`, `read.concurrent`, `read.gap`, `write.chunk`,
-`write.concurrent`, `http.version`, `http.keep_alive`, `http.proxy`, `http.ca_cert`,
+`write.concurrent`, `list.limit`, `http.version`, `http.keep_alive`, `http.proxy`, `http.ca_cert`,
 `http.insecure`. `none` removes an optional value, except for `http.proxy`, where it means no proxy
 (`unset` goes back to the environment's).
 
@@ -885,7 +904,7 @@ oprobe lab   [SCENARIO]    # a local S3 with faults
 
 | Flag | Meaning |
 |---|---|
-| `-o, --output text\|json` | the result on stdout as text (default) or one JSON document (env `OPROBE_OUTPUT`); logs and progress always go to stderr |
+| `-o, --output text\|json` | the result on stdout as text (default) or one JSON document (env `OPROBE_OUTPUT`); logs and progress always go to stderr. Every JSON result ends with `next` (each step a `title`, the `cli` line quoted for a POSIX shell, and the same command as `argv` to run without one) and `warnings` |
 | `--color auto\|always\|never` | colors (default: `[defaults] color` in the config file, else `auto`; `NO_COLOR` is honoured) |
 | `-q, --quiet` | no progress or informational messages on stderr |
 | `--non-interactive` | never prompt or redraw (implied when stdin or stdout is not a terminal) |
@@ -898,19 +917,38 @@ oprobe lab   [SCENARIO]    # a local S3 with faults
 Profile one or more operators on the same workload. Several operators run one after another on
 the same workload and form one comparison. Prints the brief: the verdict, at most three findings
 with their remedy, and the next command. The run is saved; `-o json` prints the runs, each
-with its report, and the comparison when there are several (`schemas/run.json`; the report alone
-is `schemas/report.json`).
+with its `brief`, and the comparison when there are several (`schemas/run.json`). The brief holds
+the target, the verdict, the key numbers and every finding: its cause, its remedy's operator path
+(`remedy.path`, `remedy.with`; prove sizes the value) and its next step (`next.cli`,
+`next.argv`). `--detail` adds each run's full `report` (`schemas/report.json`, as `show -o json`).
 
 `OPERATOR` is a URL (`s3://bucket/prefix`, `lab://demo`, `fs:///tmp/x`, `memory://`) or an
 operator file ([`op.toml`](operator.md), the recommended way to describe your operator). A name
 from the config file's `[operators.NAME]` also works. A URL's path is the root, percent-decoded
 (`s3://bucket/my%20data` is the prefix `my data`); a `?root=` beside a path is refused.
 
+**The loop in one command**
+
+| Flag | Meaning |
+|---|---|
+| `--detail` | the whole profile instead of the brief, as `show RUN --detail` (`-o json`: each run's full `report` beside its brief) |
+| `--prove` | after the run, prove the remedy of its first provable finding (the finding its `next` names) with the defaults of [`prove`](#oprobe-prove-run-finding), and print the proof and the diff; one operator only (exit 2 for several). The exit code is the proof's. With nothing to prove, a warning says so and the run stands alone. `-o json` prints one document: the run set with the proof as its `prove` |
+
+In a terminal, a plain `run` whose run has a provable finding asks "prove it now? [Y/n]" after
+the brief (not with `--non-interactive`, `-q` or `-o json`).
+
+**The loop's end.** A run of an operator that a stored prove proved (`improved` or `trade_off`),
+on the workload of the prove's baseline run, is checked against the proof: "verified: matches the
+proof" (inside the proven interval) or "better than the proof", and no further prove is
+suggested; "short of the proof by N points" otherwise. `-o json`: the run's `verified`
+(`prove_id`, `baseline_run_id`, `objective`, `expected`, `observed_ratio`, `held`: `within`,
+`beyond` or `short`, and `short_by_ratio`).
+
 **Workload** ([concepts](concepts.md#workload))
 
 | Flag | Meaning |
 |---|---|
-| `--preset NAME` | `small-files` (default), `large-objects`, `range-reads`, `list-stat` |
+| `--preset NAME` | `small-files` (default), `large-objects`, `range-reads`, `list-stat`, `lake` (parquet scans, manifest stats and reads), `dataset` (each file read once per epoch, shuffled) |
 | `-c, --concurrency N` | concurrent operations |
 | `-d, --duration DURATION` | the measurement window (`30s`, `2m`) |
 | `--objects N` | dataset objects to generate |
@@ -924,11 +962,15 @@ from the config file's `[operators.NAME]` also works. A URL's path is the root, 
 
 | Flag | Meaning |
 |---|---|
-| `--dry-run` | print the plan (requests, bytes, objects written and deleted, ETA, budgets; a warning when it would spend one) and exit (`-o json`: `schemas/plan.json`) |
+| `--dry-run` | print the plan (requests, bytes, objects written and deleted, ETA, budgets; a warning when it would spend one) and check access with the requests a run opens with: list one key, then write and delete a 1-byte probe under the run prefix (no write with `--read-only`). Nothing is stored. A target that refuses the check exits with the error the run would fail with (`plans[].access.error`; `-o json`: `schemas/plan.json`) |
 | `--read-only` | refuse every write and delete (exit 5) |
 | `--max-requests N` | send at most this many HTTP requests to the target (calls, for `fs://` and `memory://`), retries and the dataset upload included; the next one is not sent (exit 4) |
 | `--max-bytes SIZE` | transfer at most this many body bytes, up and down, e.g. `10GiB`; a request body that does not fit is not sent, a download is cut where it crosses the budget, and a dataset larger than the budget is refused before it is uploaded (exit 4) |
-| `--max-duration DURATION` | stop after this much wall time, e.g. `5m` (exit 4) |
+| `--max-duration DURATION` | stop after this much wall time, e.g. `5m` (exit 4). The first run on real storage (not `lab://`, `memory://` or `fs://`; no run of that target stored) with no budget given, by flag or `[defaults.budgets]`, gets one: twice the plan's ETA, at least the ETA plus a minute, with a warning. Requests and bytes stay uncapped: a closed loop's count grows with the service's speed |
+
+A budget too small for the run is refused before anything is sent (exit 4), with the size it
+needs: a duration budget shorter than the warmup and a second of the window, a dataset upload
+that alone would spend the request budget, or a dataset larger than the byte budget.
 
 A budget that stops a run cuts what is in flight, aborts the multipart uploads it interrupted,
 saves the partial run and cleans up. Budgets cover the whole command: every operator of the
@@ -937,6 +979,7 @@ config file sets defaults. Ctrl-C, SIGTERM and SIGHUP stop a run the same way (e
 
 ```bash
 oprobe run s3://bucket/oprobe
+oprobe run lab://throttle --prove
 oprobe run op.toml --preset range-reads -c 16 -d 1m
 oprobe run s3://a/x 'r2://b/x?account_id=ACCOUNT_ID' --set layers.concurrent_limit.http=32
 oprobe run prod --existing data/2026/ --max-requests 50000
@@ -954,9 +997,15 @@ the top finding's remedy in about a minute.
 A/B-test a change of a run's operator. The change is the remedy of `FINDING` (default: the top
 finding), or `--with`. When the remedy has a size, short trials pick it first. Then the current
 operator and the changed one run interleaved until a sequential test decides on the objective, or
-the budget ends. Prints the verdict with its evidence and, when it is `improved`, the proven layer
-diff (Rust and TOML); otherwise it prints `change not proven: …` and no code to paste (the JSON
-keeps the diff). `-o json` prints the prove result (`schemas/prove.json`). Exit 3 when the change
+the budget ends. One sentence leads, in plain words: the change, the objective from A to B, the
+other metric and how sure ("Set `layers.concurrent_limit.http = 8`: p99 ≥ 252ms → 64.0ms, goodput
+unchanged, high confidence."), or why the operator stays as it is. `--detail` adds the statistics
+after it: the verdict with its 95 % interval, the pairs and the noise, the sizing, the secondary
+metrics and every note (`oprobe show PROVE_ID` prints them too). Then, when the change is proven
+(`improved`, `trade_off`), the layer diff (Rust and TOML); otherwise `change not proven: …` and no
+code to paste (the JSON keeps the diff). For agents, the JSON carries the lead as `lead` and the
+change typed as `settings` (`[{"path": "layers.concurrent_limit.http", "value": 8}]`: numbers
+and booleans as such), beside `diff`. `-o json` prints the prove result (`schemas/prove.json`). Exit 3 when the change
 is worse on the objective.
 
 The proof is made of **trials**: short runs of the current operator (A) and the changed one (B),
@@ -978,13 +1027,22 @@ Sizing follows the same bound. A remedy for throttling (`throttling`, `rate_limi
 among the values whose trials stay within `--max-throttle`; any other remedy among the values
 that add no more than `--max-throttle` to what the run already had. When no value qualifies,
 the least throttled one is tested and a note says so ("no value met --max-throttle"); the rule
-above still decides the verdict.
+above still decides the verdict. A trial is over `--max-throttle` only beyond chance (as the
+rule above judges): a few throttled answers in a 1 s trial do not refuse its value.
 
 The same holds for failures, on either objective: a changed operator whose operations fail more
 than the run allows (1 %), and more than the current operator's, is `inconclusive` with a note
 (a timeout that fails the slow operations lowers the p99 and improves nothing). A pair in which
 a trial has no objective to compare (no successful operation, or nothing measured) is not
 judged: the proof stops there and a note says so.
+
+An improvement that costs the other performance metric is a `trade_off` (exit 0), with a note
+naming the cost: on a p99 objective, goodput fell beyond its own interval; on a goodput
+objective, the p99 rose beyond its. The diff is shown, as for `improved`; `--save` writes only an
+`improved` one. Requests per operation and bytes moved stay informational: they are what a
+remedy pays by design. When the objective decides while the other metric still leans worse by
+more than 3 % but its interval includes no change, the proof runs on (up to `--pairs`) until it
+can tell, and a note says so.
 
 When the proof stops early because more pairs would not help, a note names the smallest change
 its planned pairs could have shown at the noise it measured. On `--objective p99`, when the
@@ -1050,10 +1108,11 @@ the service at its limit). The objective's change prints with its 95 % interval
 | `--with PATH=VALUE` | the change to prove instead of the finding's remedy, repeatable |
 | `--objective goodput\|p99` | what the change is judged on: successful operations (or bytes) per second, or the worst per-operation p99 latency. Default: the finding's objective (`p99` for `throttling` and `rate_limit`), else goodput |
 | `--max-throttle RATIO` | share of throttled requests a change may cause, e.g. `0.1%` or `0.001` |
-| `--trial DURATION` | measurement window of one trial (default `2s`, at most the run's own window) |
-| `--pairs N` | A/B pairs at most, 3 to 12 (default 6); a value outside that range is a usage error (exit 2) |
+| `--trial DURATION` | measurement window of one trial (default `1s`, lengthened to hold four operations at the run's median latency, with a note; at most the run's own window) |
+| `--pairs N` | A/B pairs at most, 3 to 12 (default 12); a value outside that range is a usage error (exit 2) |
 | `--max-duration DURATION` | wall-time budget of the whole proof, e.g. `5m` |
 | `--save FILE\|OPERATOR` | when the verdict is `improved`, write the proven change to an `op.toml` file or to `[operators.OPERATOR]` in the config file. A new file gets the operator with its `${ENV}` references and without secret values; the run's own `op.toml` (or another of the same service) is patched in place; the config file's path saves to the run's `[operators.NAME]`. Any other existing file is refused before a trial runs. The proof is saved first: a save that fails is a note |
+| `--detail` | after the lead sentence, the statistics: the verdict's interval, the pairs and the noise, the sizing, the secondary metrics, every note. "high confidence" in the lead means the whole interval is at least half the estimate; "moderate" that it is beyond chance only |
 | `--dry-run` | print the number of trials and the ETA of the whole proof, and exit (`-o json`: `schemas/prove-plan.json`) |
 | `--read-only` | refuse every write and delete (exit 5) |
 | `--max-requests N`, `--max-bytes SIZE` | send at most this many HTTP requests or body bytes, over every trial (exit 4) |
@@ -1074,7 +1133,7 @@ Print a profile: a stored run, or a file (`.oprobe` from `run` or from
 [`oprobe-trace`](embedding.md), or a report `.json`). Without an argument, the last run.
 Pass two or more runs or files to compare them side by side on goodput, bandwidth, latency,
 retries, throttling and stage split (`-o json`: the `run` document, `schemas/run.json`, `--detail` adds the per-API
-comparison table). The differences say what a stored prove of one of the runs expected of
+comparison table and each run's full `report`). The differences say what a stored prove of one of the runs expected of
 another that runs its proven operator, and what that run observed (`prove … expected goodput
 +30.5 % [+18.1, +44.2]; this run observed +27.0 %`): `prove --save op.toml` ends with the command
 that runs the file on the run's workload, then `show RUN last`. A trace and its reproduction: which
@@ -1190,7 +1249,7 @@ The app's Profile view shows the same sections with charts ([app](app.md)).
         peers, after a short retry backoff (TailCutLayer + RetryLayer::with_min_delay)
       next: oprobe prove 20261123-135409-4b57 tail_stragglers
   1733.6 ops/s · 97.6 MiB/s · p50 9.65ms · p99 261ms · errors 0.00%
-  full profile: oprobe show 20261123-135409-4b57 --detail · terms: https://github.com/hxddh/oprobe/blob/v9.12.0/docs/concepts.md#glossary
+  full profile: oprobe show 20261123-135409-4b57 --detail · terms: https://github.com/hxddh/oprobe/blob/v10.0.0/docs/concepts.md#glossary
 ```
 
 (`oprobe demo`; your numbers differ from run to run.)
@@ -1296,13 +1355,13 @@ Each operation's wall time is split exactly; an instant counts once even when re
   bound at all (its rank falls among the censored arrivals): the open loop **stalled**. No limit
   is needed to judge that. The headline leads with it ("1808 of 3000 scheduled arrivals never
   completed (60.3%): the p99 is at least 1.80s and has no upper bound"), the profile's `checks`
-  line and `verdict.sla.breaches` carry the same sentence, and the verdict is Critical. The
+  line and `verdict.problems` carry the same sentence, and the verdict is Critical. The
   bound is the run's own p99. The finding beside it says who fell behind: the service, when it
   queues (`throttling`), or the client (`client_bound`).
-- **The checks** (`verdict.sla`) hold every run, closed or open loop, to two limits: no
-  corrupted data, and at most 1 % of operations failed (`max_error_ratio`). A breach is in the
-  `checks` line and `verdict.sla.breaches`, and makes the verdict Critical. It is never an exit
-  code: oprobe is not a CI gate.
+- **The checks** hold every run, closed or open loop, to fixed limits: no corrupted data, at
+  most 1 % of operations failed, at least one operation completed. A problem is in the `checks`
+  line and `verdict.problems`, and makes the verdict Critical. It is never an exit code: oprobe
+  is not a CI gate, and has no SLA to configure.
 - **A service that queues** (`throttling` with no 429/503) is read from timing alone, so it is
   held to more than a rejection is. The time to first byte is fitted against the requests in
   flight with one service time per storage API (a HEAD is quicker than a ranged GET at any
@@ -1341,18 +1400,18 @@ Each operation's wall time is split exactly; an instant counts once even when re
 ## JSON
 
 `-o json` prints one document on stdout. `run` and `show` print the report
-(`"schema": "oprobe.report/7"`), `prove` the prove result (`"schema": "oprobe.prove/9"`),
+(`"schema": "oprobe.report/10"`), `prove` the prove result (`"schema": "oprobe.prove/10"`),
 `show --list` the run list. Numeric fields carry their unit in the name (`_ms`, `_bytes`,
 `_ratio`, `_count`), enums are `snake_case`, and fields are only ever added within 9.x. Errors are
 `{"type":"error","error":{"code","message","hint","retryable","docs"}}`.
 
 ## Files
 
-A stored run lives in `<data dir>/oprobe/runs/` as one `.oprobe` file (format `oprobe.run/7`: a
+A stored run lives in `<data dir>/oprobe/runs/` as one `.oprobe` file (format `oprobe.run/10`: a
 zstd stream of the header with the operator spec and workload, columnar segments of operation and
-request rows, the per-second timeline, and the report). `oprobe-trace` writes `oprobe.trace/9`
+request rows, the per-second timeline, and the report). `oprobe-trace` writes `oprobe.trace/10`
 files (one JSON document: the aggregates, service posture and sampled rows). `oprobe show FILE`
-and the app open both, as well as standalone `.prove.json` (`oprobe.prove/9`) files.
+and the app open both, as well as standalone `.prove.json` (`oprobe.prove/10`) files.
 
 A run file keeps every row up to `max_requests` rows (`[defaults]`, 1 000 000). Past that the
 rows are thinned, each kept row carrying the operations it stands for; failed and throttled
@@ -1372,18 +1431,20 @@ timed by stage and aggregated in bounded memory. Save a `.oprobe` file and open 
 
 It is the only crate oprobe publishes, and it has a semver promise.
 
-**Requirements.** OpenDAL 0.59 (`opendal` or `opendal-core`; another minor shows up as trait
-errors about `Layer` or `Servicer`), the Tokio runtime, Rust 1.91 or later (OpenDAL 0.59's own
+**Requirements.** OpenDAL 0.60 (`opendal` or `opendal-core`; another minor shows up as trait
+errors about `Layer` or `Service`), the Tokio runtime, Rust 1.95 or later (OpenDAL 0.60's own
 minimum; the oprobe workbench itself needs 1.97), and, for the `otel` feature, `opentelemetry`
-0.32. It is the version OpenDAL 0.59's `opendal-layer-otelmetrics` uses, so one meter provider
+0.33. It is the version OpenDAL 0.60's `opendal-layer-otelmetrics` uses, so one meter provider
 feeds both layers. Each OpenTelemetry 0.x minor is a separate crate with its own provider types and
-global, and oprobe-trace moves with OpenDAL (9.4.0 took 0.33, and 9.6 went back to 0.32).
+global, and oprobe-trace moves with OpenDAL (9.6 took 0.32 with OpenDAL 0.59, 10.0 takes 0.33).
+With `opendal-core` alone (no `opendal` facade), install an executor before building operators,
+`opendal_executor_tokio::install_default()`: `RetryLayer`'s backoff needs its timer.
 
 ## Three lines
 
 ```toml
 [dependencies]
-oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v9.12.0" }
+oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v10.0.0" }
 ```
 
 `oprobe-trace` is not on crates.io yet: the git dependency above is the one that resolves today
@@ -1411,11 +1472,11 @@ let op = Operator::new(builder)?
 ```
 
 Without the notifier every attempt is an operation of its own, and retries are not counted.
-When you use a local cache layer (`FoyerLayer`, `MokaLayer`), wrap it with `handle.cache_layer()`
+When you use a local cache layer (`CacheLayer`), wrap it with `handle.cache_layer()`
 so cache hits, hit bytes and lookup latency are recorded in `snapshot.cache` and `snapshot.bytes`:
 
 ```rust
-let op = op.layer(foyer_layer).layer(handle.cache_layer());
+let op = op.layer(cache_layer).layer(handle.cache_layer());
 ```
 
 ## Where the layer goes
@@ -1486,7 +1547,7 @@ failure is a failed operation) and `retries_count` stays 0. A trace says so:
 
 What was not observed is not reported as a number. With `keep_http_transport(true)`:
 - `Snapshot::connections` counts the requests by protocol, and nothing else:
-  `connections.observed()` is false, and `dialed`, `reused_requests` and `reuse_pct` say nothing
+  `connections.observed()` is false, and `dialed`, `reused_requests` and `reuse_ratio` say nothing
   (until 9.2 every answered request counted as reused: "100 %"). `oprobe show FILE` prints
   `dials not observed · reuse not observed`.
 - The file's `service` says `"http_transport": "installed"` and leaves out `http_version` and
@@ -1688,10 +1749,10 @@ oprobe binary and has no semver promise; do not enable it.
 
 ## The file
 
-`oprobe.trace/9` is one JSON document, readable without oprobe:
+`oprobe.trace/10` is one JSON document, readable without oprobe:
 
 ```text
-{ "format": "oprobe.trace/9", "oprobe_trace_version": "9.12.0", "created_at": "…",
+{ "format": "oprobe.trace/10", "oprobe_trace_version": "10.0.0", "created_at": "…",
   "service": { "scheme": "s3", "name": "my-bucket", "root": "/data/", "http_version": "auto", "keep_alive": true },
   "snapshot": { … }, "rows": { "ops": [ … ], "reqs": [ … ], "info": { … }, "sampling": { … } } }
 ```
@@ -1750,7 +1811,10 @@ The window works like other professional tools on your platform (design:
 - **Sidebar**:
   - Lists the runs, newest first, grouped under their operator. Each row shows the verdict, the
     run's short id, the preset, when it ran, and its goodput and p99.
-  - Runs started from the app, the CLI or another window show up here.
+  - Runs started from the app, the CLI or another window show up here: the app watches the
+    run store and lists a new run within a second.
+  - A run with a finding to work on shows its **case**: found, proving, proved, not holding,
+    saved, verified or in production (see [Cases](#cases)).
   - A running job is the first row, with its progress.
   - Click a run to show it. With ⌘ (macOS) or Ctrl held, a click adds or removes a run; with
     Shift held, it extends the selection.
@@ -1947,14 +2011,15 @@ it. Toggle a layer or change a value (a limit, a chunk size) yourself and **Prov
 change with the values you set. The trials stream in live and their A/B pairs are drawn as they
 converge: each pair's change as a dot, the running estimate with its 95 % interval narrowing,
 and the noise floor around no change, until the sequential test decides: **improved**,
-**worse** or **inconclusive**. Below, A's and B's latency tails, each pooled over all its
+**trade-off** (improved at a cost the notes name), **worse** or **inconclusive**. Below, A's and B's latency tails, each pooled over all its
 trials, on one chart. **Copy** puts the winning diff (Rust or TOML) on the clipboard; when
 the run came from an `op.toml` file, **Save to op.toml** writes the proven change back to it in
 place (preserving credentials and `${ENV}` references). The notice then offers **Run With
 Saved Operator**: New Run on the saved file with the run's own workload (the run itself keeps
 the operator it ran with). When that run ends it opens beside the run it was proved on, and
 Compare says what the prove expected and what this run observed. A change that needs
-`TailCutLayer` warms up past the layer's first 10 s, in that run as in the trials.
+`TailCutLayer` warms up for 2 s, so the layer has its first samples, in that run as in the
+trials.
 
 On a **production trace** there is no workload to prove a change on, and **Reproduce This
 Workload** takes Prove's place. It opens New Run on a run like the trace's against the same
@@ -1973,11 +2038,37 @@ requests and TTFB p99 in every run. Shares (errors, throttled) change by percent
 points. The changes are shown in a neutral colour, never as better or worse: each column is a
 single run, and its difference includes run-to-run noise. To measure a change, prove it.
 
+## Cases
+
+A finding is the unit of work. Its run's **case** goes *found → proved → saved → verified*, and
+on to *observed in production*; *not holding* when the prove found no gain or the verifying run
+fell short of the proof. The sidebar shows each run's state, and a line at the top of Profile
+says what it stands on, with the next step:
+
+- **Prove** a finding on the Operator page. The prove sheet shows core's plan first (trials at
+  most and the ETA, as `oprobe prove --dry-run`), then the A/B pairs as they finish.
+- **Save** the proven change to its `op.toml` (or Save As…): the case is *saved*.
+- **Run With Saved Operator** stays on the case for as long as the change is saved: it runs the
+  saved file on the run's workload and opens the two runs side by side. Its result is stored on
+  the case: *verified*, or *not holding*.
+- **Observe a Production Trace…** once verified: choose a `.oprobe` file that
+  [oprobe-trace](embedding.md) saved after the change was deployed. The case is marked *in
+  production*, with the trace's objective against the run's. A trace has no A/B, so there is no
+  interval: it says the change runs in production and what it saw there, not that it is proven
+  there.
+
+The CLI reads the same case: `oprobe show RUN` prints it, and `-o json` (and `show --list`)
+carry it as `case`.
+
+Compare orders the runs by time, oldest first, whichever order you selected them in: the first
+is the baseline the others are measured against.
+
 ## Language
 
 The app speaks **简体中文** and **English**. It follows the system locale (a `zh` locale selects
-Chinese) and a setting in the app overrides it. The CLI, the JSON output and the run files are
-English only.
+Chinese) and a setting in the app overrides it. In Chinese, the headline names the run's findings
+and each finding says what it means in Chinese before core's cause (whose numbers stay as
+measured). The CLI, the JSON output and the run files are English only.
 
 ## Keys
 
@@ -1991,6 +2082,8 @@ English only.
 | mod+. | Stop the running job |
 | mod+shift+P | Prove (your change, else the chosen or top finding's remedy) |
 | mod+1, mod+2 | Profile, Operator |
+| Alt+1, Alt+2 (terminal) | Profile, Operator (a terminal that sends no Ctrl+digit) |
+| ← → ↑ ↓, Return (heatmap focused) | Move between cells; open the cell's operations |
 | ctrl+⌘+S (macOS), mod+shift+S | Show or hide the sidebar |
 | mod+shift+C | Copy the selected run IDs |
 | ⌘⌫ (macOS), Delete | Delete the selected runs (asks first; Undo brings them back) |
@@ -2020,7 +2113,7 @@ JSON.
 | macOS, Linux (CLI only) | `curl -fsSL https://github.com/hxddh/oprobe/releases/latest/download/install.sh \| sh -s -- --cli` |
 | Windows | `irm https://github.com/hxddh/oprobe/releases/latest/download/install.ps1 \| iex`, or the `.msi` |
 | Debian, Ubuntu, Fedora, RHEL | the `.deb` / `.rpm` from the release page |
-| Rust ≥ 1.97 (from source) | `cargo install --locked --git https://github.com/hxddh/oprobe --tag v9.12.0 oprobe` |
+| Rust ≥ 1.97 (from source) | `cargo install --locked --git https://github.com/hxddh/oprobe --tag v10.0.0 oprobe` |
 
 Then try it with no account: `oprobe demo` ([getting started](getting-started.md)).
 
@@ -2109,9 +2202,9 @@ sudo dnf install ./oprobe-<ver>-1.x86_64.rpm
 ## From source
 
 ```bash
-cargo install --locked --git https://github.com/hxddh/oprobe --tag v9.12.0 oprobe                                         # the app in the terminal
-cargo install --locked --git https://github.com/hxddh/oprobe --tag v9.12.0 oprobe --features gui                          # plus native windows (Linux: libgtk-4-dev)
-cargo install --locked --git https://github.com/hxddh/oprobe --tag v9.12.0 oprobe --no-default-features --features cli    # the CLI only
+cargo install --locked --git https://github.com/hxddh/oprobe --tag v10.0.0 oprobe                                         # the app in the terminal
+cargo install --locked --git https://github.com/hxddh/oprobe --tag v10.0.0 oprobe --features gui                          # plus native windows (Linux: libgtk-4-dev)
+cargo install --locked --git https://github.com/hxddh/oprobe --tag v10.0.0 oprobe --no-default-features --features cli    # the CLI only
 ```
 
 oprobe is not on crates.io. To embed oprobe's instrumentation in your own program use
@@ -2129,7 +2222,7 @@ as the archive, so it proves the download is intact, not who built it.
 ```bash
 sha256sum --ignore-missing -c SHA256SUMS                    # Linux
 shasum -a 256 --ignore-missing -c SHA256SUMS                # macOS
-Get-FileHash oprobe-9.12.0-x64.msi -Algorithm SHA256          # Windows
+Get-FileHash oprobe-10.0.0-x64.msi -Algorithm SHA256          # Windows
 ```
 
 **Build provenance.** Every asset has a [SLSA build provenance](https://slsa.dev/) attestation
@@ -2137,7 +2230,7 @@ signed by GitHub Actions, which proves it was built by this repository's release
 given commit:
 
 ```bash
-gh attestation verify oprobe-9.12.0-x86_64-unknown-linux-musl.tar.gz --repo hxddh/oprobe \
+gh attestation verify oprobe-10.0.0-x86_64-unknown-linux-musl.tar.gz --repo hxddh/oprobe \
   --signer-workflow hxddh/oprobe/.github/workflows/release.yml
 ```
 
@@ -2174,7 +2267,8 @@ confirm.
 `oprobe run` checks the operator before it measures (a preflight: credentials, the network path,
 list and write permission on the prefix). When something is wrong it stops with an error that
 carries a stable code (`-o json`: `error.code`, plus `error.docs` linking to this page) and usually
-a `hint:` line. `--dry-run` shows the plan without sending a request.
+a `hint:` line. `--dry-run` shows the plan and runs the same checks (list; write and delete a 1-byte probe), without
+uploading anything.
 
 ## Common problems
 
@@ -2201,7 +2295,7 @@ a `hint:` line. `--dry-run` shows the plan without sending a request.
 | `client_bound` on a remote store | the profiling process is the bottleneck (CPU, tiny objects); the profile's `self` section says why. Larger objects or fewer workers |
 | `client_bound`: "cannot tell too few workers from a service at its capacity" | an open loop (`--rate`) fell behind with every worker busy: a steady overload shows one level of requests in flight. Vary the load (`--set shape=ramp:FROM..TO/D`): a service that queues is then `throttling`, one with room leaves the workers as the bound |
 | "N of M scheduled arrivals never completed" and a Critical verdict | the open loop stalled: more than 1 % of its arrivals never completed, so its p99 has no upper bound. Lower `--rate`, or see the finding beside it for who fell behind |
-| `oprobe` asks nothing in a script | it never prompts: pass an operator, and use `--non-interactive` to rule out redraws |
+| `oprobe` asks nothing in a script | it prompts only in a terminal (a `run` with a provable finding asks "prove it now? [Y/n]"): pass an operator, and use `--non-interactive` to rule out prompts and redraws |
 | `cannot open a window` | no display (SSH, a server): the app opens in the terminal; Linux packages built with `--features gui` need GTK 4 |
 | `oprobe show FILE` fails on a file from `oprobe-trace` | the file is from a newer major version, or was cut short; write it again with `Handle::save` |
 | macOS "cannot be opened because the developer cannot be verified" / Windows SmartScreen | the packages are unsigned: [first open](install.md#first-open-of-unsigned-packages) |
@@ -2326,7 +2420,9 @@ preset.
 ### `safety.budget_exceeded` (exit 4)
 
 A budget (`--max-requests`, `--max-bytes`, `--max-duration`, or `[defaults.budgets]`) stopped the
-command. Budgets cover the whole command: every operator of `run`, every trial of `prove`, and
+command (a first run on real storage with no budget given gets `--max-duration` of twice the
+plan's ETA, at least a minute more, and says so: a run stopped there hung or uploaded far slower
+than planned; pass your own `--max-duration` to go on). Budgets cover the whole command: every operator of `run`, every trial of `prove`, and
 every HTTP request sent to the target before cleanup (the preflight, the dataset upload and
 retries included; for `fs://` and `memory://`, every call of the service). The request the budget had no room for was not sent, the operations in flight
 were cut, their multipart uploads aborted, the partial run saved and the test data cleaned up.
@@ -2336,7 +2432,10 @@ nothing is left on the target: the preflight's probe object is deleted outside t
 `--max-bytes` is smaller than one request body (a multipart part, an object): raise it above
 that size. "the dataset alone (…) does not fit the byte budget" means the objects to upload are
 larger than `--max-bytes`: nothing was uploaded. Lower `--objects` or `--object-size`, or raise
-the budget. Raise the budget or shorten the run; `--dry-run` shows the estimates.
+the budget. "the dataset upload alone needs N requests" is the same for `--max-requests`. "the
+duration budget (…) is too short" means `--max-duration` cannot hold the warmup and a second of
+the window, the least a run needs to be judged: nothing was sent. Raise the budget or shorten the
+run; `--dry-run` shows the estimates.
 
 <a id="safety-read_only"></a>
 ### `safety.read_only` (exit 5)
@@ -2357,7 +2456,9 @@ Ctrl-C, SIGTERM, SIGHUP, a closed stderr (the terminal or SSH session went away,
 `2>&1 | head` read enough) or Stop ended the command, at any point: while it opened the target,
 uploaded its dataset or measured. The requests in flight were cut, the multipart uploads they
 belonged to aborted, and the test data cleaned up, unless a second signal ended the cleanup too.
-A run that was measuring is saved as a partial run. Run it again.
+A run that was measuring is saved as a partial run. With a second or more of its window, it
+keeps the findings it is sure of (medium or high confidence), and `prove` takes it; a shorter one
+leads with `invalid_run`. Run it again for the rest.
 
 "N multipart uploads could not be aborted and may still hold parts (…)" in the message or in the
 cleanup error names uploads the stop could not remove: an abort the service refused or did not

@@ -1,7 +1,8 @@
 //! Lab convergence (design v6 §8 "Tests"): `prove` on each lab fault. For every scenario the
 //! run names the right finding with the right remedy path (and no sizing number), `prove`
 //! sizes the remedy to a value within tolerance of the lab's true limit, and the verdict on the
-//! objective is `improved`. A fault-free lab invents no limit.
+//! objective is `improved` (`trade_off` for the cap under a rate limit, which costs goodput by
+//! construction). A fault-free lab invents no limit.
 //!
 //! Objectives follow what the remedy changes on OpenDAL's defaults (retry after 1 s, no
 //! jitter): capping requests in flight removes the throttled operations' 1 s backoffs from
@@ -52,6 +53,8 @@ impl Env {
             .args(["--color", "never", "-q"])
             .args(args)
             .args(["-o", "json"])
+            // A run's full report (the brief is the default).
+            .args(matches!(args.first(), Some(&("run" | "demo"))).then_some("--detail"))
             .output()
             .unwrap();
         let stderr = String::from_utf8_lossy(&o.stderr);
@@ -144,6 +147,20 @@ fn sized(p: &Value) -> String {
 
 fn improved(p: &Value) {
     assert_eq!(p["verdict"], "improved", "{p:#}");
+    in_range(p);
+}
+
+/// A cap under a token bucket trades goodput for the p99 by construction (one request in
+/// flight sends at most 82 requests/s of the 100 the lab allows): the verdict says so
+/// (design v10 P1.5; 9.12 called it `improved`).
+fn trade_off_on_goodput(p: &Value) {
+    assert_eq!(p["verdict"], "trade_off", "{p:#}");
+    let notes = p["notes"].to_string();
+    assert!(notes.contains("at the cost of goodput"), "{notes}");
+    in_range(p);
+}
+
+fn in_range(p: &Value) {
     let d = &p["objective_delta"];
     let (lo, hi) = (d["low"].as_f64().unwrap(), d["high"].as_f64().unwrap());
     assert!(lo > -1.0 && lo <= hi, "the interval stays in range: {d}");
@@ -230,7 +247,7 @@ fn a_rate_limit_is_capped_under_the_rate() {
         n, 1,
         "one request in flight fits under the rate, two do not"
     );
-    improved(&p);
+    trade_off_on_goodput(&p);
     // The capped client runs under the lab's rate.
     for t in p["trials"].as_array().unwrap() {
         if t["kind"] == "candidate" {
@@ -286,7 +303,7 @@ fn the_default_rate_limit_lab_is_a_rate_limit() {
     // W8: the finding's `next`, exactly as printed (default trials, its objective), decides.
     let p = env.run_next(&f);
     assert_eq!(p["objective"], "p99", "{p:#}");
-    improved(&p);
+    trade_off_on_goodput(&p);
 }
 
 /// The default `lab://throttle` (64 workers over an in-flight limit of 8): the finding's
@@ -365,6 +382,324 @@ fn stragglers_are_cut() {
         "{p:#}"
     );
     improved(&p);
+}
+
+/// One object GET in 100 stalls 2.5 s halfway through its body: hung requests, cut by an I/O
+/// timeout and retried at once (OpenDAL's first backoff, 1 s, is as long as a trial: the cut
+/// alone frees no worker within it).
+#[test]
+fn hung_gets_are_cut_by_an_io_timeout() {
+    let env = Env::new();
+    let r = env.run_finding(&["lab://hang", "-d", "5s"], "hung_requests");
+    check_finding(&r, "hung_requests", Some("layers.timeout.io"));
+    // Prove's own window: twice the hang, so that a trial without the timeout pays the whole
+    // hang (macOS CI: 1 s trials against 3 s hangs cut both arms short, and nothing showed).
+    let id = r["run"]["id"].as_str().unwrap();
+    let p = env.json(&["prove", id, "hung_requests", "--pairs", "6"]);
+    let notes = p["notes"].to_string();
+    assert!(notes.contains("twice the longest hang"), "{notes}");
+    let change = p["change"].to_string();
+    assert!(change.contains("layers.retry.min_delay="), "{p:#}");
+    let ms = crate::millis(&sized(&p));
+    assert!(
+        ms < 2500,
+        "sized {ms} ms: a timeout must cut the 2.5 s stall"
+    );
+    improved(&p);
+}
+
+/// `250ms`, `2s` → milliseconds.
+fn millis(v: &str) -> u64 {
+    match v.strip_suffix("ms") {
+        Some(n) => n.parse().unwrap(),
+        None => (v.trim_end_matches('s').parse::<f64>().unwrap() * 1000.0) as u64,
+    }
+}
+
+/// An operator with keep-alive off opens a connection for every request, and each one costs
+/// a 20 ms handshake: `cold_connections` names `http.keep_alive`, and turning it on proves out.
+/// The handshake keeps the dials to a few hundred a second: against `lab://clean` thousands a
+/// second ran macOS out of ephemeral ports (TIME_WAIT), and a baseline trial finished nothing.
+#[test]
+fn a_pool_without_keep_alive_is_cold() {
+    let env = Env::new();
+    let r = env.run_finding(
+        &[
+            "lab://dial?proto=https",
+            "-d",
+            "2s",
+            "--set",
+            "http.keep_alive=false",
+        ],
+        "cold_connections",
+    );
+    let f = check_finding(&r, "cold_connections", Some("http.keep_alive"));
+    assert!(
+        f["evidence"]["values"]["reuse_ratio"].as_f64().unwrap() < 0.1,
+        "{f:#}"
+    );
+    let p = env.prove(r["run"]["id"].as_str().unwrap(), "cold_connections", &[]);
+    assert_eq!(
+        p["change"],
+        serde_json::json!(["http.keep_alive=on"]),
+        "{p:#}"
+    );
+    improved(&p);
+}
+
+/// The service closes every connection after one response (`Connection: close`) while the
+/// client keeps them alive: the pool churns, and no client setting holds a connection the
+/// server drops. `cold_connections` says so instead of naming HTTP/2 (the lab would serve h2
+/// and hide the close), and `prove` refuses it.
+#[test]
+fn a_service_that_closes_connections_is_not_a_layer() {
+    let env = Env::new();
+    let r = env.run_finding(&["lab://churn?proto=https", "-d", "2s"], "cold_connections");
+    let f = finding(&r, "cold_connections").unwrap();
+    assert!(f["remedy"]["path"].is_null(), "{f:#}");
+    let text = f["remedy"]["text"].as_str().unwrap();
+    assert!(
+        text.contains("not a layer") && text.contains("closes"),
+        "{text}"
+    );
+    assert!(
+        f["evidence"]["values"]["reuse_ratio"].as_f64().unwrap() < 0.1,
+        "{f:#}"
+    );
+    let id = r["run"]["id"].as_str().unwrap();
+    assert_eq!(
+        f["remedy"]["next"].as_str().unwrap(),
+        format!("oprobe show {id} --detail")
+    );
+    let e = refused(&env, id, "cold_connections");
+    assert!(
+        e["message"]
+            .as_str()
+            .unwrap()
+            .contains("no operator remedy to prove"),
+        "{e:#}"
+    );
+}
+
+/// Listings of 128 keys a partition, 16 keys a page, on a service where a page costs 25 ms
+/// more than a GET: eight pages a listing. `metadata_cost` names `list.limit`, and prove
+/// returns it to the service's own page (one page a listing).
+#[test]
+fn small_list_pages_are_raised() {
+    let env = Env::new();
+    let r = env.run_finding(
+        &["lab://listing", "-d", "2s", "--set", "list.limit=16"],
+        "metadata_cost",
+    );
+    let f = check_finding(&r, "metadata_cost", Some("list.limit"));
+    let pages = f["evidence"]["values"]["pages_per_list_mean"]
+        .as_f64()
+        .unwrap();
+    assert!((6.0..=10.0).contains(&pages), "{f:#}");
+    let p = env.prove(r["run"]["id"].as_str().unwrap(), "metadata_cost", &[]);
+    assert_eq!(p["change"], serde_json::json!(["list.limit=none"]), "{p:#}");
+    improved(&p);
+}
+
+/// The parquet preset stats each file for its length before it reads the footer: a HEAD
+/// before every scan. Skipping it is the application's (a suffix range, a known length), not
+/// a layer: `metadata_cost` says so, and `prove` refuses it.
+#[test]
+fn a_stat_before_every_read_is_named() {
+    let env = Env::new();
+    let r = env.run_finding(&["lab://parquet", "-d", "2s"], "metadata_cost");
+    let f = finding(&r, "metadata_cost").unwrap();
+    assert!(f["remedy"]["path"].is_null(), "{f:#}");
+    let text = f["remedy"]["text"].as_str().unwrap();
+    assert!(
+        text.contains("suffix") && text.contains("not a layer"),
+        "{text}"
+    );
+    let id = r["run"]["id"].as_str().unwrap();
+    assert_eq!(
+        f["remedy"]["next"].as_str().unwrap(),
+        format!("oprobe show {id} --detail")
+    );
+    refused(&env, id, "metadata_cost");
+}
+
+/// Small objects read with a Zipf skew: most reads hit a few keys again. `repeated_reads`
+/// names `layers.cache` beside the busy client (it counts reads, it does not time them), and
+/// prove sizes a memory cache from the reads and proves it.
+#[test]
+fn re_read_objects_are_cached() {
+    let env = Env::new();
+    let r = env.run_finding(
+        &[
+            "lab://clean",
+            "--preset",
+            "small-files",
+            "-d",
+            "2s",
+            "--set",
+            "access=zipf:1.2",
+        ],
+        "repeated_reads",
+    );
+    check_finding(&r, "repeated_reads", Some("layers.cache"));
+    let p = env.prove(r["run"]["id"].as_str().unwrap(), "repeated_reads", &[]);
+    let change = p["change"].to_string();
+    assert!(change.contains("layers.cache.memory="), "{p:#}");
+    improved(&p);
+}
+
+/// Every upload stream is read at 32 MiB/s: a 32 MiB write sent part after part takes a second.
+/// `slow_multipart` names `write.concurrent`, and prove sizes it and proves it. The trials run
+/// prove's own window, which grows to hold a few of these slow writes (10.0: a 1 s trial
+/// finished none, and nothing was judged).
+#[test]
+fn parts_uploaded_one_by_one_go_concurrent() {
+    let env = Env::new();
+    let r = env.run_finding(&["lab://uplink", "-d", "4s"], "slow_multipart");
+    check_finding(&r, "slow_multipart", Some("write.concurrent"));
+    let id = r["run"]["id"].as_str().unwrap();
+    let p = env.json(&["prove", id, "slow_multipart", "--pairs", "4"]);
+    let notes = p["notes"].to_string();
+    assert!(notes.contains("each trial lasts"), "{notes}");
+    assert!(sized(&p).parse::<u64>().unwrap() >= 2, "{p:#}");
+    improved(&p);
+}
+
+/// The same link, 32 MiB written in one PUT: one stream, a second a write. `slow_multipart`
+/// names `write.chunk` (the write is split into parts, uploaded at once), and prove sizes the
+/// part and proves it.
+#[test]
+fn a_large_single_put_is_split_into_concurrent_parts() {
+    let env = Env::new();
+    let mix = r#"[{"op":"write","weight":1,"size":"32MiB"}]"#;
+    let r = env.run_finding(
+        &["lab://uplink", "-d", "4s", "--set", &format!("mix={mix}")],
+        "slow_multipart",
+    );
+    let f = check_finding(&r, "slow_multipart", Some("write.chunk"));
+    assert_eq!(
+        f["remedy"]["with"],
+        serde_json::json!(["write.concurrent"]),
+        "{f:#}"
+    );
+    let id = r["run"]["id"].as_str().unwrap();
+    let p = env.json(&["prove", id, "slow_multipart", "--pairs", "4"]);
+    assert!(
+        p["change"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c == "write.concurrent=4"),
+        "{p:#}"
+    );
+    improved(&p);
+}
+
+/// Sixteen 16 KiB column chunks in each 32 MiB file, read four at a time: the chunks sit 2 MiB
+/// apart, beyond OpenDAL's default 1 MiB coalescing gap, so each scan sends about sixteen range
+/// requests. `small_ranges` names `read.gap`; prove sizes it and proves it, and says what the
+/// fewer requests cost in bytes.
+#[test]
+fn far_apart_small_ranges_are_coalesced() {
+    let env = Env::new();
+    let mix = r#"[{"op":"parquet_scan","weight":1,"columns":16,"column_size":"16KiB","footer_size":"16KiB"}]"#;
+    let r = env.run_finding(
+        &[
+            "lab://parquet",
+            "--set",
+            &format!("mix={mix}"),
+            "--set",
+            "objects=8",
+            "--set",
+            "object_size=32MiB",
+            "--set",
+            "read.concurrent=4",
+            "-c",
+            "4",
+            "-d",
+            "2s",
+        ],
+        "small_ranges",
+    );
+    check_finding(&r, "small_ranges", Some("read.gap"));
+    let p = env.prove(r["run"]["id"].as_str().unwrap(), "small_ranges", &[]);
+    assert!(p["change"].to_string().contains("read.gap="), "{p:#}");
+    let secondary = p["secondary"].as_array().unwrap();
+    let per_op = secondary
+        .iter()
+        .find(|m| m["metric"] == "requests_per_op")
+        .unwrap();
+    assert!(
+        per_op["change"]["high"].as_f64().unwrap() < 0.0,
+        "{per_op:#}"
+    );
+    improved(&p);
+}
+
+/// An I/O timeout below the service's 5 ms: every request is cut, and operations fail with
+/// `timeout`. `errors` names `layers.timeout.io` and says the timeout cut them (9.x and 10.0
+/// said "fix credentials, permissions"). A run that failed nearly every operation is no
+/// baseline: `invalid_run` leads, and nothing points at prove.
+#[test]
+fn a_timeout_shorter_than_the_service_is_named() {
+    let env = Env::new();
+    let r = env.run_finding(
+        &[
+            "lab://stragglers",
+            "-d",
+            "2s",
+            "--set",
+            "layers.retry=on",
+            "--set",
+            "layers.timeout.io=4ms",
+        ],
+        "errors",
+    );
+    let f = finding(&r, "errors").unwrap();
+    assert_eq!(f["remedy"]["path"], "layers.timeout.io", "{f:#}");
+    assert!(f["remedy"]["next"].is_null(), "{f:#}");
+    let cause = f["cause"].as_str().unwrap();
+    assert!(
+        cause.contains("the I/O timeout (4ms) cut requests"),
+        "{cause}"
+    );
+    let text = f["evidence"]["text"].as_str().unwrap();
+    assert!(text.contains("cut by the I/O timeout"), "{text}");
+    assert_eq!(
+        r["findings"][0]["code"], "invalid_run",
+        "{:#}",
+        r["findings"]
+    );
+}
+
+/// A flaky service (4 % 500, 2 % resets) behind an operator that does not retry, or retries
+/// zero times: the transient failures reach the application. `errors` names the retry
+/// (`layers.retry`, or `layers.retry.max_times`), not "fix credentials, permissions" as 10.0
+/// did; with 6 % of operations failed the run is `invalid_run` first.
+#[test]
+fn transient_failures_that_reach_the_application_name_the_retry() {
+    let env = Env::new();
+    for (set, path) in [
+        ("layers.retry=off", "layers.retry"),
+        ("layers.retry.max_times=0", "layers.retry.max_times"),
+    ] {
+        let r = env.run_finding(
+            &[
+                "lab://flaky",
+                "-d",
+                "2s",
+                "--set",
+                "layers.retry=on",
+                "--set",
+                set,
+            ],
+            "errors",
+        );
+        let f = finding(&r, "errors").unwrap();
+        assert_eq!(f["remedy"]["path"], path, "{set}: {f:#}");
+        let cause = f["cause"].as_str().unwrap();
+        assert!(cause.contains("transient"), "{set}: {cause}");
+    }
 }
 
 /// Every response stream shares 16 MiB/s: a bandwidth cap, named as such, with the fitted cap
@@ -482,7 +817,7 @@ fn serial_reads_on_a_lossy_link_are_split() {
 fn parquet_ranges_are_fetched_concurrently() {
     let env = Env::new();
     let r = env.run_finding(
-        &["lab://parquet", "-d", "2s", "--warmup", "300ms"],
+        &["lab://parquet", "-d", "2s", "--set", "warmup=300ms"],
         "small_ranges",
     );
     check_finding(&r, "small_ranges", Some("read.concurrent"));
@@ -506,8 +841,8 @@ fn parquet_scans_over_the_inflight_limit_are_capped() {
             "lab://parquet",
             "-d",
             "2s",
-            "--warmup",
-            "300ms",
+            "--set",
+            "warmup=300ms",
             "-c",
             "24",
             "--set",

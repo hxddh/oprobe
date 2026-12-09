@@ -1,9 +1,9 @@
-//! Report v7 (`oprobe.report/7`, design v3 §6, v4 §1/§3 and v5 §2; the v9 formats): the
+//! Report v7 (`oprobe.report/10`, design v3 §6, v4 §1/§3 and v5 §2; the v9 formats): the
 //! machine-clean result of one run, with the run's replayable spec (`spec`) and the capacity
 //! estimate (`capacity`).
 //!
 //! Rules: every numeric field name carries its unit (`_us`, `_ms`, `_s`, `_bytes`, `_per_s`,
-//! `_pct`, `_ratio` for dimensionless fractions, `_usd`, `_count`); no human-formatted strings
+//! `_ratio` for dimensionless fractions and multipliers, `_count`); no human-formatted strings
 //! in machine fields; enums are lowercase `snake_case`. The JSON Schema is generated from these
 //! types (`schemars`). Aggregates shared with the live engine (`trace::Snapshot` parts) carry
 //! their unit names through `serde` renames, so their Rust field names may be shorter.
@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::analysis::diagnosis::{Bottleneck, Severity, SlaVerdict};
+use crate::analysis::diagnosis::{Bottleneck, Severity};
 use crate::engine::CleanupSummary;
 use crate::model::TraceInfo;
 use crate::trace::{
@@ -22,18 +22,18 @@ use crate::trace::{
 };
 
 /// Schema id of [`Report`].
-pub const REPORT_SCHEMA: &str = "oprobe.report/7";
+pub const REPORT_SCHEMA: &str = "oprobe.report/10";
 
 /// Unit suffixes a numeric report field name ends with (design §6). Each names its unit:
 /// `_us` / `_ms` / `_s` time; `_bytes`, `_mib`, `_gib` sizes (`_mib`/`_gib` only where the
-/// value is naturally fractional: `client.rss_mib`, `cost.stored_gib`); `_bps` bits per second;
-/// `_per_s` rates (`ops_per_s`, `mib_per_s`, `requests_per_s`); `_pct` percent (0–100);
-/// `_ratio` dimensionless fractions and multipliers; `_usd` money; `_count` counts (also a
+/// value is naturally fractional: `client.rss_mib`); `_bps` bits per second;
+/// `_per_s` rates (`ops_per_s`, `mib_per_s`, `requests_per_s`); `_ratio` dimensionless
+/// fractions (0–1, shown as a percentage) and multipliers; `_count` counts (also a
 /// count per something, e.g. `peak_inflight_per_op_count`, and maps of counts like
 /// `status_count`); `_mean` fractional means of counts (`inflight_mean`, v4 §4).
-pub const UNIT_SUFFIXES: &[&str] = &[
-    "_us", "_ms", "_s", "_bytes", "_mib", "_gib", "_bps", "_per_s", "_pct", "_pp", "_ratio",
-    "_usd", "_count", "_mean", "_days",
+pub(crate) const UNIT_SUFFIXES: &[&str] = &[
+    "_us", "_ms", "_s", "_bytes", "_mib", "_gib", "_bps", "_per_s", "_pp", "_ratio", "_count",
+    "_mean", "_days",
 ];
 
 /// Numeric report fields that are not quantities and so carry no unit: identifiers
@@ -44,7 +44,7 @@ pub const UNIT_SUFFIXES: &[&str] = &[
 /// (`p99_ms.estimate`);
 /// and values whose unit is a sibling `unit` field (`Expectation`, gate checks, tune deltas:
 /// `predicted`, `lo`, `hi`, `baseline`, `candidate`, watch SLO `value` and `limit`).
-pub const UNITLESS_FIELDS: &[&str] = &[
+pub(crate) const UNITLESS_FIELDS: &[&str] = &[
     "id",
     "op_ids",
     "slowest",
@@ -75,7 +75,7 @@ pub const UNITLESS_FIELDS: &[&str] = &[
 ];
 
 /// Whether a numeric report field name follows the unit rule.
-pub fn has_unit(name: &str) -> bool {
+pub(crate) fn has_unit(name: &str) -> bool {
     UNIT_SUFFIXES.iter().any(|s| name.ends_with(s))
         || UNITLESS_FIELDS.contains(&name)
         || name.ends_with("_id")
@@ -96,7 +96,6 @@ pub struct Report {
     /// service's part-size limits).
     #[serde(default)]
     pub effective_write: EffectiveKnobs,
-    pub sla: SlaInfo,
     pub verdict: Verdict,
     pub summary: Summary,
     pub stages: Stages,
@@ -144,7 +143,7 @@ pub struct Report {
 
 impl Report {
     /// The most severe finding (info when there are none).
-    pub fn worst_severity(&self) -> Severity {
+    pub(crate) fn worst_severity(&self) -> Severity {
         self.findings
             .iter()
             .map(|f| f.severity)
@@ -153,7 +152,7 @@ impl Report {
     }
 
     /// Goodput: successful operations per second (failed operations never count).
-    pub fn good_ops_per_s(&self) -> f64 {
+    pub(crate) fn good_ops_per_s(&self) -> f64 {
         let s = &self.summary;
         if self.run.window_s > 0.0 {
             s.ops.saturating_sub(s.failed_ops) as f64 / self.run.window_s
@@ -166,7 +165,7 @@ impl Report {
     /// the rate of an open loop), to look for the ceiling. `None` when the run found
     /// something, stopped early, is a trace, or ran in process (`memory://` has no ceiling to
     /// find, 9.8 U1).
-    pub fn ceiling_spec(&self) -> Option<super::spec::RunSpec> {
+    pub(crate) fn ceiling_spec(&self) -> Option<super::spec::RunSpec> {
         if !self.findings.is_empty()
             || self.run.partial.is_some()
             || self.is_trace()
@@ -215,7 +214,7 @@ impl Report {
 
     /// Parse a report from JSON: a bare report, a `{"report": …}` command result, or a
     /// `{"kind":"report", …}` run-file line. Other schemas are rejected with a clear error.
-    pub fn from_json_value(mut v: serde_json::Value) -> anyhow::Result<Self> {
+    pub(crate) fn from_json_value(mut v: serde_json::Value) -> anyhow::Result<Self> {
         if v.get("schema").is_none()
             && let Some(inner) = v.get_mut("report")
         {
@@ -265,12 +264,15 @@ impl Report {
                     .filter_map(|r| r.get("run_id").and_then(|i| i.as_str()))
                     .collect();
                 let hint = match ids.as_slice() {
-                    [] => "pass one run's report: `.runs[0].report` of this document".to_owned(),
+                    [] => {
+                        "pass one run's report: `.runs[0].report` of `oprobe run --detail -o json`"
+                            .to_owned()
+                    }
                     [id] => format!(
-                        "pass the run it holds, `{id}`, or its report: `.runs[0].report` of this document"
+                        "pass the run it holds, `{id}`, or its report: `.runs[0].report` of `oprobe run --detail -o json`"
                     ),
                     ids => format!(
-                        "pass one of the runs it holds ({}), or one's report: `.runs[N].report` of this document",
+                        "pass one of the runs it holds ({}), or one's report: `.runs[N].report` of `oprobe run --detail -o json`",
                         ids.join(", ")
                     ),
                 };
@@ -342,22 +344,13 @@ pub enum RunSource {
     /// A workload `oprobe run` drove (replayable: `oprobe prove` can A/B it).
     #[default]
     Run,
-    /// A production trace written by the `oprobe-trace` layer (`oprobe.trace/9`): the
+    /// A production trace written by the `oprobe-trace` layer (`oprobe.trace/10`): the
     /// application's own traffic, with no workload to replay.
     Trace,
 }
 
-impl RunSource {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Run => "run",
-            Self::Trace => "trace",
-        }
-    }
-}
-
 /// What a production trace's report shows where a run shows its workload preset.
-pub const TRACE_WORKLOAD_LABEL: &str = "production trace";
+pub(crate) const TRACE_WORKLOAD_LABEL: &str = "production trace";
 
 /// Why a run stopped before its configured end.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -366,14 +359,14 @@ pub enum PartialReason {
     /// Ctrl-C, Stop or a cancelled job.
     #[default]
     Interrupted,
-    /// A safety budget (`--max-requests`, `--max-bytes`, `--max-duration`, `--max-cost-usd`).
+    /// A safety budget (`--max-requests`, `--max-bytes`, `--max-duration`).
     Budget,
     /// A fatal error ended the measurement.
     Error,
 }
 
 impl PartialReason {
-    pub fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Interrupted => "interrupted",
             Self::Budget => "budget",
@@ -382,7 +375,7 @@ impl PartialReason {
     }
 
     /// `interrupted` / `stopped by a budget` / `stopped by an error`.
-    pub fn describe(self) -> &'static str {
+    pub(crate) fn describe(self) -> &'static str {
         match self {
             Self::Interrupted => "interrupted",
             Self::Budget => "stopped by a budget",
@@ -409,7 +402,7 @@ pub struct HostInfo {
 }
 
 impl HostInfo {
-    pub fn current() -> Self {
+    pub(crate) fn current() -> Self {
         Self {
             os: std::env::consts::OS.to_owned(),
             arch: std::env::consts::ARCH.to_owned(),
@@ -516,37 +509,9 @@ pub struct MixEntry {
     /// `delete`: keys per batch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch_count: Option<u32>,
-    /// `list_paged`: keys per page.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub limit_count: Option<u32>,
     /// `metadata_write`: user-metadata pairs per object.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata_entries_count: Option<u32>,
-}
-
-/// Service level objectives the run was checked against.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct SlaInfo {
-    /// A breach makes the verdict critical (it is never an exit code).
-    pub enforced: bool,
-    pub max_error_ratio: f64,
-    /// Throttled responses / requests the run may have (`sla.max_throttle_rate`).
-    #[serde(
-        default,
-        rename = "max_throttled_request_ratio",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub max_throttle_ratio: Option<f64>,
-}
-
-impl From<&crate::config::Sla> for SlaInfo {
-    fn from(s: &crate::config::Sla) -> Self {
-        Self {
-            enforced: s.enforce,
-            max_error_ratio: s.max_error_rate,
-            max_throttle_ratio: s.max_throttle_rate,
-        }
-    }
 }
 
 /// Overall judgement.
@@ -577,7 +542,7 @@ impl VerdictLevel {
 
     /// How text output names the level: `OK`, `Review`, `Attention`, `Critical` (JSON keeps
     /// [`Self::as_str`]).
-    pub fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Ok => "OK",
             Self::Review => "Review",
@@ -593,17 +558,21 @@ pub struct Verdict {
     /// One sentence: where the time went.
     pub headline: String,
     /// What `oprobe run` exits with for this result (0; 130 interrupted; 4/5 when a safety rail
-    /// stopped it). A breached SLA is reported, not an exit code: 3 is `prove`'s `worse`.
+    /// stopped it). A problem of the run is reported, not an exit code: 3 is `prove`'s `worse`.
     pub exit_code: u8,
     pub bottleneck: Bottleneck,
-    pub sla: SlaVerdict,
+    /// The run's own problems, one line each (corrupted data, more than 1 % of operations
+    /// failed, no operation completed, a stalled open loop). Any problem makes the verdict
+    /// critical.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub problems: Vec<String>,
 }
 
 /// Where operation time went.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Stages {
     pub bottleneck: Bottleneck,
-    /// Share of total operation time per layer (sums to ~100).
+    /// Share of total operation time per layer, 0–1 each (sums to ~1).
     pub shares: StageShares,
     /// Mean breakdown per verb.
     pub per_verb: Vec<VerbBreakdown>,
@@ -613,44 +582,28 @@ pub struct Stages {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct StageShares {
-    pub queue_pct: f64,
-    pub cache_pct: f64,
-    pub connect_pct: f64,
-    pub upload_pct: f64,
-    pub server_pct: f64,
-    pub download_pct: f64,
-    pub retry_pct: f64,
-    pub client_pct: f64,
+    pub queue_ratio: f64,
+    pub cache_ratio: f64,
+    pub connect_ratio: f64,
+    pub upload_ratio: f64,
+    pub server_ratio: f64,
+    pub download_ratio: f64,
+    pub retry_ratio: f64,
+    pub client_ratio: f64,
 }
 
 impl From<&crate::analysis::diagnosis::TimeShares> for StageShares {
     fn from(s: &crate::analysis::diagnosis::TimeShares) -> Self {
         Self {
-            queue_pct: s.queue * 100.0,
-            cache_pct: s.cache * 100.0,
-            connect_pct: s.connect * 100.0,
-            upload_pct: s.upload * 100.0,
-            server_pct: s.server * 100.0,
-            download_pct: s.download * 100.0,
-            retry_pct: s.retry * 100.0,
-            client_pct: s.client * 100.0,
+            queue_ratio: s.queue,
+            cache_ratio: s.cache,
+            connect_ratio: s.connect,
+            upload_ratio: s.upload,
+            server_ratio: s.server,
+            download_ratio: s.download,
+            retry_ratio: s.retry,
+            client_ratio: s.client,
         }
-    }
-}
-
-impl StageShares {
-    /// `(name, pct)` in display order.
-    pub fn parts(&self) -> [(&'static str, f64); 8] {
-        [
-            ("queue", self.queue_pct),
-            ("cache", self.cache_pct),
-            ("connect", self.connect_pct),
-            ("upload", self.upload_pct),
-            ("server", self.server_pct),
-            ("download", self.download_pct),
-            ("retry", self.retry_pct),
-            ("client", self.client_pct),
-        ]
     }
 }
 
@@ -730,7 +683,7 @@ pub struct Heatmap {
 }
 
 /// Fixed log-scale latency bucket bounds (ms): comparable across runs.
-pub const HEATMAP_LATENCY_BOUNDS_MS: [f64; 20] = [
+pub(crate) const HEATMAP_LATENCY_BOUNDS_MS: [f64; 20] = [
     0.0, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1_000.0, 2_000.0,
     5_000.0, 10_000.0, 20_000.0, 50_000.0, 100_000.0,
 ];
@@ -750,7 +703,7 @@ const _: () = {
 
 impl Heatmap {
     /// At most `max_columns` time buckets of whole seconds over `window_s`.
-    pub fn from_ops(ops: &[super::OpRow], window_s: f64, max_columns: usize) -> Self {
+    pub(crate) fn from_ops(ops: &[super::OpRow], window_s: f64, max_columns: usize) -> Self {
         let window = window_s.max(0.0);
         let width = (window / max_columns.max(1) as f64).ceil().max(1.0);
         let n_t = ((window / width).ceil() as usize).max(1);
@@ -773,7 +726,7 @@ impl Heatmap {
     /// The heatmap of the interval sketches (every operation, not the sampled rows; design v5
     /// §3, M11): at most `max_columns` time buckets of whole seconds over `window_s`. `None`
     /// when the timeline carries no per-interval counts.
-    pub fn from_timeline(
+    pub(crate) fn from_timeline(
         timeline: &[TimelinePoint],
         window_s: f64,
         max_columns: usize,
@@ -844,7 +797,7 @@ pub struct Remedy {
 
 impl Remedy {
     /// `oprobe prove` can test this remedy (it changes the operator).
-    pub fn provable(&self) -> bool {
+    pub(crate) fn provable(&self) -> bool {
         self.path.is_some()
     }
 }
@@ -854,8 +807,8 @@ impl Remedy {
 pub struct Evidence {
     /// The evidence in words, with numbers.
     pub text: String,
-    /// Named measurements (unit-suffixed keys). A `_ratio` is 0–1 and a `_pct` 0–100 (the
-    /// older keys; they keep their names until the next report major).
+    /// Named measurements (unit-suffixed keys). A `_ratio` is 0–1 (a multiplier where its key
+    /// says `_to_`, and `overread_ratio`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub values: BTreeMap<String, f64>,
     /// Operations that show the problem.
@@ -870,7 +823,7 @@ impl Evidence {
     /// The named values for people (P2-8): a label without the unit suffix and the value in
     /// its unit — ratios as percentages, times as ms/s, sizes in bytes units, counts as whole
     /// numbers.
-    pub fn labelled(&self) -> Vec<(String, String)> {
+    pub(crate) fn labelled(&self) -> Vec<(String, String)> {
         self.values
             .iter()
             .map(|(k, v)| evidence_label(k, *v))
@@ -879,21 +832,21 @@ impl Evidence {
 }
 
 /// `throttled_request_ratio` = 0.047 → (`Throttled requests`, `4.7%`).
-pub fn evidence_label(key: &str, v: f64) -> (String, String) {
-    use crate::util::{fmt_bytes, fmt_ms, fmt_usd};
+pub(crate) fn evidence_label(key: &str, v: f64) -> (String, String) {
+    use crate::util::{fmt_bytes, fmt_ms};
     let known: Option<&str> = match key {
         "throttled_request_ratio" => Some("Throttled requests"),
         "throttled_op_ratio" => Some("Throttled operations"),
         "error_ratio" => Some("Failed operations"),
         "p99_to_p50_ratio" => Some("p99 / p50"),
         "overread_ratio" => Some("Over-read"),
-        "ttfb_pct" => Some("Time waiting for the first byte"),
-        "retry_pct" => Some("Time in retry backoff"),
+        "ttfb_ratio" => Some("Time waiting for the first byte"),
+        "retry_ratio" => Some("Time in retry backoff"),
         "time_cost_ratio" => Some("Share of the time it costs"),
-        "queue_pct" => Some("Time queued"),
-        "connect_pct" => Some("Time connecting"),
-        "reuse_pct" => Some("Connection reuse"),
-        "straggler_pct" => Some("Stragglers"),
+        "queue_ratio" => Some("Time queued"),
+        "connect_ratio" => Some("Time connecting"),
+        "reuse_ratio" => Some("Connection reuse"),
+        "straggler_ratio" => Some("Stragglers"),
         "straggler_ttfb_ms" => Some("Straggler wait (p50)"),
         "ceiling_lo_inflight_count" => Some("Clean up to (in flight)"),
         "ceiling_hi_inflight_count" => Some("Throttled from (in flight)"),
@@ -902,9 +855,7 @@ pub fn evidence_label(key: &str, v: f64) -> (String, String) {
         "saved_requests_per_1k_ops_mean" => Some("Requests saved per 1\u{202f}000 reads"),
         "mean_request_bytes" => Some("Mean request size"),
         "tail_cut_deadline_ms" => Some("Tail-cut deadline"),
-        "tail_cut_blind_s" => Some("Tail-cut blind for"),
         "accepted_requests_per_s" => Some("Accepted while throttled"),
-        "monthly_usd" => Some("Projected monthly bill"),
         "affected_apis_count" => Some("APIs affected"),
         "p50_ms" => Some("Operation p50"),
         "p99_ms" => Some("Operation p99"),
@@ -912,8 +863,8 @@ pub fn evidence_label(key: &str, v: f64) -> (String, String) {
         "typical_ttfb_ms" => Some("Typical time to first byte"),
         "median_request_ms" => Some("Median request"),
         "slowest_request_ms" => Some("Slowest request"),
-        "body_pct" | "body_time_ratio" => Some("Time receiving the body"),
-        "upload_pct" | "upload_time_ratio" => Some("Time uploading"),
+        "body_time_ratio" => Some("Time receiving the body"),
+        "upload_time_ratio" => Some("Time uploading"),
         "busiest_inflight_count" => Some("Busiest level (in flight)"),
         "busiest_queue_wait_ms" => Some("Wait in the queue there"),
         "busiest_ttfb_ms" => Some("Time to first byte there"),
@@ -962,8 +913,6 @@ pub fn evidence_label(key: &str, v: f64) -> (String, String) {
         format!("{v:.2}×")
     } else if key.ends_with("_ratio") {
         pct(v * 100.0)
-    } else if key.ends_with("_pct") {
-        pct(v)
     } else if key.ends_with("_ms") {
         fmt_ms(v)
     } else if key.ends_with("_us") {
@@ -972,8 +921,6 @@ pub fn evidence_label(key: &str, v: f64) -> (String, String) {
         format!("{v:.1} s")
     } else if key.ends_with("_bytes") {
         fmt_bytes(v.max(0.0) as u64)
-    } else if key.ends_with("_usd") {
-        fmt_usd(v)
     } else if key.ends_with("_per_s") && key.contains("bytes") {
         format!("{}/s", fmt_bytes(v.max(0.0) as u64))
     } else if key.ends_with("_per_s") {
@@ -1010,7 +957,7 @@ fn pct(p: f64) -> String {
 
 /// `12345.6` → `12 346` (narrow no-break spaces between groups of three, `decimals` after the
 /// point): the number format of evidence values, also used in evidence texts.
-pub fn group_thousands(v: f64, decimals: usize) -> String {
+pub(crate) fn group_thousands(v: f64, decimals: usize) -> String {
     let s = format!("{:.*}", decimals, v.abs());
     let (int, frac) = s.split_once('.').map_or((s.as_str(), ""), |(a, b)| (a, b));
     let mut out = String::new();
@@ -1069,7 +1016,7 @@ mod tests {
             "{h}"
         );
         let (m, h) = err(serde_json::json!({
-            "schema": "oprobe.prove/9", "prove_id": "20261120-143005-a1b2",
+            "schema": "oprobe.prove/10", "prove_id": "20261120-143005-a1b2",
             "run_id": "20261120-140000-0001", "verdict": "improved"
         }));
         assert!(m.contains("prove result"), "{m}");
@@ -1090,8 +1037,8 @@ mod tests {
             h.contains("`.oprobe` file") && !h.contains("versions"),
             "{h}"
         );
-        let (m, h) = err(serde_json::json!({"schema": "oprobe.events/9"}));
-        assert!(m.contains("oprobe.events/9"), "{m}");
+        let (m, h) = err(serde_json::json!({"schema": "oprobe.events/10"}));
+        assert!(m.contains("oprobe.events/10"), "{m}");
         assert!(!h.contains("versions"), "{h}");
         // A report of another version still says so.
         let (_, h) = err(serde_json::json!({"schema": "oprobe.report/6"}));
@@ -1106,7 +1053,7 @@ mod tests {
             values: [
                 ("throttled_request_ratio", 0.0468),
                 ("p99_ms", 262.918),
-                ("retry_pct", 12.0),
+                ("retry_ratio", 0.12),
                 ("ceiling_lo_inflight_count", 20.0),
                 ("mean_request_bytes", 65536.0),
                 ("p99_to_p50_ratio", 30.0),

@@ -30,7 +30,7 @@ feature.
 
 ## Workload
 
-A workload is an OpenDAL access pattern. Four presets cover the common ones:
+A workload is an OpenDAL access pattern. Six presets cover the common ones:
 
 | Preset | What it does | Default dataset |
 |---|---|---|
@@ -38,6 +38,8 @@ A workload is an OpenDAL access pattern. Four presets cover the common ones:
 | `large-objects` | multipart writes (80 %) and full reads (20 %) | 2 × 32 MiB |
 | `range-reads` | parquet-like: a stat, the footer, then vectored column-chunk ranges | 8 × 16 MiB |
 | `list-stat` | lists (40 %) and stats (60 %) over a partitioned prefix | 512 × 4 KiB in 16 partitions |
+| `lake` | a table in a lake: parquet scans with the footer by suffix range (60 %), manifest stats (25 %) and 16 KiB manifest reads (15 %) | 16 × 16 MiB in 4 partitions |
+| `dataset` | a training scan: whole reads, every file once per epoch in a shuffled order (`--set access=shuffle` unless another is given) | 128 × 2 MiB |
 
 Shape it with `-c/--concurrency`, `-d/--duration`, `--objects`, `--object-size`, `--rate`
 (open loop: operations start on a schedule and latency counts from the intended start, so a slow
@@ -138,6 +140,12 @@ measured). The remedy of `errors` follows what failed:
 - writes that OpenDAL's `ThrottleLayer` refused because they are larger than
   `layers.throttle.burst` (they fail as rate-limited with no 429/503 from the service): raise
   the burst to at least the largest write;
+- requests the operator's own `TimeoutLayer` cut while the service was still answering (they
+  fail as `timeout`): raise the shorter of `layers.timeout.io` and `layers.timeout.op`, which
+  prove sizes upward from the one that fired (a run that failed more than 1 % of its operations
+  is `invalid_run` first: correct the timeout and run again);
+- transient failures that reached the application because no `RetryLayer` sent them again
+  (`layers.retry`) or its attempts ran out (`layers.retry.max_times`, sized by prove);
 - anything else (credentials, permissions, the endpoint): not a layer.
 
 ## Remedy
@@ -169,10 +177,10 @@ large a limit should be or how much it would help; claiming so would be a guess.
    when the wall-time budget (`--max-duration`) would be exceeded. A trial that ends throttled
    is followed by a short cool-down, so the next trial (often the other side) does not start
    against a limit the last one drained.
-4. **Decide**: `improved`, `worse` (exit 3) or `inconclusive` on the objective: **goodput**
+4. **Decide**: `improved`, `trade_off`, `worse` (exit 3) or `inconclusive` on the objective: **goodput**
    (successful operations per second) or **p99**. By default it is the finding's: p99 for
    `throttling` and `rate_limit`, goodput for the others. The verdict is whether the
-   objective's interval excludes no change, and nothing else:
+   objective's interval excludes no change, after the gates below:
    - The estimate is the mean of the paired log ratios (B over A, pair by pair), taken as the
      mean of the `AB` pairs' mean and the `BA` pairs' mean. An effect of the order itself (the
      second trial of a pair running warmer, or against a refilled limit) cancels in it.
@@ -200,6 +208,9 @@ large a limit should be or how much it would help; claiming so would be a guess.
      fail fast lower a p99, and that is no improvement. A pair in which a trial has no
      objective at all (no successful operation, nothing measured) is not judged, and ends
      the proof.
+   - **An improvement states its cost.** When the other performance metric (goodput for a
+     p99 objective, the p99 for a goodput one) regresses beyond its own interval, the verdict
+     is `trade_off`, with a note naming the cost ("goodput −21.7 % [−25.5 %, −17.8 %]").
    - **A p99 needs enough operations.** The p99 of a trial is one order statistic: its
      resolution is the spread of the latencies at the ranks 0.99·n ± 2·√(0.0099·n) of the
      trial's n operations, and the noise floor is never below it. When those latencies

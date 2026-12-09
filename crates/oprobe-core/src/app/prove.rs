@@ -4,18 +4,18 @@
 //! 1. **Choose the change**: the finding's remedy, or `--with`.
 //! 2. **Size it**: when the remedy is a size (a limit, a gap, a concurrency), a bracket search
 //!    over that one value with short trials picks the objective's knee — the smallest value
-//!    within [`KNEE_RATIO`] of the best — subject to `--max-throttle`.
+//!    within `KNEE_RATIO` of the best — subject to `--max-throttle`.
 //! 3. **A/B test**: interleaved A/B pairs in a balanced order (blocks of one `AB` and one
-//!    `BA`, drawn from the run's seed) with a sequential test ([`AbTest`]) on the objective
+//!    `BA`, drawn from the run's seed) with a sequential test (`AbTest`) on the objective
 //!    against a noise floor learned from each side's trial-to-trial spread, until a decision,
 //!    the pair limit or the wall-time budget (`--max-duration`). A trial that ends throttled
-//!    is followed by a cool-down ([`cool_down`]), so it does not drain the limit the next
+//!    is followed by a cool-down (`cool_down`), so it does not drain the limit the next
 //!    trial — often the other arm — starts against.
 //! 4. **Decide**: `improved | worse | inconclusive` on the objective (goodput = successful
 //!    operations per second, or p99): whether its sequential, order-adjusted 95 % interval
 //!    excludes no change — the one rule every look and the verdict share. A changed operator
 //!    that throttles or fails more than the run allows, and more than the current one, is
-//!    `inconclusive` whatever its objective says ([`throttle_gate`], [`error_gate`]).
+//!    `inconclusive` whatever its objective says (`throttle_gate`, `error_gate`).
 //!    Intervals are log-ratio (never below −100 %) and Wilson/Newcombe for shares; secondary
 //!    metrics are shown, never decisive.
 //! 5. **Save**: every trial is a run whose `parent_id` is this prove (hidden from
@@ -32,8 +32,8 @@ use super::Ctx;
 use super::input::{OutputOptions, Safety};
 use crate::analysis::stats::Interval;
 use crate::analysis::verdict::{
-    AbDecision, AbTest, AbVerdict, P99_CLIFF_RATIO, candidate_first, count_resolution, log_ratio,
-    noise_floor_of_pairs, p99_on_a_cliff, p99_rank_band, p99_spread, ratio_difference,
+    AbDecision, AbTest, AbVerdict, MIN_EFFECT, P99_CLIFF_RATIO, candidate_first, count_resolution,
+    log_ratio, noise_floor_of_pairs, p99_on_a_cliff, p99_rank_band, p99_spread, ratio_difference,
 };
 pub use crate::analysis::verdict::{AbPair, MAX_PAIRS, MIN_DECISIVE_PAIRS};
 use crate::config::Profile;
@@ -46,10 +46,10 @@ use crate::report::style::{bold, dim, green, red, yellow};
 use crate::util::ByteSize;
 
 /// Schema id of [`ProveOutput`].
-pub const PROVE_SCHEMA: &str = "oprobe.prove/9";
+pub const PROVE_SCHEMA: &str = "oprobe.prove/10";
 
 /// A value within this share of the best objective is as good: the knee is the smallest one.
-pub const KNEE_RATIO: f64 = 0.03;
+pub(crate) const KNEE_RATIO: f64 = 0.03;
 /// The shortest cool-down after a throttled trial, and the longest when the service named no
 /// `Retry-After` ([`cool_down`]).
 const COOL_DOWN_DEFAULT: (Duration, Duration) =
@@ -59,8 +59,59 @@ const COOL_DOWN_MAX: Duration = Duration::from_secs(5);
 /// The first retry backoffs prove searches for transient failures (ms): from a short 20 ms up
 /// to half a second.
 const RETRY_MIN_DELAY_MS: (u64, u64) = (20, 500);
-/// OpenDAL's TailCutLayer ignores its first 10 s: trials of a tail-cut change warm up longer.
+/// TailCutLayer sets no deadline before its first samples: trials of a tail-cut change warm up.
 use crate::operator::TAIL_CUT_WARMUP;
+
+/// Operations each worker should finish in a default trial window, at the run's median.
+const TRIAL_OPS_PER_WORKER: f64 = 4.0;
+
+/// The trial window, and why it is longer than the default: the user's `--trial`, else the
+/// default lengthened to [`TRIAL_OPS_PER_WORKER`] operations at the run's median latency
+/// (`op_p50_ms`), or to the change's own minimum; never longer than the run (`run_window`),
+/// never under half a second.
+fn trial_window(
+    given: Option<&str>,
+    default: Duration,
+    run_window: Duration,
+    op_p50_ms: f64,
+    min_window: Option<(Duration, &str)>,
+) -> Result<(Duration, Option<String>)> {
+    let cap = run_window.max(Duration::from_millis(500));
+    if let Some(d) = given {
+        return Ok((crate::input::positive_duration(d)?.min(cap), None));
+    }
+    let need = if op_p50_ms.is_finite() && op_p50_ms > 0.0 {
+        Duration::from_secs_f64(op_p50_ms * TRIAL_OPS_PER_WORKER / 1000.0)
+    } else {
+        Duration::ZERO
+    };
+    if let Some((min, why)) = min_window.filter(|(m, _)| *m > default.max(need)) {
+        let w = min.min(cap);
+        return Ok((
+            w,
+            (w > default).then(|| {
+                format!(
+                    "each trial lasts {}, not the default {}: {why} (--trial sets it)",
+                    crate::util::fmt_ms(w.as_secs_f64() * 1000.0),
+                    crate::util::fmt_ms(default.as_secs_f64() * 1000.0),
+                )
+            }),
+        ));
+    }
+    if need <= default {
+        return Ok((default.min(cap), None));
+    }
+    let w = need.min(cap);
+    Ok((
+        w,
+        Some(format!(
+            "each trial lasts {}, not the default {}: the run's operations took {} at the median, and a shorter trial finishes too few of them to compare (--trial sets it)",
+            crate::util::fmt_ms(w.as_secs_f64() * 1000.0),
+            crate::util::fmt_ms(default.as_secs_f64() * 1000.0),
+            crate::util::fmt_ms(op_p50_ms)
+        )),
+    ))
+}
 
 /// What prove judges a change on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -166,27 +217,33 @@ impl Default for ProveRequest {
     }
 }
 
-impl ProveRequest {
-    /// Prove the remedy of finding `code` of run `run` as its `next` command does: sized, on
-    /// the objective it is proved on ([`ProveObjective::of_finding`]), default budget.
-    pub fn for_finding(run: impl Into<String>, code: impl Into<String>) -> Self {
-        let code = code.into();
-        Self {
-            run: run.into(),
-            objective: Some(ProveObjective::of_finding(&code)),
-            finding: Some(code),
-            ..Self::default()
-        }
-    }
-}
-
 /// The verdict on the objective.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ProveVerdict {
     Improved,
+    /// The objective improved, and the other performance metric (goodput for a p99 objective,
+    /// p99 for a goodput one) regressed beyond its own interval: a choice, not a fix
+    /// (design v10 P1.5).
+    TradeOff,
     Worse,
     Inconclusive,
+}
+
+impl ProveVerdict {
+    /// The objective is proven better: improved, or a trade-off at a stated cost.
+    pub fn proven(self) -> bool {
+        matches!(self, Self::Improved | Self::TradeOff)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Improved => "improved",
+            Self::TradeOff => "trade_off",
+            Self::Worse => "worse",
+            Self::Inconclusive => "inconclusive",
+        }
+    }
 }
 
 /// What a trial was for.
@@ -214,8 +271,13 @@ pub struct ProveTrial {
     /// The stored trial run (a child of the prove).
     pub run_id: String,
     pub goodput_ops_per_s: f64,
+    /// A lower bound ("≥") when `censored_ops_count` > 0.
     pub p99_ms: f64,
     pub ops_count: u64,
+    /// Operations still in flight when the trial's window ended: cut there, their latencies
+    /// are censored at the window's end (lower bounds) and counted in `p99_ms`.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub censored_ops_count: u64,
     pub requests_count: u64,
     pub throttled_count: u64,
     pub throttled_request_ratio: f64,
@@ -277,6 +339,48 @@ pub struct SecondaryMetric {
     pub change: Interval,
 }
 
+/// One operator path and its value (`--with`/`--set PATH=VALUE`, typed).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Setting {
+    pub path: String,
+    pub value: serde_json::Value,
+}
+
+impl Setting {
+    /// `PATH=VALUE` edits as settings: a value TOML reads as a number or a boolean is one
+    /// (`on`/`off` are booleans, as `--set` takes them); anything else is a string.
+    pub(crate) fn of(edits: &[String]) -> Vec<Self> {
+        edits
+            .iter()
+            .filter_map(|e| e.split_once('='))
+            .map(|(path, raw)| {
+                let value = match raw.trim() {
+                    "on" => serde_json::Value::Bool(true),
+                    "off" => serde_json::Value::Bool(false),
+                    v => format!("v = {v}")
+                        .parse::<toml::Table>()
+                        .ok()
+                        .and_then(|t| t.get("v").cloned())
+                        .filter(|v| {
+                            matches!(
+                                v,
+                                toml::Value::Integer(_)
+                                    | toml::Value::Float(_)
+                                    | toml::Value::Boolean(_)
+                            )
+                        })
+                        .and_then(|v| serde_json::to_value(v).ok())
+                        .unwrap_or_else(|| serde_json::Value::String(v.to_owned())),
+                };
+                Self {
+                    path: path.to_owned(),
+                    value,
+                }
+            })
+            .collect()
+    }
+}
+
 /// Result of `oprobe prove`: the proven layer diff with its evidence.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct ProveOutput {
@@ -332,6 +436,17 @@ pub struct ProveOutput {
     pub run_command: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+    /// The result in one plain sentence (the text's first line).
+    #[serde(default)]
+    pub lead: String,
+    /// The change, typed: each operator path with its value as a JSON value (a number, a
+    /// boolean or a string).
+    #[serde(default)]
+    pub settings: Vec<Setting>,
+    /// Print the statistics after the lead sentence (`--detail`; not serialized).
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub detail: bool,
 }
 
 impl ProveOutput {
@@ -391,16 +506,119 @@ fn pct(x: f64) -> String {
 
 impl ProveOutput {
     /// The proof as text; with `method`, the note on the proof's method too (`show PROVE`).
-    pub fn render(&self, method: bool) -> String {
+    /// The objective's mean over the judged A trials and over the B trials, each with whether
+    /// any of its trials was censored (its p99 is then a lower bound).
+    fn arm_means(&self) -> Option<((f64, bool), (f64, bool))> {
+        let arm = |k: TrialKind| {
+            let v: Vec<&ProveTrial> = self
+                .trials
+                .iter()
+                .filter(|t| t.kind == k && t.pair.is_some())
+                .collect();
+            (!v.is_empty()).then(|| {
+                let mean = v.iter().map(|t| self.objective.value(t)).sum::<f64>() / v.len() as f64;
+                (mean, v.iter().any(|t| t.censored_ops_count > 0))
+            })
+        };
+        Some((arm(TrialKind::Baseline)?, arm(TrialKind::Candidate)?))
+    }
+
+    /// The one sentence that leads the result (10.0 P2.4): the change, the objective from A to
+    /// B, the other performance metric, and how sure; or why the operator stays as it is.
+    pub fn lead_sentence(&self) -> String {
+        let change = self
+            .change
+            .iter()
+            .map(|c| format!("`{}`", c.replacen('=', " = ", 1)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let obj = self.objective.label();
+        if self.pairs_count == 0 {
+            return format!(
+                "Not measured: {change} was not tested (no pair of trials was judged)."
+            );
+        }
+        let value = |(v, censored): (f64, bool)| match self.objective {
+            ProveObjective::P99 => {
+                format!(
+                    "{}{}",
+                    if censored { "≥ " } else { "" },
+                    crate::util::fmt_ms(v)
+                )
+            }
+            ProveObjective::Goodput => format!("{v:.0} ops/s"),
+        };
+        let moved = match self.arm_means() {
+            Some((a, b)) => format!("{obj} {} → {}", value(a), value(b)),
+            None => format!("{obj} {} %", pct(self.objective_delta.estimate)),
+        };
+        // The other performance metric: unchanged while its interval holds 0.
+        let (other, other_label) = match self.objective {
+            ProveObjective::P99 => ("goodput_ops_per_s", "goodput"),
+            ProveObjective::Goodput => ("p99_ms", "p99"),
+        };
+        let other = self.secondary.iter().find(|m| m.metric == other).map(|m| {
+            let c = &m.change;
+            if c.low <= 0.0 && c.high >= 0.0 {
+                format!("{other_label} unchanged")
+            } else {
+                format!("{other_label} {} %", pct(c.estimate))
+            }
+        });
+        let d = &self.objective_delta;
+        // High: the whole interval is at least half the estimate (the effect is not just
+        // beyond chance, it is about the size shown).
+        let near = d.low.abs().min(d.high.abs());
+        let sure = if d.low.signum() == d.high.signum() && near >= d.estimate.abs() / 2.0 {
+            "high"
+        } else {
+            "moderate"
+        };
+        match self.verdict {
+            ProveVerdict::Improved => match other {
+                Some(other) => format!("Set {change}: {moved}, {other}, {sure} confidence."),
+                None => format!("Set {change}: {moved}, {sure} confidence."),
+            },
+            ProveVerdict::TradeOff => format!(
+                "Set {change} if {obj} matters more: {moved}, but {}.",
+                other.unwrap_or_else(|| format!("{other_label} worse"))
+            ),
+            ProveVerdict::Worse => {
+                format!("Keep the current operator: {change} makes {obj} worse ({moved}).")
+            }
+            ProveVerdict::Inconclusive => format!(
+                "Not proven: with {change}, {moved} is within the noise of {} pairs; keep the current operator.",
+                self.pairs_count
+            ),
+        }
+    }
+
+    /// The result as text: the lead sentence, then with `detail` the statistics (the
+    /// interval, the pairs and noise, the sizing, the secondary metrics, every note), then the
+    /// diff of a proven change.
+    pub(crate) fn render(&self, detail: bool) -> String {
         let d = &self.objective_delta;
         let measured = self.pairs_count > 0;
+        let lead = format!("{}\n", bold(&self.lead_sentence()));
+        if !detail {
+            let mut o = lead;
+            // Nothing was compared: the notes say why.
+            if !measured {
+                for n in self.notes.iter().filter(|n| !n.starts_with(METHOD_NOTE)) {
+                    o += &dim(&format!("note: {n}\n"));
+                }
+            }
+            return o + &self.change_text(measured);
+        }
         let verdict = match self.verdict {
             ProveVerdict::Improved => green("improved"),
+            ProveVerdict::TradeOff => yellow("trade-off"),
             ProveVerdict::Worse => red("worse"),
             ProveVerdict::Inconclusive if !measured => yellow("not measured"),
             ProveVerdict::Inconclusive => yellow("inconclusive"),
         };
-        let mut o = if measured {
+        let mut o = lead;
+        o += &if measured {
             format!(
                 "{} on {}: {} %, 95 % interval [{}, {}] ({} pair{} of trials, noise ±{:.1} %) · {}\n",
                 bold(&verdict),
@@ -478,21 +696,24 @@ impl ProveOutput {
                 sec.join(" · ")
             ));
         }
-        for n in self
-            .notes
-            .iter()
-            .filter(|n| method || !n.starts_with(METHOD_NOTE))
-        {
+        for n in &self.notes {
             o += &dim(&format!("note: {n}\n"));
         }
+        o + &self.change_text(measured)
+    }
+
+    /// The change: not tested, not proven, or the proven diff (and where it was saved).
+    fn change_text(&self, measured: bool) -> String {
+        let mut o = String::new();
         if !measured {
             // Nothing was compared: a diff here would read as a finished proof.
             o += &dim(&format!("change not tested: {}\n", self.change.join(" ")));
             return o;
         }
-        if self.verdict != ProveVerdict::Improved {
+        if !self.verdict.proven() {
             // Measured, and not shown better: printed as code to paste it read as a proven
-            // diff (9.7). The JSON keeps the diff.
+            // diff (9.7). The JSON keeps the diff. A trade-off is proven, at its cost (its
+            // note says which).
             o += &dim(&format!("change not proven: {}\n", self.change.join(" ")));
             return o;
         }
@@ -520,7 +741,7 @@ impl ProveOutput {
 
 impl CommandOutput for ProveOutput {
     fn text(&self) -> String {
-        self.render(false)
+        self.render(self.detail)
     }
 
     fn exit_code(&self) -> u8 {
@@ -545,7 +766,7 @@ impl CommandOutput for ProveOutput {
         }
         // A change that was not proven better has no operator worth a profile (9.7: after
         // `worse`, `next` said to profile the worse operator): its trials are what is left.
-        if self.verdict != ProveVerdict::Improved {
+        if !self.verdict.proven() {
             return vec![NextStep::new("its trials", "oprobe show --list --all")];
         }
         // The run's own workload (preset, `-c`, `-d`, `--existing`, …) on the proven operator;
@@ -849,7 +1070,7 @@ impl ProofEstimate {
     }
 
     /// `6–20 trials (up to 8 sizing, 3–6 pairs of A and B) · ETA 25s – 1m 10s`.
-    pub fn line(&self) -> String {
+    pub(crate) fn line(&self) -> String {
         let sizing = if self.sizing_trials_max_count > 0 {
             format!("up to {} sizing, ", self.sizing_trials_max_count)
         } else {
@@ -900,7 +1121,7 @@ impl ProofEstimate {
     }
 
     /// The proof's plan as text (`prove --dry-run`).
-    pub fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         format!(
             "{} {}\n  {}\n",
             bold("proof"),
@@ -910,7 +1131,7 @@ impl ProofEstimate {
     }
 }
 
-/// What [`prove`] produced.
+/// What `prove` produced.
 #[derive(Clone, Debug)]
 pub enum ProveOutcome {
     /// `safety.dry_run`: the plan of one trial (every trial runs the same workload).
@@ -976,10 +1197,13 @@ struct Change {
     finding: Option<String>,
     fixed: Vec<(String, String)>,
     sized: Option<SizedPath>,
-    /// Trials need a long warmup (tail-cut's blind start).
+    /// Trials need the tail-cut warm-up (the layer's first samples, `TAIL_CUT_WARMUP`).
     long_warmup: bool,
     /// The request rate the finding fitted as the service's limit ([`Feasible`]).
     max_requests_per_s: Option<f64>,
+    /// The shortest trial window that shows what the change removes, and why (a hang the
+    /// baseline must pay in full, not cut short at the window).
+    min_window: Option<(Duration, &'static str)>,
     notes: Vec<String>,
 }
 
@@ -993,6 +1217,9 @@ struct SizedPath {
     follow: fn(u64, &Run) -> Vec<(String, String)>,
     /// Sizing trials cannot measure this value; take `start` as the size.
     unmeasured: Option<String>,
+    /// `start` is the finding's fitted limit: sizing measures it and one step above
+    /// ([`search_fitted`]) instead of searching a bracket.
+    fitted: bool,
 }
 
 fn no_follow(_: u64, _: &Run) -> Vec<(String, String)> {
@@ -1067,7 +1294,163 @@ fn tail_cut_back_to_defaults(tc: &crate::operator::TailCut) -> Vec<(String, Stri
         .collect()
 }
 
+/// A remedy that is a fixed change, with at most one value to size from a fixed start: what the
+/// finding catalog says for it, as data. Remedies whose start or domain comes from the run's
+/// evidence (a fitted limit, a median request, a sized cache) stay in [`remedy_change`].
+struct RemedyTemplate {
+    code: &'static str,
+    /// The finding's remedy path this entry is for (`None`: any).
+    remedy_path: Option<&'static str>,
+    /// A RetryLayer is switched on first when the operator has none.
+    needs_retry: bool,
+    fixed: &'static [(&'static str, &'static str)],
+    sized: Option<SizedTemplate>,
+}
+
+/// The value a [`RemedyTemplate`] sizes.
+struct SizedTemplate {
+    path: &'static str,
+    domain: Domain,
+    start: u64,
+    start_why: &'static str,
+}
+
+const REMEDY_TEMPLATES: &[RemedyTemplate] = &[
+    RemedyTemplate {
+        code: "small_ranges",
+        remedy_path: Some("read.concurrent"),
+        needs_retry: false,
+        fixed: &[],
+        sized: Some(SizedTemplate {
+            path: "read.concurrent",
+            domain: Domain::Count { min: 2, max: 32 },
+            start: 4,
+            start_why: "four concurrent requests per read",
+        }),
+    },
+    RemedyTemplate {
+        code: "small_ranges",
+        remedy_path: None,
+        needs_retry: false,
+        fixed: &[],
+        sized: Some(SizedTemplate {
+            path: "read.gap",
+            domain: Domain::Bytes {
+                min: 4 << 10,
+                max: 32 << 20,
+            },
+            start: 2 << 20,
+            start_why: "twice OpenDAL's 1 MiB default coalescing gap",
+        }),
+    },
+    // One PUT on one stream: split it in parts, four at once, and size the part.
+    RemedyTemplate {
+        code: "slow_multipart",
+        remedy_path: Some("write.chunk"),
+        needs_retry: false,
+        fixed: &[("write.concurrent", "4")],
+        sized: Some(SizedTemplate {
+            path: "write.chunk",
+            domain: Domain::Bytes {
+                min: 5 << 20,
+                max: 64 << 20,
+            },
+            start: 8 << 20,
+            start_why: "S3's common part size",
+        }),
+    },
+    RemedyTemplate {
+        code: "slow_multipart",
+        remedy_path: None,
+        needs_retry: false,
+        fixed: &[],
+        sized: Some(SizedTemplate {
+            path: "write.concurrent",
+            domain: Domain::Count { min: 2, max: 32 },
+            start: 4,
+            start_why: "four parts in flight per write",
+        }),
+    },
+    // Every page is a request: the service's own page (unset) is the fewest.
+    RemedyTemplate {
+        code: "metadata_cost",
+        remedy_path: Some("list.limit"),
+        needs_retry: false,
+        fixed: &[("list.limit", "none")],
+        sized: None,
+    },
+    RemedyTemplate {
+        code: "cold_connections",
+        remedy_path: Some("http.keep_alive"),
+        needs_retry: false,
+        fixed: &[("http.keep_alive", "on")],
+        sized: None,
+    },
+    RemedyTemplate {
+        code: "cold_connections",
+        remedy_path: None,
+        needs_retry: false,
+        fixed: &[("http.version", "h2")],
+        sized: None,
+    },
+    // Transient failures that retries recovered (K1): their cost is the retry backoff
+    // (OpenDAL waits 1 s first). Size the first backoff from short to long, with jitter: the
+    // search climbs only while a longer backoff does better (a service that needs room to
+    // recover), and the knee is the shortest as good as the best.
+    RemedyTemplate {
+        code: "errors",
+        remedy_path: Some("layers.retry.min_delay"),
+        needs_retry: true,
+        fixed: &[("layers.retry.jitter", "on")],
+        sized: Some(SizedTemplate {
+            path: "layers.retry.min_delay",
+            domain: Domain::Millis {
+                min: RETRY_MIN_DELAY_MS.0,
+                max: RETRY_MIN_DELAY_MS.1,
+            },
+            start: RETRY_MIN_DELAY_MS.0,
+            start_why: "a short first backoff: the failures do not follow the load",
+        }),
+    },
+    // Transient failures that reached the application through an operator without retries.
+    RemedyTemplate {
+        code: "errors",
+        remedy_path: Some("layers.retry"),
+        needs_retry: false,
+        fixed: &[("layers.retry", "on")],
+        sized: None,
+    },
+    // A 7.0 run's remedy for retried 5xx.
+    RemedyTemplate {
+        code: "errors",
+        remedy_path: Some("layers.retry.jitter"),
+        needs_retry: false,
+        fixed: &[("layers.retry.jitter", "on")],
+        sized: None,
+    },
+];
+
+/// The template of finding `f`'s remedy, if it is one.
+fn remedy_template(f: &Finding) -> Option<&'static RemedyTemplate> {
+    let path = f.remedy.path.as_deref();
+    REMEDY_TEMPLATES
+        .iter()
+        .find(|t| t.code == f.code && t.remedy_path.is_none_or(|p| Some(p) == path))
+}
+
 fn remedy_change(run: &Run, f: &Finding) -> Result<Change> {
+    let mut c = remedy_change_of(run, f)?;
+    // What the operator already has is not a change (it would lead the result as one).
+    let op = &run.report.spec.profile.operator;
+    c.fixed.retain(|(path, value)| {
+        let mut changed = op.clone();
+        changed.set(path, value).is_err()
+            || !crate::operator::diff::diff(op, &changed).changes.is_empty()
+    });
+    Ok(c)
+}
+
+fn remedy_change_of(run: &Run, f: &Finding) -> Result<Change> {
     // A remedy that is not a layer (the key layout, a cap on reads, the client, a failing
     // request) has nothing to prove: say where to look instead, as the finding's `next` does.
     if !f.remedy.provable() {
@@ -1095,9 +1478,10 @@ fn remedy_change(run: &Run, f: &Finding) -> Result<Change> {
         sized: None,
         long_warmup: false,
         max_requests_per_s: None,
+        min_window: None,
         notes: Vec::new(),
     };
-    let limit = |start: u64, why: String| SizedPath {
+    let limit = |start: u64, why: String, fitted: bool| SizedPath {
         path: "layers.concurrent_limit.http".into(),
         domain: Domain::Count {
             min: 1,
@@ -1107,18 +1491,47 @@ fn remedy_change(run: &Run, f: &Finding) -> Result<Change> {
         start_why: why,
         follow: no_follow,
         unmeasured: None,
+        fitted,
     };
+    if let Some(t) = remedy_template(f) {
+        if t.needs_retry && !retry_on {
+            c.fixed.push(("layers.retry".into(), "on".into()));
+        }
+        c.fixed.extend(
+            t.fixed
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned())),
+        );
+        c.sized = t.sized.as_ref().map(|z| SizedPath {
+            path: z.path.into(),
+            domain: z.domain,
+            start: z.start,
+            start_why: z.start_why.into(),
+            // A large serial stream is split in chunks; separate ranges are not.
+            follow: if z.path == "read.concurrent"
+                && f.remedy.with.iter().any(|w| w == "read.chunk")
+            {
+                read_chunk_follow
+            } else {
+                no_follow
+            },
+            unmeasured: None,
+            fitted: false,
+        });
+        return Ok(c);
+    }
     match f.code.as_str() {
         "throttling" => {
             c.fixed.push(("layers.retry.jitter".into(), "on".into()));
-            let (start, why) = match evidence(f, "fitted_inflight_count") {
+            let fitted = evidence(f, "fitted_inflight_count");
+            let (start, why) = match fitted {
                 Some(n) => (n as u64, "the fitted in-flight limit".to_owned()),
                 None => (
                     (peak / 2).max(1),
                     "half the requests in flight at the run's peak".to_owned(),
                 ),
             };
-            c.sized = Some(limit(start.max(1), why));
+            c.sized = Some(limit(start.max(1), why, fitted.is_some()));
         }
         "rate_limit" => {
             c.fixed.push(("layers.retry.jitter".into(), "on".into()));
@@ -1137,7 +1550,7 @@ fn remedy_change(run: &Run, f: &Finding) -> Result<Change> {
                     "half the requests in flight at the run's peak".to_owned(),
                 ),
             };
-            c.sized = Some(limit(start, why));
+            c.sized = Some(limit(start, why, c.max_requests_per_s.is_some()));
         }
         "bandwidth_cap" => {
             let writes = r
@@ -1153,6 +1566,7 @@ fn remedy_change(run: &Run, f: &Finding) -> Result<Change> {
                 .with_hint("pass the change to test with --with PATH=VALUE")
                 .into());
             }
+            let fitted = evidence(f, "fitted_bytes_per_s").is_some();
             let bps = evidence(f, "fitted_bytes_per_s")
                 .unwrap_or(r.summary.mib_per_s * 1024.0 * 1024.0)
                 .max(1024.0 * 1024.0);
@@ -1167,6 +1581,7 @@ fn remedy_change(run: &Run, f: &Finding) -> Result<Change> {
                 start_why: "the fitted aggregate cap".into(),
                 follow: throttle_burst_follow,
                 unmeasured: None,
+                fitted,
             });
         }
         "tail_stragglers" => {
@@ -1188,7 +1603,7 @@ fn remedy_change(run: &Run, f: &Finding) -> Result<Change> {
             }
             c.long_warmup = true;
             c.notes.push(
-                "TailCutLayer re-issues through RetryLayer: its first backoff is shortened so a cut request is retried at once; trials warm up 11.5 s because the layer ignores its first 10 s"
+                "TailCutLayer re-issues through RetryLayer: its first backoff is shortened so a cut request is retried at once; trials warm up 2 s so the layer has its first samples"
                     .into(),
             );
         }
@@ -1199,8 +1614,22 @@ fn remedy_change(run: &Run, f: &Finding) -> Result<Change> {
             if !retry_on {
                 c.fixed.push(("layers.retry".into(), "on".into()));
             }
+            // A cut request is retried at once: OpenDAL's first backoff (1 s) holds the worker
+            // about as long as many hangs, and a hang does not follow the load.
+            let us = crate::analysis::findings::TAIL_CUT_REISSUE_US;
+            c.fixed
+                .push(("layers.retry.min_delay".into(), format!("{}ms", us / 1000)));
             let median = evidence(f, "median_request_ms").unwrap_or(100.0);
             let start = ((median * 20.0) as u64).clamp(200, 30_000);
+            // A trial cuts its operations at the window: a hang longer than half of it costs
+            // the baseline only what is left, and no timeout can show a gain (10.0: macOS CI,
+            // 1 s trials against 3 s hangs, a timeout of 982 ms proved nothing).
+            if let Some(worst) = evidence(f, "slowest_request_ms").filter(|w| *w > 0.0) {
+                c.min_window = Some((
+                    Duration::from_secs_f64(worst * 2.0 / 1000.0),
+                    "twice the longest hang, so that a trial without the timeout pays it in full",
+                ));
+            }
             c.sized = Some(SizedPath {
                 path: "layers.timeout.io".into(),
                 domain: Domain::Millis {
@@ -1211,44 +1640,52 @@ fn remedy_change(run: &Run, f: &Finding) -> Result<Change> {
                 start_why: "twenty times the median request".into(),
                 follow: no_follow,
                 unmeasured: None,
+                fitted: false,
             });
         }
-        "small_ranges" if f.remedy.path.as_deref() == Some("read.concurrent") => {
-            c.sized = Some(SizedPath {
-                path: "read.concurrent".into(),
-                domain: Domain::Count { min: 2, max: 32 },
-                start: 4,
-                start_why: "four concurrent requests per read".into(),
-                // A large serial stream is split in chunks; separate ranges are not.
-                follow: if f.remedy.with.iter().any(|w| w == "read.chunk") {
-                    read_chunk_follow
-                } else {
-                    no_follow
-                },
-                unmeasured: None,
+        // The client's own timeout cut requests the service was still answering: raise it,
+        // from four times the one that fired (the search climbs while a longer one does
+        // better), never to it or below.
+        "errors"
+            if matches!(
+                f.remedy.path.as_deref(),
+                Some("layers.timeout.io" | "layers.timeout.op")
+            ) =>
+        {
+            let path = f.remedy.path.clone().unwrap_or_default();
+            let current = spec.layers.timeout.as_ref().map_or(10_000, |t| {
+                let d = if path.ends_with(".io") { t.io } else { t.op };
+                d.get().as_millis() as u64
             });
-        }
-        "small_ranges" => {
             c.sized = Some(SizedPath {
-                path: "read.gap".into(),
-                domain: Domain::Bytes {
-                    min: 4 << 10,
-                    max: 32 << 20,
+                path,
+                domain: Domain::Millis {
+                    min: current + 1,
+                    max: 600_000,
                 },
-                start: 2 << 20,
-                start_why: "twice OpenDAL's 1 MiB default coalescing gap".into(),
+                start: (current * 4).max(current + 1),
+                start_why: "four times the timeout that cut the requests".into(),
                 follow: no_follow,
                 unmeasured: None,
+                fitted: false,
             });
         }
-        "slow_multipart" => {
+        // Transient failures ran out of the operator's retries: more attempts, from one more
+        // than it has (OpenDAL's default is three).
+        "errors" if f.remedy.path.as_deref() == Some("layers.retry.max_times") => {
+            let current = spec.layers.retry.as_ref().map_or(0, |x| x.max_times) as u64;
             c.sized = Some(SizedPath {
-                path: "write.concurrent".into(),
-                domain: Domain::Count { min: 2, max: 32 },
-                start: 4,
-                start_why: "four parts in flight per write".into(),
+                path: "layers.retry.max_times".into(),
+                domain: Domain::Count {
+                    min: current + 1,
+                    max: (current + 1).max(10),
+                },
+                start: (current + 1).max(3),
+                start_why: "OpenDAL's default three attempts, or one more than the operator's"
+                    .into(),
                 follow: no_follow,
                 unmeasured: None,
+                fitted: false,
             });
         }
         "repeated_reads" => {
@@ -1268,35 +1705,6 @@ fn remedy_change(run: &Run, f: &Finding) -> Result<Change> {
                 })?;
             c.fixed
                 .push(("layers.cache.memory".into(), cache.memory.to_string()));
-        }
-        "cold_connections" => match f.remedy.path.as_deref() {
-            Some("http.keep_alive") => c.fixed.push(("http.keep_alive".into(), "on".into())),
-            _ => c.fixed.push(("http.version".into(), "h2".into())),
-        },
-        // Transient failures that retries recovered (K1): their cost is the retry backoff
-        // (OpenDAL waits 1 s first). Size the first backoff from short to long, with jitter:
-        // the search climbs only while a longer backoff does better (a service that needs
-        // room to recover), and the knee is the shortest as good as the best.
-        "errors" if f.remedy.path.as_deref() == Some("layers.retry.min_delay") => {
-            if !retry_on {
-                c.fixed.push(("layers.retry".into(), "on".into()));
-            }
-            c.fixed.push(("layers.retry.jitter".into(), "on".into()));
-            c.sized = Some(SizedPath {
-                path: "layers.retry.min_delay".into(),
-                domain: Domain::Millis {
-                    min: RETRY_MIN_DELAY_MS.0,
-                    max: RETRY_MIN_DELAY_MS.1,
-                },
-                start: RETRY_MIN_DELAY_MS.0,
-                start_why: "a short first backoff: the failures do not follow the load".into(),
-                follow: no_follow,
-                unmeasured: None,
-            });
-        }
-        // A 7.0 run's remedy for retried 5xx.
-        "errors" if f.remedy.path.as_deref() == Some("layers.retry.jitter") => {
-            c.fixed.push(("layers.retry.jitter".into(), "on".into()));
         }
         code => {
             return Err(OprobeError::new(
@@ -1336,6 +1744,7 @@ fn choose_change(run: &Run, req: &ProveRequest) -> Result<Change> {
             sized: None,
             long_warmup,
             max_requests_per_s: None,
+            min_window: None,
             notes: Vec::new(),
         });
     }
@@ -1377,6 +1786,8 @@ struct Trials<'a> {
     run: &'a Run,
     base: Profile,
     prove_id: String,
+    /// The dataset every trial reads, generated once.
+    shared: &'a SharedDataset,
     safety: Safety,
     guard: Option<std::sync::Arc<crate::guard::Guard>>,
     cancel: Cancel,
@@ -1387,7 +1798,7 @@ struct Trials<'a> {
     per_trial: [Expected; 2],
     /// Wall time of one cold tail-cut trial (`TAIL_CUT_WARMUP`).
     per_cold_tail_cut: Expected,
-    /// Short trial warmup used when no cold `TailCutLayer` needs 11.5 s priming.
+    /// Short trial warmup used when no cold `TailCutLayer` needs priming (`TAIL_CUT_WARMUP`).
     short_warmup: Duration,
     /// Warmed `TailCutLayer` for Baseline A trials (isolated from Candidate/Sizing).
     warmed_baseline_tc: Option<(OperatorSpec, opendal::layers::TailCutLayer, Instant)>,
@@ -1488,22 +1899,42 @@ struct Feasible {
 }
 
 impl Feasible {
-    /// A trial of the changed operator that counted `ops` operations, `throttled_ratio` of
-    /// its requests throttled, `error_ratio` of its operations failed, at `requests_per_s`.
+    /// A trial of the changed operator that counted `ops` operations, `throttled` of its
+    /// `requests` throttled, `error_ratio` of its operations failed, at `requests_per_s`.
+    ///
+    /// The throttled share is over `max_throttle` only beyond chance: a one-sided test of the
+    /// share against the limit, z > 2 (the A/B gate, which overturns a verdict, asks more). A
+    /// few throttled answers in a 1 s trial are noise, and refusing the value they fell on
+    /// sized a cap below the limit it was fitted at (an in-flight limit of 8 sized 7: −11 %
+    /// goodput).
     fn admits(
         &self,
         ops: u64,
-        throttled_ratio: f64,
+        requests: u64,
+        throttled: u64,
         error_ratio: f64,
         requests_per_s: f64,
     ) -> bool {
         ops > 0
-            && throttled_ratio <= self.max_throttle
+            && !over_beyond_chance(throttled, requests, self.max_throttle)
             && error_ratio <= self.max_error
             && self
                 .max_requests_per_s
                 .is_none_or(|max| requests_per_s <= max)
     }
+}
+
+/// Whether `k` events in `n` are a share over `limit` beyond chance (one-sided, z > 2).
+fn over_beyond_chance(k: u64, n: u64, limit: f64) -> bool {
+    if n == 0 {
+        return false;
+    }
+    let share = k as f64 / n as f64;
+    if share <= limit {
+        return false;
+    }
+    let se = (limit * (1.0 - limit) / n as f64).sqrt();
+    se <= 0.0 || (share - limit) / se > 2.0
 }
 
 /// How long to wait after a trial before the next one starts. A trial that ended throttled
@@ -1690,6 +2121,7 @@ impl Trials<'_> {
         p.name = Some(format!("prove {} {}", self.prove_id, kind_label(kind)));
         p.validate()?;
         let rails = super::run::rails(self.ctx, &p, &self.safety)?;
+        let dataset_root = self.shared.root_for(self.ctx, &p, rails.read_only);
         let output = OutputOptions::default();
         let started = Instant::now();
         let m = super::measure::measure(
@@ -1704,6 +2136,7 @@ impl Trials<'_> {
                 cancel: &self.cancel,
                 parent_id: Some(self.prove_id.clone()),
                 tail_cut: shared_tail_cut.as_ref().map(|(_, l)| l.clone()),
+                dataset_root,
             },
         )
         .await?;
@@ -1746,13 +2179,15 @@ impl Trials<'_> {
             goodput_ops_per_s: r.good_ops_per_s(),
             p99_ms: r.summary.latency.p99,
             ops_count: ops,
+            censored_ops_count: r.summary.censored_ops,
             requests_count: requests,
             throttled_count: thr,
             throttled_request_ratio,
             error_ratio,
             feasible: self.limits.admits(
                 ops,
-                throttled_request_ratio,
+                requests,
+                thr,
                 error_ratio,
                 requests as f64 / r.run.window_s.max(1e-3),
             ),
@@ -1765,11 +2200,12 @@ impl Trials<'_> {
             .bus()
             .emit(crate::events::EventKind::Trial { trial: t.clone() });
         self.ctx.out.info(dim(&format!(
-            "· {} {}{}: {:.1} ops/s · p99 {} · {:.2} % throttled",
+            "· {} {}{}: {:.1} ops/s · p99 {}{} · {:.2} % throttled",
             kind_label(kind),
             pair.map(|p| format!("#{} ", p + 1)).unwrap_or_default(),
             t.value.clone().unwrap_or_default(),
             t.goodput_ops_per_s,
+            if t.censored_ops_count > 0 { "≥ " } else { "" },
             crate::util::fmt_ms(t.p99_ms),
             t.throttled_request_ratio * 100.0
         )));
@@ -1793,6 +2229,84 @@ impl Drop for OrphanTrials {
         }
         for id in self.store.children(&self.prove_id).unwrap_or_default() {
             let _ = self.store.delete(&id);
+        }
+    }
+}
+
+/// One prove's dataset: generated by its first trial under the prove's own prefix
+/// (`oprobe-run-<prove id>/dataset/`) and read by every later one (design v10 P1.2: 9.x
+/// uploaded it again for each trial). While the prove runs it holds a pending-cleanup marker
+/// for that prefix, so a prove killed hard has its dataset swept by the next run against the
+/// target; [`SharedDataset::delete`] removes it when the prove ends.
+struct SharedDataset {
+    prove_id: String,
+    /// `None` until the first trial that shares the dataset; then the marker, if the target
+    /// has data that outlives the process (`memory://` and `lab://` do not).
+    held: std::sync::Mutex<Option<Option<crate::store::pending::Pending>>>,
+}
+
+impl SharedDataset {
+    fn new(prove_id: String) -> Self {
+        Self {
+            prove_id,
+            held: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn prefix(&self) -> String {
+        format!("{}{}/", crate::engine::cleanup::RUN_PREFIX, self.prove_id)
+    }
+
+    /// The root a trial of `p` keeps its dataset under, or `None` when it keeps its own: an
+    /// existing or persisted dataset, a read-only run, or no marker could be written (then a
+    /// killed prove could not be swept).
+    fn root_for(&self, ctx: &Ctx, p: &Profile, read_only: bool) -> Option<String> {
+        let ds = p.workload.effective_dataset();
+        if read_only || !p.workload.cleanup || ds.existing_prefix.is_some() || ds.persist {
+            return None;
+        }
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        if held.is_none() {
+            let marker = p
+                .operator
+                .target()
+                .ok()
+                .and_then(|t| crate::store::pending::Marker::of(&t, &self.prefix()));
+            let pending = match marker {
+                None => None,
+                Some(m) => {
+                    let dir = crate::store::pending::dir(&ctx.paths.data_dir);
+                    match crate::store::pending::Pending::create(&dir, &self.prove_id, &m) {
+                        Ok(p) => Some(p),
+                        Err(_) => return None,
+                    }
+                }
+            };
+            *held = Some(pending);
+        }
+        Some(format!("{}dataset/", self.prefix()))
+    }
+
+    /// Delete the shared dataset (if a trial made one), then its marker once the prefix is
+    /// verified empty; otherwise the marker stays and the next run sweeps the prefix.
+    async fn delete(&self, ctx: &Ctx, base: &Profile) {
+        let Some(pending) = self.held.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            return;
+        };
+        let prefix = self.prefix();
+        match crate::engine::cleanup::delete_prefix_of(base, &prefix).await {
+            Ok(c) if c.verified => {
+                if let Some(p) = pending {
+                    p.finish();
+                }
+            }
+            Ok(c) => ctx.out.warn(format!(
+                "the prove's dataset under {prefix} is not gone ({} objects remain): the next run against this target deletes it",
+                c.remaining
+            )),
+            Err(e) => ctx.out.warn(format!(
+                "cannot delete the prove's dataset under {prefix} ({e:#}): the next run against this target deletes it"
+            )),
         }
     }
 }
@@ -1935,7 +2449,12 @@ async fn size(
     max_trials: usize,
 ) -> Result<(u64, bool)> {
     let d = s.domain;
-    search(d, s.start, obj, max_trials, SizingTrials { t, c, d }).await
+    let trials = SizingTrials { t, c, d };
+    if s.fitted {
+        search_fitted(d, s.start, obj, max_trials, trials).await
+    } else {
+        search(d, s.start, obj, max_trials, trials).await
+    }
 }
 
 /// The bracket search over one value of domain `d` from `start`, measuring each value with
@@ -1949,9 +2468,47 @@ async fn search(
     start: u64,
     obj: ProveObjective,
     max_trials: usize,
+    trial: impl Measure,
+) -> Result<(u64, bool)> {
+    search_with(BTreeMap::new(), d, start, obj, max_trials, trial).await
+}
+
+/// Fit-first sizing (design v10 P1.3): when the finding fitted the limit, the fitted value
+/// and one step above it (a quarter more) are measured — 2 trials, where the bracket search
+/// takes 5 or 6 — and the step is kept only when it is feasible and better beyond the knee
+/// ratio ([`knee`]). A fitted value that is not feasible (the fit was too high) continues as
+/// the bracket search from there, reusing its trial.
+async fn search_fitted(
+    d: Domain,
+    start: u64,
+    obj: ProveObjective,
+    max_trials: usize,
     mut trial: impl Measure,
 ) -> Result<(u64, bool)> {
     let mut evals: BTreeMap<u64, ProveTrial> = BTreeMap::new();
+    let v0 = d.clamp(start);
+    let Some(first) = eval_at(&mut evals, &mut trial, v0, max_trials).await? else {
+        return Ok((v0, false));
+    };
+    if !first.feasible {
+        return search_with(evals, d, v0, obj, max_trials, trial).await;
+    }
+    let step = d.clamp(v0.saturating_add((v0 / 4).max(1)));
+    if step != v0 {
+        eval_at(&mut evals, &mut trial, step, max_trials).await?;
+    }
+    Ok(knee(&evals, obj))
+}
+
+/// [`search`], with the values already measured in `evals`.
+async fn search_with(
+    mut evals: BTreeMap<u64, ProveTrial>,
+    d: Domain,
+    start: u64,
+    obj: ProveObjective,
+    max_trials: usize,
+    mut trial: impl Measure,
+) -> Result<(u64, bool)> {
     let v0 = d.clamp(start);
     let Some(first) = eval_at(&mut evals, &mut trial, v0, max_trials).await? else {
         return Ok((v0, false));
@@ -2111,9 +2668,15 @@ fn pair_orders(trials: &[ProveTrial], pairs: u64) -> Vec<bool> {
         .collect()
 }
 
+/// How far beyond chance a gate's share must be before it overturns a verdict the A/B test
+/// decided: a one-sided two-proportion z. At z > 2 one prove in 40 whose operators throttle
+/// alike was turned inconclusive by chance alone (10.0: `lab://noisy` in CI); z > 3 is one
+/// in 700, and a change that causes its throttling stands far beyond it.
+const GATE_Z: f64 = 3.0;
+
 /// Whether a share of the changed operator's (`kb` events in `nb`) is the change's own doing:
 /// over `limit`, more than the current operator's (`ka` in `na`) by more than `limit` allows,
-/// and beyond chance (a one-sided two-proportion test, z > 2). `(current, changed)` shares
+/// and beyond chance (a one-sided two-proportion test, z > [`GATE_Z`]). `(current, changed)` shares
 /// when so. What both operators suffer alike — service errors that follow no load
 /// (`lab://noisy`) — passes. The one test of [`throttle_gate`] and [`error_gate`].
 fn share_gate((ka, na): (f64, f64), (kb, nb): (f64, f64), limit: f64) -> Option<(f64, f64)> {
@@ -2133,7 +2696,7 @@ fn share_gate((ka, na): (f64, f64), (kb, nb): (f64, f64), limit: f64) -> Option<
     } else {
         f64::INFINITY
     };
-    (b > limit && b - a > limit && z > 2.0).then_some((a, b))
+    (b > limit && b - a > limit && z > GATE_Z).then_some((a, b))
 }
 
 /// A candidate that throttles beyond `--max-throttle`, and more than the current operator,
@@ -2162,6 +2725,74 @@ fn throttle_gate(
         max_throttle * 100.0
     );
     (ProveVerdict::Inconclusive, Some(note))
+}
+
+/// The other performance metric of an objective, and whether lower is worse for it.
+fn counterpart(obj: ProveObjective) -> (&'static str, bool) {
+    match obj {
+        ProveObjective::P99 => ("goodput_ops_per_s", true),
+        ProveObjective::Goodput => ("p99_ms", false),
+    }
+}
+
+/// Whether the objective's other performance metric still leans worse by more than the
+/// minimum effect while its interval includes no change: the trade-off gate cannot tell yet.
+/// A prove whose objective decided runs on while this holds (v10 P1.5: with 1 s trials the
+/// p99 of a cap under a token bucket decided in 3 pairs, before its goodput cost could show,
+/// and the cap was called `improved`).
+fn counterpart_open(obj: ProveObjective, secondary: &[SecondaryMetric]) -> bool {
+    let (metric, lower_is_worse) = counterpart(obj);
+    secondary.iter().any(|m| {
+        let i = &m.change;
+        m.metric == metric
+            && i.low <= 0.0
+            && i.high >= 0.0
+            && if lower_is_worse {
+                i.estimate < -MIN_EFFECT
+            } else {
+                i.estimate > MIN_EFFECT
+            }
+    })
+}
+
+/// An improvement whose other performance metric regressed beyond its own interval is a
+/// trade-off (design v10 P1.5): 9.12 called a rate cap "improved on p99 −78 %" while goodput
+/// fell 22 % [−26 %, −18 %]. The cost metrics (requests per operation, bytes) are what a
+/// remedy pays by design and stay informational; throttling and failures have their gates.
+fn trade_off_gate(
+    verdict: ProveVerdict,
+    obj: ProveObjective,
+    secondary: &[SecondaryMetric],
+) -> (ProveVerdict, Option<String>) {
+    if verdict != ProveVerdict::Improved {
+        return (verdict, None);
+    }
+    let (metric, lower_is_worse) = counterpart(obj);
+    // Goodput regresses downwards, a p99 upwards: the whole interval on that side.
+    let regressed = |i: &Interval| {
+        if lower_is_worse {
+            i.high < 0.0
+        } else {
+            i.low > 0.0
+        }
+    };
+    let Some(m) = secondary
+        .iter()
+        .find(|m| m.metric == metric && regressed(&m.change))
+    else {
+        return (verdict, None);
+    };
+    let what = match obj {
+        ProveObjective::P99 => "goodput",
+        ProveObjective::Goodput => "p99",
+    };
+    let note = format!(
+        "trade-off: the objective improved at the cost of {what} {:+.1} % [{:+.1} %, {:+.1} %]: choose it for the objective, or keep the current operator",
+        m.change.estimate * 100.0,
+        m.change.low * 100.0,
+        m.change.high * 100.0
+    );
+    (ProveVerdict::TradeOff, Some(note))
 }
 
 /// The same gate on failures (K3-1): a candidate whose operations fail (for reasons other than
@@ -2198,6 +2829,60 @@ fn error_gate(
 /// The note of a p99 proof whose trials' p99 sits on a cliff (K3-9): the latencies around it
 /// differ by more than [`P99_CLIFF_RATIO`] within one trial, so which side a trial's p99 lands
 /// on is chance and the noise floor is wide. `None` when no trial's does.
+/// What the run showed that its baseline trials cannot: its tail and the errors past a trial's
+/// window.
+#[derive(Clone, Copy, Debug)]
+struct RunTail {
+    p99_ms: f64,
+    max_ms: f64,
+    error_ratio: f64,
+    /// Operations that failed when their retries ran out.
+    out_of_retries: u64,
+}
+
+/// One baseline (v10 P1.6): the A arm is the run's own operator and workload, but a trial cuts
+/// at its window what the run let run on. When the run's slowest operations outlived a trial,
+/// its A trials cannot show the run's tail, nor the errors that came only after it; the prove
+/// says so instead of disagreeing silently (9.12 showed p99 1.01 s and 0.55 % errors for the
+/// run, 7.01 s and 0.00 % for its A trials).
+fn baseline_note(run: RunTail, window_ms: f64, a: &[&ProveTrial]) -> Option<String> {
+    if a.is_empty() || run.max_ms < window_ms {
+        return None;
+    }
+    let a_error = a.iter().map(|t| t.error_ratio).sum::<f64>() / a.len() as f64;
+    let window = crate::util::fmt_ms(window_ms);
+    let mut what = Vec::new();
+    if run.p99_ms >= window_ms {
+        what.push(format!(
+            "its p99 ({}) shows there only as ≥ {window}",
+            crate::util::fmt_ms(run.p99_ms)
+        ));
+    }
+    if run.error_ratio > 0.0 && a_error < run.error_ratio / 2.0 {
+        let retries = if run.out_of_retries > 0 {
+            format!(
+                ", {} of them when their retries ran out",
+                run.out_of_retries
+            )
+        } else {
+            String::new()
+        };
+        what.push(format!(
+            "its errors ({:.2} %{retries}) came after operations a trial cuts first, so the A trials show {:.2} %",
+            run.error_ratio * 100.0,
+            a_error * 100.0
+        ));
+    }
+    if what.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "the A trials run the run's own operator, but the run's slowest operations took up to {} and a trial ends at {window}: {}; a longer --trial shows them, at the cost of slower trials",
+        crate::util::fmt_ms(run.max_ms),
+        what.join("; ")
+    ))
+}
+
 fn cliff_note(trials: &[&ProveTrial]) -> Option<String> {
     let on: Vec<f64> = trials
         .iter()
@@ -2234,7 +2919,7 @@ fn mean(ts: &[&ProveTrial], f: impl Fn(&ProveTrial) -> f64) -> f64 {
 }
 
 /// The objective's interval after each A/B pair, as the prove saw it grow (the convergence
-/// chart): the estimate, interval and noise floor of the verdict's own test ([`AbTest`]) over
+/// chart): the estimate, interval and noise floor of the verdict's own test (`AbTest`) over
 /// the first 1, 2, … n of `pairs`, of a prove planned for at most `max_pairs`
 /// ([`ProveOutput::planned_pairs`]). Its last point is the verdict's interval.
 pub fn convergence(
@@ -2561,13 +3246,306 @@ fn explain_unstored_secrets(e: anyhow::Error, scheme: &str, unstored: &[String])
 }
 
 /// `oprobe prove`.
-pub async fn prove(ctx: &Ctx, req: ProveRequest, cancel: Cancel) -> Result<ProveOutcome> {
+pub(crate) async fn prove(ctx: &Ctx, req: ProveRequest, cancel: Cancel) -> Result<ProveOutcome> {
     let run = ctx.store().load(&req.run)?;
     let unstored = unstored_secrets(ctx, &run.report.spec);
     let scheme = run.report.spec.profile.operator.scheme();
-    prove_run(ctx, &run, req, cancel)
-        .await
-        .map_err(|e| explain_unstored_secrets(e, &scheme, &unstored))
+    let shared = SharedDataset::new(RunId::new().to_string());
+    let res = prove_run(ctx, &run, req, cancel, &shared).await;
+    // Every way out of the trials, an error or an interruption included.
+    shared.delete(ctx, &run.report.spec.profile).await;
+    res.map_err(|e| explain_unstored_secrets(e, &scheme, &unstored))
+}
+
+/// Step 2 of a prove: size the remedy's value, when it has one (a note when no value met
+/// `--max-throttle`). Returns what the result shows of it and the value itself.
+async fn size_step(
+    t: &mut Trials<'_>,
+    change: &Change,
+    obj: ProveObjective,
+    (max_sizing_trials, max_throttle): (usize, f64),
+    notes: &mut Vec<String>,
+) -> Result<(Option<Sizing>, Option<u64>)> {
+    let mut sizing: Option<Sizing> = None;
+    let mut value: Option<u64> = None;
+    if let Some(s) = &change.sized {
+        let (v, feasible, unmeasured) = match &s.unmeasured {
+            Some(why) => (s.domain.clamp(s.start), true, Some(why.clone())),
+            None => {
+                let sizing_trials =
+                    |t: &Trials<'_>| t.out.iter().filter(|x| x.kind == TrialKind::Sizing).count();
+                let before = sizing_trials(t);
+                let searched = size(t, change, s, obj, max_sizing_trials).await?;
+                let ran = sizing_trials(t) - before;
+                sizing_outcome(searched, ran, s.domain.clamp(s.start))
+            }
+        };
+        if !feasible {
+            notes.push(match change.max_requests_per_s {
+                Some(rps) => format!(
+                    "no value met --max-throttle {:.2} % under the fitted rate limit ({rps:.0} requests/s): the least throttled one is tested",
+                    max_throttle * 100.0
+                ),
+                None => format!(
+                    "no value met --max-throttle {:.2} %: the least throttled one is tested",
+                    max_throttle * 100.0
+                ),
+            });
+        }
+        value = Some(v);
+        sizing = Some(Sizing {
+            path: s.path.clone(),
+            value: s.domain.fmt(v),
+            start: format!(
+                "{} ({})",
+                s.domain.fmt(s.domain.clamp(s.start)),
+                s.start_why
+            ),
+            feasible,
+            unmeasured,
+        });
+    }
+    Ok((sizing, value))
+}
+
+/// What step 4 of a prove decided: the verdict after its gates, the objective's interval and
+/// noise floor, and the secondary metrics.
+struct Decided {
+    verdict: ProveVerdict,
+    delta: Interval,
+    floor: f64,
+    secondary: Vec<SecondaryMetric>,
+}
+
+/// Step 4 of a prove: the sequential test's verdict at the look it stopped at, whatever
+/// stopped it, then the gates (throttling, errors, trade-off), with a note for each.
+#[allow(clippy::too_many_arguments)]
+fn decide(
+    ab: AbRun,
+    trials: &[ProveTrial],
+    (pairs, ran, max_pairs): (u64, u64, usize),
+    obj: ProveObjective,
+    run: &Run,
+    trial_window: Duration,
+    (max_throttle, max_error): (f64, f64),
+    notes: &mut Vec<String>,
+) -> Decided {
+    let floor = ab.test.noise_floor();
+    let delta = ab.test.interval();
+    let verdict = match ab.test.verdict() {
+        AbVerdict::Improved => ProveVerdict::Improved,
+        AbVerdict::Worse => ProveVerdict::Worse,
+        AbVerdict::Inconclusive => ProveVerdict::Inconclusive,
+    };
+    let few = (pairs as usize) < MIN_DECISIVE_PAIRS;
+    if let Some(why) = ab.unjudged {
+        notes.push(why);
+        if few {
+            notes.push(format!(
+                "only {pairs} pair{} of trials could be judged: at least {MIN_DECISIVE_PAIRS} are needed to decide",
+                if pairs == 1 { "" } else { "s" }
+            ));
+        }
+    } else if few {
+        notes.push(format!(
+            "the budget allowed only {pairs} pair{} of trials: at least {MIN_DECISIVE_PAIRS} are needed to decide",
+            if pairs == 1 { "" } else { "s" }
+        ));
+    } else if ab.decision == AbDecision::Futile {
+        // A futility stop says what it gave up on (K3-4).
+        notes.push(format!(
+            "the proof stopped after {pairs} of at most {max_pairs} pairs: at the noise it measured (±{:.1} % a pair), {max_pairs} pairs could not show a change smaller than about {:.0} %, and the pairs so far rule out one that large",
+            floor * 100.0,
+            ab.test.resolvable_change().unwrap_or_default() * 100.0
+        ));
+    } else if verdict == ProveVerdict::Inconclusive {
+        notes.push(format!(
+            "the sequential test did not decide within {pairs} pairs: the interval still includes no change"
+        ));
+    }
+    let a_trials = paired(trials, TrialKind::Baseline, pairs);
+    let b_trials = paired(trials, TrialKind::Candidate, pairs);
+    if obj == ProveObjective::P99 {
+        let judged: Vec<&ProveTrial> = a_trials.iter().chain(&b_trials).copied().collect();
+        notes.extend(cliff_note(&judged));
+    }
+    let lat = &run.report.summary.latency;
+    notes.extend(baseline_note(
+        RunTail {
+            p99_ms: lat.p99,
+            max_ms: lat.max,
+            error_ratio: run.report.summary.error_rate,
+            out_of_retries: crate::analysis::findings::throttled_out_of_retries(&run.report),
+        },
+        trial_window.as_secs_f64() * 1000.0,
+        &a_trials,
+    ));
+    // The gates read every complete pair that ran, the unjudged one too: it is the changed
+    // operator failing every operation that leaves a pair with nothing to compare.
+    let (a_ran, b_ran) = (
+        paired(trials, TrialKind::Baseline, ran),
+        paired(trials, TrialKind::Candidate, ran),
+    );
+    let (verdict, throttle_note) = throttle_gate(verdict, &a_ran, &b_ran, max_throttle);
+    notes.extend(throttle_note);
+    let (verdict, error_note) = error_gate(verdict, &a_ran, &b_ran, max_error);
+    notes.extend(error_note);
+    let secondary = secondary(obj, &a_trials, &b_trials, &pair_orders(trials, pairs));
+    let (verdict, trade_off_note) = trade_off_gate(verdict, obj, &secondary);
+    notes.extend(trade_off_note);
+    if ab.ran_on {
+        let (what, _) = counterpart(obj);
+        notes.push(format!(
+            "the objective decided before {}: the proof ran on to {pairs} pairs so that a cost to it could show",
+            if what == "p99_ms" { "the p99" } else { "goodput" }
+        ));
+    }
+    Decided {
+        verdict,
+        delta,
+        floor,
+        secondary,
+    }
+}
+
+/// What the A/B step leaves: the sequential test at the look it stopped at, why it stopped,
+/// the pair it could not judge, and whether it ran on past its objective's decision.
+struct AbRun {
+    test: AbTest,
+    decision: AbDecision,
+    unjudged: Option<String>,
+    ran_on: bool,
+}
+
+/// Step 3 of a prove: interleaved A/B pairs under the sequential test, until it decides, the
+/// pairs run out, or the budget does.
+#[allow(clippy::too_many_arguments)]
+async fn ab_step(
+    ctx: &Ctx,
+    t: &mut Trials<'_>,
+    obj: ProveObjective,
+    sets: &[(String, String)],
+    candidate_value: Option<String>,
+    (min_pairs, max_pairs): (usize, usize),
+    seed: u64,
+    long_warmup: bool,
+    notes: &mut Vec<String>,
+) -> Result<AbRun> {
+    let mut test = AbTest::new(obj.higher_is_better(), min_pairs, max_pairs);
+    let mut decision = AbDecision::Continue;
+    let mut method = format!(
+        "{METHOD_NOTE} balanced in blocks of two (one AB, one BA), the order within a block drawn from the run's seed ({seed}); the interval is the sequential, order-adjusted 95 % interval of a prove of at most {max_pairs} pairs, and the verdict is whether it excludes no change"
+    );
+    if long_warmup {
+        method += "; the changed operator's TailCutLayer keeps its warmed state from one of its trials to the next, as a long-lived operator's does";
+    }
+    notes.push(method);
+    // A pair that ran but cannot be compared (a trial without the objective): why. It ends
+    // the proof, and is judged by nothing but the gates.
+    let mut unjudged: Option<String> = None;
+    // Whether the proof ran on after its objective decided ([`counterpart_open`]).
+    let mut ran_on = false;
+    while decision == AbDecision::Continue {
+        // Balanced in blocks of one AB and one BA (W11, 9.2): a drift or a carryover that
+        // favours whichever trial runs first or second falls on both arms alike, and the
+        // test's estimate cancels it.
+        let first = candidate_first(seed, test.pairs() as u64);
+        let order = if first {
+            [TrialKind::Candidate, TrialKind::Baseline]
+        } else {
+            [TrialKind::Baseline, TrialKind::Candidate]
+        };
+        let expected_pair = t.expected_pair(order, sets);
+        if !t.has_time_for(expected_pair) {
+            break;
+        }
+        let pair_started = Instant::now();
+        let (mut a, mut b) = (None, None);
+        for (i, kind) in order.into_iter().enumerate() {
+            // The pair's time was reserved for both halves before the first started, with the
+            // cool-down the first was expected to leave. What it did leave is reserved again
+            // now, with the second half after it (K3-3): a pair whose second half would end
+            // past the budget is left incomplete, and its first trial out of every metric.
+            let second_sets: &[(String, String)] = if kind == TrialKind::Baseline {
+                &[]
+            } else {
+                sets
+            };
+            if i == 1 && !t.time_left_for_sets(second_sets, kind) {
+                break;
+            }
+            let trial = if kind == TrialKind::Baseline {
+                t.try_trial(&[], kind, Some(test.pairs() as u64), None)
+                    .await?
+            } else {
+                t.try_trial(
+                    sets,
+                    kind,
+                    Some(test.pairs() as u64),
+                    candidate_value.clone(),
+                )
+                .await?
+            };
+            let Some(trial) = trial else { break };
+            if kind == TrialKind::Baseline {
+                a = Some(trial);
+            } else {
+                b = Some(trial);
+            }
+        }
+        let (Some(a), Some(b)) = (a, b) else {
+            break;
+        };
+        let pair = ab_pair(obj, &a, &b, first);
+        if !pair.comparable() {
+            // Never clamped into a ratio (K3-1: a candidate with no latency at all was
+            // "improved by 100 %" on p99).
+            let (who, value) = if obj.value(&b).is_finite() && obj.value(&b) > 0.0 {
+                ("current", obj.value(&a))
+            } else {
+                ("changed", obj.value(&b))
+            };
+            unjudged = Some(format!(
+                "pair {} was not judged: the {who} operator's trial has no {} to compare (it measured {value}); the proof stops at the pairs before it",
+                test.pairs() + 1,
+                obj.label()
+            ));
+            break;
+        }
+        decision = test.push(pair);
+        // The objective decided, but the other metric still leans worse undecided: the
+        // trade-off gate needs it decided too, so the proof runs on (to its last pair).
+        if decision == AbDecision::Decided && test.pairs() < max_pairs {
+            let n = test.pairs() as u64;
+            let (a_so_far, b_so_far) = (
+                paired(&t.out, TrialKind::Baseline, n),
+                paired(&t.out, TrialKind::Candidate, n),
+            );
+            let so_far = secondary(obj, &a_so_far, &b_so_far, &pair_orders(&t.out, n));
+            if counterpart_open(obj, &so_far) {
+                decision = AbDecision::Continue;
+                ran_on = true;
+            }
+        }
+        // The first pair corrects the upfront ETA when it was off (K3-2).
+        if test.pairs() == 1
+            && decision == AbDecision::Continue
+            && let Some(line) = corrected_eta(
+                expected_pair.as_secs_f64(),
+                pair_started.elapsed().as_secs_f64(),
+                (max_pairs - 1) as u64,
+                t.pace.left().map(|d| d.as_secs_f64()),
+            )
+        {
+            ctx.out.info(dim(&line));
+        }
+    }
+    Ok(AbRun {
+        test,
+        decision,
+        unjudged,
+        ran_on,
+    })
 }
 
 async fn prove_run(
@@ -2575,6 +3553,7 @@ async fn prove_run(
     run: &Run,
     req: ProveRequest,
     cancel: Cancel,
+    shared: &SharedDataset,
 ) -> Result<ProveOutcome> {
     if run.report.is_trace() {
         return Err(OprobeError::new(
@@ -2615,7 +3594,6 @@ async fn prove_run(
     let defaults = crate::config::defaults().prove;
     let max_throttle = req
         .max_throttle_ratio
-        .or(run.report.spec.profile.sla.max_throttle_rate)
         .unwrap_or(defaults.max_throttle_ratio);
     let change = choose_change(run, &req)?;
     // A `--save` that cannot be written fails now, not after the trials.
@@ -2628,11 +3606,13 @@ async fn prove_run(
     }
     // The base profile, with credentials resolved again, on a short trial window.
     let mut base = super::profile::spec_profile(ctx, run.report.spec.clone())?;
-    let trial_window = match &req.trial_duration {
-        Some(d) => crate::input::positive_duration(d)?,
-        None => defaults.trial_duration.get(),
-    }
-    .min(base.workload.duration.get().max(Duration::from_millis(500)));
+    let (trial_window, window_note) = trial_window(
+        req.trial_duration.as_deref(),
+        defaults.trial_duration.get(),
+        base.workload.duration.get(),
+        run.report.summary.latency.p50,
+        change.min_window,
+    )?;
     base.workload.duration = crate::util::HumanDuration(trial_window);
     let mut warmup = defaults
         .trial_warmup
@@ -2658,7 +3638,7 @@ async fn prove_run(
     let (estimate, times) = {
         let rails = super::run::rails(ctx, &base, &req.safety)?;
         let mut plan = rails.plan(&base);
-        // The trials' warmup is prove's choice (tail-cut's blind start), not the user's (U6).
+        // The trials' warmup is prove's choice (tail-cut's first samples), not the user's (U6).
         if let Some(w) = crate::guard::warmup_warning(&base) {
             plan.warnings.retain(|x| *x != w);
         }
@@ -2713,7 +3693,7 @@ async fn prove_run(
         }
         (estimate, times)
     };
-    let prove_id = RunId::new().to_string();
+    let prove_id = shared.prove_id.clone();
     let mut safety = req.safety.clone();
     // The budget also bounds the trials themselves (with room for the last one's cleanup).
     safety.max_duration = budget.map(|b| format!("{}ms", (b.as_millis() as u64) * 2));
@@ -2734,6 +3714,7 @@ async fn prove_run(
         run,
         base: base.clone(),
         prove_id: prove_id.clone(),
+        shared,
         safety,
         guard,
         cancel: cancel.clone(),
@@ -2751,7 +3732,7 @@ async fn prove_run(
         warmed_candidate_tc: None,
         limits: Feasible {
             max_throttle: sizing_throttle_limit(run, change.finding.as_deref(), max_throttle),
-            max_error: run.report.sla.max_error_ratio,
+            max_error: crate::analysis::diagnosis::MAX_ERROR_RATIO,
             max_requests_per_s: change.max_requests_per_s,
         },
         out: Vec::new(),
@@ -2768,148 +3749,37 @@ async fn prove_run(
         prove_id
     ));
     ctx.out.info(dim(&estimate.line()));
+    ctx.out.bus().emit(crate::events::EventKind::Estimate {
+        proof: estimate.clone(),
+    });
     // Step 2: size.
     let mut notes = change.notes.clone();
-    let mut sizing: Option<Sizing> = None;
-    let mut value: Option<u64> = None;
-    if let Some(s) = &change.sized {
-        let (v, feasible, unmeasured) = match &s.unmeasured {
-            Some(why) => (s.domain.clamp(s.start), true, Some(why.clone())),
-            None => {
-                let sizing_trials =
-                    |t: &Trials<'_>| t.out.iter().filter(|x| x.kind == TrialKind::Sizing).count();
-                let before = sizing_trials(&t);
-                let searched = size(&mut t, &change, s, obj, defaults.max_sizing_trials).await?;
-                let ran = sizing_trials(&t) - before;
-                sizing_outcome(searched, ran, s.domain.clamp(s.start))
-            }
-        };
-        if !feasible {
-            notes.push(match change.max_requests_per_s {
-                Some(rps) => format!(
-                    "no value met --max-throttle {:.2} % under the fitted rate limit ({rps:.0} requests/s): the least throttled one is tested",
-                    max_throttle * 100.0
-                ),
-                None => format!(
-                    "no value met --max-throttle {:.2} %: the least throttled one is tested",
-                    max_throttle * 100.0
-                ),
-            });
-        }
-        value = Some(v);
-        sizing = Some(Sizing {
-            path: s.path.clone(),
-            value: s.domain.fmt(v),
-            start: format!(
-                "{} ({})",
-                s.domain.fmt(s.domain.clamp(s.start)),
-                s.start_why
-            ),
-            feasible,
-            unmeasured,
-        });
-    }
+    notes.extend(window_note);
+    let (sizing, value) = size_step(
+        &mut t,
+        &change,
+        obj,
+        (defaults.max_sizing_trials, max_throttle),
+        &mut notes,
+    )
+    .await?;
     let sets = sets_at(&change, value, run);
     // Step 3: interleaved A/B with the sequential test.
-    let min_pairs = defaults.min_pairs.max(MIN_DECISIVE_PAIRS);
-    let mut test = AbTest::new(obj.higher_is_better(), min_pairs, max_pairs);
-    let mut decision = AbDecision::Continue;
-    let candidate_value = sizing.as_ref().map(|s| s.value.clone());
-    let seed = run.report.spec.seed;
-    let mut method = format!(
-        "{METHOD_NOTE} balanced in blocks of two (one AB, one BA), the order within a block drawn from the run's seed ({seed}); the interval is the sequential, order-adjusted 95 % interval of a prove of at most {max_pairs} pairs, and the verdict is whether it excludes no change"
-    );
-    if change.long_warmup {
-        method += "; the changed operator's TailCutLayer keeps its warmed state from one of its trials to the next, as a long-lived operator's does";
-    }
-    notes.push(method);
-    // A pair that ran but cannot be compared (a trial without the objective): why. It ends
-    // the proof, and is judged by nothing but the gates.
-    let mut unjudged: Option<String> = None;
-    while decision == AbDecision::Continue {
-        // Balanced in blocks of one AB and one BA (W11, 9.2): a drift or a carryover that
-        // favours whichever trial runs first or second falls on both arms alike, and the
-        // test's estimate cancels it.
-        let first = candidate_first(seed, test.pairs() as u64);
-        let order = if first {
-            [TrialKind::Candidate, TrialKind::Baseline]
-        } else {
-            [TrialKind::Baseline, TrialKind::Candidate]
-        };
-        let expected_pair = t.expected_pair(order, &sets);
-        if !t.has_time_for(expected_pair) {
-            break;
-        }
-        let pair_started = Instant::now();
-        let (mut a, mut b) = (None, None);
-        for (i, kind) in order.into_iter().enumerate() {
-            // The pair's time was reserved for both halves before the first started, with the
-            // cool-down the first was expected to leave. What it did leave is reserved again
-            // now, with the second half after it (K3-3): a pair whose second half would end
-            // past the budget is left incomplete, and its first trial out of every metric.
-            let second_sets: &[(String, String)] = if kind == TrialKind::Baseline {
-                &[]
-            } else {
-                &sets
-            };
-            if i == 1 && !t.time_left_for_sets(second_sets, kind) {
-                break;
-            }
-            let trial = if kind == TrialKind::Baseline {
-                t.try_trial(&[], kind, Some(test.pairs() as u64), None)
-                    .await?
-            } else {
-                t.try_trial(
-                    &sets,
-                    kind,
-                    Some(test.pairs() as u64),
-                    candidate_value.clone(),
-                )
-                .await?
-            };
-            let Some(trial) = trial else { break };
-            if kind == TrialKind::Baseline {
-                a = Some(trial);
-            } else {
-                b = Some(trial);
-            }
-        }
-        let (Some(a), Some(b)) = (a, b) else {
-            break;
-        };
-        let pair = ab_pair(obj, &a, &b, first);
-        if !pair.comparable() {
-            // Never clamped into a ratio (K3-1: a candidate with no latency at all was
-            // "improved by 100 %" on p99).
-            let (who, value) = if obj.value(&b).is_finite() && obj.value(&b) > 0.0 {
-                ("current", obj.value(&a))
-            } else {
-                ("changed", obj.value(&b))
-            };
-            unjudged = Some(format!(
-                "pair {} was not judged: the {who} operator's trial has no {} to compare (it measured {value}); the proof stops at the pairs before it",
-                test.pairs() + 1,
-                obj.label()
-            ));
-            break;
-        }
-        decision = test.push(pair);
-        // The first pair corrects the upfront ETA when it was off (K3-2).
-        if test.pairs() == 1
-            && decision == AbDecision::Continue
-            && let Some(line) = corrected_eta(
-                expected_pair.as_secs_f64(),
-                pair_started.elapsed().as_secs_f64(),
-                (max_pairs - 1) as u64,
-                t.pace.left().map(|d| d.as_secs_f64()),
-            )
-        {
-            ctx.out.info(dim(&line));
-        }
-    }
-    let pairs = test.pairs() as u64;
+    let ab = ab_step(
+        ctx,
+        &mut t,
+        obj,
+        &sets,
+        sizing.as_ref().map(|s| s.value.clone()),
+        (defaults.min_pairs.max(MIN_DECISIVE_PAIRS), max_pairs),
+        run.report.spec.seed,
+        change.long_warmup,
+        &mut notes,
+    )
+    .await?;
+    let pairs = ab.test.pairs() as u64;
     // Complete pairs that ran, judged or not: what the gates read.
-    let ran = pairs + u64::from(unjudged.is_some());
+    let ran = pairs + u64::from(ab.unjudged.is_some());
     // Ctrl-C between two trials stops the loop like one during a trial: the prove is
     // interrupted (exit 130, its trials deleted), not a result of the pairs that happened to run.
     if cancel.is_cancelled() && t.breach.is_none() {
@@ -2947,58 +3817,22 @@ async fn prove_run(
             crate::util::fmt_ms(cooled.1.as_secs_f64() * 1000.0)
         ));
     }
-    // Step 4: decide. The verdict is the test's own: whether the interval of the look the
-    // prove stopped at excludes no change, whatever stopped it.
-    let floor = test.noise_floor();
-    let delta = test.interval();
-    let verdict = match test.verdict() {
-        AbVerdict::Improved => ProveVerdict::Improved,
-        AbVerdict::Worse => ProveVerdict::Worse,
-        AbVerdict::Inconclusive => ProveVerdict::Inconclusive,
-    };
-    let few = (pairs as usize) < MIN_DECISIVE_PAIRS;
-    if let Some(why) = unjudged {
-        notes.push(why);
-        if few {
-            notes.push(format!(
-                "only {pairs} pair{} of trials could be judged: at least {MIN_DECISIVE_PAIRS} are needed to decide",
-                if pairs == 1 { "" } else { "s" }
-            ));
-        }
-    } else if few {
-        notes.push(format!(
-            "the budget allowed only {pairs} pair{} of trials: at least {MIN_DECISIVE_PAIRS} are needed to decide",
-            if pairs == 1 { "" } else { "s" }
-        ));
-    } else if decision == AbDecision::Futile {
-        // A futility stop says what it gave up on (K3-4).
-        notes.push(format!(
-            "the proof stopped after {pairs} of at most {max_pairs} pairs: at the noise it measured (±{:.1} % a pair), {max_pairs} pairs could not show a change smaller than about {:.0} %, and the pairs so far rule out one that large",
-            floor * 100.0,
-            test.resolvable_change().unwrap_or_default() * 100.0
-        ));
-    } else if verdict == ProveVerdict::Inconclusive {
-        notes.push(format!(
-            "the sequential test did not decide within {pairs} pairs: the interval still includes no change"
-        ));
-    }
-    let a_trials = paired(&t.out, TrialKind::Baseline, pairs);
-    let b_trials = paired(&t.out, TrialKind::Candidate, pairs);
-    if obj == ProveObjective::P99 {
-        let judged: Vec<&ProveTrial> = a_trials.iter().chain(&b_trials).copied().collect();
-        notes.extend(cliff_note(&judged));
-    }
-    // The gates read every complete pair that ran, the unjudged one too: it is the changed
-    // operator failing every operation that leaves a pair with nothing to compare.
-    let (a_ran, b_ran) = (
-        paired(&t.out, TrialKind::Baseline, ran),
-        paired(&t.out, TrialKind::Candidate, ran),
+    // Step 4: decide.
+    let Decided {
+        verdict,
+        delta,
+        floor,
+        secondary,
+    } = decide(
+        ab,
+        &t.out,
+        (pairs, ran, max_pairs),
+        obj,
+        run,
+        trial_window,
+        (max_throttle, t.limits.max_error),
+        &mut notes,
     );
-    let (verdict, throttle_note) = throttle_gate(verdict, &a_ran, &b_ran, max_throttle);
-    notes.extend(throttle_note);
-    let (verdict, error_note) = error_gate(verdict, &a_ran, &b_ran, t.limits.max_error);
-    notes.extend(error_note);
-    let secondary = secondary(obj, &a_trials, &b_trials, &pair_orders(&t.out, pairs));
     let base_spec: &OperatorSpec = &run.report.spec.profile.operator;
     // What the result shows and stores: the operator as its file gives it (a relative
     // `http.ca_cert` stays relative, not this machine's absolute path).
@@ -3025,11 +3859,7 @@ async fn prove_run(
     if let Some(dest) = &req.save
         && save_now.is_none()
     {
-        let v_label = match verdict {
-            ProveVerdict::Improved => "improved",
-            ProveVerdict::Worse => "worse",
-            ProveVerdict::Inconclusive => "inconclusive",
-        };
+        let v_label = verdict.label();
         notes.push(format!(
             "--save `{dest}` skipped: verdict is {v_label}, not improved"
         ));
@@ -3039,6 +3869,7 @@ async fn prove_run(
     }
     let run_command = Some(profile_command(&r.spec, &sets));
     let mut out = ProveOutput {
+        detail: false,
         schema: PROVE_SCHEMA.to_owned(),
         prove_id: prove_id.clone(),
         run_id: run.id().to_owned(),
@@ -3066,10 +3897,14 @@ async fn prove_run(
         saved_to: None,
         run_command,
         notes: Vec::new(),
+        lead: String::new(),
+        settings: Vec::new(),
     };
     for note in notes {
         out.add_note(note);
     }
+    out.settings = Setting::of(&out.change);
+    out.lead = out.lead_sentence();
     // The proof first: a `--save` that fails after it must not lose it.
     let store_prove = |out: &ProveOutput| -> Result<bool> {
         match ctx
@@ -3095,7 +3930,7 @@ async fn prove_run(
             Ok(saved) => {
                 // The next run is of the saved operator itself, not of the change as `--set`
                 // pairs (9.7: `next` still said `--set`).
-                if let Some(op) = saved.operator_ref {
+                if let Some(op) = saved.operator_ref.clone() {
                     let mut spec = r.spec.clone();
                     spec.operator_ref = op;
                     // The saved operator is what runs: only what it does not say is repeated
@@ -3104,6 +3939,14 @@ async fn prove_run(
                     out.run_command = Some(crate::model::spec::command_line(
                         &spec.args_on(&saved.operator),
                     ));
+                }
+                if let Err(e) = super::case::saved(
+                    ctx.app(),
+                    &run.report.run.id,
+                    &saved.to,
+                    saved.operator_ref.as_deref(),
+                ) {
+                    ctx.out.warn(format!("cannot record the save: {e:#}"));
                 }
                 out.saved_to = Some(saved.to);
             }
@@ -3151,6 +3994,100 @@ fn profile_command(spec: &crate::model::RunSpec, sets: &[(String, String)]) -> S
 mod tests {
     use super::*;
 
+    /// 10.0: on a link that takes 2 s per 32 MiB write, the default 1 s trial finished no
+    /// operation, and the prove judged nothing ("the current operator's trial has no goodput").
+    /// The default window holds a few operations per worker at the run's median, within the
+    /// run's own duration; a window the user gave is theirs.
+    #[test]
+    fn the_default_trial_holds_a_few_operations() {
+        let s = Duration::from_secs;
+        let ms = Duration::from_millis;
+        // Fast operations: the default.
+        assert_eq!(
+            trial_window(None, s(1), s(10), 5.0, None).unwrap(),
+            (s(1), None)
+        );
+        // 2 s operations: four of them, within the run's 10 s.
+        let (w, why) = trial_window(None, s(1), s(10), 2000.0, None).unwrap();
+        assert_eq!(w, s(8));
+        let why = why.unwrap();
+        assert!(why.contains("2.00s at the median"), "{why}");
+        // Never longer than the run.
+        assert_eq!(
+            trial_window(None, s(1), s(3), 2000.0, None).unwrap().0,
+            s(3)
+        );
+        // The user's window stands, and a run shorter than half a second still gets that.
+        assert_eq!(
+            trial_window(Some("1s"), s(1), s(10), 2000.0, None).unwrap(),
+            (s(1), None)
+        );
+        assert_eq!(
+            trial_window(None, s(1), ms(100), 5.0, None).unwrap().0,
+            ms(500)
+        );
+        // A change that needs a longer window (a hang the baseline must pay in full) gets it,
+        // within the run, and says why.
+        let (w, why) = trial_window(None, s(1), s(10), 5.0, Some((s(3), "two hangs"))).unwrap();
+        assert_eq!(w, s(3));
+        assert!(why.unwrap().contains("two hangs"));
+        assert_eq!(
+            trial_window(None, s(1), s(2), 5.0, Some((s(3), "two hangs")))
+                .unwrap()
+                .0,
+            s(2)
+        );
+    }
+
+    /// v10 P1.5 (defect 1): an improvement that costs the other performance metric beyond its
+    /// interval is a trade-off; within the interval, or on the good side, it stays improved.
+    #[test]
+    fn an_improvement_that_costs_goodput_is_a_trade_off() {
+        let m = |metric: &str, estimate: f64, low: f64, high: f64| SecondaryMetric {
+            metric: metric.into(),
+            baseline: 1.0,
+            candidate: 1.0,
+            change: Interval {
+                estimate,
+                low,
+                high,
+            },
+        };
+        let lost = [m("goodput_ops_per_s", -0.217, -0.255, -0.178)];
+        let (v, note) = trade_off_gate(ProveVerdict::Improved, ProveObjective::P99, &lost);
+        assert_eq!(v, ProveVerdict::TradeOff);
+        assert!(note.unwrap().contains("goodput -21.7 %"));
+        // Inside its interval: not a regression.
+        let noise = [m("goodput_ops_per_s", -0.05, -0.12, 0.02)];
+        let (v, _) = trade_off_gate(ProveVerdict::Improved, ProveObjective::P99, &noise);
+        assert_eq!(v, ProveVerdict::Improved);
+        // A goodput objective reads the p99: slower beyond its interval is the cost.
+        let slower = [
+            m("p99_ms", 0.4, 0.1, 0.8),
+            m("requests_per_op", 1.0, 0.9, 1.1),
+        ];
+        let (v, _) = trade_off_gate(ProveVerdict::Improved, ProveObjective::Goodput, &slower);
+        assert_eq!(v, ProveVerdict::TradeOff);
+        // A cost metric alone is what the remedy pays by design.
+        let (v, _) = trade_off_gate(ProveVerdict::Improved, ProveObjective::P99, &slower);
+        assert_eq!(v, ProveVerdict::Improved);
+        // Leaning worse but undecided: the prove runs on. Decided either way, or within
+        // the minimum effect: it does not.
+        let wide = [m("goodput_ops_per_s", -0.074, -0.394, 0.415)];
+        assert!(counterpart_open(ProveObjective::P99, &wide));
+        assert!(!counterpart_open(ProveObjective::P99, &lost));
+        let flat = [m("goodput_ops_per_s", -0.01, -0.3, 0.3)];
+        assert!(!counterpart_open(ProveObjective::P99, &flat));
+        let better = [m("goodput_ops_per_s", 0.2, -0.1, 0.5)];
+        assert!(!counterpart_open(ProveObjective::P99, &better));
+        assert!(!counterpart_open(ProveObjective::Goodput, &wide));
+        let slower_open = [m("p99_ms", 0.2, -0.1, 0.5)];
+        assert!(counterpart_open(ProveObjective::Goodput, &slower_open));
+        // Only an improvement becomes a trade-off.
+        let (v, _) = trade_off_gate(ProveVerdict::Inconclusive, ProveObjective::P99, &lost);
+        assert_eq!(v, ProveVerdict::Inconclusive);
+    }
+
     fn trial(v: f64, p99: f64, feasible: bool) -> ProveTrial {
         ProveTrial {
             kind: TrialKind::Sizing,
@@ -3160,6 +4097,7 @@ mod tests {
             goodput_ops_per_s: v,
             p99_ms: p99,
             ops_count: 100,
+            censored_ops_count: 0,
             requests_count: 100,
             throttled_count: if feasible { 0 } else { 10 },
             throttled_request_ratio: if feasible { 0.0 } else { 0.1 },
@@ -3169,6 +4107,51 @@ mod tests {
             backend_bytes: 0,
             logical_bytes: 0,
         }
+    }
+
+    /// v10 P1.6: when the run's slowest operations outlive a trial, the prove says why its A
+    /// trials show a shorter tail and fewer errors than the run; when they do not, it is quiet.
+    #[test]
+    fn a_baseline_that_cannot_reproduce_the_run_says_why() {
+        let mut a = trial(1180.0, 999.4, true);
+        a.kind = TrialKind::Baseline;
+        a.censored_ops_count = 60;
+        let a = [&a, &a, &a];
+        // lab://throttle: p99 1.01 s, up to 7 s, 0.55 % errors when retries ran out.
+        let run = RunTail {
+            p99_ms: 1009.4,
+            max_ms: 7015.3,
+            error_ratio: 0.0055,
+            out_of_retries: 66,
+        };
+        let note = baseline_note(run, 1000.0, &a).expect("a note");
+        assert!(note.contains("7.02s") || note.contains("7.0s"), "{note}");
+        assert!(note.contains("p99"), "{note}");
+        assert!(note.contains("0.55 %") && note.contains("66"), "{note}");
+        assert!(note.contains("--trial"), "{note}");
+        // The tail only: no word on errors.
+        let tail_only = RunTail {
+            error_ratio: 0.0,
+            out_of_retries: 0,
+            ..run
+        };
+        let note = baseline_note(tail_only, 1000.0, &a).expect("a note");
+        assert!(!note.contains("error"), "{note}");
+        // Every operation fits in a trial: nothing to say.
+        let short = RunTail {
+            p99_ms: 50.0,
+            max_ms: 400.0,
+            ..run
+        };
+        assert_eq!(baseline_note(short, 1000.0, &a), None);
+        // Long operations, but the trials show the run's errors and its p99 fits: nothing.
+        let fits = RunTail {
+            p99_ms: 50.0,
+            error_ratio: 0.0,
+            out_of_retries: 0,
+            ..run
+        };
+        assert_eq!(baseline_note(fits, 1000.0, &a), None);
     }
 
     /// B2: a sizing that ran no trial is unmeasured, never "no value met --max-throttle".
@@ -3199,6 +4182,39 @@ mod tests {
         assert_eq!(sizing_outcome((16, true), 3, 8), (16, true, None));
     }
 
+    /// A companion setting the run's operator already has is not part of the change: 10.0's
+    /// first lead read "Set `layers.retry.jitter = on`, `layers.concurrent_limit.http = 8`" for
+    /// a run with jitter on.
+    #[test]
+    fn a_setting_the_operator_already_has_is_not_a_change() {
+        let mut run = crate::report::fixture::run();
+        let f = Finding {
+            code: "throttling".into(),
+            remedy: crate::analysis::findings::remedy("throttling", None),
+            ..Default::default()
+        };
+        let jitter = |c: &Change| c.fixed.iter().any(|(p, _)| p == "layers.retry.jitter");
+        run.report
+            .spec
+            .profile
+            .operator
+            .set("layers.retry.jitter", "off")
+            .unwrap();
+        assert!(jitter(&remedy_change(&run, &f).unwrap()));
+        run.report
+            .spec
+            .profile
+            .operator
+            .set("layers.retry.jitter", "on")
+            .unwrap();
+        let c = remedy_change(&run, &f).unwrap();
+        assert!(!jitter(&c), "{:?}", c.fixed);
+        assert_eq!(
+            c.sized.as_ref().unwrap().path,
+            "layers.concurrent_limit.http"
+        );
+    }
+
     /// B1: `hung_requests` on an operator without a RetryLayer proves the timeout with a retry
     /// to re-issue what it cuts, as its remedy says; with one, the operator's own retry stays.
     #[test]
@@ -3226,6 +4242,61 @@ mod tests {
             "{:?}",
             c.fixed
         );
+    }
+
+    /// A timeout that cut requests the service was still answering is raised: from four
+    /// times the one that fired, never to it or below.
+    #[test]
+    fn a_short_timeout_is_sized_up_from_itself() {
+        let mut run = crate::report::fixture::run();
+        let f = Finding {
+            code: "errors".into(),
+            remedy: crate::analysis::findings::remedy("errors", Some("timeout_io")),
+            ..Default::default()
+        };
+        run.report
+            .spec
+            .profile
+            .operator
+            .set("layers.timeout.io", "40ms")
+            .unwrap();
+        let c = remedy_change(&run, &f).unwrap();
+        let s = c.sized.unwrap();
+        assert_eq!(s.path, "layers.timeout.io");
+        assert_eq!(s.start, 160);
+        assert!(
+            matches!(s.domain, Domain::Millis { min: 41, .. }),
+            "{:?}",
+            s.domain
+        );
+    }
+
+    /// Retries that ran out are given more attempts; an operator without retries gets them.
+    #[test]
+    fn transient_failures_that_reach_the_application_get_retries() {
+        let mut run = crate::report::fixture::run();
+        let f = |v| Finding {
+            code: "errors".into(),
+            remedy: crate::analysis::findings::remedy("errors", Some(v)),
+            ..Default::default()
+        };
+        run.report
+            .spec
+            .profile
+            .operator
+            .set("layers.retry.max_times", "1")
+            .unwrap();
+        let s = remedy_change(&run, &f("exhausted")).unwrap().sized.unwrap();
+        assert_eq!((s.path.as_str(), s.start), ("layers.retry.max_times", 3));
+        assert!(
+            matches!(s.domain, Domain::Count { min: 2, .. }),
+            "{:?}",
+            s.domain
+        );
+        run.report.spec.profile.operator.layers.retry = None;
+        let c = remedy_change(&run, &f("no_retry")).unwrap();
+        assert_eq!(c.fixed, vec![("layers.retry".to_owned(), "on".to_owned())]);
+        assert!(c.sized.is_none());
     }
 
     /// The stragglers' remedy on a run that already carries `tail_cut` is the layer's default
@@ -3331,6 +4402,7 @@ mod tests {
             kind,
             pair: Some(pair),
             ops_count: ops,
+            censored_ops_count: 0,
             ..trial(goodput, 10.0, true)
         }
     }
@@ -3428,6 +4500,7 @@ mod tests {
         let mut b = a.clone();
         b.set("layers.concurrent_limit.http", "24").unwrap();
         ProveOutput {
+            detail: false,
             schema: PROVE_SCHEMA.to_owned(),
             prove_id: "p".into(),
             run_id: "r".into(),
@@ -3455,16 +4528,21 @@ mod tests {
             saved_to: None,
             run_command: None,
             notes: vec!["the budget ran out before one pair of trials could run".into()],
+            lead: String::new(),
+            settings: Vec::new(),
         }
     }
 
-    /// 6.3.0 proved a run interrupted after 4 s. A run that cannot be judged is refused.
+    /// 6.3.0 proved a run interrupted after 4 s while it suppressed its findings. A run that
+    /// cannot be judged (here: Ctrl-C before a second of the window) is refused.
     #[test]
     fn prove_refuses_a_run_that_cannot_be_judged() {
         let mut run = crate::analysis::simulate::tests::straggler_run();
         run.report.run.window_s = 5.0;
         run.report.spec.operator_ref = "lab://demo".into();
         refuse_unjudged(&run).unwrap();
+        // Ctrl-C before a second of the window (a longer one is judged).
+        run.report.run.window_s = 0.8;
         crate::model::build::mark_partial(&mut run, crate::model::PartialReason::Interrupted);
         let e = refuse_unjudged(&run).unwrap_err();
         let b = crate::errors::classify(&e, "s3");
@@ -3493,7 +4571,7 @@ mod tests {
     #[test]
     fn the_hint_after_an_unjudged_run_keeps_its_endpoint() {
         let mut run = crate::analysis::simulate::tests::straggler_run();
-        run.report.run.window_s = 5.0;
+        run.report.run.window_s = 0.8;
         let mut profile = run.report.spec.resolved_profile();
         profile.operator = OperatorSpec::from_url("s3://bench/x");
         profile
@@ -3508,6 +4586,37 @@ mod tests {
             hint.contains("oprobe run s3://bench/x")
                 && hint.contains("--set options.endpoint=http://127.0.0.1:9000"),
             "{hint}"
+        );
+    }
+
+    /// Random 503s that follow no load (`lab://noisy`), with OpenDAL's 1 s backoff against
+    /// 20 ms: CI counted 3, 2 and 3 throttles in the baseline's 584 requests (1.37 %) and 68
+    /// in the candidate's 2 251 (3.02 %), where both average 3 % over a dozen proves. That is
+    /// z = 2.2: one-sided z > 2 overturns about one decided verdict in 40 by chance alone.
+    #[test]
+    fn a_throttled_share_apart_by_chance_does_not_overturn_a_verdict() {
+        let t = |kind: TrialKind, requests: u64, throttled: u64| ProveTrial {
+            kind,
+            pair: Some(0),
+            requests_count: requests,
+            throttled_count: throttled,
+            throttled_request_ratio: throttled as f64 / requests as f64,
+            ..trial(10.0, 5.0, true)
+        };
+        let a = [
+            t(TrialKind::Baseline, 166, 3),
+            t(TrialKind::Baseline, 188, 2),
+            t(TrialKind::Baseline, 230, 3),
+        ];
+        let b = [
+            t(TrialKind::Candidate, 762, 18),
+            t(TrialKind::Candidate, 735, 28),
+            t(TrialKind::Candidate, 754, 22),
+        ];
+        let (a, b): (Vec<&ProveTrial>, Vec<&ProveTrial>) = (a.iter().collect(), b.iter().collect());
+        assert_eq!(
+            throttle_gate(ProveVerdict::Improved, &a, &b, 0.001),
+            (ProveVerdict::Improved, None)
         );
     }
 
@@ -3648,24 +4757,161 @@ mod tests {
         assert_eq!(o.next()[0].cli, "oprobe run op.toml");
     }
 
+    /// A judged trial of a pair: `kind` with `goodput` ops/s and a `p99` (ms), censored or not.
+    fn pair_trial(
+        kind: TrialKind,
+        pair: u64,
+        goodput: f64,
+        p99: f64,
+        censored: bool,
+    ) -> ProveTrial {
+        ProveTrial {
+            kind,
+            pair: Some(pair),
+            value: None,
+            run_id: format!("t{pair}{kind:?}"),
+            goodput_ops_per_s: goodput,
+            p99_ms: p99,
+            ops_count: 1000,
+            censored_ops_count: u64::from(censored),
+            requests_count: 1000,
+            throttled_count: 0,
+            throttled_request_ratio: 0.0,
+            error_ratio: 0.0,
+            feasible: true,
+            p99_spread_ratio: 0.0,
+            backend_bytes: 0,
+            logical_bytes: 0,
+        }
+    }
+
+    /// 10.0 P2.4: plain words first. One sentence leads the result: the change, the objective
+    /// from A to B, the other metric, and how sure; the statistics (interval, pairs, noise,
+    /// sizing, secondary metrics, notes) are the `--detail`.
+    #[test]
+    fn one_plain_sentence_leads_the_proof() {
+        crate::report::style::set(false);
+        let mut o = output(3, ProveVerdict::Improved);
+        o.objective = ProveObjective::P99;
+        o.change = vec!["layers.concurrent_limit.http=8".into()];
+        o.objective_delta = Interval {
+            estimate: -0.75,
+            low: -0.81,
+            high: -0.68,
+        };
+        o.trials = (0..3)
+            .flat_map(|p| {
+                [
+                    pair_trial(TrialKind::Baseline, p, 1180.0, 252.0, true),
+                    pair_trial(TrialKind::Candidate, p, 1110.0, 64.0, false),
+                ]
+            })
+            .collect();
+        o.secondary = vec![SecondaryMetric {
+            metric: "goodput_ops_per_s".into(),
+            baseline: 1180.0,
+            candidate: 1110.0,
+            change: Interval {
+                estimate: -0.02,
+                low: -0.06,
+                high: 0.01,
+            },
+        }];
+        o.notes = vec!["a note of the method".into()];
+        let text = o.text();
+        let lead = text.lines().next().unwrap();
+        assert_eq!(
+            lead,
+            "Set `layers.concurrent_limit.http = 8`: p99 ≥ 252ms → 64.0ms, goodput unchanged, high confidence.",
+            "{text}"
+        );
+        // The statistics are the detail.
+        assert!(!text.contains("95 % interval"), "{text}");
+        assert!(!text.contains("a note of the method"), "{text}");
+        assert!(text.contains("ConcurrentLimitLayer"), "{text}");
+        let detail = o.render(true);
+        assert!(detail.starts_with(lead), "{detail}");
+        assert!(detail.contains("95 % interval [-81.0, -68.0]"), "{detail}");
+        assert!(detail.contains("a note of the method"), "{detail}");
+
+        // A trade-off names its cost; a worse or inconclusive change keeps the operator.
+        o.verdict = ProveVerdict::TradeOff;
+        o.secondary[0].change = Interval {
+            estimate: -0.054,
+            low: -0.10,
+            high: -0.006,
+        };
+        let lead = o.lead_sentence();
+        assert!(
+            lead.starts_with("Set `layers.concurrent_limit.http = 8` if p99 matters more: p99 ≥ 252ms → 64.0ms, but goodput -5.4 %"),
+            "{lead}"
+        );
+        o.verdict = ProveVerdict::Worse;
+        assert!(
+            o.lead_sentence().starts_with("Keep the current operator: "),
+            "{}",
+            o.lead_sentence()
+        );
+        o.verdict = ProveVerdict::Inconclusive;
+        assert!(
+            o.lead_sentence().starts_with("Not proven: "),
+            "{}",
+            o.lead_sentence()
+        );
+        assert!(
+            output(0, ProveVerdict::Inconclusive)
+                .lead_sentence()
+                .starts_with("Not measured: ")
+        );
+    }
+
+    /// 10.0 P2.5: the change typed for agents, not a string inside Rust or TOML.
+    #[test]
+    fn the_change_is_typed() {
+        let s = Setting::of(&[
+            "layers.concurrent_limit.http=8".into(),
+            "layers.retry.jitter=on".into(),
+            "read.gap=1MiB".into(),
+            "layers.timeout.io=2.5".into(),
+        ]);
+        let v: Vec<serde_json::Value> = s.iter().map(|s| s.value.clone()).collect();
+        assert_eq!(
+            v,
+            [
+                serde_json::json!(8),
+                serde_json::json!(true),
+                serde_json::json!("1MiB"),
+                serde_json::json!(2.5)
+            ]
+        );
+        assert_eq!(s[0].path, "layers.concurrent_limit.http");
+    }
+
     #[test]
     fn a_proof_with_no_pair_says_not_measured_and_prints_no_diff() {
         crate::report::style::set(false);
         let none = output(0, ProveVerdict::Inconclusive).text();
-        assert!(none.starts_with("not measured on goodput"), "{none}");
+        assert!(none.starts_with("Not measured: "), "{none}");
+        let second = |t: &str| t.lines().nth(1).unwrap_or_default().to_owned();
+        let detail = output(0, ProveVerdict::Inconclusive).render(true);
+        assert!(
+            second(&detail).starts_with("not measured on goodput"),
+            "{detail}"
+        );
         assert!(!none.contains("ConcurrentLimitLayer"), "{none}");
         assert!(!none.contains("op.toml"), "{none}");
         assert!(none.contains("change not tested: layers.concurrent_limit.http=24"));
-        let done = output(4, ProveVerdict::Improved).text();
-        assert!(done.starts_with("improved on goodput: +30.0 %"), "{done}");
+        let done = output(4, ProveVerdict::Improved).render(true);
+        assert!(
+            second(&done).starts_with("improved on goodput: +30.0 %"),
+            "{done}"
+        );
         assert!(done.contains("4 pairs of trials"), "{done}");
         // The interval says what it is (U5).
         assert!(done.contains("+30.0 %, 95 % interval ["), "{done}");
         assert!(done.contains("ConcurrentLimitLayer"), "{done}");
         assert!(
-            output(4, ProveVerdict::Worse)
-                .text()
-                .starts_with("worse on goodput")
+            second(&output(4, ProveVerdict::Worse).render(true)).starts_with("worse on goodput")
         );
     }
 
@@ -3872,6 +5118,7 @@ mod tests {
             kind,
             pair: Some(pair),
             ops_count: ops,
+            censored_ops_count: 0,
             requests_count: ops,
             error_ratio: failed as f64 / ops.max(1) as f64,
             goodput_ops_per_s: (ops - failed) as f64 / 2.0,
@@ -4130,6 +5377,7 @@ mod tests {
             kind,
             pair: Some(pair),
             ops_count: 600,
+            censored_ops_count: 0,
             ..trial(300.0, p99, true)
         };
         // AB, BA, AB, BA: the second trial of each pair is 20 % faster.
@@ -4170,6 +5418,7 @@ mod tests {
             kind,
             pair: Some(pair),
             ops_count: 600,
+            censored_ops_count: 0,
             ..trial(goodput, p99, true)
         };
         let a = [
@@ -4240,6 +5489,7 @@ mod tests {
             kind,
             pair: Some(pair),
             ops_count: 1000,
+            censored_ops_count: 0,
             p99_spread_ratio: spread,
             ..trial(500.0, p99, true)
         };
@@ -4365,7 +5615,9 @@ mod tests {
             async fn measure(&mut self, v: u64) -> Result<Option<ProveTrial>> {
                 self.1.push(v);
                 let (rps, throttled, p99) = at(v);
-                let feasible = self.0.admits(1000, throttled, 0.0, rps);
+                let feasible =
+                    self.0
+                        .admits(1000, 1000, (throttled * 1000.0).round() as u64, 0.0, rps);
                 Ok(Some(ProveTrial {
                     throttled_request_ratio: throttled,
                     ..trial(rps, p99, feasible)
@@ -4406,7 +5658,62 @@ mod tests {
             .unwrap();
         assert!(!feasible);
         // Exactly at the limit is within it; a trial that counted nothing never is.
-        assert!(limits.admits(10, 0.0, 0.0, 270.0));
-        assert!(!limits.admits(0, 0.0, 0.0, 1.0));
+        assert!(limits.admits(10, 10, 0, 0.0, 270.0));
+        assert!(!limits.admits(0, 0, 0, 0.0, 1.0));
+    }
+
+    /// A throttled share over `--max-throttle` by chance alone is feasible: a cap at an
+    /// in-flight limit of 8 that saw 3 throttled answers in 1 300 requests (0.23 %, against
+    /// 0.1 %) was refused, sized at 7, and cost 11 % goodput. Beyond chance (z > 2) it is
+    /// not.
+    #[test]
+    fn a_throttled_share_over_the_limit_by_chance_is_feasible() {
+        let limits = Feasible {
+            max_throttle: 0.001,
+            max_error: 0.01,
+            max_requests_per_s: None,
+        };
+        assert!(limits.admits(1240, 1300, 3, 0.0, 1300.0));
+        assert!(
+            !limits.admits(1240, 1300, 9, 0.0, 1300.0),
+            "0.7 % is the cap's doing"
+        );
+        assert!(!limits.admits(1240, 1300, 60, 0.0, 1300.0));
+        assert!(limits.admits(1240, 1300, 0, 0.0, 1300.0));
+    }
+
+    /// v10 P1.3: a fitted limit is tested with one step above it (2 trials, not 5–6). The
+    /// step is kept only when it is feasible and better; a fitted value that is not feasible
+    /// (the fit was too high) falls back to the bracket search.
+    #[tokio::test]
+    async fn fitted_sizing_tests_the_fit_and_one_step_above() {
+        // An in-flight limit of 8: over it the service throttles; under it the cap queues.
+        struct Lab(Vec<u64>);
+        impl Measure for Lab {
+            async fn measure(&mut self, v: u64) -> Result<Option<ProveTrial>> {
+                self.0.push(v);
+                let feasible = v <= 8;
+                let p99 = if feasible { 800.0 / v as f64 } else { 1500.0 };
+                Ok(Some(trial(100.0, p99, feasible)))
+            }
+        }
+        let d = Domain::Count { min: 1, max: 32 };
+        let mut lab = Lab(Vec::new());
+        let got = search_fitted(d, 8, ProveObjective::P99, 8, &mut lab).await;
+        assert_eq!(got.unwrap(), (8, true));
+        assert_eq!(lab.0, [8, 10], "the fit and a quarter more");
+        // A fit a little low: the step up is feasible and better, and taken.
+        let mut lab = Lab(Vec::new());
+        let got = search_fitted(d, 6, ProveObjective::P99, 8, &mut lab).await;
+        assert_eq!(got.unwrap(), (7, true));
+        assert_eq!(lab.0, [6, 7]);
+        // A fit too high: the bracket search finds the limit below it.
+        let mut lab = Lab(Vec::new());
+        let (v, feasible) = search_fitted(d, 12, ProveObjective::P99, 8, &mut lab)
+            .await
+            .unwrap();
+        assert!(feasible && (6..=8).contains(&v), "{v} {:?}", lab.0);
+        assert_eq!(lab.0[0], 12, "the fitted value is not measured twice");
+        assert_eq!(lab.0.iter().filter(|x| **x == 12).count(), 1);
     }
 }

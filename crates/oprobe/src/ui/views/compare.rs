@@ -201,7 +201,11 @@ fn table(ms: &[Rc<ProfileModel>]) -> View {
                             .items_center()
                             .gap_1()
                             .child(crate::ui::kit::swatch(tok))
-                            .child(strong(m.id.clone()).number_of_lines(1)),
+                            .child(
+                                strong(m.id.clone())
+                                    .number_of_lines(1)
+                                    .test_id(&format!("compare-col{i}-{}", m.id)),
+                            ),
                     )
                     .child(small(m.operator_ref.clone()).number_of_lines(1))
                     .child(

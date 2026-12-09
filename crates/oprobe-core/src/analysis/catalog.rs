@@ -4,15 +4,14 @@
 //! `invalid_run`); a test also scans the engine's source for code literals. Lookups accept `-`
 //! and `_` interchangeably.
 
-use schemars::JsonSchema;
-use serde::Serialize;
-
 use crate::analysis::diagnosis::Severity;
+#[cfg(test)]
 use crate::model::Remedy;
 
 /// Documentation of one finding code.
-#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
-pub struct FindingDoc {
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FindingDoc {
     /// Stable code as it appears in `report.findings[].code`.
     pub code: &'static str,
     pub title: &'static str,
@@ -26,6 +25,8 @@ pub struct FindingDoc {
     pub remedy: Remedy,
 }
 
+// `title`, `meaning` and `causes` document the code; the catalog tests read them.
+#[cfg_attr(not(test), allow(dead_code))]
 struct Entry {
     code: &'static str,
     title: &'static str,
@@ -111,8 +112,21 @@ const ENTRIES: &[Entry] = &[
         code: "slow_multipart",
         title: "Multipart parts upload one after another",
         severity: Severity::Warning,
-        meaning: "Multipart writes upload several parts sequentially (`write.concurrent` is 1), so a write takes the sum of its parts.",
-        causes: &["the writer's default concurrency of one"],
+        meaning: "Multipart writes upload several parts sequentially (`write.concurrent` is 1), so a write takes the sum of its parts; or large writes go up as one PUT, on one stream (`write.chunk` unset), so a link that limits each stream limits the write.",
+        causes: &[
+            "the writer's default concurrency of one",
+            "a large object written in one call with no part size",
+        ],
+    },
+    Entry {
+        code: "metadata_cost",
+        title: "Requests that carry no data cost the operations time",
+        severity: Severity::Warning,
+        meaning: "Listings walk more pages than the service needs (`list.limit` below the service's own page, and every page is a request), or reads stat each object before they read it (a HEAD before the GET: skipping it is the application's, not a layer).",
+        causes: &[
+            "a small page size copied from a paging UI",
+            "a reader that asks for the length before it reads a footer",
+        ],
     },
     Entry {
         code: "repeated_reads",
@@ -125,9 +139,10 @@ const ENTRIES: &[Entry] = &[
         code: "cold_connections",
         title: "Connection setup takes a large share of request time",
         severity: Severity::Warning,
-        meaning: "Requests open new connections (DNS, TCP, TLS), warmup included: keep-alive is off, or HTTP/1.1 needs one connection per request in flight.",
+        meaning: "Requests open new connections (DNS, TCP, TLS), warmup included: keep-alive is off, HTTP/1.1 needs one connection per request in flight, or the service closes the connections the client keeps alive (then the remedy is on the service's side, not a layer).",
         causes: &[
             "keep-alive switched off",
+            "the service or a proxy closes connections after each response (`Connection: close`)",
             "response bodies not drained, so connections are not reused",
             "HTTP/1.1 with many requests in flight",
         ],
@@ -147,19 +162,20 @@ const ENTRIES: &[Entry] = &[
         code: "errors",
         title: "Requests or operations failed",
         severity: Severity::Warning,
-        meaning: "Operations failed for reasons other than throttling, or requests failed with a 5xx (including 503s that follow no load pattern) or a lost connection and retries absorbed them. When retries recovered the failures (every operation, or all but a few that ran out of attempts on the same 5xx or lost connections), the time goes to the retry backoff (OpenDAL waits a full second first): the remedy is a shorter first backoff with jitter, `layers.retry.min_delay` sized by prove. Writes that OpenDAL's ThrottleLayer refuses because they are larger than `layers.throttle.burst` fail as rate-limited with no 429/503 from the service: raise the burst. Other failures that reach the application are not a layer: fix their cause.",
+        meaning: "Operations failed for reasons other than throttling, or requests failed with a 5xx (including 503s that follow no load pattern) or a lost connection and retries absorbed them. When retries recovered the failures (every operation, or all but a few that ran out of attempts on the same 5xx or lost connections), the time goes to the retry backoff (OpenDAL waits a full second first): the remedy is a shorter first backoff with jitter, `layers.retry.min_delay` sized by prove. Writes that OpenDAL's ThrottleLayer refuses because they are larger than `layers.throttle.burst` fail as rate-limited with no 429/503 from the service: raise the burst. Requests that the operator's own TimeoutLayer cut while the service was still answering fail as `timeout`: raise `layers.timeout.io` (or `layers.timeout.op`, whichever is shorter), sized by prove when the run can be judged. Transient failures that reach the application because the operator has no RetryLayer, or its attempts ran out, name `layers.retry` or `layers.retry.max_times`. Other failures that reach the application are not a layer: fix their cause.",
         causes: &[
             "missing permissions or wrong credentials",
             "objects or buckets that do not exist",
             "an unhealthy service or a noisy neighbour",
             "`layers.throttle.burst` below the size of a write",
+            "`layers.timeout.io` or `layers.timeout.op` below what the service takes",
         ],
     },
     Entry {
         code: "invalid_run",
         title: "The run cannot be judged on performance",
         severity: Severity::Warning,
-        meaning: "No operation completed, more operations failed (for reasons other than throttling) than the SLA allows, or the window is shorter than the warmup. Performance findings are suppressed; throttling and errors are kept.",
+        meaning: "No operation completed, more operations failed (for reasons other than throttling) than 1 % of them, or the window is shorter than the warmup. Performance findings are suppressed; throttling and errors are kept.",
         causes: &[
             "wrong credentials or endpoint",
             "a window too short for the workload",
@@ -167,10 +183,12 @@ const ENTRIES: &[Entry] = &[
     },
 ];
 
+#[cfg(test)]
 fn norm(code: &str) -> String {
     code.trim().to_ascii_lowercase().replace('-', "_")
 }
 
+#[cfg(test)]
 fn doc(e: &Entry) -> FindingDoc {
     FindingDoc {
         code: e.code,
@@ -183,7 +201,8 @@ fn doc(e: &Entry) -> FindingDoc {
 }
 
 /// Every documented finding code, in catalog order.
-pub fn all() -> Vec<FindingDoc> {
+#[cfg(test)]
+pub(crate) fn all() -> Vec<FindingDoc> {
     ENTRIES.iter().map(doc).collect()
 }
 
@@ -193,7 +212,8 @@ pub fn codes() -> Vec<&'static str> {
 }
 
 /// Look up a finding code (`-` and `_` are interchangeable, case-insensitive).
-pub fn get(code: &str) -> Option<FindingDoc> {
+#[cfg(test)]
+pub(crate) fn get(code: &str) -> Option<FindingDoc> {
     let n = norm(code);
     ENTRIES.iter().find(|e| norm(e.code) == n).map(doc)
 }
@@ -230,8 +250,8 @@ mod tests {
                 "the engine emits `{c}`, which is not documented"
             );
         }
-        // The design's table: the eleven remedy codes plus `errors` and `invalid_run`.
-        assert_eq!(engine.len(), 13);
+        // The design's table: the twelve remedy codes plus `errors` and `invalid_run`.
+        assert_eq!(engine.len(), 14);
     }
 
     #[test]

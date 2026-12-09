@@ -164,7 +164,7 @@ static EN: &[(&str, &str)] = &[
     ("ev.typical_ttfb_ms", "Typical time to first byte"),
     ("ev.median_request_ms", "Median request"),
     ("ev.slowest_request_ms", "Slowest request"),
-    ("ev.straggler_pct", "Stragglers"),
+    ("ev.straggler_ratio", "Stragglers"),
     ("ev.straggler_ttfb_ms", "Straggler wait (p50)"),
     ("ev.time_cost_ratio", "Share of the time it costs"),
     ("ev.throttled_request_ratio", "Throttled requests"),
@@ -172,12 +172,10 @@ static EN: &[(&str, &str)] = &[
     ("ev.error_ratio", "Failed operations"),
     ("ev.p99_to_p50_ratio", "p99 / p50"),
     ("ev.overread_ratio", "Over-read"),
-    ("ev.ttfb_pct", "Time waiting for the first byte"),
-    ("ev.retry_pct", "Time in retry backoff"),
-    ("ev.queue_pct", "Time queued"),
-    ("ev.connect_pct", "Time connecting"),
-    ("ev.body_pct", "Time receiving the body"),
-    ("ev.upload_pct", "Time uploading"),
+    ("ev.ttfb_ratio", "Time waiting for the first byte"),
+    ("ev.retry_ratio", "Time in retry backoff"),
+    ("ev.queue_ratio", "Time queued"),
+    ("ev.connect_ratio", "Time connecting"),
     ("ev.body_time_ratio", "Time receiving the body"),
     ("ev.upload_time_ratio", "Time uploading"),
     ("ev.busiest_inflight_count", "Busiest level (in flight)"),
@@ -187,7 +185,7 @@ static EN: &[(&str, &str)] = &[
         "ev.ttfb_growth_ratio",
         "Added wait per further request in flight",
     ),
-    ("ev.reuse_pct", "Connection reuse"),
+    ("ev.reuse_ratio", "Connection reuse"),
     ("ev.dns_p50_ms", "DNS p50"),
     ("ev.tcp_p50_ms", "TCP connect p50"),
     ("ev.tls_p50_ms", "TLS handshake p50"),
@@ -220,9 +218,7 @@ static EN: &[(&str, &str)] = &[
     ),
     ("ev.mean_request_bytes", "Mean request size"),
     ("ev.tail_cut_deadline_ms", "Tail-cut deadline"),
-    ("ev.tail_cut_blind_s", "Tail-cut blind for"),
     ("ev.accepted_requests_per_s", "Accepted while throttled"),
-    ("ev.monthly_usd", "Projected monthly bill"),
     ("ev.server_errors_count", "Server errors"),
     ("ev.network_errors_count", "Network errors"),
     ("ev.failed_ops_count", "Failed operations"),
@@ -286,7 +282,7 @@ static EN: &[(&str, &str)] = &[
     ("profile.trade_off", "Trade-off"),
     (
         "tradeoff.cache",
-        "FoyerLayer caches whole objects: a small range read fetches its whole object once, and a change written by another process is seen only after the entry is evicted",
+        "CacheLayer caches the aligned chunks a read touches: a small range read fetches its whole chunk once, and a change written by another process is seen only after the cached metadata expires (a minute)",
     ),
     (
         "tradeoff.tail_cut",
@@ -453,6 +449,63 @@ static EN: &[(&str, &str)] = &[
     ("metric.requests_per_op", "Requests/op"),
     ("metric.bytes_moved", "Bytes moved/byte"),
     ("metric.throttled", "Throttled"),
+    (
+        "meaning.throttling",
+        "The service rejects requests with 429/503 as the requests in flight grow: a concurrency limit.",
+    ),
+    (
+        "meaning.rate_limit",
+        "The rejections follow the request rate (a token bucket), not the requests in flight.",
+    ),
+    (
+        "meaning.key_limit",
+        "A few keys or prefixes take most of the requests and are throttled.",
+    ),
+    (
+        "meaning.bandwidth_cap",
+        "The aggregate throughput is flat while each stream slows as more run: a shared bandwidth cap.",
+    ),
+    (
+        "meaning.tail_stragglers",
+        "A few requests wait far longer for the first byte than their peers.",
+    ),
+    (
+        "meaning.hung_requests",
+        "Some requests take seconds, twenty times the median or more, or time out.",
+    ),
+    (
+        "meaning.small_ranges",
+        "Reads are many small range requests, or large reads stream through one request.",
+    ),
+    (
+        "meaning.slow_multipart",
+        "Multipart parts upload one after another, or large writes go up as one PUT.",
+    ),
+    (
+        "meaning.metadata_cost",
+        "Listings walk more pages than needed, or reads stat each object first.",
+    ),
+    (
+        "meaning.repeated_reads",
+        "A cache would save a large share of the read requests.",
+    ),
+    (
+        "meaning.cold_connections",
+        "Requests open new connections (DNS, TCP, TLS).",
+    ),
+    (
+        "meaning.client_bound",
+        "The load generator is saturated: its numbers understate the service.",
+    ),
+    (
+        "meaning.errors",
+        "Operations or requests failed for reasons other than throttling.",
+    ),
+    (
+        "meaning.invalid_run",
+        "The run cannot be judged: performance findings are suppressed.",
+    ),
+    ("headline.clean", "No finding: the run looks healthy."),
     ("verdict.ok", "OK"),
     ("verdict.review", "Review"),
     ("verdict.attention", "Attention"),
@@ -573,6 +626,7 @@ static EN: &[(&str, &str)] = &[
     ("operator.section.layers", "Layers"),
     ("operator.section.read", "Read"),
     ("operator.section.write", "Write"),
+    ("operator.section.list", "List"),
     ("operator.section.http", "HTTP client"),
     ("operator.default", "default"),
     ("operator.changed", "changed"),
@@ -609,7 +663,52 @@ static EN: &[(&str, &str)] = &[
         "operator.reproduce_hint",
         "A production trace has no workload of its own to prove a change on. Reproduce runs one like it against the same service (its operation mix, range sizes, hot keys and concurrency), planned first; prove a change on that run.",
     ),
-    ("operator.trials", "{} trials finished"),
+    ("operator.prove_planning", "Planning the proof…"),
+    ("case.found", "found"),
+    ("case.proving", "proving"),
+    ("case.proved", "proved"),
+    ("case.not_holding", "not holding"),
+    ("case.saved", "saved"),
+    ("case.verified", "verified"),
+    ("case.observed", "in production"),
+    ("case.label", "Case: {}"),
+    (
+        "case.found_line",
+        "A finding names an operator remedy: prove it on the Operator page.",
+    ),
+    (
+        "case.proved_line",
+        "Proved: save the change, then verify it.",
+    ),
+    (
+        "case.not_holding_line",
+        "The change did not hold: no gain was proven.",
+    ),
+    (
+        "case.saved_line",
+        "Saved to {}: run it on this workload to verify.",
+    ),
+    (
+        "case.verified_line",
+        "Verified by run {}: {} against this run, within the proof.",
+    ),
+    (
+        "case.short_line",
+        "Run {} fell short of the proof ({} against this run).",
+    ),
+    (
+        "case.observed_line",
+        "Observed in production: {} {} against this run (no interval).",
+    ),
+    ("case.observe", "Observe a Production Trace…"),
+    (
+        "case.observed_done",
+        "The case is marked observed in production.",
+    ),
+    (
+        "operator.prove_progress",
+        "Trial {} of at most {} · {} of at most {}",
+    ),
     ("operator.pair", "Pair {}"),
     ("operator.pairs_count", "{} pairs of trials"),
     (
@@ -619,6 +718,7 @@ static EN: &[(&str, &str)] = &[
     ("operator.proven_diff", "The proven diff"),
     ("operator.stopped", "Stopped."),
     ("prove.improved", "improved"),
+    ("prove.trade_off", "trade-off"),
     ("prove.worse", "worse"),
     ("prove.inconclusive", "inconclusive"),
     // Compare
@@ -667,6 +767,7 @@ static EN: &[(&str, &str)] = &[
     ("finding.hung_requests", "Hung requests"),
     ("finding.small_ranges", "Small range reads"),
     ("finding.slow_multipart", "Slow multipart writes"),
+    ("finding.metadata_cost", "Metadata request cost"),
     ("finding.repeated_reads", "Re-reading the same bytes"),
     ("finding.cold_connections", "Cold connections"),
     ("finding.client_bound", "Client-bound"),
@@ -996,7 +1097,7 @@ static ZH: &[(&str, &str)] = &[
     ("ev.typical_ttfb_ms", "典型首字节时间"),
     ("ev.median_request_ms", "请求中位数"),
     ("ev.slowest_request_ms", "最慢的请求"),
-    ("ev.straggler_pct", "掉队请求"),
+    ("ev.straggler_ratio", "掉队请求"),
     ("ev.straggler_ttfb_ms", "掉队请求等待（p50）"),
     ("ev.time_cost_ratio", "占用的时间比例"),
     ("ev.throttled_request_ratio", "被限流的请求"),
@@ -1004,19 +1105,17 @@ static ZH: &[(&str, &str)] = &[
     ("ev.error_ratio", "失败操作"),
     ("ev.p99_to_p50_ratio", "p99 / p50"),
     ("ev.overread_ratio", "多读"),
-    ("ev.ttfb_pct", "等待首字节的时间"),
-    ("ev.retry_pct", "重试退避的时间"),
-    ("ev.queue_pct", "排队时间"),
-    ("ev.connect_pct", "建连时间"),
-    ("ev.body_pct", "接收响应体的时间"),
-    ("ev.upload_pct", "上传时间"),
+    ("ev.ttfb_ratio", "等待首字节的时间"),
+    ("ev.retry_ratio", "重试退避的时间"),
+    ("ev.queue_ratio", "排队时间"),
+    ("ev.connect_ratio", "建连时间"),
     ("ev.body_time_ratio", "接收响应体的时间"),
     ("ev.upload_time_ratio", "上传时间"),
     ("ev.busiest_inflight_count", "最繁忙时的在途请求数"),
     ("ev.busiest_queue_wait_ms", "此时在队列中的等待"),
     ("ev.busiest_ttfb_ms", "此时的首字节时间"),
     ("ev.ttfb_growth_ratio", "每多一个在途请求增加的等待"),
-    ("ev.reuse_pct", "连接复用"),
+    ("ev.reuse_ratio", "连接复用"),
     ("ev.dns_p50_ms", "DNS p50"),
     ("ev.tcp_p50_ms", "TCP 建连 p50"),
     ("ev.tls_p50_ms", "TLS 握手 p50"),
@@ -1049,9 +1148,7 @@ static ZH: &[(&str, &str)] = &[
     ),
     ("ev.mean_request_bytes", "平均请求大小"),
     ("ev.tail_cut_deadline_ms", "Tail-cut 截止时间"),
-    ("ev.tail_cut_blind_s", "Tail-cut 盲区"),
     ("ev.accepted_requests_per_s", "限流期间被接受的请求"),
-    ("ev.monthly_usd", "预计月度账单"),
     ("ev.server_errors_count", "服务端错误"),
     ("ev.network_errors_count", "网络错误"),
     ("ev.failed_ops_count", "失败操作"),
@@ -1106,7 +1203,7 @@ static ZH: &[(&str, &str)] = &[
     ("profile.trade_off", "代价"),
     (
         "tradeoff.cache",
-        "FoyerLayer 缓存整个对象：小范围读会先取回整个对象一次；其他进程写入的变更要等缓存项被淘汰后才可见",
+        "CacheLayer 按对齐的分块缓存读到的数据：小范围读会先取回所在的整个分块一次；其他进程写入的变更要等缓存的元数据过期（一分钟）后才可见",
     ),
     (
         "tradeoff.tail_cut",
@@ -1259,6 +1356,63 @@ static ZH: &[(&str, &str)] = &[
     ("metric.requests_per_op", "每操作请求数"),
     ("metric.bytes_moved", "传输字节/读写字节"),
     ("metric.throttled", "被限流"),
+    (
+        "meaning.throttling",
+        "服务以 429/503 拒绝请求，且拒绝随在途请求数增加：有并发上限。OpenDAL 默认重试每次拒绝后等满一秒；在客户端限制在途请求（layers.concurrent_limit.http，由 prove 定值）可避开这些拒绝。",
+    ),
+    (
+        "meaning.rate_limit",
+        "拒绝随请求速率增加（令牌桶），而不是随在途请求数：只减少并发并不能缓解，除非它降低了速率。",
+    ),
+    (
+        "meaning.key_limit",
+        "少数键或前缀承担了大部分请求并被限流，其余键正常服务。",
+    ),
+    (
+        "meaning.bandwidth_cap",
+        "总吞吐持平，而并行的流越多、每条流越慢：存在共享带宽上限（网卡、代理、端点或桶）。上传受限时补救是 layers.throttle.bandwidth；下载受限则不是层能解决的。",
+    ),
+    (
+        "meaning.tail_stragglers",
+        "少量请求等待服务器首字节的时间远长于同类请求；按 TailCutLayer 的规则重放显示，截断能缩短尾部。",
+    ),
+    (
+        "meaning.hung_requests",
+        "部分请求耗时数秒、达到中位数的二十倍以上，或因超时失败：设置 I/O 超时可让它们重试而不是一直等待。",
+    ),
+    (
+        "meaning.small_ranges",
+        "每次读取拆成多个小范围请求、各付一次往返（用 read.gap 合并），或大读取只走一条流（用 read.concurrent 拆分）。",
+    ),
+    (
+        "meaning.slow_multipart",
+        "分片上传逐片串行（write.concurrent 为 1），或大文件以单个 PUT 单流上传（未设 write.chunk）。",
+    ),
+    (
+        "meaning.metadata_cost",
+        "列举翻页过多（list.limit 小于服务自身的页大小，每页都是一次请求），或每次读取前先 stat（GET 前的 HEAD：去掉它是应用层的事，不是层）。",
+    ),
+    (
+        "meaning.repeated_reads",
+        "用内存缓存重放读取能省下大部分读请求（只在真实对象或声明的倾斜上判断）。",
+    ),
+    (
+        "meaning.cold_connections",
+        "请求在建立新连接（DNS、TCP、TLS）：keep-alive 关闭、HTTP/1.1 每个在途请求一条连接，或服务端主动关闭连接（那时补救在服务端，不是层）。",
+    ),
+    (
+        "meaning.client_bound",
+        "压测端的 CPU 或调度已饱和，或开环调度落后：延迟和吞吐低估了服务，延迟类发现被丢弃。",
+    ),
+    (
+        "meaning.errors",
+        "操作因限流以外的原因失败，或请求以 5xx、断连失败并被重试吸收。重试恢复的失败把时间花在退避上：补救是更短的首次退避加抖动（layers.retry.min_delay，由 prove 定值）。",
+    ),
+    (
+        "meaning.invalid_run",
+        "没有操作完成、失败超过 1 %，或窗口短于预热：性能类发现被抑制，只保留限流与错误。",
+    ),
+    ("headline.clean", "没有发现问题：这次运行看起来正常。"),
     ("verdict.ok", "正常"),
     ("verdict.review", "值得一看"),
     ("verdict.attention", "需关注"),
@@ -1362,6 +1516,7 @@ static ZH: &[(&str, &str)] = &[
     ("operator.section.layers", "层"),
     ("operator.section.read", "读取"),
     ("operator.section.write", "写入"),
+    ("operator.section.list", "列举"),
     ("operator.section.http", "HTTP 客户端"),
     ("operator.default", "默认"),
     ("operator.changed", "已修改"),
@@ -1398,7 +1553,37 @@ static ZH: &[(&str, &str)] = &[
         "operator.reproduce_hint",
         "生产 trace 本身没有可用来证明改动的负载。「复现此负载」会对同一服务运行一个与它相似的负载（操作比例、range 大小、热点 key 和并发），先给出计划；再在那次运行上证明改动。",
     ),
-    ("operator.trials", "已完成 {} 次试验"),
+    ("operator.prove_planning", "正在规划证明…"),
+    ("case.found", "已发现"),
+    ("case.proving", "证明中"),
+    ("case.proved", "已证明"),
+    ("case.not_holding", "未成立"),
+    ("case.saved", "已保存"),
+    ("case.verified", "已验证"),
+    ("case.observed", "已上线观测"),
+    ("case.label", "案例：{}"),
+    (
+        "case.found_line",
+        "发现项给出了一个算子补救：在“算子”页证明它。",
+    ),
+    ("case.proved_line", "已证明：保存这项改动，然后验证它。"),
+    ("case.not_holding_line", "改动未成立：没有证明出收益。"),
+    ("case.saved_line", "已保存到 {}：在这个负载上运行它来验证。"),
+    (
+        "case.verified_line",
+        "已由运行 {} 验证：相对本次运行 {}，在证明区间内。",
+    ),
+    ("case.short_line", "运行 {} 未达到证明（相对本次运行 {}）。"),
+    (
+        "case.observed_line",
+        "已在生产中观测：{} 相对本次运行 {}（无区间）。",
+    ),
+    ("case.observe", "观测生产追踪…"),
+    ("case.observed_done", "该案例已标记为在生产中观测。"),
+    (
+        "operator.prove_progress",
+        "第 {} 次试验，最多 {} 次 · 已用 {}，最长 {}",
+    ),
     ("operator.pair", "第 {} 对"),
     ("operator.pairs_count", "{} 对试验"),
     (
@@ -1408,6 +1593,7 @@ static ZH: &[(&str, &str)] = &[
     ("operator.proven_diff", "已证明的改动"),
     ("operator.stopped", "已停止。"),
     ("prove.improved", "有改善"),
+    ("prove.trade_off", "有取舍"),
     ("prove.worse", "变差"),
     ("prove.inconclusive", "无定论"),
     ("compare.none", "请选择两次或更多运行"),
@@ -1451,6 +1637,7 @@ static ZH: &[(&str, &str)] = &[
     ("finding.hung_requests", "挂起的请求"),
     ("finding.small_ranges", "过小的范围读"),
     ("finding.slow_multipart", "分片写入缓慢"),
+    ("finding.metadata_cost", "元数据请求开销"),
     ("finding.repeated_reads", "重复读取相同数据"),
     ("finding.cold_connections", "冷连接"),
     ("finding.client_bound", "受限于客户端"),
@@ -1766,12 +1953,23 @@ mod tests {
         );
     }
 
+    /// 10.0 P4: in Chinese every finding says what it means in Chinese (9.x showed core's
+    /// English cause alone).
+    #[test]
+    fn every_finding_has_a_chinese_meaning() {
+        let missing: Vec<_> = crate::analysis::catalog::codes()
+            .into_iter()
+            .filter(|c| find(Lang::Zh, &format!("meaning.{c}")).is_none())
+            .collect();
+        assert!(missing.is_empty(), "no Chinese meaning for {missing:?}");
+    }
+
     /// U9: every evidence value the core labels has a label in both languages (9.3.3 showed
     /// `typical_transfer_ms` in English in the Chinese app: no test enumerated these keys).
     #[test]
     fn every_evidence_key_the_core_labels_is_in_the_catalog() {
         let src = include_str!("../../../oprobe-core/src/model/report.rs");
-        let from = src.find("pub fn evidence_label").unwrap();
+        let from = src.find("fn evidence_label(").unwrap();
         let table = &src[from..from + src[from..].find("_ => None,").unwrap()];
         let keys: Vec<&str> = table
             .split('"')

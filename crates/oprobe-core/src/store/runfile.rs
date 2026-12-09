@@ -1,4 +1,4 @@
-//! The run file `oprobe.run/7` (design v5 §2): a zstd stream of framed blocks, written while
+//! The run file `oprobe.run/10` (design v5 §2): a zstd stream of framed blocks, written while
 //! the run is in progress and read back block by block. The process never encodes the whole
 //! file in memory.
 //!
@@ -16,13 +16,13 @@
 //! kinds are skipped by readers, so later streams can add blocks without breaking old files.
 //!
 //! **Limits.** A run file is untrusted input, and a reader bounds what it takes of one
-//! ([`Limits`]): the bytes of a block, the entries of a segment's column (checked while the
+//! (`Limits`): the bytes of a block, the entries of a segment's column (checked while the
 //! column is deserialised, before anything is built of it), the bytes the file decodes to and
 //! the memory of its rows. The writers keep to the same limits: a segment is cut at
-//! [`SEGMENT_ROWS`] rows or before its JSON passes [`MAX_SEGMENT_BYTES`], and a streamed run
-//! ([`RunFileStream`]) stops keeping rows before the file passes what a reader accepts.
+//! `SEGMENT_ROWS` rows or before its JSON passes `MAX_SEGMENT_BYTES`, and a streamed run
+//! (`RunFileStream`) stops keeping rows before the file passes what a reader accepts.
 //!
-//! [`RunFileWriter`] writes to `<path>.tmp` and renames on [`RunFileWriter::finish`]; a run that
+//! `RunFileWriter` writes to `<path>.tmp` and renames on `RunFileWriter::finish`; a run that
 //! crashes leaves no half-written `.oprobe` behind.
 
 use std::borrow::Cow;
@@ -42,15 +42,15 @@ use crate::trace::rows::FailureCode;
 
 const ZSTD_LEVEL: i32 = 3;
 /// Rows (operations plus requests) a writer puts in one segment at most.
-pub const SEGMENT_ROWS: usize = 16_384;
+pub(crate) const SEGMENT_ROWS: usize = 16_384;
 /// The most entries one column of a segment may hold: a reader refuses the segment at the
 /// entry after, before it is built. Four times what a writer cuts at: the streams of 9.2 and
 /// earlier cut only between operations (one with many requests ran past [`SEGMENT_ROWS`]),
 /// and [`write_run`] cut at [`SEGMENT_ROWS`] rows of each kind.
-pub const MAX_SEGMENT_ROWS: usize = 4 * SEGMENT_ROWS;
+pub(crate) const MAX_SEGMENT_ROWS: usize = 4 * SEGMENT_ROWS;
 /// The most strings a segment's table may hold (a row interns a handful: its key, its error,
 /// its request id, its address).
-pub const MAX_SEGMENT_STRINGS: usize = 8 * MAX_SEGMENT_ROWS;
+pub(crate) const MAX_SEGMENT_STRINGS: usize = 8 * MAX_SEGMENT_ROWS;
 
 const KIND_HEADER: u8 = 1;
 const KIND_SEGMENT: u8 = 2;
@@ -60,19 +60,19 @@ const KIND_REPORT: u8 = 4;
 /// The largest segment block a run file may hold, as JSON. A row is about 220 bytes in a lab
 /// run (a segment of [`SEGMENT_ROWS`] rows: 2 to 7 MiB), so this leaves 4 KiB a row for long
 /// keys, error texts and await trees; a writer cuts a segment before it gets there.
-pub const MAX_SEGMENT_BYTES: u32 = 64 << 20;
+pub(crate) const MAX_SEGMENT_BYTES: u32 = 64 << 20;
 /// The largest header, interval or report block (a lab run's report is some 25 KiB; a long
 /// run's, with its 2 000 intervals, a few MiB).
-pub const MAX_BLOCK_BYTES: u32 = 64 << 20;
+pub(crate) const MAX_BLOCK_BYTES: u32 = 64 << 20;
 /// The most a run file may decompress to, blocks of unknown kinds included (they are skipped,
 /// never buffered). A run at the default row cap (`max_requests`, 1 000 000 rows) decompresses
 /// to about 220 MiB: this reads runs kept at nineteen times that cap.
-pub const MAX_DECODED_BYTES: u64 = 4 << 30;
+pub(crate) const MAX_DECODED_BYTES: u64 = 4 << 30;
 /// The most memory the rows decoded from one run file may take: the row structs and the
 /// strings they own. A segment's interned strings are copied into every row naming them, so
 /// the bytes of the file do not bound it. A lab run's rows take about 440 bytes each: this
 /// holds nine times the default row cap.
-pub const MAX_ROW_BYTES: u64 = 4 << 30;
+pub(crate) const MAX_ROW_BYTES: u64 = 4 << 30;
 
 /// What a reader accepts from one run file: files are untrusted input (they are attached to
 /// issues and opened from anywhere), so no length a file declares is believed before the
@@ -113,7 +113,7 @@ pub(super) const TOO_LARGE: &str = "run file too large to read";
 
 /// The memory the rows of one run file may still take ([`MAX_ROW_BYTES`] at first).
 #[derive(Debug)]
-pub struct RowBudget {
+pub(crate) struct RowBudget {
     left: u64,
 }
 
@@ -142,7 +142,7 @@ impl RowBudget {
 
 /// The first block: what the run is.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct RunHeader {
+pub(crate) struct RunHeader {
     /// Always [`RUN_FORMAT`].
     pub format: String,
     pub run_id: String,
@@ -152,7 +152,7 @@ pub struct RunHeader {
 }
 
 impl RunHeader {
-    pub fn new(run_id: impl Into<String>, spec: RunSpec) -> Self {
+    pub(crate) fn new(run_id: impl Into<String>, spec: RunSpec) -> Self {
         Self {
             format: RUN_FORMAT.to_owned(),
             run_id: run_id.into(),
@@ -165,7 +165,7 @@ impl RunHeader {
 
 /// One slice of the run's timeline: 1 s for the first ten minutes, then 10 s (design v5 §3).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct IntervalBlock {
+pub(crate) struct IntervalBlock {
     /// Start of the slice, seconds from the window start.
     pub t_s: f64,
     pub len_s: f64,
@@ -192,7 +192,7 @@ pub struct IntervalBlock {
     #[serde(default)]
     pub new_connections_count: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cpu_pct: Option<f64>,
+    pub cpu_ratio: Option<f64>,
     /// Operations per heatmap latency row (the interval's latency sketch).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub latency_rows_count: Vec<u64>,
@@ -212,7 +212,7 @@ pub struct IntervalBlock {
 
 impl IntervalBlock {
     /// The block of one timeline point.
-    pub fn of(p: &crate::trace::TimelinePoint) -> Self {
+    pub(crate) fn of(p: &crate::trace::TimelinePoint) -> Self {
         let len = if p.len_s > 0.0 { p.len_s } else { 1.0 };
         Self {
             t_s: p.t_s,
@@ -229,7 +229,7 @@ impl IntervalBlock {
             max_ms: p.max_ms,
             missed_arrivals_count: p.missed_arrivals,
             new_connections_count: p.new_connections,
-            cpu_pct: p.cpu_pct,
+            cpu_ratio: p.cpu_ratio,
             latency_rows_count: p.latency_rows_count.clone(),
             ok_ops_count: p.ok_ops_count,
             throttled_ops_count: p.throttled_ops,
@@ -556,7 +556,7 @@ struct ReqColumns {
 
 /// One block of rows: a time slice of the run (columnar, interned strings).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct Segment {
+pub(crate) struct Segment {
     /// Times are µs after this base (µs from the window start; may be negative).
     base_us: i64,
     #[serde(deserialize_with = "string_table")]
@@ -568,7 +568,7 @@ pub struct Segment {
 /// Builds one [`Segment`] row by row (rows in any order; times are rebased when it is
 /// finished), so a streaming writer never holds owned copies of the rows.
 #[derive(Debug, Default)]
-pub struct SegmentBuilder {
+pub(crate) struct SegmentBuilder {
     strings: Interner,
     ops: OpColumns,
     op_t: Vec<i64>,
@@ -580,7 +580,7 @@ pub struct SegmentBuilder {
 
 impl SegmentBuilder {
     /// What the segment serialises to, at most.
-    pub fn json_bytes(&self) -> usize {
+    pub(crate) fn json_bytes(&self) -> usize {
         json::empty() + self.strings.json + self.rows_json
     }
 
@@ -592,7 +592,7 @@ impl SegmentBuilder {
                 && self.json_bytes().saturating_add(row_json) <= segment_bytes as usize)
     }
 
-    pub fn push_op(&mut self, o: &OpRow) {
+    pub(crate) fn push_op(&mut self, o: &OpRow) {
         self.rows_json += json::op(o);
         let s = &mut self.strings;
         let oc = &mut self.ops;
@@ -626,7 +626,7 @@ impl SegmentBuilder {
         }
     }
 
-    pub fn push_req(&mut self, r: &ReqRow) {
+    pub(crate) fn push_req(&mut self, r: &ReqRow) {
         self.rows_json += json::req(r);
         let s = &mut self.strings;
         let rc = &mut self.reqs;
@@ -669,16 +669,16 @@ impl SegmentBuilder {
     }
 
     /// Rows (operations plus requests) so far.
-    pub fn rows(&self) -> usize {
+    pub(crate) fn rows(&self) -> usize {
         self.op_t.len() + self.req_t.len()
     }
 
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.rows() == 0
     }
 
     /// The segment (times rebased on the earliest row); the builder is left empty.
-    pub fn finish(&mut self) -> Segment {
+    pub(crate) fn finish(&mut self) -> Segment {
         let b = std::mem::take(self);
         let base_us = b.op_t.iter().chain(&b.req_t).copied().min().unwrap_or(0);
         let rel = |t: i64| u32_sat(t.saturating_sub(base_us).max(0) as u64);
@@ -697,7 +697,8 @@ impl SegmentBuilder {
 
 impl Segment {
     /// Encode rows (any order) into one segment.
-    pub fn encode(ops: &[OpRow], reqs: &[ReqRow]) -> Self {
+    #[cfg(test)]
+    pub(crate) fn encode(ops: &[OpRow], reqs: &[ReqRow]) -> Self {
         let mut b = SegmentBuilder::default();
         for o in ops {
             b.push_op(o);
@@ -710,7 +711,7 @@ impl Segment {
 
     /// Operation and request rows of this segment, within `budget`: every row is paid for
     /// before it is built, with the strings it copies out of the segment's table.
-    pub fn decode(&self, budget: &mut RowBudget) -> Result<(Vec<OpRow>, Vec<ReqRow>)> {
+    pub(crate) fn decode(&self, budget: &mut RowBudget) -> Result<(Vec<OpRow>, Vec<ReqRow>)> {
         let st = |i: u32| -> Result<&str> {
             self.strings
                 .get(i as usize)
@@ -897,18 +898,18 @@ impl Segment {
         Ok((ops, reqs))
     }
 
-    pub fn ops_count(&self) -> usize {
+    pub(crate) fn ops_count(&self) -> usize {
         self.ops.op_id.len()
     }
 
-    pub fn requests_count(&self) -> usize {
+    pub(crate) fn requests_count(&self) -> usize {
         self.reqs.t_us.len()
     }
 }
 
 /// The names oprobe itself records as static strings (HTTP methods, the workloads' verbs),
 /// sorted: a row naming one of them borrows it instead of owning a copy.
-const STATIC_NAMES: [&str; 21] = [
+const STATIC_NAMES: [&str; 20] = [
     "DELETE",
     "GET",
     "HEAD",
@@ -919,7 +920,6 @@ const STATIC_NAMES: [&str; 21] = [
     "copy",
     "delete.batch",
     "list",
-    "list.paged",
     "parquet.scan",
     "parquet.scan.suffix",
     "read.full",
@@ -989,20 +989,22 @@ mod mem {
 
 /// A block of a run file.
 #[derive(Clone, Debug)]
-pub enum Block {
+pub(crate) enum Block {
     Header(Box<RunHeader>),
     Segment(Box<Segment>),
+    // Parsed to validate the block; only the tests read it.
+    #[cfg_attr(not(test), allow(dead_code))]
     Interval(IntervalBlock),
     Report(Box<Report>),
     /// A kind this version does not know (skipped by [`read_run`]).
-    Unknown(u8),
+    Unknown,
 }
 
 /// Streams a run to `<path>` (through `<path>.tmp`): the header first, segments and intervals
 /// as the run produces them, the report last. It writes within the limits a reader accepts
 /// ([`Limits`]): a block over its kind's limit, or one that takes the file past what it may
 /// decode to, is an error here and not a file that cannot be opened.
-pub struct RunFileWriter {
+pub(crate) struct RunFileWriter {
     path: PathBuf,
     tmp: PathBuf,
     enc: Option<zstd::stream::Encoder<'static, BufWriter<std::fs::File>>>,
@@ -1015,7 +1017,7 @@ pub struct RunFileWriter {
 
 impl RunFileWriter {
     /// Start a run file with its header.
-    pub fn create(path: &Path, header: &RunHeader) -> Result<Self> {
+    pub(crate) fn create(path: &Path, header: &RunHeader) -> Result<Self> {
         Self::create_within(path, header, Limits::default())
     }
 
@@ -1075,7 +1077,7 @@ impl RunFileWriter {
 
     /// Append rows, in segments of at most [`SEGMENT_ROWS`] rows and [`MAX_SEGMENT_BYTES`]:
     /// each a time slice when `ops` and `reqs` are sorted by start time.
-    pub fn write_rows(&mut self, ops: &[OpRow], reqs: &[ReqRow]) -> Result<()> {
+    pub(crate) fn write_rows(&mut self, ops: &[OpRow], reqs: &[ReqRow]) -> Result<()> {
         let mut b = SegmentBuilder::default();
         let (mut oi, mut ri) = (0, 0);
         while oi < ops.len() || ri < reqs.len() {
@@ -1105,7 +1107,7 @@ impl RunFileWriter {
         Ok(())
     }
 
-    pub fn write_segment(&mut self, s: &Segment) -> Result<()> {
+    pub(crate) fn write_segment(&mut self, s: &Segment) -> Result<()> {
         self.frame(KIND_SEGMENT, &serde_json::to_vec(s)?)?;
         self.ops += s.ops_count() as u64;
         self.reqs += s.requests_count() as u64;
@@ -1115,7 +1117,7 @@ impl RunFileWriter {
     /// Append one slice of the timeline. The report holds the timeline too
     /// (`report.timeline`): an interval that would take the room the report needs is left
     /// out, never the report.
-    pub fn write_interval(&mut self, i: &IntervalBlock) -> Result<()> {
+    pub(crate) fn write_interval(&mut self, i: &IntervalBlock) -> Result<()> {
         let payload = serde_json::to_vec(i)?;
         if 5 + payload.len() as u64 > self.room() {
             return Ok(());
@@ -1124,12 +1126,13 @@ impl RunFileWriter {
     }
 
     /// Rows written so far.
-    pub fn rows_written(&self) -> (u64, u64) {
+    #[cfg(test)]
+    pub(crate) fn rows_written(&self) -> (u64, u64) {
         (self.ops, self.reqs)
     }
 
     /// Write the report, close the stream and move the file into place.
-    pub fn finish(mut self, report: &Report) -> Result<PathBuf> {
+    pub(crate) fn finish(mut self, report: &Report) -> Result<PathBuf> {
         self.frame(KIND_REPORT, &serde_json::to_vec(report)?)?;
         let enc = self.enc.take().context("run file already finished")?;
         let mut w = enc.finish()?;
@@ -1155,7 +1158,7 @@ impl Drop for RunFileWriter {
 /// Reads a run file block by block. The file is untrusted: a block's declared length is
 /// checked against the limit of its kind and against what the file may still decode to before
 /// anything is read, and its buffer grows only with the bytes that are really there.
-pub struct RunFileReader<R: Read> {
+pub(crate) struct RunFileReader<R: Read> {
     dec: zstd::stream::Decoder<'static, BufReader<R>>,
     limits: Limits,
     /// Bytes decoded so far (block heads and payloads, skipped blocks included).
@@ -1165,7 +1168,8 @@ pub struct RunFileReader<R: Read> {
 }
 
 impl RunFileReader<std::fs::File> {
-    pub fn open(path: &Path) -> Result<Self> {
+    #[cfg(test)]
+    pub(crate) fn open(path: &Path) -> Result<Self> {
         let f =
             std::fs::File::open(path).with_context(|| format!("cannot read {}", path.display()))?;
         Self::new(f)
@@ -1173,7 +1177,8 @@ impl RunFileReader<std::fs::File> {
 }
 
 impl<R: Read> RunFileReader<R> {
-    pub fn new(r: R) -> Result<Self> {
+    #[cfg(test)]
+    pub(crate) fn new(r: R) -> Result<Self> {
         Self::with_limits(r, Limits::default())
     }
 
@@ -1200,7 +1205,7 @@ impl<R: Read> RunFileReader<R> {
     }
 
     /// The next block (`None` at the end of the stream).
-    pub fn next_block(&mut self) -> Result<Option<Block>> {
+    pub(crate) fn next_block(&mut self) -> Result<Option<Block>> {
         let mut head = [0u8; 5];
         if !read_exact_or_eof(&mut self.dec, &mut head)? {
             return Ok(None);
@@ -1228,7 +1233,7 @@ impl<R: Read> RunFileReader<R> {
             if skipped < u64::from(len) {
                 return Err(truncated());
             }
-            return Ok(Some(Block::Unknown(kind)));
+            return Ok(Some(Block::Unknown));
         }
         // The length is only what the file says: the buffer grows as the bytes arrive.
         self.payload.clear();
@@ -1284,7 +1289,7 @@ impl<R: Read> RunFileReader<R> {
 /// 60 values per timeline interval and 20 per heatmap column: a long run's 2 000 intervals
 /// make about 200 000. At most a few hundred bytes of structs each, this bounds what a
 /// crafted report takes as structs, whatever few bytes per value its JSON spends.
-pub const MAX_REPORT_VALUES: usize = 1 << 20;
+pub(crate) const MAX_REPORT_VALUES: usize = 1 << 20;
 
 /// How many values the JSON text `b` holds at most: its `,`, `[` and `{` outside strings
 /// (each value but the first in an array or object follows a comma; each container opens
@@ -1325,8 +1330,8 @@ fn read_exact_or_eof(r: &mut impl Read, buf: &mut [u8]) -> Result<bool> {
     Ok(true)
 }
 
-/// Write a finished run as `oprobe.run/7` (rows in segments of [`SEGMENT_ROWS`], by time).
-pub fn write_run(path: &Path, run: &Run) -> Result<PathBuf> {
+/// Write a finished run as `oprobe.run/10` (rows in segments of [`SEGMENT_ROWS`], by time).
+pub(crate) fn write_run(path: &Path, run: &Run) -> Result<PathBuf> {
     let header = RunHeader::new(run.report.run.id.clone(), run.report.spec.clone());
     let mut w = RunFileWriter::create(path, &header)?;
     for p in &run.report.timeline {
@@ -1436,7 +1441,7 @@ struct StreamState {
 /// **Never more than a reader takes.** The stream counts what its rows cost a reader (the
 /// memory of the rows, the bytes the file decodes to) and stops keeping rows before either
 /// passes the reader's limit: the file it writes can always be opened.
-pub struct RunFileStream {
+pub(crate) struct RunFileStream {
     path: PathBuf,
     max_rows: u64,
     limits: Limits,
@@ -1457,7 +1462,7 @@ impl std::fmt::Debug for RunFileStream {
 
 impl RunFileStream {
     /// Start `path` (through `<path>.tmp`) with its header.
-    pub fn create(
+    pub(crate) fn create(
         path: &Path,
         header: &RunHeader,
         max_rows: usize,
@@ -1493,7 +1498,7 @@ impl RunFileStream {
         }))
     }
 
-    pub fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 
@@ -1511,12 +1516,12 @@ impl RunFileStream {
     }
 
     /// What the file holds: kept / seen operations and requests.
-    pub fn sampling(&self) -> crate::trace::SamplingStats {
+    pub(crate) fn sampling(&self) -> crate::trace::SamplingStats {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).stats
     }
 
     /// The report's `run.trace` and `sampling` describe the file's rows.
-    pub fn describe(&self, report: &mut Report) {
+    pub(crate) fn describe(&self, report: &mut Report) {
         let s = self.sampling();
         report.sampling = crate::model::Sampling::from_stats(&s);
         report.run.trace = crate::model::TraceInfo {
@@ -1541,7 +1546,7 @@ impl RunFileStream {
     }
 
     /// Write the intervals and the report, close the stream and move the file into place.
-    pub fn finish(&self, report: &Report) -> Result<PathBuf> {
+    pub(crate) fn finish(&self, report: &Report) -> Result<PathBuf> {
         let rest = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.closed = true;
@@ -1712,8 +1717,8 @@ impl crate::trace::RowSink for RunFileStream {
     }
 }
 
-/// Read a whole `oprobe.run/7` file into a [`Run`] (rows sorted by start time).
-pub fn read_run(r: impl Read) -> Result<Run> {
+/// Read a whole `oprobe.run/10` file into a [`Run`] (rows sorted by start time).
+pub(crate) fn read_run(r: impl Read) -> Result<Run> {
     read_run_within(r, Limits::default())
 }
 
@@ -1747,7 +1752,7 @@ fn read_run_within(r: impl Read, limits: Limits) -> Result<Run> {
         };
         match b {
             // A run file starts with its header.
-            Block::Segment(_) | Block::Interval(_) | Block::Report(_) | Block::Unknown(_)
+            Block::Segment(_) | Block::Interval(_) | Block::Report(_) | Block::Unknown
                 if header.is_none() =>
             {
                 bail!("not an oprobe run file (no header)")
@@ -1767,7 +1772,7 @@ fn read_run_within(r: impl Read, limits: Limits) -> Result<Run> {
                 reqs.extend(q);
             }
             Block::Report(r) => report = Some(r),
-            Block::Interval(_) | Block::Unknown(_) => {}
+            Block::Interval(_) | Block::Unknown => {}
         }
     }
     if header.is_none() {
@@ -1840,7 +1845,7 @@ mod tests {
                 Block::Segment(_) => 's',
                 Block::Interval(_) => 'i',
                 Block::Report(_) => 'r',
-                Block::Unknown(_) => '?',
+                Block::Unknown => '?',
             });
         }
         assert_eq!(kinds.first(), Some(&'h'));
@@ -2026,7 +2031,7 @@ mod tests {
             let mut rd = RunFileReader::with_limits(&bytes[..], limits).unwrap();
             let e = loop {
                 match rd.next_block() {
-                    Ok(Some(Block::Header(_) | Block::Unknown(_))) => {}
+                    Ok(Some(Block::Header(_) | Block::Unknown)) => {}
                     Ok(other) => panic!("{other:?}"),
                     Err(e) if kind == KIND_INTERVAL && rd.decoded < 2 << 20 => {
                         // A megabyte of zeros is not an interval: it was buffered within
@@ -2475,7 +2480,6 @@ mod tests {
             K::MultipartWrite { size },
             K::Stat,
             K::List { recursive: false },
-            K::ListPaged { limit: 1 },
             K::Delete { batch: 1 },
             K::Copy,
             K::PresignedRead,
@@ -2491,7 +2495,6 @@ mod tests {
                 K::MultipartWrite { .. } => 3,
                 K::Stat => 4,
                 K::List { .. } => 5,
-                K::ListPaged { .. } => 6,
                 K::Delete { .. } => 7,
                 K::Copy => 8,
                 K::PresignedRead => 9,
@@ -2501,7 +2504,7 @@ mod tests {
             .collect();
         assert_eq!(
             listed.len(),
-            12,
+            11,
             "a kind of the match above has no operation here"
         );
         kinds
@@ -2515,7 +2518,7 @@ mod tests {
         assert!(STATIC_NAMES.is_sorted(), "binary search needs them sorted");
         let verbs: std::collections::BTreeSet<&str> =
             every_kind().iter().map(crate::engine::ops::verb).collect();
-        assert_eq!(verbs.len(), 14, "{verbs:?}");
+        assert_eq!(verbs.len(), 13, "{verbs:?}");
         let methods = ["DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT"];
         let labels = crate::trace::Api::ALL.iter().map(|a| a.label());
         for name in verbs.iter().copied().chain(methods).chain(labels) {
@@ -2635,7 +2638,7 @@ mod tests {
                 Block::Segment(s) => ('s', len, s.ops_count(), s.requests_count()),
                 Block::Interval(_) => ('i', len, 0, 0),
                 Block::Report(_) => ('r', len, 0, 0),
-                Block::Unknown(_) => ('?', len, 0, 0),
+                Block::Unknown => ('?', len, 0, 0),
             });
         }
         out

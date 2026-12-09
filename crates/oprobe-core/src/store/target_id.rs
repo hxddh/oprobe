@@ -40,7 +40,7 @@ fn refuse(msg: impl Into<String>) -> OprobeError {
 
 /// Resolve `.`, `..` and empty segments of `path` (either separator), as an absolute path.
 /// `..` above the root is an error.
-pub fn normalize_path(path: &str) -> Result<String, OprobeError> {
+pub(crate) fn normalize_path(path: &str) -> Result<String, OprobeError> {
     let mut out: Vec<&str> = Vec::new();
     for seg in path.split(['/', '\\']) {
         match seg {
@@ -89,7 +89,7 @@ fn absolute_local(path: &str) -> Result<String, OprobeError> {
 impl TargetId {
     /// The identity of `t` (a target as built from flags, a config entry or a profile; its
     /// options win over what its URL implies). `..` above the root is an error.
-    pub fn of(t: &TargetSpec) -> Result<TargetId, OprobeError> {
+    pub(crate) fn of(t: &TargetSpec) -> Result<TargetId, OprobeError> {
         if let Some(id) = t.url.as_deref().and_then(lab_id) {
             return id;
         }
@@ -147,7 +147,8 @@ impl TargetId {
 
     /// Parse a target URL (`s3://bucket/prefix`, `lab://demo`, `/local/path`, `C:\data`) into
     /// its identity, without resolving credentials or starting anything.
-    pub fn parse(raw: &str) -> Result<TargetId, OprobeError> {
+    #[cfg(test)]
+    pub(crate) fn parse(raw: &str) -> Result<TargetId, OprobeError> {
         let s = raw.trim();
         if let Some(id) = lab_id(s) {
             return id;
@@ -166,40 +167,6 @@ impl TargetId {
             o.hint = b.hint;
             o
         })?)
-    }
-
-    /// Whether `other` is this location or below it: same scheme and authority, and this root's
-    /// segments are a prefix of the other's (`/data` contains `/data/x`, not `/database`).
-    pub fn contains(&self, other: &TargetId) -> bool {
-        if self.scheme != other.scheme || self.authority != other.authority {
-            return false;
-        }
-        let segs = |r: &str| -> Vec<String> {
-            r.split('/')
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .collect()
-        };
-        let (a, b) = (segs(&self.root), segs(&other.root));
-        a.len() <= b.len() && a.iter().zip(&b).all(|(x, y)| x == y)
-    }
-
-    /// This location with `prefix` appended to the root (an `existing` prefix, a run prefix).
-    /// `..` that leaves this root is an error.
-    pub fn join(&self, prefix: &str) -> Result<TargetId, OprobeError> {
-        let joined = normalize_path(&format!("{}/{}", self.root, prefix))?;
-        let id = TargetId {
-            root: joined,
-            ..self.clone()
-        };
-        if !self.contains(&id) {
-            return Err(refuse(format!(
-                "prefix `{prefix}` leaves the target root `{}`",
-                self.root
-            ))
-            .with_hint("remove the `..` segments"));
-        }
-        Ok(id)
     }
 }
 
@@ -336,28 +303,5 @@ mod tests {
         // The profile of a lab target resolves to the same identity.
         let t = TargetSpec::from_url("lab://demo").unwrap();
         assert_eq!(TargetId::of(&t).unwrap(), a);
-    }
-
-    #[test]
-    fn contains_is_a_prefix_on_whole_segments() {
-        let allowed = id("fs:///srv/allowed/");
-        assert!(allowed.contains(&id("fs:///srv/allowed")));
-        assert!(allowed.contains(&id("fs:///srv/allowed/x/y")));
-        assert!(!allowed.contains(&id("fs:///srv/allowed-evil")));
-        assert!(!allowed.contains(&id("fs:///srv")));
-        // The `..` bypass of 3.0 (SEC-1): normalised before the prefix test.
-        assert!(!allowed.contains(&id("fs:///srv/allowed/../other")));
-        assert!(!allowed.contains(&id("fs:///srv//allowed/./../other")));
-        let b = id("s3://B/oprobe");
-        assert!(b.contains(&id("s3://b/oprobe/run")));
-        assert!(!b.contains(&id("s3://b/oprobe/../prod")));
-        assert!(!b.contains(&id("s3://b2/oprobe")));
-        assert!(!b.contains(&id("gs://b/oprobe")));
-        assert!(id("s3://b").contains(&id("s3://b/anything")));
-        // `existing` prefixes are joined, never escaping the root.
-        assert!(b.join("x/y").is_ok());
-        assert!(b.join("../../prod/").is_err());
-        assert!(b.join("../oprobe/x").is_ok());
-        assert!(b.join("x/../../prod").is_err());
     }
 }

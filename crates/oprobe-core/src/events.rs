@@ -1,21 +1,23 @@
-//! Events (`oprobe.events/9`, design §7): what a running command reports while it works.
+//! Events (`oprobe.events/10`, design §7): what a running command reports while it works.
 //!
 //! One [`Event`] enum feeds every in-process consumer (the app, Prove's live pairs). Producers emit
-//! into an [`EventBus`]; [`EventBus::progress_fn`] adapts the engine's progress callback
-//! ([`crate::engine::ProgressFn`]) into `phase` / `progress` / `interval` / `log` events.
+//! into an [`EventBus`].
 
 use std::sync::{Arc, Mutex};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::engine::{Progress, ProgressFn};
+use crate::engine::Progress;
+#[cfg(test)]
+use crate::engine::ProgressFn;
 use crate::errors::ErrorBody;
 use crate::model::{Finding, Report};
 use crate::trace::Phase;
 
 /// Schema id of the event stream.
-pub const EVENTS_SCHEMA: &str = "oprobe.events/9";
+#[cfg(test)]
+pub(crate) const EVENTS_SCHEMA: &str = "oprobe.events/10";
 
 /// Log level of a `log` event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -85,6 +87,12 @@ pub enum EventKind {
         #[serde(flatten)]
         trial: crate::app::prove::ProveTrial,
     },
+    /// A prove's plan, before its first trial: how many trials and how long (as
+    /// `prove --dry-run`).
+    Estimate {
+        #[serde(flatten)]
+        proof: crate::app::prove::ProofEstimate,
+    },
     Log {
         level: LogLevel,
         message: String,
@@ -116,7 +124,7 @@ pub struct Event {
 }
 
 impl Event {
-    pub fn now(kind: EventKind) -> Self {
+    pub(crate) fn now(kind: EventKind) -> Self {
         Self {
             ts: now_rfc3339_ms(),
             kind,
@@ -124,14 +132,15 @@ impl Event {
     }
 
     /// The `version` event that starts every stream.
-    pub fn version() -> Self {
+    #[cfg(test)]
+    pub(crate) fn version() -> Self {
         Self::now(EventKind::Version {
             schema: EVENTS_SCHEMA.to_owned(),
             oprobe: env!("CARGO_PKG_VERSION").to_owned(),
         })
     }
 
-    pub fn log(level: LogLevel, message: impl Into<String>) -> Self {
+    pub(crate) fn log(level: LogLevel, message: impl Into<String>) -> Self {
         Self::now(EventKind::Log {
             level,
             message: message.into(),
@@ -151,7 +160,7 @@ fn now_rfc3339_ms() -> String {
 }
 
 /// A subscriber.
-pub type EventFn = Arc<dyn Fn(&Event) + Send + Sync>;
+pub(crate) type EventFn = Arc<dyn Fn(&Event) + Send + Sync>;
 
 /// What an in-process front end sees of a measurement as it happens, beyond the serialized
 /// events: the engine's full snapshots (the App's live view draws them), the cleanup stage, and
@@ -171,7 +180,7 @@ pub enum Live {
 }
 
 /// A [`Live`] subscriber.
-pub type LiveFn = Arc<dyn Fn(&Live) + Send + Sync>;
+pub(crate) type LiveFn = Arc<dyn Fn(&Live) + Send + Sync>;
 
 /// In-process broadcast: every subscriber sees every event, in emission order.
 #[derive(Clone, Default)]
@@ -187,7 +196,7 @@ impl std::fmt::Debug for EventBus {
 }
 
 impl EventBus {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 
@@ -196,7 +205,8 @@ impl EventBus {
     }
 
     /// Subscribe a channel; events are cloned into it.
-    pub fn channel(&self) -> std::sync::mpsc::Receiver<Event> {
+    #[cfg(test)]
+    pub(crate) fn channel(&self) -> std::sync::mpsc::Receiver<Event> {
         let (tx, rx) = std::sync::mpsc::channel();
         let tx = Mutex::new(tx);
         self.subscribe(Arc::new(move |e| {
@@ -211,7 +221,7 @@ impl EventBus {
     }
 
     /// Whether anyone listens to the [`Live`] stream (producers skip cloning snapshots if not).
-    pub fn has_live(&self) -> bool {
+    pub(crate) fn has_live(&self) -> bool {
         !self
             .live
             .lock()
@@ -220,14 +230,14 @@ impl EventBus {
     }
 
     /// Send `e` to the [`Live`] subscribers.
-    pub fn emit_live(&self, e: &Live) {
+    pub(crate) fn emit_live(&self, e: &Live) {
         let subs = self.live.lock().unwrap_or_else(|e| e.into_inner()).clone();
         for s in subs {
             s(e);
         }
     }
 
-    pub fn emit_event(&self, e: &Event) {
+    pub(crate) fn emit_event(&self, e: &Event) {
         // Clone the list so a subscriber may emit (or subscribe) without deadlocking.
         let subs = self.subs.lock().unwrap_or_else(|e| e.into_inner()).clone();
         for s in subs {
@@ -235,18 +245,19 @@ impl EventBus {
         }
     }
 
-    pub fn emit(&self, kind: EventKind) {
+    pub(crate) fn emit(&self, kind: EventKind) {
         self.emit_event(&Event::now(kind));
     }
 
-    pub fn log(&self, level: LogLevel, message: impl Into<String>) {
+    pub(crate) fn log(&self, level: LogLevel, message: impl Into<String>) {
         self.emit_event(&Event::log(level, message));
     }
 
     /// An engine progress callback that turns progress into events: messages become `log`,
     /// snapshots become `phase` (on change), `progress` and one `interval` per finished
     /// second. `total_s` is the planned window, when known.
-    pub fn progress_fn(&self, total_s: Option<f64>) -> ProgressFn {
+    #[cfg(test)]
+    pub(crate) fn progress_fn(&self, total_s: Option<f64>) -> ProgressFn {
         let bus = self.clone();
         let state = Mutex::new((None::<Phase>, 0usize));
         Arc::new(move |p| match p {
@@ -338,7 +349,7 @@ mod tests {
             .collect();
         assert_eq!(lines[0]["type"], "version");
         // The events changed shape in 9.0: their version follows the other v9 formats.
-        assert_eq!(lines[0]["schema"], "oprobe.events/9");
+        assert_eq!(lines[0]["schema"], "oprobe.events/10");
         for l in &lines {
             assert!(l["type"].is_string());
             assert!(l["ts"].as_str().unwrap().ends_with('Z'));

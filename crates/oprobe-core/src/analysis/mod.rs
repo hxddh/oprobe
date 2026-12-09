@@ -4,15 +4,15 @@
 
 pub mod capacity;
 pub mod catalog;
-pub mod censoring;
+pub(crate) mod censoring;
 pub mod diagnosis;
 pub mod findings;
 pub mod hints;
-pub mod hypothesis;
-pub mod limits;
-pub mod outliers;
-pub mod segments;
-pub mod simulate;
+pub(crate) mod hypothesis;
+pub(crate) mod limits;
+pub(crate) mod outliers;
+pub(crate) mod segments;
+pub(crate) mod simulate;
 pub mod slice;
-pub mod stats;
-pub mod verdict;
+pub(crate) mod stats;
+pub(crate) mod verdict;

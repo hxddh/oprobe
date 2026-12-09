@@ -7,36 +7,30 @@ use std::time::Duration;
 use anyhow::Result;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-pub use oprobe_trace::util::{
-    civil_from_days, days_from_civil, fmt_rfc3339, now_rfc3339, pct, ratio, strip_url_credentials,
-    utc_time,
+pub(crate) use oprobe_trace::util::{
+    civil_from_days, fmt_rfc3339, strip_url_credentials, utc_time,
 };
+pub use oprobe_trace::util::{now_rfc3339, ratio};
 
 /// A byte quantity that (de)serializes as a human string (`"4MiB"`, `"512KiB"`, `"1GB"`) or a number.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ByteSize(pub u64);
 
 impl ByteSize {
-    pub const fn b(n: u64) -> Self {
-        Self(n)
-    }
     pub const fn kib(n: u64) -> Self {
         Self(n * 1024)
     }
     pub const fn mib(n: u64) -> Self {
         Self(n * 1024 * 1024)
     }
-    pub fn as_u64(self) -> u64 {
-        self.0
-    }
-    pub fn as_usize(self) -> usize {
+    pub(crate) fn as_usize(self) -> usize {
         self.0 as usize
     }
 }
 
 impl FromStr for ByteSize {
     type Err = anyhow::Error;
-    /// Typed: see [`crate::input::size`].
+    /// Typed: see `crate::input::size`.
     fn from_str(raw: &str) -> Result<Self> {
         Ok(crate::input::size(raw)?)
     }
@@ -101,7 +95,7 @@ impl HumanDuration {
     pub fn secs(s: u64) -> Self {
         Self(Duration::from_secs(s))
     }
-    pub fn get(self) -> Duration {
+    pub(crate) fn get(self) -> Duration {
         self.0
     }
 }
@@ -197,18 +191,7 @@ pub fn fmt_bytes(v: u64) -> String {
 }
 
 /// Format a millisecond latency with adaptive precision.
-/// `1 request`, `2 requests` (review C14: not `1 requests`). `noun` is the singular; the
-/// plural adds `s`.
-pub fn plural(n: impl Into<u64>, noun: &str) -> String {
-    let n = n.into();
-    if n == 1 {
-        format!("1 {noun}")
-    } else {
-        format!("{n} {noun}s")
-    }
-}
-
-pub fn fmt_ms(ms: f64) -> String {
+pub(crate) fn fmt_ms(ms: f64) -> String {
     if !ms.is_finite() {
         "-".to_owned()
     } else if ms >= 1000.0 {
@@ -219,17 +202,6 @@ pub fn fmt_ms(ms: f64) -> String {
         format!("{ms:.1}ms")
     } else {
         format!("{ms:.2}ms")
-    }
-}
-
-/// Format USD amounts.
-pub fn fmt_usd(v: f64) -> String {
-    if v.abs() >= 1000.0 {
-        format!("${v:.0}")
-    } else if v.abs() >= 1.0 {
-        format!("${v:.2}")
-    } else {
-        format!("${v:.4}")
     }
 }
 
@@ -244,7 +216,7 @@ pub fn fmt_usd(v: f64) -> String {
 /// ([`oprobe_trace::util::is_switch_key`]): `skip_signature = true` is how a public bucket is
 /// read, and a stored operator or a replay command without it signs with whatever credentials
 /// are around (9.2 redacted it as a signature).
-pub fn is_secret_key(key: &str) -> bool {
+pub(crate) fn is_secret_key(key: &str) -> bool {
     if oprobe_trace::util::is_switch_key(key) {
         return false;
     }
@@ -280,7 +252,7 @@ pub fn is_secret_key(key: &str) -> bool {
 /// of [`is_secret_key`] (an operator URL carries options as its query) and the parameters of
 /// presigned and SAS URLs ([`oprobe_trace::util::is_secret_query_key`]: signatures, tokens,
 /// credentials).
-pub fn is_secret_query_key(key: &str) -> bool {
+pub(crate) fn is_secret_query_key(key: &str) -> bool {
     is_secret_key(key) || oprobe_trace::util::is_secret_query_key(key)
 }
 
@@ -290,7 +262,7 @@ pub fn is_secret_query_key(key: &str) -> bool {
 /// (`s3://b/p?region=x&secret_access_key=y` → `s3://b/p?region=x`). Credentials are resolved
 /// again (environment, profile) when the URL is used. Text without `://` only loses what
 /// [`strip_url_credentials`] removes from any text.
-pub fn redact_url(raw: &str) -> String {
+pub(crate) fn redact_url(raw: &str) -> String {
     let s = strip_url_credentials(raw);
     let Some(q) = s.find('?') else {
         return s;
@@ -336,7 +308,7 @@ pub fn display_url(raw: &str) -> String {
 
 /// Replace secret values with `"<redacted>"` and strip credentials embedded in URL values
 /// (e.g. an `endpoint` of `http://user:pass@host`).
-pub fn redact_options(
+pub(crate) fn redact_options(
     opts: &std::collections::BTreeMap<String, String>,
 ) -> std::collections::BTreeMap<String, String> {
     opts.iter()
@@ -351,7 +323,7 @@ pub fn redact_options(
 }
 
 /// Today's day number (days since 1970-01-01, UTC).
-pub fn utc_today() -> i64 {
+pub(crate) fn utc_today() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -360,13 +332,14 @@ pub fn utc_today() -> i64 {
 }
 
 /// Compact UTC timestamp for object prefixes: `20261119T093000Z`.
-pub fn compact_utc_now() -> String {
+#[cfg(test)]
+pub(crate) fn compact_utc_now() -> String {
     // 2026-11-19T09:30:00Z -> 20261119T093000Z
     now_rfc3339().replace(['-', ':'], "")
 }
 
 /// Parse a compact UTC timestamp produced by [`compact_utc_now`].
-pub fn parse_compact_utc(s: &str) -> Option<std::time::SystemTime> {
+pub(crate) fn parse_compact_utc(s: &str) -> Option<std::time::SystemTime> {
     if s.len() != 16 || !s.is_ascii() || &s[8..9] != "T" || &s[15..] != "Z" {
         return None;
     }
@@ -382,12 +355,12 @@ pub fn parse_compact_utc(s: &str) -> Option<std::time::SystemTime> {
 }
 
 /// CRC-32C (Castagnoli), hardware-accelerated where available (SSE 4.2 / ARMv8 CRC).
-pub fn crc32c(data: &[u8]) -> u32 {
+pub(crate) fn crc32c(data: &[u8]) -> u32 {
     ::crc32c::crc32c(data)
 }
 
 /// Continue a CRC-32C over more data (`crc` is a previous result, `0` to start).
-pub fn crc32c_append(crc: u32, data: &[u8]) -> u32 {
+pub(crate) fn crc32c_append(crc: u32, data: &[u8]) -> u32 {
     ::crc32c::crc32c_append(crc, data)
 }
 
@@ -636,15 +609,5 @@ mod tests {
         let mut m = std::collections::BTreeMap::new();
         m.insert("endpoint".to_owned(), "http://ak:sk@minio:9000".to_owned());
         assert_eq!(redact_options(&m)["endpoint"], "http://minio:9000");
-    }
-}
-
-#[cfg(test)]
-mod plural_tests {
-    #[test]
-    fn plural_counts() {
-        assert_eq!(super::plural(1u64, "request"), "1 request");
-        assert_eq!(super::plural(0u64, "request"), "0 requests");
-        assert_eq!(super::plural(1105u64, "operation"), "1105 operations");
     }
 }

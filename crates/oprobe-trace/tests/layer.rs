@@ -54,7 +54,7 @@ async fn a_memory_operator_reports_its_requests() {
     let path = temp_file("requests");
     handle.save(&path).unwrap();
     let doc = read_json(&path);
-    assert_eq!(doc["format"], "oprobe.trace/9");
+    assert_eq!(doc["format"], "oprobe.trace/10");
     assert_eq!(doc["oprobe_trace_version"], env!("CARGO_PKG_VERSION"));
     // The service the layer was applied to (no options, no credentials).
     assert_eq!(doc["service"]["scheme"], "memory");
@@ -122,7 +122,7 @@ async fn a_snapshot_saves_without_rows() {
     let path = temp_file("snapshot");
     handle.snapshot().save(&path).unwrap();
     let doc = read_json(&path);
-    assert_eq!(doc["format"], "oprobe.trace/9");
+    assert_eq!(doc["format"], "oprobe.trace/10");
     assert!(doc.get("rows").is_none());
     assert_eq!(doc["snapshot"]["apis"][0]["api"], "PutObject");
 }
@@ -335,6 +335,10 @@ async fn cache_layer_isolates_concurrent_hits_and_misses_and_counts_stat() {
         }
         fn capability(&self) -> Capability {
             self.inner.capability()
+        }
+
+        fn hints(&self) -> opendal_core::Hints {
+            self.inner.hints()
         }
         async fn create_dir(
             &self,
@@ -589,14 +593,14 @@ mod host_transport {
         // request as warm: "100 % reused").
         let c = &snap.connections;
         assert_eq!(
-            (c.dialed, c.reused_requests, c.reuse_pct),
+            (c.dialed, c.reused_requests, c.reuse_ratio),
             (0, 0, 0.0),
             "{c:?}"
         );
         assert_eq!(c.http1_requests + c.http2_requests, requests, "{c:?}");
         assert!(!c.observed(), "{c:?}");
         assert!(
-            snap.apis.iter().all(|a| a.reused_pct == 0.0),
+            snap.apis.iter().all(|a| a.reused_ratio == 0.0),
             "{:?}",
             snap.apis
         );

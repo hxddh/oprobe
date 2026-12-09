@@ -55,6 +55,10 @@ otel = ["oprobe-trace/otel"]
 [dependencies]
 oprobe-trace.workspace = true
 opendal = { workspace = true, features = [
+  # OpenDAL's defaults that a plain `opendal` dependency gets: the Tokio executor and the
+  # registry installed before main, and capability simulation (0.60 made them features).
+  "auto-register-services",
+  "auto-simulate",
   "executors-tokio",
   "services-memory",
   "services-fs",
@@ -63,10 +67,12 @@ opendal = { workspace = true, features = [
   "layers-tail-cut",
   "layers-concurrent-limit",
   "layers-throttle",
-  "layers-foyer",
+  "layers-cache",
+  "services-foyer",
+  "layers-aimd",
   "layers-await-tree",
 ] }
-opendal-core = { workspace = true, features = ["executors-tokio", "services-memory"] }
+opendal-core = { workspace = true, features = ["services-memory", "reqsign-default-crypto"] }
 await-tree.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
@@ -97,7 +103,7 @@ rcgen.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true
 rustls-pki-types.workspace = true
-# The in-memory cache behind `layers.cache` (OpenDAL `FoyerLayer`).
+# The in-memory cache behind `layers.cache` (OpenDAL `CacheLayer` over the foyer service).
 foyer = "0.22"
 
 [target."cfg(windows)".dependencies]
@@ -108,4 +114,4 @@ tempfile.workspace = true
 # Paused time for the layer-order tests.
 tokio = { workspace = true, features = ["test-util"] }
 # The transport the generated Rust installs (tests/codegen_compiled.rs compiles it).
-opendal-http-transport-reqwest = "0.59"
+opendal-http-transport-reqwest = "0.60"

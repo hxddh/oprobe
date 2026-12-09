@@ -138,7 +138,7 @@ pub enum Command {
 #[derive(Args, Debug, Clone, Default)]
 #[command(next_help_heading = "Workload")]
 pub struct WorkloadArgs {
-    /// Workload preset: small-files, large-objects, range-reads, list-stat
+    /// Workload preset: small-files, large-objects, range-reads, list-stat, lake, dataset
     #[arg(long, value_parser = parse::preset)]
     pub preset: Option<String>,
     /// Concurrent operations
@@ -162,9 +162,6 @@ pub struct WorkloadArgs {
     /// Seed of the workload's random choices
     #[arg(long)]
     pub seed: Option<u64>,
-    /// Warmup before measuring
-    #[arg(long, value_parser = parse::duration, allow_hyphen_values = true, hide = true)]
-    pub warmup: Option<String>,
 }
 
 /// Safety rails of a run.
@@ -197,6 +194,12 @@ pub struct RunFlags {
     /// --set layers.retry.max_times=5, --set read.gap=1MiB, --set layers.cache=off
     #[arg(long = "set", value_name = "PATH=VALUE", value_parser = parse::key_value)]
     pub set: Vec<String>,
+    /// Then prove the top finding's remedy with an A/B test and print the diff (one operator)
+    #[arg(long)]
+    pub prove: bool,
+    /// The whole profile instead of the brief (-o json: the full report beside it, `report`)
+    #[arg(long)]
+    pub detail: bool,
     #[command(flatten)]
     pub safety: SafetyArgs,
 }
@@ -244,15 +247,18 @@ pub struct ProveArgs {
     /// Share of throttled requests a sized value may cause, e.g. 0.1% or 0.001 (default 0.1%)
     #[arg(long, value_name = "RATIO", value_parser = parse::share, allow_hyphen_values = true)]
     pub max_throttle: Option<String>,
-    /// Measurement window of one trial (default 2s, at most the run's own window)
+    /// Measurement window of one trial (default 1s, longer for slow operations: four at the run's median; at most the run's own window)
     #[arg(long, value_name = "DURATION", value_parser = parse::positive_duration, allow_hyphen_values = true)]
     pub trial: Option<String>,
-    /// A/B pairs at most, 3 to 12 (default 6; 3 are the fewest that can decide)
+    /// A/B pairs at most, 3 to 12 (default 12; 3 are the fewest that can decide)
     #[arg(long, value_name = "N", value_parser = pairs)]
     pub pairs: Option<usize>,
     /// Save the proven operator to an op.toml file or [operators.NAME] when improved
     #[arg(long, value_name = "FILE|OPERATOR")]
     pub save: Option<String>,
+    /// After the lead sentence, the statistics: interval, pairs, noise, sizing, secondary metrics, notes
+    #[arg(long)]
+    pub detail: bool,
     #[command(flatten)]
     pub safety: ProveSafetyArgs,
 }

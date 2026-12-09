@@ -17,8 +17,8 @@ handle.save("prod.oprobe")?; // then: oprobe show prod.oprobe
 - **The API:** `layer(Config) -> (TraceLayer, Handle)`, `Handle::snapshot()` for the aggregates
   (per API and stage, per verb, connections, bytes, timeline), `Handle::save(path)` /
   `Handle::save_and_reset(path)` / `Snapshot::save(path)` for a `.oprobe` file (format
-  `oprobe.trace/9`, one JSON document); `Handle::cache_layer()` records local cache hits
-  (`FoyerLayer`, `MokaLayer`) and `Handle::queue_layer()` measures semaphore wait in outer
+  `oprobe.trace/10`, one JSON document); `Handle::cache_layer()` records local cache hits
+  (`CacheLayer`) and `Handle::queue_layer()` measures semaphore wait in outer
   concurrency layers.
 - **Your own sink:** implement `Exporter` and pass it with `Config::exporter`. With the `otel`
   feature (opentelemetry 0.32), `otel::OtelExporter` records seven instruments: every HTTP
@@ -52,7 +52,7 @@ handle.save("prod.oprobe")?; // then: oprobe show prod.oprobe
   and without the layer; the budget is 2 µs per operation.
 - **Stable:** the documented API is stable across 9.x; public structs and enums are
   `#[non_exhaustive]`. A trace file is read by the version that wrote it.
-- **Requires:** OpenDAL 0.59, Tokio, Rust 1.91 (OpenDAL 0.59's own minimum).
+- **Requires:** OpenDAL 0.60, Tokio, Rust 1.95 (OpenDAL 0.60's own minimum).
 
 Features: `otel` (OpenTelemetry metrics), `schemars` (`JsonSchema` for the snapshot types).
 The `__internal` feature is for the oprobe binary only and has no semver promise.

@@ -10,17 +10,17 @@ use http::{Method, StatusCode};
 use crate::errors::{ErrorCode, OprobeError};
 
 /// Default largest object body accepted (PUT or one multipart part): 1 GiB.
-pub const DEFAULT_MAX_OBJECT_BYTES: u64 = 1 << 30;
+pub(crate) const DEFAULT_MAX_OBJECT_BYTES: u64 = 1 << 30;
 /// Default largest store (objects plus staged multipart parts): 8 GiB.
-pub const DEFAULT_MAX_STORE_BYTES: u64 = 8 << 30;
+pub(crate) const DEFAULT_MAX_STORE_BYTES: u64 = 8 << 30;
 /// Default most open connections at once (others are closed at accept).
-pub const DEFAULT_MAX_CONNECTIONS: usize = 1024;
+pub(crate) const DEFAULT_MAX_CONNECTIONS: usize = 1024;
 /// Largest body of a request that carries no object data (batch delete, complete multipart).
-pub const MAX_CONTROL_BODY_BYTES: u64 = 4 << 20;
+pub(crate) const MAX_CONTROL_BODY_BYTES: u64 = 4 << 20;
 
 /// How much a lab server accepts.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LabLimits {
+pub(crate) struct LabLimits {
     /// Bind addresses other than loopback are accepted (`oprobe lab --allow-remote`).
     pub allow_remote: bool,
     pub max_object_bytes: u64,
@@ -40,7 +40,7 @@ impl Default for LabLimits {
 }
 
 /// Refuse to serve on `addr` unless it is a loopback address or remote access is allowed.
-pub fn check_bind(addr: SocketAddr, allow_remote: bool) -> anyhow::Result<()> {
+pub(crate) fn check_bind(addr: SocketAddr, allow_remote: bool) -> anyhow::Result<()> {
     if addr.ip().is_loopback() || allow_remote {
         return Ok(());
     }

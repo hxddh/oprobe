@@ -33,7 +33,18 @@ fn json(o: &Output) -> Value {
 
 fn validate(name: &str, v: &Value) {
     let schema = oprobe::cli::schema::schema(name).unwrap();
-    let validator = jsonschema::validator_for(&schema).unwrap();
+    // A schema that carries a report refers to `report.json`: resolved here, offline.
+    let report = oprobe::cli::schema::schema("report").unwrap();
+    let registry = jsonschema::Registry::new()
+        .add(oprobe::cli::schema::id_of("report"), report)
+        .unwrap()
+        .prepare()
+        .unwrap();
+    let validator = jsonschema::options()
+        .offline()
+        .with_registry(&registry)
+        .build(&schema)
+        .unwrap();
     let errors: Vec<String> = validator.iter_errors(v).map(|e| e.to_string()).collect();
     assert!(errors.is_empty(), "{name}: {errors:#?}");
 }
@@ -86,7 +97,7 @@ async fn traced_workload_saved(
     ];
     let (layer, handle) = oprobe::trace::layer(cfg.proxy(None));
     assert!(handle.transport_error().is_none());
-    opendal::init_default_registry();
+    opendal::install_default();
     let op = opendal::Operator::via_iter("s3", opts.map(|(k, v)| (k.to_owned(), v.to_owned())))
         .unwrap()
         .layer(layer)
@@ -136,7 +147,7 @@ async fn show_opens_a_production_trace_and_prove_refuses_it() {
     // Keys are hashed (docs/privacy.md): the first path segment, never the key.
     assert!(!text.contains("logs/k1"), "a key is in the file");
     let doc: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(doc["format"], "oprobe.trace/9");
+    assert_eq!(doc["format"], "oprobe.trace/10");
     assert_eq!(doc["service"]["scheme"], "s3");
     assert_eq!(doc["service"]["name"], "app-bucket");
     assert_eq!(doc["service"]["http_version"], "auto");
@@ -287,24 +298,25 @@ async fn show_opens_a_production_trace_and_prove_refuses_it() {
 }
 
 /// Older and later major trace formats are refused cleanly with `usage.invalid_argument` and a
-/// hint (9.0 reads `oprobe.trace/9` only).
+/// hint (10.0 reads `oprobe.trace/10` only).
 #[tokio::test(flavor = "multi_thread")]
 async fn other_trace_majors_are_refused_with_a_hint() {
     let dir = tempfile::tempdir().unwrap();
-    let v9 = dir.path().join("v9.oprobe");
+    let own = dir.path().join("own.oprobe");
     traced_workload(
-        &v9,
+        &own,
         LabConfig::default(),
         oprobe::trace::Config::default(),
         1,
     )
     .await;
-    let doc: Value = serde_json::from_str(&std::fs::read_to_string(&v9).unwrap()).unwrap();
+    let doc: Value = serde_json::from_str(&std::fs::read_to_string(&own).unwrap()).unwrap();
     for fmt in [
         "oprobe.trace/6",
         "oprobe.trace/7",
         "oprobe.trace/8",
-        "oprobe.trace/10",
+        "oprobe.trace/9",
+        "oprobe.trace/11",
     ] {
         let mut d = doc.clone();
         d["format"] = fmt.into();
@@ -649,7 +661,7 @@ async fn a_trace_of_the_operators_own_client_says_its_connections_were_not_obser
         opendal::OperationContext::new().with_http_transport(opendal::HttpTransporter::new(own));
     let cfg = oprobe::trace::Config::default().keep_http_transport(true);
     let (layer, handle) = oprobe::trace::layer(cfg);
-    opendal::init_default_registry();
+    opendal::install_default();
     let op = opendal::Operator::via_iter("s3", opts.map(|(k, v)| (k.to_owned(), v.to_owned())))
         .unwrap()
         .with_context(context)
@@ -696,4 +708,55 @@ async fn a_trace_of_the_operators_own_client_says_its_connections_were_not_obser
         findings.iter().all(|f| f["code"] != "cold_connections"),
         "{findings:#?}"
     );
+}
+
+/// 10.0 Theme C: verify in production. A trace taken after the change was deployed marks the
+/// case of the run it was proved on *observed in production*: the trace's objective against
+/// the run's, with no interval. A run file is no production trace.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_production_trace_marks_the_case_observed() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("prod.oprobe");
+    traced_workload(
+        &file,
+        LabConfig::default(),
+        oprobe::trace::Config::default(),
+        1,
+    )
+    .await;
+    let o = oprobe(
+        dir.path(),
+        &["run", "lab://demo", "-d", "1s", "-q", "-o", "json"],
+    );
+    assert!(
+        matches!(o.status.code(), Some(0 | 3)),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let run_id = json(&o)["runs"][0]["run_id"].as_str().unwrap().to_owned();
+    let app = oprobe::app::App::new(oprobe::store::Paths {
+        config_file: dir.path().join("config.toml"),
+        data_dir: dir.path().join("data"),
+    });
+    let run = oprobe::app::RunRef::from(run_id.as_str());
+    let run_file = app.store().run_path(&run_id);
+    let refused = app
+        .observe(&run, &oprobe::app::RunRef::from(run_file.to_str().unwrap()))
+        .unwrap_err();
+    assert!(
+        format!("{refused:#}").contains("not a production trace"),
+        "{refused:#}"
+    );
+    let case = app
+        .observe(&run, &oprobe::app::RunRef::from(file.to_str().unwrap()))
+        .unwrap();
+    assert_eq!(case.state, oprobe::app::CaseState::Observed);
+    let seen = case.record.observed.as_ref().unwrap();
+    assert!(seen.observed_ratio.is_finite() && seen.observed_ratio > -1.0);
+    // The CLI shows the same case.
+    let o = oprobe(dir.path(), &["show", &run_id, "-o", "json"]);
+    let v = json(&o);
+    validate("show", &v);
+    assert_eq!(v["case"]["state"], "observed", "{:#}", v["case"]);
+    assert_eq!(v["case"]["observed"]["objective"], "p99");
 }

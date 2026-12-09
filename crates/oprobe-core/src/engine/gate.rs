@@ -39,11 +39,11 @@ use crate::trace::Api;
 
 /// How long a `CreateMultipartUpload` in flight may still take to answer once the run is
 /// cancelled.
-pub const CREATE_GRACE: Duration = Duration::from_secs(10);
+pub(crate) const CREATE_GRACE: Duration = Duration::from_secs(10);
 
 /// What stops the requests of one measurement: its budgets and its cancellation.
 #[derive(Clone)]
-pub struct Gate {
+pub(crate) struct Gate {
     guard: Option<Arc<Guard>>,
     cancel: Cancel,
     /// Where a created upload that never answered is reported.
@@ -62,7 +62,7 @@ fn over_budget(b: &BudgetBreach) -> Error {
 }
 
 impl Gate {
-    pub fn new(guard: Option<Arc<Guard>>, cancel: Cancel, aborts: Aborts) -> Self {
+    pub(crate) fn new(guard: Option<Arc<Guard>>, cancel: Cancel, aborts: Aborts) -> Self {
         Self {
             guard,
             cancel,
@@ -73,12 +73,12 @@ impl Gate {
     /// The layer to put beneath the measured layers of an operator behind this gate: aborts
     /// that no timer above cuts, and uploads a cancelled run aborts while they wait above the
     /// transport ([`super::shield`]).
-    pub fn shield_layer(&self) -> super::shield::AbortShieldLayer {
+    pub(crate) fn shield_layer(&self) -> super::shield::AbortShieldLayer {
         self.aborts.shield_layer()
     }
 
     /// `transport` behind this gate.
-    pub fn wrap<T: HttpTransport>(&self, transport: T) -> Gated<T> {
+    pub(crate) fn wrap<T: HttpTransport>(&self, transport: T) -> Gated<T> {
         Gated {
             inner: transport,
             gate: self.clone(),
@@ -108,7 +108,7 @@ impl Gate {
     }
 
     /// The layer that charges the calls of a service without an HTTP transport to this gate.
-    pub fn charge_layer(&self) -> super::charge::ChargeLayer {
+    pub(crate) fn charge_layer(&self) -> super::charge::ChargeLayer {
         super::charge::ChargeLayer::new(self.clone())
     }
 
@@ -147,7 +147,7 @@ impl Gate {
 }
 
 /// A transport behind a [`Gate`].
-pub struct Gated<T> {
+pub(crate) struct Gated<T> {
     inner: T,
     gate: Gate,
 }

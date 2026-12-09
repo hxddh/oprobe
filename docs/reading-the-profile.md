@@ -26,7 +26,7 @@ The app's Profile view shows the same sections with charts ([app](app.md)).
         peers, after a short retry backoff (TailCutLayer + RetryLayer::with_min_delay)
       next: oprobe prove 20261123-135409-4b57 tail_stragglers
   1733.6 ops/s · 97.6 MiB/s · p50 9.65ms · p99 261ms · errors 0.00%
-  full profile: oprobe show 20261123-135409-4b57 --detail · terms: https://github.com/hxddh/oprobe/blob/v9.12.0/docs/concepts.md#glossary
+  full profile: oprobe show 20261123-135409-4b57 --detail · terms: https://github.com/hxddh/oprobe/blob/v10.0.0/docs/concepts.md#glossary
 ```
 
 (`oprobe demo`; your numbers differ from run to run.)
@@ -132,13 +132,13 @@ Each operation's wall time is split exactly; an instant counts once even when re
   bound at all (its rank falls among the censored arrivals): the open loop **stalled**. No limit
   is needed to judge that. The headline leads with it ("1808 of 3000 scheduled arrivals never
   completed (60.3%): the p99 is at least 1.80s and has no upper bound"), the profile's `checks`
-  line and `verdict.sla.breaches` carry the same sentence, and the verdict is Critical. The
+  line and `verdict.problems` carry the same sentence, and the verdict is Critical. The
   bound is the run's own p99. The finding beside it says who fell behind: the service, when it
   queues (`throttling`), or the client (`client_bound`).
-- **The checks** (`verdict.sla`) hold every run, closed or open loop, to two limits: no
-  corrupted data, and at most 1 % of operations failed (`max_error_ratio`). A breach is in the
-  `checks` line and `verdict.sla.breaches`, and makes the verdict Critical. It is never an exit
-  code: oprobe is not a CI gate.
+- **The checks** hold every run, closed or open loop, to fixed limits: no corrupted data, at
+  most 1 % of operations failed, at least one operation completed. A problem is in the `checks`
+  line and `verdict.problems`, and makes the verdict Critical. It is never an exit code: oprobe
+  is not a CI gate, and has no SLA to configure.
 - **A service that queues** (`throttling` with no 429/503) is read from timing alone, so it is
   held to more than a rejection is. The time to first byte is fitted against the requests in
   flight with one service time per storage API (a HEAD is quicker than a ranged GET at any
@@ -177,18 +177,18 @@ Each operation's wall time is split exactly; an instant counts once even when re
 ## JSON
 
 `-o json` prints one document on stdout. `run` and `show` print the report
-(`"schema": "oprobe.report/7"`), `prove` the prove result (`"schema": "oprobe.prove/9"`),
+(`"schema": "oprobe.report/10"`), `prove` the prove result (`"schema": "oprobe.prove/10"`),
 `show --list` the run list. Numeric fields carry their unit in the name (`_ms`, `_bytes`,
 `_ratio`, `_count`), enums are `snake_case`, and fields are only ever added within 9.x. Errors are
 `{"type":"error","error":{"code","message","hint","retryable","docs"}}`.
 
 ## Files
 
-A stored run lives in `<data dir>/oprobe/runs/` as one `.oprobe` file (format `oprobe.run/7`: a
+A stored run lives in `<data dir>/oprobe/runs/` as one `.oprobe` file (format `oprobe.run/10`: a
 zstd stream of the header with the operator spec and workload, columnar segments of operation and
-request rows, the per-second timeline, and the report). `oprobe-trace` writes `oprobe.trace/9`
+request rows, the per-second timeline, and the report). `oprobe-trace` writes `oprobe.trace/10`
 files (one JSON document: the aggregates, service posture and sampled rows). `oprobe show FILE`
-and the app open both, as well as standalone `.prove.json` (`oprobe.prove/9`) files.
+and the app open both, as well as standalone `.prove.json` (`oprobe.prove/10`) files.
 
 A run file keeps every row up to `max_requests` rows (`[defaults]`, 1 000 000). Past that the
 rows are thinned, each kept row carrying the operations it stands for; failed and throttled

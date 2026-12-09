@@ -67,7 +67,7 @@ fn fields_of<'de, T: Deserialize<'de>>() -> Vec<&'static str> {
 
 /// Option keys the OpenDAL service behind `scheme` accepts, or `None` for a scheme oprobe does
 /// not know the configuration of.
-pub fn accepted_keys(scheme: &str) -> Option<BTreeSet<&'static str>> {
+pub(crate) fn accepted_keys(scheme: &str) -> Option<BTreeSet<&'static str>> {
     use opendal::services::*;
     let fields = match scheme {
         #[cfg(feature = "services-s3")]
@@ -116,7 +116,10 @@ fn suggestion<'a>(key: &str, accepted: impl IntoIterator<Item = &'a str>) -> Opt
 }
 
 /// Reject option keys the service would silently ignore.
-pub fn validate_keys<'a>(scheme: &str, keys: impl IntoIterator<Item = &'a String>) -> Result<()> {
+pub(crate) fn validate_keys<'a>(
+    scheme: &str,
+    keys: impl IntoIterator<Item = &'a String>,
+) -> Result<()> {
     let Some(accepted) = accepted_keys(scheme) else {
         return Ok(());
     };
@@ -218,12 +221,15 @@ mod tests {
             "aws_bucket",
             "aws_bucket_name",
             "aws_checksum_algorithm",
+            "aws_container_metadata_uri_override",
+            "aws_default_region",
             "aws_endpoint",
             "aws_endpoint_url",
             "aws_profile",
             "aws_region",
             "aws_request_payer",
             "aws_server_side_encryption",
+            "aws_sse_bucket_key_enabled",
             "aws_virtual_hosted_style_request",
             "azure_container_name",
             "azure_endpoint",
@@ -236,13 +242,17 @@ mod tests {
             "checksum_algorithm",
             "client_id",
             "container",
+            "container_metadata_uri_override",
             "container_name",
             "default_acl",
+            "default_region",
             "default_storage_class",
             "delete_max_size",
+            "direct_io",
             "disable_config_load",
             "disable_copy",
             "disable_create_dir",
+            "disable_depth_infinity",
             "disable_ec2_metadata",
             "disable_list_batch",
             "disable_list_objects_v2",

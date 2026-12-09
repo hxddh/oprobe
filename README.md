@@ -57,16 +57,14 @@ each with its remedy as an `op.toml` path, and the next command:
         one had started its body
       next: oprobe prove 20261130-102347-bb72 tail_stragglers
   1001.7 ops/s · 56.4 MiB/s · p50 9.71ms · p99 261ms · errors 0.00%
-  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v9.12.0/docs/concepts.md#glossary
+  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v10.0.0/docs/concepts.md#glossary
 ```
 
 `prove last` runs trials of the current operator (A) and of the remedy (B), interleaved, and ends
-with the diff (this run took 31 s):
+with one sentence and the diff (this run took 22 s; `--detail` adds the statistics):
 
 ```text
-improved on goodput: +35.0 %, 95 % interval [+22.2, +49.2] (3 pairs of trials, noise ±2.0 %) · lab://demo (local lab)
-secondary (not decisive; 95 % intervals): p99 -68.4 % [-70.0, -66.8] · requests/op +2.6 % [-2.4, +7.8] · bytes moved/byte +0.8 % [-4.1, +6.0] · throttled 0.00 % → 0.00 % · errors 0.00 % → 0.00 %
-note: TailCutLayer re-issues through RetryLayer: its first backoff is shortened so a cut request is retried at once; trials warm up 11.5 s because the layer ignores its first 10 s
+Set `layers.tail_cut = on`, `layers.retry.min_delay = 20ms`: goodput 1007 ops/s → 1296 ops/s, p99 -68.4 %, moderate confidence.
 + TailCutLayer::builder().safety_factor(1.5).min_samples(32).min_deadline(Duration::from_millis(50)).max_deadline(Duration::from_secs(10)).build()
 ~ RetryLayer::new().with_min_delay(Duration::from_millis(20))
 op.toml:
@@ -83,7 +81,7 @@ oprobe run op.toml --preset range-reads           # your operator, a parquet-lik
 oprobe run s3://a/x r2://b/x fs:///nvme/x         # several operators, one workload: a race
 ```
 
-Writes go under a fresh `oprobe-run-<id>/` prefix and are cleaned up; `--dry-run` prints the plan,
+Writes go under a fresh `oprobe-run-<id>/` prefix and are cleaned up; `--dry-run` prints the plan and checks access (list, write and delete a 1-byte probe),
 `--read-only` refuses every write, and `--max-requests/--max-bytes/--max-duration` are hard budgets
 (for `prove`, `--max-duration` is the wall-time budget of the whole proof).
 
@@ -120,14 +118,17 @@ operators renders as Rust and as TOML. [The reference →](docs/operator.md)
 | `key_limit` | a hot prefix or key | the key layout (advice, not a layer) |
 | `bandwidth_cap` | a bytes-per-second ceiling | `layers.throttle.bandwidth` on a capped uplink (writes); on a capped downlink not a layer |
 | `tail_stragglers` | a few very slow server responses | `layers.tail_cut` |
-| `hung_requests` | requests that never finish | `layers.timeout.io` |
+| `hung_requests` | requests that never finish | `layers.timeout.io`, plus a short `layers.retry.min_delay` |
 | `small_ranges` | many small range reads | `read.gap` / `read.concurrent` |
-| `slow_multipart` | multipart uploads that crawl | `write.chunk` / `write.concurrent` |
-| `repeated_reads` | the same bytes read again and again | `layers.cache` (`FoyerLayer`) |
-| `cold_connections` | handshakes on the critical path, HTTP version | `http.keep_alive` / `http.version` |
+| `slow_multipart` | multipart uploads that crawl, or a large write in one PUT | `write.concurrent`; for one PUT `write.chunk` with `write.concurrent` |
+| `repeated_reads` | the same bytes read again and again | `layers.cache` (`CacheLayer`) |
+| `metadata_cost` | listings in small pages, a stat before every read | `list.limit`; skipping the stat is the application's (not a layer) |
+| `cold_connections` | handshakes on the critical path, HTTP version | `http.keep_alive` / `http.version` (a service that closes connections: not a layer) |
 | `client_bound` | your process is the bottleneck | none in storage; reported as such |
 | `errors` | 5xx or lost connections that retries recovered | `layers.retry.min_delay`, plus `layers.retry.jitter` |
 | `errors` | writes larger than `layers.throttle.burst`, refused by `ThrottleLayer` | raise `layers.throttle.burst` |
+| `errors` | requests cut by the operator's own timeout | `layers.timeout.io` (or `layers.timeout.op`) |
+| `errors` | transient failures no retry recovered | `layers.retry`, or `layers.retry.max_times` |
 | `errors` | other failures that reached the application | none: fix their cause (`show RUN --by api`) |
 
 `run` names the remedy; only `prove` puts a number on it.
@@ -138,7 +139,7 @@ Add one layer to your own operator and save a profile the workbench opens like a
 
 ```toml
 [dependencies]
-oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v9.12.0" }   # not on crates.io yet
+oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v10.0.0" }   # not on crates.io yet
 ```
 
 ```rust
@@ -174,7 +175,7 @@ shared storage varies from run to run, so gate on one with care. Two patterns:
 ```sh
 # Stop when a profile is critical.
 oprobe run s3://bucket/bench --existing data/ --max-requests 20000 -o json \
-  | jq -e '.runs[0].report.verdict.level != "critical"'
+  | jq -e '.runs[0].brief.verdict.level != "critical"'
 # Stop when a change makes the operator worse: prove exits 3.
 oprobe prove last --with layers.retry.max_times=5 --max-duration 5m -o json > prove.json
 ```
@@ -186,7 +187,7 @@ oprobe prove last --with layers.retry.max_times=5 --max-duration 5m -o json > pr
 | macOS / Linux | `curl -fsSL https://github.com/hxddh/oprobe/releases/latest/download/install.sh \| sh` (`-s -- --cli` for the CLI without the app) |
 | Windows | `irm https://github.com/hxddh/oprobe/releases/latest/download/install.ps1 \| iex` or the `.msi` |
 | Debian / Ubuntu, Fedora / RHEL | `.deb` / `.rpm` from the release page |
-| Rust (from source) | `cargo install --locked --git https://github.com/hxddh/oprobe --tag v9.12.0 oprobe` (`--no-default-features --features cli` for the CLI only, `--features gui` for native windows on Linux) |
+| Rust (from source) | `cargo install --locked --git https://github.com/hxddh/oprobe --tag v10.0.0 oprobe` (`--no-default-features --features cli` for the CLI only, `--features gui` for native windows on Linux) |
 
 The macOS and Windows packages are **not code-signed**: the first open needs one confirmation
 ([how](docs/install.md#first-open-of-unsigned-packages)). Every asset has a SHA-256 in `SHA256SUMS`

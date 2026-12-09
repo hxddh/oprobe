@@ -1,18 +1,18 @@
 //! Renderers of the report (`crate::model::Report`): the presentation model ([`view`]), the
-//! brief result of `run` ([`brief`]) and the full profile of `show` ([`terminal`]).
+//! brief result of `run` (`brief`) and the full profile of `show` (`terminal`).
 
-pub mod brief;
-pub mod range;
+pub(crate) mod brief;
+pub(crate) mod range;
 
 pub mod style;
-pub mod terminal;
+pub(crate) mod terminal;
 pub mod view;
 
 use std::path::Path;
 
 use anyhow::{Context, Result};
 
-pub use crate::model::{REPORT_SCHEMA as SCHEMA, Report, Run};
+pub use crate::model::{Report, Run};
 
 /// Load a report from a JSON file (a bare report or a `-o json` command result).
 pub fn load_json(path: &Path) -> Result<Report> {
@@ -25,7 +25,7 @@ pub fn load_json(path: &Path) -> Result<Report> {
 
 /// Pretty JSON of a report (what `--json` writes).
 /// `http/1.1 · TLSv1.3 · TLS13_AES_128_GCM_SHA256`, skipping parts the transport did not report.
-pub fn connection_protocol(c: &crate::trace::ConnStats) -> String {
+pub(crate) fn connection_protocol(c: &crate::trace::ConnStats) -> String {
     let mut parts = vec![if c.alpn.is_empty() {
         "http/1.1".to_owned()
     } else {
@@ -43,7 +43,7 @@ pub fn connection_protocol(c: &crate::trace::ConnStats) -> String {
 }
 
 /// `dns 1.2ms/3.4ms · tcp … · proxy … · tls …` (p50/p99), only for phases that took time.
-pub fn dial_phases(c: &crate::trace::ConnStats) -> String {
+pub(crate) fn dial_phases(c: &crate::trace::ConnStats) -> String {
     use crate::util::fmt_ms;
     [
         ("dns", &c.dns),
@@ -76,7 +76,7 @@ pub mod fixture {
     use crate::model::*;
     use crate::trace::{Quantiles, TimelinePoint, VerbStats};
 
-    pub fn report() -> Report {
+    pub(crate) fn report() -> Report {
         let q = |p50: f64, p99: f64| Quantiles {
             count: 100,
             mean: p50 * 1.2,
@@ -112,7 +112,6 @@ pub mod fixture {
                 ..Default::default()
             },
             effective_write: Default::default(),
-            sla: Default::default(),
             verdict: Verdict {
                 level: VerdictLevel::Attention,
                 headline: "61% of operation time is server time to first byte".into(),
@@ -183,14 +182,14 @@ pub mod fixture {
         r.summary.ops = 1000;
         r.summary.ops_per_s = 100.0;
         r.summary.latency = q(8.0, 120.0);
-        r.stages.shares.server_pct = 61.0;
-        r.stages.shares.queue_pct = 20.0;
-        r.stages.shares.download_pct = 19.0;
+        r.stages.shares.server_ratio = 0.61;
+        r.stages.shares.queue_ratio = 0.2;
+        r.stages.shares.download_ratio = 0.19;
         r.resilience.throttled_responses = 12;
         r
     }
 
-    pub fn req(op_id: u64, t_us: i64, status: u16, reused: bool) -> ReqRow {
+    pub(crate) fn req(op_id: u64, t_us: i64, status: u16, reused: bool) -> ReqRow {
         ReqRow {
             t_us,
             op_id,

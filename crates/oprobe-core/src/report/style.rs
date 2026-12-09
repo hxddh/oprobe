@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 static ENABLED: OnceLock<bool> = OnceLock::new();
 
 /// Decide once whether to colorize stdout.
-pub fn enabled() -> bool {
+pub(crate) fn enabled() -> bool {
     *ENABLED.get_or_init(|| {
         if std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()) {
             return false;
@@ -64,22 +64,22 @@ pub fn dim(s: &str) -> String {
 pub fn red(s: &str) -> String {
     wrap(s, "31")
 }
-pub fn green(s: &str) -> String {
+pub(crate) fn green(s: &str) -> String {
     wrap(s, "32")
 }
 pub fn yellow(s: &str) -> String {
     wrap(s, "33")
 }
-pub fn blue(s: &str) -> String {
+pub(crate) fn blue(s: &str) -> String {
     wrap(s, "34")
 }
-pub fn magenta(s: &str) -> String {
+pub(crate) fn magenta(s: &str) -> String {
     wrap(s, "35")
 }
-pub fn cyan(s: &str) -> String {
+pub(crate) fn cyan(s: &str) -> String {
     wrap(s, "36")
 }
-pub fn badge(s: &str, code: &str) -> String {
+pub(crate) fn badge(s: &str, code: &str) -> String {
     if enabled() {
         format!("\x1b[1;{code}m {s} \x1b[0m")
     } else {
@@ -88,7 +88,7 @@ pub fn badge(s: &str, code: &str) -> String {
 }
 
 /// Horizontal bar of `width` cells for `frac` in 0..=1 (eighth-block resolution).
-pub fn bar(frac: f64, width: usize) -> String {
+pub(crate) fn bar(frac: f64, width: usize) -> String {
     const PARTS: [char; 8] = ['▏', '▎', '▍', '▌', '▋', '▊', '▉', '█'];
     let cells = (frac.clamp(0.0, 1.0) * width as f64 * 8.0).round() as usize;
     let full = cells / 8;
@@ -103,7 +103,7 @@ pub fn bar(frac: f64, width: usize) -> String {
 }
 
 /// `s` without ANSI color sequences.
-pub fn strip_ansi(s: &str) -> String {
+pub(crate) fn strip_ansi(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut in_esc = false;
     for c in s.chars() {
@@ -121,7 +121,7 @@ pub fn strip_ansi(s: &str) -> String {
 }
 
 /// Visible width of a string ignoring ANSI escape sequences.
-pub fn visible_width(s: &str) -> usize {
+pub(crate) fn visible_width(s: &str) -> usize {
     let mut w = 0;
     let mut in_esc = false;
     for c in s.chars() {
@@ -138,18 +138,18 @@ pub fn visible_width(s: &str) -> usize {
     w
 }
 
-pub fn pad(s: &str, width: usize) -> String {
+pub(crate) fn pad(s: &str, width: usize) -> String {
     let w = visible_width(s);
     format!("{s}{}", " ".repeat(width.saturating_sub(w)))
 }
 
-pub fn rpad(s: &str, width: usize) -> String {
+pub(crate) fn rpad(s: &str, width: usize) -> String {
     let w = visible_width(s);
     format!("{}{s}", " ".repeat(width.saturating_sub(w)))
 }
 
 /// Simple aligned table: first column left-aligned, the rest right-aligned.
-pub fn table(header: &[&str], rows: &[Vec<String>], indent: usize) -> String {
+pub(crate) fn table(header: &[&str], rows: &[Vec<String>], indent: usize) -> String {
     let cols = header.len();
     let mut widths: Vec<usize> = header.iter().map(|h| h.chars().count()).collect();
     for r in rows {
@@ -184,7 +184,7 @@ pub fn table(header: &[&str], rows: &[Vec<String>], indent: usize) -> String {
 
 /// Columns a character takes in a terminal: 2 for East Asian wide and full-width characters
 /// (CJK ideographs, kana, Hangul, full-width forms), else 1.
-pub fn char_width(c: char) -> usize {
+pub(crate) fn char_width(c: char) -> usize {
     let u = c as u32;
     let wide = matches!(u,
         0x1100..=0x115F
@@ -203,7 +203,7 @@ pub fn char_width(c: char) -> usize {
 }
 
 /// Terminal columns of `s`, ignoring ANSI escapes and counting wide characters as 2.
-pub fn display_width(s: &str) -> usize {
+pub(crate) fn display_width(s: &str) -> usize {
     let mut w = 0;
     let mut in_esc = false;
     for c in s.chars() {
@@ -222,7 +222,7 @@ pub fn display_width(s: &str) -> usize {
 
 /// Width for text output on stdout (design v5 §6): `COLUMNS` when set, else the terminal's
 /// width when stdout is a terminal, else 100 columns. At least 40.
-pub fn term_width() -> usize {
+pub(crate) fn term_width() -> usize {
     if let Some(c) = std::env::var("COLUMNS")
         .ok()
         .and_then(|c| c.trim().parse::<usize>().ok())
@@ -274,7 +274,7 @@ fn tty_columns() -> Option<usize> {
 /// Word-wrap plain text to `width` columns: the first line starts with `first`, the others with
 /// `rest` (indents count toward the width). Words longer than a line are broken; wide (CJK)
 /// characters may break anywhere. Never drops text.
-pub fn wrap_text(s: &str, width: usize, first: &str, rest: &str) -> Vec<String> {
+pub(crate) fn wrap_text(s: &str, width: usize, first: &str, rest: &str) -> Vec<String> {
     // Units: a run of narrow non-space characters, or one wide character, each with whether a
     // space separated it from the previous unit.
     let mut units: Vec<(String, bool)> = Vec::new();

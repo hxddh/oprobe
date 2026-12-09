@@ -6,6 +6,7 @@ use anyhow::Result;
 
 use super::args::*;
 use super::install_ctrl_c;
+use crate::app::prove::ProveOutcome;
 use crate::app::{Cancel, Ctx, RunOutcome, RunRef, RunRequest, input as i};
 use crate::errors::exit;
 use crate::report::style::dim;
@@ -31,6 +32,16 @@ fn safety(a: &SafetyArgs) -> i::Safety {
 /// `oprobe run OPERATOR…` (and `oprobe demo`): the operators one after another on the same
 /// workload.
 pub async fn run(operators: Vec<String>, f: RunFlags, ctx: &Ctx) -> Result<u8> {
+    if f.prove && operators.len() > 1 {
+        return Err(crate::errors::OprobeError::new(
+            crate::errors::ErrorCode::UsageInvalidArgument,
+            "--prove changes one run's operator, and this command runs several",
+        )
+        .with_hint(
+            "give one OPERATOR, or run them all and then `oprobe prove RUN` the one to change",
+        )
+        .into());
+    }
     let w = &f.workload;
     let req = RunRequest {
         operators,
@@ -39,7 +50,7 @@ pub async fn run(operators: Vec<String>, f: RunFlags, ctx: &Ctx) -> Result<u8> {
             concurrency: w.concurrency,
             seed: w.seed,
             duration: w.duration.clone(),
-            warmup: w.warmup.clone(),
+            warmup: None,
             rate: w.rate,
             existing: w.existing.clone(),
             objects: w.objects,
@@ -50,20 +61,93 @@ pub async fn run(operators: Vec<String>, f: RunFlags, ctx: &Ctx) -> Result<u8> {
         safety: safety(&f.safety),
         ..Default::default()
     };
-    match ctx.app().run(req, ctx.out.clone(), ctrl_c()).await? {
+    // One Ctrl-C handler for the run and the proof after it.
+    let cancel = ctrl_c();
+    match ctx.app().run(req, ctx.out.clone(), cancel.clone()).await? {
         RunOutcome::Plan(p) => ctx.out.finish(p.as_ref()),
-        RunOutcome::Run(r) => {
+        RunOutcome::Run(mut r) => {
+            if f.detail {
+                r.runs.iter_mut().for_each(|o| o.with_detail());
+            }
+            // An interrupted run is not proved.
+            let provable = r.provable().filter(|_| !cancel.is_cancelled());
+            if f.prove && provable.is_none() && r.error.is_none() {
+                ctx.out
+                    .warn("nothing to prove: the run found no remedy that an A/B test can prove");
+            }
+            // In JSON, one document: the proof goes beside the runs.
+            if ctx.out.format.is_machine() {
+                if let (true, Some((run, finding))) = (f.prove, provable) {
+                    match prove_after(run, finding, &f.safety, ctx, cancel).await? {
+                        ProveOutcome::Proved(p) => r.prove = Some(p),
+                        ProveOutcome::Plan(_) => {}
+                    }
+                }
+                return ctx.out.finish(r.as_ref());
+            }
+            // In a terminal, the run's profile first, then the proof as it runs.
             let code = ctx.out.finish(r.as_ref())?;
-            // A spent budget: the runs it let finish are on stdout, the error on stderr (in
-            // JSON, the document's `error`).
-            if let Some(e) = &r.error
-                && !ctx.out.format.is_machine()
-            {
+            // A spent budget: the runs it let finish are on stdout, the error on stderr.
+            if let Some(e) = &r.error {
                 ctx.out.error(e);
             }
-            Ok(code)
+            let Some((run, finding)) = provable else {
+                return Ok(code);
+            };
+            if !f.prove && !(!ctx.out.non_interactive && !ctx.out.quiet && ask_prove()) {
+                return Ok(code);
+            }
+            match prove_after(run, finding, &f.safety, ctx, cancel).await? {
+                ProveOutcome::Proved(p) => ctx.out.finish(p.as_ref()),
+                ProveOutcome::Plan(p) => ctx.out.finish(p.as_ref()),
+            }
         }
     }
+}
+
+/// "prove it now? [Y/n]" on stderr, read from the terminal: yes unless the answer is no.
+fn ask_prove() -> bool {
+    use std::io::Write;
+    let mut e = std::io::stderr();
+    let _ = write!(e, "prove it now? [Y/n] ");
+    let _ = e.flush();
+    let mut line = String::new();
+    if std::io::stdin().read_line(&mut line).is_err() {
+        return false;
+    }
+    !matches!(line.trim().to_ascii_lowercase().as_str(), "n" | "no")
+}
+
+/// `run --prove`: prove `finding`'s remedy on run `run` with the defaults of `oprobe prove`
+/// and the run's safety rails (its wall-time budget was the run's).
+async fn prove_after(
+    run: String,
+    finding: String,
+    s: &SafetyArgs,
+    ctx: &Ctx,
+    cancel: Cancel,
+) -> Result<ProveOutcome> {
+    use crate::app::prove::ProveRequest;
+    let req = ProveRequest {
+        run,
+        finding: Some(finding),
+        with: Vec::new(),
+        objective: None,
+        max_throttle_ratio: None,
+        budget: None,
+        trial_duration: None,
+        pairs: crate::config::prove_defaults::MAX_PAIRS,
+        save: None,
+        safety: i::Safety {
+            dry_run: false,
+            read_only: s.read_only,
+            max_requests: s.max_requests,
+            max_bytes: s.max_bytes.clone(),
+            max_duration: None,
+            idempotency_key: None,
+        },
+    };
+    ctx.app().prove(req, ctx.out.clone(), cancel).await
 }
 
 /// `oprobe show`: a run, the history (`--list`) or removal (`--rm`).
@@ -125,7 +209,7 @@ pub fn show(a: ShowArgs, ctx: &Ctx) -> Result<u8> {
 
 /// `oprobe prove`.
 pub async fn prove(a: ProveArgs, ctx: &Ctx) -> Result<u8> {
-    use crate::app::prove::{ProveObjective, ProveOutcome, ProveRequest};
+    use crate::app::prove::{ProveObjective, ProveRequest};
     let req = ProveRequest {
         run: a.run,
         finding: a.finding,
@@ -155,7 +239,10 @@ pub async fn prove(a: ProveArgs, ctx: &Ctx) -> Result<u8> {
     };
     match ctx.app().prove(req, ctx.out.clone(), ctrl_c()).await? {
         ProveOutcome::Plan(p) => ctx.out.finish(p.as_ref()),
-        ProveOutcome::Proved(p) => ctx.out.finish(p.as_ref()),
+        ProveOutcome::Proved(mut p) => {
+            p.detail = a.detail;
+            ctx.out.finish(p.as_ref())
+        }
     }
 }
 

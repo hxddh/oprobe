@@ -64,8 +64,8 @@ const SMALL: &[&str] = &[
     "2",
     "-d",
     "300ms",
-    "--warmup",
-    "0s",
+    "--set",
+    "warmup=0s",
 ];
 
 fn run_args<'a>(operators: &[&'a str], extra: &[&'a str]) -> Vec<&'a str> {
@@ -111,7 +111,18 @@ fn bless() -> bool {
 /// Validate `v` against the registered schema `name` (`sub`: a JSON pointer into `v`).
 fn validate(name: &str, v: &Value) {
     let schema = oprobe::cli::schema::schema(name).unwrap();
-    let validator = jsonschema::validator_for(&schema).unwrap();
+    // A schema that carries a report refers to `report.json`: resolved here, offline.
+    let report = oprobe::cli::schema::schema("report").unwrap();
+    let registry = jsonschema::Registry::new()
+        .add(oprobe::cli::schema::id_of("report"), report)
+        .unwrap()
+        .prepare()
+        .unwrap();
+    let validator = jsonschema::options()
+        .offline()
+        .with_registry(&registry)
+        .build(&schema)
+        .unwrap();
     let errors: Vec<String> = validator.iter_errors(v).map(|e| e.to_string()).collect();
     assert!(errors.is_empty(), "{name}: {errors:#?}\n{v:#}");
 }
@@ -181,16 +192,30 @@ fn run_saves_the_run_and_prints_one_json_document() {
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     let v = json(&o);
     validate("run", &v);
+    // The brief by default (10.0 P2.5): the verdict, the key numbers, every finding with its
+    // remedy path and next step as argv. The full report is `--detail`.
+    let brief = &v["runs"][0]["brief"];
+    assert_eq!(brief["target"], "memory://", "{brief:#}");
+    assert_eq!(brief["preset"], "small-files");
+    assert!(brief["verdict"]["headline"].is_string(), "{brief:#}");
+    assert!(brief["numbers"]["goodput_ops_per_s"].as_f64().unwrap() > 0.0);
+    assert!(brief["findings"].is_array());
+    assert!(v["runs"][0].get("report").is_none(), "{v:#}");
+    assert!(stdout(&o).len() < 16 * 1024, "{} bytes", stdout(&o).len());
+    let o = env.run(&run_args(&["memory://"], &["-o", "json", "--detail"]));
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let v = json(&o);
+    validate("run", &v);
     let run = &v["runs"][0];
     let report = &run["report"];
     validate("report", report);
-    assert_eq!(report["schema"], "oprobe.report/7");
+    assert_eq!(report["schema"], "oprobe.report/10");
     assert_eq!(report["spec"]["operator_ref"], "memory://");
     assert_eq!(report["spec"]["profile"]["operator"]["url"], "memory://");
     assert_eq!(report["workload"]["preset"], "small-files");
     assert!(v["next"].is_array() && v["warnings"].is_array());
-    assert_eq!(env.runs().len(), 1);
-    // The run file is oprobe.run/7 and opens with `show`.
+    assert_eq!(env.runs().len(), 2);
+    // The run file is oprobe.run/10 and opens with `show`.
     let id = run["run_id"].as_str().unwrap();
     let o = env.run(&["show", id, "-o", "json"]);
     assert_eq!(code(&o), 0, "{}", stderr(&o));
@@ -226,7 +251,10 @@ fn run_saves_the_run_and_prints_one_json_document() {
 #[test]
 fn several_operators_run_one_after_another_on_the_same_workload() {
     let env = Env::new();
-    let o = env.run(&run_args(&["memory://", "lab://clean"], &["-o", "json"]));
+    let o = env.run(&run_args(
+        &["memory://", "lab://clean"],
+        &["-o", "json", "--detail"],
+    ));
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     let v = json(&o);
     let runs = v["runs"].as_array().unwrap();
@@ -287,7 +315,13 @@ fn operators_come_from_urls_files_and_the_config() {
     .unwrap();
     let o = env.run(&run_args(
         &[op.to_str().unwrap()],
-        &["--set", "layers.retry.max_times=5", "-o", "json"],
+        &[
+            "--set",
+            "layers.retry.max_times=5",
+            "-o",
+            "json",
+            "--detail",
+        ],
     ));
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     let spec = &json(&o)["runs"][0]["report"]["spec"]["profile"]["operator"];
@@ -300,7 +334,7 @@ fn operators_come_from_urls_files_and_the_config() {
         "[operators.mem]\nurl = \"memory://\"\n[operators.mem.layers]\ncache = { memory = \"8MiB\" }\n",
     )
     .unwrap();
-    let o = env.run(&run_args(&["mem"], &["-o", "json"]));
+    let o = env.run(&run_args(&["mem"], &["-o", "json", "--detail"]));
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     let r = &json(&o)["runs"][0]["report"];
     assert_eq!(r["spec"]["operator_ref"], "mem");
@@ -476,8 +510,8 @@ fn safety_rails_refuse_or_stop_runs() {
         "memory://",
         "-d",
         "5s",
-        "--warmup",
-        "0s",
+        "--set",
+        "warmup=0s",
         // The dataset's upload (about 260 requests) is charged too: the window gets the rest.
         "--max-requests",
         "400",
@@ -550,7 +584,16 @@ fn safety_rails_refuse_or_stop_runs() {
 #[test]
 fn demo_is_run_lab_demo() {
     let env = Env::new();
-    let o = env.run(&["demo", "-d", "1s", "--warmup", "0s", "-o", "json"]);
+    let o = env.run(&[
+        "demo",
+        "-d",
+        "1s",
+        "--set",
+        "warmup=0s",
+        "-o",
+        "json",
+        "--detail",
+    ]);
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     let r = &json(&o)["runs"][0]["report"];
     assert_eq!(r["spec"]["operator_ref"], "lab://demo");
@@ -562,6 +605,230 @@ fn demo_is_run_lab_demo() {
         .filter_map(|a| a["stages"]["ttfb"]["max_ms"].as_f64())
         .fold(0.0, f64::max);
     assert!(slowest_ttfb >= 250.0, "{r}");
+}
+
+/// 10.0 P2.2: a duration budget that cannot hold the warmup and a second of the window is
+/// refused before anything is sent, with the size it needs (9.x ran, and saved a run too short
+/// to judge).
+#[test]
+fn a_duration_budget_too_small_to_judge_is_refused_upfront() {
+    let env = Env::new();
+    let o = env.run(&[
+        "run",
+        "lab://clean",
+        "--set",
+        "warmup=2s",
+        "--max-duration",
+        "2s",
+        "-o",
+        "json",
+    ]);
+    assert_eq!(code(&o), 4, "{}\n{}", stdout(&o), stderr(&o));
+    assert_eq!(error_code(&o), "safety.budget_exceeded");
+    let e = json(&o);
+    let msg = e["error"]["message"].as_str().unwrap();
+    assert!(msg.contains("needs at least 3s"), "{msg}");
+    assert!(
+        e["error"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("--max-duration"),
+        "{e}"
+    );
+    // Nothing ran: no run was saved.
+    let o = env.run(&["show", "--list", "-o", "json"]);
+    assert_eq!(
+        json(&o)["runs"].as_array().map_or(0, |r| r.len()),
+        0,
+        "{}",
+        stdout(&o)
+    );
+}
+
+/// 10.0 P2.3: the loop has an end. A run of the operator a prove proved, on the same workload,
+/// is checked against the proof: `verified` names the prove, its interval and what this run
+/// observed against the prove's baseline run. Inside (or beyond) the interval it is verified
+/// and suggests no prove of the same remedy; short of it, it says by how much.
+#[test]
+fn a_run_of_the_proven_operator_is_verified_against_the_proof() {
+    let env = Env::new();
+    let base = [
+        "lab://throttle",
+        "-d",
+        "1s",
+        "--set",
+        "warmup=0s",
+        "--set",
+        "layers.retry.min_delay=20ms",
+        "--set",
+        "layers.retry.jitter=on",
+    ];
+    let mut args = vec!["run"];
+    args.extend_from_slice(&base);
+    args.extend_from_slice(&["-q", "-o", "json"]);
+    let o = env.run(&args);
+    assert!(matches!(code(&o), 0 | 3), "{}", stderr(&o));
+    // A run with no proof behind it is not verified.
+    assert!(
+        json(&o)["runs"][0].get("verified").is_none(),
+        "{}",
+        stdout(&o)
+    );
+    let o = env.run(&[
+        "prove",
+        "last",
+        "--with",
+        "layers.concurrent_limit.http=8",
+        "--objective",
+        "p99",
+        "-q",
+        "-o",
+        "json",
+    ]);
+    let p = json(&o);
+    let verdict = p["verdict"].as_str().unwrap().to_owned();
+    assert!(
+        ["improved", "trade_off"].contains(&verdict.as_str()),
+        "{p:#}"
+    );
+    let mut args = vec!["run"];
+    args.extend_from_slice(&base);
+    args.extend_from_slice(&[
+        "--set",
+        "layers.concurrent_limit.http=8",
+        "-q",
+        "-o",
+        "json",
+    ]);
+    let o = env.run(&args);
+    assert!(matches!(code(&o), 0 | 3), "{}", stderr(&o));
+    let v = json(&o);
+    validate("run", &v);
+    let run = &v["runs"][0];
+    let ver = &run["verified"];
+    assert_eq!(ver["prove_id"], p["prove_id"], "{ver:#}");
+    assert_eq!(ver["objective"], "p99", "{ver:#}");
+    assert_eq!(ver["expected"], p["objective_delta"], "{ver:#}");
+    let observed = ver["observed_ratio"].as_f64().unwrap();
+    // The cap ends the throttling: the p99 falls by far, as the proof said.
+    assert!(observed < -0.3, "{ver:#}");
+    let held = ver["held"].as_str().unwrap();
+    assert!(["within", "beyond", "short"].contains(&held), "{ver:#}");
+    // 10.0 P4: the verification is stored on the case of the run the prove changed, which
+    // `show` and the list (the app's sidebar) both read.
+    let baseline = p["run_id"].as_str().unwrap();
+    let state = if held == "short" {
+        "not_holding"
+    } else {
+        "verified"
+    };
+    let o = env.run(&["show", baseline, "-o", "json"]);
+    let shown = json(&o);
+    validate("show", &shown);
+    assert_eq!(shown["case"]["state"], state, "{:#}", shown["case"]);
+    assert_eq!(shown["case"]["verified"]["run_id"], run["run_id"]);
+    assert_eq!(shown["case"]["prove_id"], p["prove_id"]);
+    let o = env.run(&["show", "--list", "-o", "json"]);
+    let listed = json(&o);
+    let row = listed["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == baseline)
+        .unwrap();
+    assert_eq!(row["case"], state, "{row:#}");
+    if held != "short" {
+        let nexts = v["next"].as_array().unwrap();
+        assert!(
+            nexts
+                .iter()
+                .all(|n| !n["cli"].as_str().unwrap().starts_with("oprobe prove")),
+            "{v:#}"
+        );
+    }
+}
+
+/// 10.0 P2.1: `run --prove` is the whole loop in one command. The run, then the proof of its
+/// top provable remedy: in JSON one document, the run set with the proof beside its runs.
+#[test]
+fn run_prove_profiles_then_proves_the_remedy() {
+    let env = Env::new();
+    let o = env.run(&[
+        "run",
+        "lab://throttle",
+        "-d",
+        "1s",
+        "--set",
+        "warmup=0s",
+        "--set",
+        "layers.retry.min_delay=20ms",
+        "--set",
+        "layers.retry.jitter=on",
+        "--prove",
+        "-q",
+        "-o",
+        "json",
+    ]);
+    assert!(matches!(code(&o), 0 | 3), "{}\n{}", stdout(&o), stderr(&o));
+    let v = json(&o);
+    validate("run", &v);
+    let run_id = v["runs"][0]["run_id"].as_str().unwrap();
+    let p = &v["prove"];
+    assert_eq!(p["run_id"], run_id, "{p:#}");
+    // The run's first finding whose `next` is a prove (on a slow runner the throttling lab
+    // can read as `rate_limit`: macOS CI).
+    let first = v["runs"][0]["brief"]["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| {
+            f["next"]["argv"][1] == "prove"
+                && f["next"]["cli"]
+                    .as_str()
+                    .is_some_and(|n| n.starts_with("oprobe prove"))
+        })
+        .unwrap_or_else(|| panic!("{v:#}"));
+    assert_eq!(p["finding"], first["code"], "{p:#}");
+    assert!(p["verdict"].is_string(), "{p:#}");
+    // For agents (10.0 P2.5): the lead sentence, the change typed as {path, value} (the value
+    // is a number, not a string inside Rust or TOML), and each next step as argv.
+    assert!(p["lead"].as_str().unwrap().len() > 10, "{p:#}");
+    let set = p["settings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["path"] == "layers.concurrent_limit.http")
+        .unwrap_or_else(|| panic!("{p:#}"));
+    assert!(set["value"].is_u64(), "{set}");
+    for n in v["next"].as_array().unwrap() {
+        let argv: Vec<&str> = n["argv"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_str().unwrap())
+            .collect();
+        assert_eq!(argv[0], "oprobe", "{n}");
+        assert_eq!(
+            argv.join(" "),
+            n["cli"].as_str().unwrap().replace('\'', ""),
+            "{n}"
+        );
+    }
+    // The exit code is the proof's: the loop ends on its verdict.
+    assert_eq!(code(&o) == 3, p["verdict"] == "worse", "{p:#}");
+
+    // A clean run has nothing to prove: the run alone, and a warning that says so.
+    let o = env.run(&run_args(&["lab://clean"], &["--prove", "-o", "json"]));
+    assert!(matches!(code(&o), 0 | 3), "{}", stderr(&o));
+    let v = json(&o);
+    validate("run", &v);
+    assert!(v.get("prove").is_none(), "{v:#}");
+    assert!(stderr(&o).contains("nothing to prove"), "{}", stderr(&o));
+
+    // One operator only: the proof changes one run's operator.
+    let o = env.run(&run_args(&["memory://", "lab://clean"], &["--prove"]));
+    assert_eq!(code(&o), 2, "{}", stderr(&o));
+    assert!(stderr(&o).contains("--prove"), "{}", stderr(&o));
 }
 
 /// 9.2: the A/B pairs run in a balanced order (9.1 drew each pair's order alone), the result
@@ -577,8 +844,8 @@ fn prove_balances_the_ab_order_and_cools_down_after_throttling() {
         "lab://throttle",
         "-d",
         "1s",
-        "--warmup",
-        "0s",
+        "--set",
+        "warmup=0s",
         "--set",
         "layers.retry.min_delay=20ms",
         "--set",
@@ -648,8 +915,8 @@ fn prove_judges_a_change_and_hides_its_trials() {
         "lab://demo",
         "-d",
         "1s",
-        "--warmup",
-        "0s",
+        "--set",
+        "warmup=0s",
         "--preset",
         "small-files",
         "-q",
@@ -674,7 +941,10 @@ fn prove_judges_a_change_and_hides_its_trials() {
     assert!(matches!(code(&o), 0 | 3), "{}\n{}", stdout(&o), stderr(&o));
     let v = json(&o);
     validate("prove", &v);
-    assert!(["improved", "worse", "inconclusive"].contains(&v["verdict"].as_str().unwrap()));
+    assert!(
+        ["improved", "trade_off", "worse", "inconclusive"]
+            .contains(&v["verdict"].as_str().unwrap())
+    );
     assert_eq!(v["run_id"], run_id.as_str());
     assert_eq!(v["change"][0], "read.gap=1MiB");
     assert!(v["diff"]["toml"].as_str().unwrap().contains("gap"), "{v}");
@@ -1041,7 +1311,7 @@ fn prove_has_one_budget_and_estimates_the_whole_proof() {
     let p = &json(&o)["proof"];
     assert_eq!(p["budget_s"], 90.0, "{p}");
     assert_eq!(p["pairs_min_count"], 3, "{p}");
-    assert_eq!(p["trials_max_count"], 12, "{p}");
+    assert_eq!(p["trials_max_count"], 24, "{p}");
     let (lo, hi) = (
         p["eta_min_s"].as_f64().unwrap(),
         p["eta_max_s"].as_f64().unwrap(),
@@ -1059,12 +1329,12 @@ fn prove_has_one_budget_and_estimates_the_whole_proof() {
     let o = env.run(&["prove", "last", "--with", "read.gap=1MiB", "--dry-run"]);
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     let t = stdout(&o);
-    assert!(t.contains("6–12 trials") && t.contains("ETA"), "{t}");
+    assert!(t.contains("6–24 trials") && t.contains("ETA"), "{t}");
     assert!(!t.contains("--warmup"), "{t}");
     assert_eq!(env.runs().len(), 1, "a dry run runs nothing");
 }
 
-/// 5.x vestiges are gone from the surface (6.3): `--set sla…` is refused, the run list has no
+/// 5.x vestiges are gone from the surface: `--set sla…` is an unknown key (10), the run list has no
 /// label column and names verdicts OK / Review / Attention / Critical, and `lab` lists the
 /// app's six scenarios.
 #[test]
@@ -1075,7 +1345,10 @@ fn five_x_vestiges_are_gone() {
         assert_eq!(code(&o), 2, "{bad}: {}", stdout(&o));
         let v = json(&o);
         assert!(
-            v["error"]["message"].as_str().unwrap().contains("no SLA"),
+            v["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("unknown --set key"),
             "{v}"
         );
     }
@@ -1256,8 +1529,8 @@ fn a_budget_stop_prints_the_runs_it_let_finish() {
         "memory://",
         "-d",
         "5s",
-        "--warmup",
-        "0s",
+        "--set",
+        "warmup=0s",
         // Enough for the first operator's dataset upload (about 260 requests) and a window.
         "--max-requests",
         "400",
@@ -1279,7 +1552,7 @@ fn a_budget_stop_prints_the_runs_it_let_finish() {
     assert_eq!(error_code(&o), "safety.budget_exceeded");
     let runs = v["runs"].as_array().unwrap();
     assert_eq!(runs.len(), 1, "the second operator does not run: {v:#}");
-    assert!(runs[0]["report"]["run"]["partial"].is_object(), "{v:#}");
+    assert!(runs[0]["brief"]["partial"].is_object(), "{v:#}");
 }
 
 /// `show PROVE_ID` shows the stored result as `prove` printed it (K11), also once its run is
@@ -1406,11 +1679,12 @@ fn reset_requests_show_under_no_connection() {
         "lab://flaky",
         "-d",
         "1s",
-        "--warmup",
-        "0s",
+        "--set",
+        "warmup=0s",
         "-q",
         "-o",
         "json",
+        "--detail",
     ]);
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     let r = json(&o)["runs"][0]["report"].clone();
@@ -1475,8 +1749,8 @@ fn show_compares_multiple_runs_and_prove_saves_when_improved() {
         "16",
         "-d",
         "800ms",
-        "--warmup",
-        "0s",
+        "--set",
+        "warmup=0s",
         "--set",
         "layers.concurrent_limit.operations=1",
         "-q",
@@ -1547,8 +1821,8 @@ fn show_compares_multiple_runs_and_prove_saves_when_improved() {
         "16",
         "-d",
         "800ms",
-        "--warmup",
-        "0s",
+        "--set",
+        "warmup=0s",
         "-q",
         "-o",
         "json",
@@ -1587,8 +1861,8 @@ fn show_compares_multiple_runs_and_prove_saves_when_improved() {
         "16",
         "-d",
         "800ms",
-        "--warmup",
-        "0s",
+        "--set",
+        "warmup=0s",
         "-q",
         "-o",
         "json",
@@ -1658,7 +1932,7 @@ fn show_compares_multiple_runs_and_prove_saves_when_improved() {
     let pv = wv;
     assert_eq!(code(&last_p), 0, "{}", stderr(&last_p));
     assert_eq!(json(&last_p)["prove_id"], pv["prove_id"]);
-    assert_eq!(json(&last_p)["schema"], "oprobe.prove/9");
+    assert_eq!(json(&last_p)["schema"], "oprobe.prove/10");
     // Run-only flags on a prove result are refused cleanly instead of silently ignored.
     for extra in [
         &["--by", "stage"][..],
@@ -1752,7 +2026,7 @@ fn files_that_are_not_runs_say_what_they_are() {
     std::fs::write(
         &fake,
         format!(
-            r#"{{"schema":"oprobe.prove/9","prove_id":"20200101-000000-0001","run_id":"{run_id}","verdict":"improved"}}"#
+            r#"{{"schema":"oprobe.prove/10","prove_id":"20200101-000000-0001","run_id":"{run_id}","verdict":"improved"}}"#
         ),
     )
     .unwrap();
@@ -1855,7 +2129,7 @@ fn a_refused_prove_hints_a_command_that_changes_the_outcome() {
 #[test]
 fn an_unset_warmup_fits_a_short_window() {
     let env = Env::new();
-    let o = env.run(&["run", "memory://", "-d", "1s", "-o", "json"]);
+    let o = env.run(&["run", "memory://", "-d", "1s", "-o", "json", "--detail"]);
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     assert!(!stderr(&o).contains("warmup"), "{}", stderr(&o));
     assert_eq!(json(&o)["runs"][0]["report"]["workload"]["warmup_s"], 0.5);
@@ -1868,6 +2142,7 @@ fn an_unset_warmup_fits_a_short_window() {
         "warmup=0s",
         "-o",
         "json",
+        "--detail",
     ]);
     assert_eq!(json(&o)["runs"][0]["report"]["workload"]["warmup_s"], 0.0);
 }
@@ -1928,17 +2203,17 @@ fn a_run_of_several_operators_names_its_runs() {
     }
 }
 
-/// A run whose operator carries `layers.tail_cut` warms up past the layer's blind first 10 s,
+/// A run whose operator carries `layers.tail_cut` warms up until the layer has its samples,
 /// as `prove`'s trials do: 9.9 measured an 8 s run of a proven `op.toml` before the layer cut
 /// anything (p99 unchanged) and reported "No finding" (9.10 V1). The warm-up holds against a
 /// `--set warmup` too: `next` lines carry one.
 #[test]
-fn a_run_with_tail_cut_warms_up_past_the_layers_blind_start() {
+fn a_run_with_tail_cut_warms_up_for_the_layers_samples() {
     let env = Env::new();
     let base = ["run", "lab://demo", "-d", "2s", "--dry-run", "-o", "json"];
     for extra in [
         &[][..],
-        &["--warmup", "500ms"][..],
+        &["--set", "warmup=500ms"][..],
         &["--set", "warmup=0s"][..],
     ] {
         let mut args = base.to_vec();
@@ -1948,10 +2223,81 @@ fn a_run_with_tail_cut_warms_up_past_the_layers_blind_start() {
         assert_eq!(code(&o), 0, "{}", stderr(&o));
         let v = json(&o);
         validate("plan", &v);
-        assert!(v["plans"][0]["warmup_s"].as_f64().unwrap() >= 11.5, "{v}");
+        assert!(v["plans"][0]["warmup_s"].as_f64().unwrap() >= 2.0, "{v}");
         assert!(v["warnings"].to_string().contains("TailCutLayer"), "{v}");
     }
     // Without the layer, the warm-up is as before.
     let o = env.run(&base);
     assert!(json(&o)["plans"][0]["warmup_s"].as_f64().unwrap() < 1.0);
+}
+
+/// First contact: `--dry-run` checks access, with the requests the run opens with (list one
+/// key; write and delete a 1-byte probe under the run prefix, unless `--read-only`), and
+/// stores nothing. 9.x planned an unreachable endpoint as cheerfully as a reachable one.
+#[test]
+fn a_dry_run_checks_access() {
+    let env = Env::new();
+    let o = env.run(&run_args(&["lab://clean"], &["--dry-run", "-o", "json"]));
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let v = json(&o);
+    validate("plan", &v);
+    let access = &v["plans"][0]["access"];
+    assert_eq!(access["list"], true, "{v}");
+    assert_eq!(access["write_delete"], true, "{v}");
+    assert!(access["error"].is_null(), "{v}");
+    let t = stdout(&env.run(&run_args(&["lab://clean"], &["--dry-run"])));
+    assert!(t.contains("access: list ✓ · write + delete ✓"), "{t}");
+    // --read-only writes nothing, not even the probe.
+    let v = json(&env.run(&run_args(
+        &["lab://clean"],
+        &[
+            "--dry-run",
+            "--read-only",
+            "--existing",
+            "data/",
+            "-o",
+            "json",
+        ],
+    )));
+    assert_eq!(v["plans"][0]["access"]["list"], true, "{v}");
+    assert!(v["plans"][0]["access"]["write_delete"].is_null(), "{v}");
+    assert!(env.runs().is_empty());
+
+    // An endpoint nobody answers: the plan is still printed, with the error and its exit
+    // code.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let endpoint = format!("options.endpoint=http://127.0.0.1:{port}");
+    let refused: Vec<&str> = vec![
+        "run",
+        "s3://bkt/x",
+        "--set",
+        &endpoint,
+        "--set",
+        "http.proxy=none",
+        "--set",
+        "options.access_key_id=x",
+        "--set",
+        "options.secret_access_key=x",
+        "--set",
+        "options.region=us-east-1",
+        "--dry-run",
+    ];
+    let mut args = refused.clone();
+    args.extend(["-o", "json"]);
+    let o = env.run(&args);
+    assert_eq!(code(&o), 1, "{}", stderr(&o));
+    let v = json(&o);
+    validate("plan", &v);
+    let access = &v["plans"][0]["access"];
+    assert_eq!(access["list"], false, "{v}");
+    assert_eq!(access["error"]["code"], "net.unreachable", "{v}");
+    let o = env.run(&refused);
+    assert_eq!(code(&o), 1, "{}", stderr(&o));
+    let t = stdout(&o);
+    assert!(t.contains("access:") && t.contains("refused"), "{t}");
+    assert!(env.runs().is_empty());
 }

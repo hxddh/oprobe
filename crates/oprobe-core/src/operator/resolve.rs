@@ -16,7 +16,7 @@ pub enum OperatorSource {
 
 impl OperatorSource {
     /// The configured operator's name (`None` for a URL or a file).
-    pub fn name(&self) -> Option<String> {
+    pub(crate) fn name(&self) -> Option<String> {
         match self {
             Self::Config(n) => Some(n.clone()),
             _ => None,
@@ -49,7 +49,7 @@ pub fn operator_file_path(arg: &str) -> Option<PathBuf> {
 /// the endpoint in the operator file. 9.9 R1: only the endpoint was compared, so an `r2://`
 /// or `azblob://` operator of another account (whose endpoint follows from `account_id` or
 /// `account_name`), or one behind another proxy, took the stored keys too.
-pub fn same_operator(given: &OperatorSpec, used: &OperatorSpec) -> bool {
+pub(crate) fn same_operator(given: &OperatorSpec, used: &OperatorSpec) -> bool {
     identity(given) == identity(used)
 }
 
@@ -79,7 +79,7 @@ fn identity(o: &OperatorSpec) -> (String, Vec<(String, String)>, Option<String>,
 /// path would name another file from another directory), anything else as given. Absolute,
 /// not canonical: a canonical path is `\\?\C:\…` on Windows and leaves `/var` for
 /// `/private/var` on macOS, which is not the path the user gave.
-pub fn stored_ref(arg: &str) -> String {
+pub(crate) fn stored_ref(arg: &str) -> String {
     operator_file_path(arg)
         .and_then(|p| std::path::absolute(p).ok())
         .map(|p| p.display().to_string())
@@ -89,7 +89,7 @@ pub fn stored_ref(arg: &str) -> String {
 /// What a stored run's `operator_ref` names now, for replaying the run that used `used`: the
 /// operator, when the reference resolves to `used` ([`same_operator`]); `None` when it no
 /// longer resolves; an error when it resolves to another operator.
-pub fn replayed_operator(
+pub(crate) fn replayed_operator(
     operator_ref: &str,
     used: &OperatorSpec,
     cfg: &ConfigFile,

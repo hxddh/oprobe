@@ -27,7 +27,7 @@
 //! - [`layer`] returns the [`TraceLayer`] to add to an operator and a [`Handle`] to read it.
 //! - [`Handle::snapshot`] returns the aggregates so far ([`Snapshot`]): per API and stage, per
 //!   verb, connections, bytes and a timeline.
-//! - [`Handle::save`] and [`Snapshot::save`] write a `.oprobe` file (format `oprobe.trace/9`).
+//! - [`Handle::save`] and [`Snapshot::save`] write a `.oprobe` file (format `oprobe.trace/10`).
 //! - [`Exporter`] receives every request, operation and cache lookup as it completes; with the
 //!   `otel` feature, [`otel::OtelExporter`] records every HTTP request once into the
 //!   OpenTelemetry histogram `http.client.request.duration` and its stages into
@@ -430,7 +430,7 @@ impl Handle {
         RetryNotify::new(self.recorder.clone(), self.linker.clone())
     }
 
-    /// A layer to place directly outside a local cache layer (`FoyerLayer`, `MokaLayer`) so
+    /// A layer to place directly outside a local cache layer (`CacheLayer`) so
     /// cache hits, hit bytes and lookup latency are recorded in [`Snapshot::cache`]:
     ///
     /// ```no_run

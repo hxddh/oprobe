@@ -20,13 +20,13 @@ use hdrhistogram::Histogram;
 use crate::trace::SelfObservation;
 
 /// Scheduling-lag p99 above which the client counts as saturated.
-pub const SATURATED_LAG_P99_MS: f64 = 5.0;
+pub(crate) const SATURATED_LAG_P99_MS: f64 = 5.0;
 /// CPU share of the cores in use at or above which the client counts as saturated.
-pub const SATURATED_CPU_RATIO: f64 = 0.9;
+pub(crate) const SATURATED_CPU_RATIO: f64 = 0.9;
 
 /// Resident memory now (Linux: `/proc/self/statm`; Windows: the working set; elsewhere the
 /// peak, which is all the OS reports cheaply).
-pub fn current_rss_bytes() -> Option<u64> {
+pub(crate) fn current_rss_bytes() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
         let s = std::fs::read_to_string("/proc/self/statm").ok()?;
@@ -42,7 +42,7 @@ pub fn current_rss_bytes() -> Option<u64> {
 }
 
 /// Peak resident memory of the process so far.
-pub fn peak_rss_bytes() -> Option<u64> {
+pub(crate) fn peak_rss_bytes() -> Option<u64> {
     #[cfg(windows)]
     {
         current_rss_bytes()
@@ -75,7 +75,7 @@ fn runtime_mark() -> Option<RuntimeMark> {
 }
 
 /// Measures the client's health during a measurement window.
-pub struct SelfProbe {
+pub(crate) struct SelfProbe {
     stop: Arc<AtomicBool>,
     task: tokio::task::JoinHandle<(Histogram<u64>, u64, u64)>,
     start: Instant,
@@ -85,7 +85,7 @@ pub struct SelfProbe {
 
 impl SelfProbe {
     /// Start probing (call when the measurement window opens, after warmup).
-    pub fn start() -> Self {
+    pub(crate) fn start() -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let s = stop.clone();
         let task = tokio::spawn(async move {
@@ -124,7 +124,7 @@ impl SelfProbe {
     }
 
     /// Stop probing and summarize. `observer_per_op_us` comes from the recorder.
-    pub async fn finish(self, observer_per_op_us: Option<f64>) -> SelfObservation {
+    pub(crate) async fn finish(self, observer_per_op_us: Option<f64>) -> SelfObservation {
         let wall = self.start.elapsed();
         let cpu1 = super::procstat::usage().map(|u| u.cpu);
         let rt1 = runtime_mark();

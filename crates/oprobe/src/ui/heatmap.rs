@@ -14,7 +14,7 @@ use crate::ui::chart::{Gesture, TimeLink, Unit, axes, frame_for, on_brush, paint
 use crate::ui::data::Heat;
 use crate::ui::fmt::{self, Scale};
 use crate::ui::i18n::trf;
-use crate::ui::kit::{caption, paint, small};
+use crate::ui::kit::{self, caption, paint, small};
 use crate::ui::plots::heat_legend;
 
 /// One cell of the heatmap: its time bucket and latency row.
@@ -136,6 +136,40 @@ fn cell_in(h: &Heat, area: (f32, f32, f32, f32), at: (f32, f32)) -> Option<Cell>
     })
 }
 
+/// The cell at column `c` (time bucket) and row `r` (latency band).
+fn cell_at_index(h: &Heat, c: usize, r: usize) -> Option<Cell> {
+    Some(Cell {
+        t0_s: c as f64 * h.bucket_s,
+        t1_s: (c + 1) as f64 * h.bucket_s,
+        lo_ms: *h.bounds_ms.get(r)?,
+        hi_ms: h.bounds_ms.get(r + 1).copied().unwrap_or(f64::INFINITY),
+        count: h.counts.get(c)?.get(r).copied().unwrap_or(0),
+    })
+}
+
+/// The keyboard's cell after a step of `(dc, dr)` from `at` (the busiest cell when none).
+fn step_cell(h: &Heat, at: Option<(usize, usize)>, dc: i64, dr: i64) -> Option<(usize, usize)> {
+    let cols = h.counts.len();
+    let rows = h.bounds_ms.len();
+    if cols == 0 || rows == 0 {
+        return None;
+    }
+    let (c, r) = at.unwrap_or_else(|| {
+        h.counts
+            .iter()
+            .enumerate()
+            .flat_map(|(c, col)| col.iter().enumerate().map(move |(r, n)| (*n, c, r)))
+            .max()
+            .map(|(_, c, r)| (c, r))
+            .unwrap_or((0, 0))
+    });
+    if at.is_none() {
+        return Some((c, r));
+    }
+    let clamp = |v: i64, n: usize| v.clamp(0, n as i64 - 1) as usize;
+    Some((clamp(c as i64 + dc, cols), clamp(r as i64 + dr, rows)))
+}
+
 fn describe(c: &Cell) -> String {
     let hi = if c.hi_ms.is_finite() {
         fmt::dur_ms(c.hi_ms)
@@ -192,8 +226,51 @@ pub fn heatmap(
 ) -> View {
     let size = signal((0.0_f32, 0.0_f32));
     let hover = signal(None::<(f32, f32)>);
+    // The keyboard's cell (column, row): arrows move it, Enter drills into it (10.0 P4).
+    let kb = signal(None::<(usize, usize)>);
+    let focused = signal(false);
     let h = Rc::new(data);
-    let (h1, h2, h3, h4, h5) = (h.clone(), h.clone(), h.clone(), h.clone(), h.clone());
+    let hk = h.clone();
+    let on_cell_k = on_cell.clone();
+    effect(move || {
+        if !focused.get() {
+            return;
+        }
+        let opts = KeyOptions {
+            when: nsh_core::keymap::When::NotEditing,
+            repeat: true,
+            for_focus: true,
+            ..Default::default()
+        };
+        for (key, dc, dr) in [
+            ("left", -1, 0),
+            ("right", 1, 0),
+            ("up", 0, 1),
+            ("down", 0, -1),
+        ] {
+            let hk = hk.clone();
+            on_key_with(key, opts, move |_| {
+                kb.set(step_cell(&hk, kb.get_untracked(), dc, dr));
+            });
+        }
+        let hk = hk.clone();
+        let on_cell_k = on_cell_k.clone();
+        on_key_with("enter", opts, move |_| {
+            if let (Some(f), Some((c, r))) = (&on_cell_k, kb.get_untracked())
+                && let Some(cell) = cell_at_index(&hk, c, r)
+            {
+                f(cell);
+            }
+        });
+    });
+    let (h0, h1, h2, h3, h4, h5) = (
+        h.clone(),
+        h.clone(),
+        h.clone(),
+        h.clone(),
+        h.clone(),
+        h.clone(),
+    );
     let cursor = link.map(|l| l.cursor);
     let gesture = Gesture::new();
     let label = trf(
@@ -233,6 +310,18 @@ pub fn heatmap(
         if let Some(c) = cursor {
             c.set(None);
         }
+    })
+    .focusable(true)
+    .focus_visible(|s| if kit::in_terminal() { s } else { kit::ring(s) })
+    .on_focus(move || {
+        focused.set(true);
+        if kb.get_untracked().is_none() {
+            kb.set(step_cell(&h0, None, 0, 0));
+        }
+    })
+    .on_blur(move || {
+        focused.set(false);
+        kb.set(None);
     });
     let overlay = match link {
         Some(link) => {
@@ -275,6 +364,7 @@ pub fn heatmap(
                             hover
                                 .get()
                                 .and_then(|at| cell_at(&h1, w, hh, at))
+                                .or_else(|| kb.get().and_then(|(c, r)| cell_at_index(&h1, c, r)))
                                 .map(|c| describe(&c))
                                 .unwrap_or_default(),
                         )
@@ -338,5 +428,10 @@ mod tests {
             (1.0, 2.0, 10.0, 100.0, 5)
         );
         assert!(cell_in(&h, area, (0.0, 0.0)).is_none());
+        // The keyboard starts on the busiest cell and stays inside the grid.
+        assert_eq!(step_cell(&h, None, 0, 0), Some((1, 2)));
+        assert_eq!(step_cell(&h, Some((1, 2)), 1, 5), Some((1, 3)));
+        assert_eq!(step_cell(&h, Some((1, 2)), -1, -1), Some((0, 1)));
+        assert_eq!(cell_at_index(&h, 0, 1).unwrap().count, 3);
     }
 }

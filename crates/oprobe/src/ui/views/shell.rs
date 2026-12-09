@@ -271,7 +271,10 @@ fn job_status(s: Store) -> impl IntoElement {
                     },
                     (st.total_s > 0.0).then(|| (st.elapsed_s / st.total_s).clamp(0.0, 1.0)),
                 ),
-                (None, Some(st)) => (trf("operator.trials", &[&st.trials.len()]), None),
+                (None, Some(st)) => (
+                    st.prove_progress(),
+                    (st.total_s > 0.0).then(|| (st.elapsed_s / st.total_s).clamp(0.0, 1.0)),
+                ),
                 _ => return None,
             };
             if kit::in_terminal() {
@@ -482,6 +485,12 @@ fn install_terminal_keys(s: Store) {
     });
     on_key_with("ctrl+1", opts, move |_| s.page.set(Page::Profile));
     on_key_with("ctrl+2", opts, move |_| s.page.set(Page::Operator));
+    // A legacy terminal sends no Ctrl+digit: Alt+digit there (in a window, Alt+digit types
+    // characters on some layouts).
+    if kit::in_terminal() {
+        on_key_with("alt+1", opts, move |_| s.page.set(Page::Profile));
+        on_key_with("alt+2", opts, move |_| s.page.set(Page::Operator));
+    }
     on_key_with("ctrl+,", opts, move |_| {
         if free() {
             s.open_settings()

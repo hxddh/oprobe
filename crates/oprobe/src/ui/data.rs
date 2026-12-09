@@ -26,6 +26,8 @@ pub struct RunRow {
     pub ops_per_s: f64,
     pub p99_ms: f64,
     pub partial: bool,
+    /// The run's case (10.0 P4): found, proved, saved, verified…
+    pub case: Option<crate::app::CaseState>,
 }
 
 /// The stored runs, newest first (`App::list`).
@@ -69,6 +71,7 @@ fn row(r: crate::store::RunSummary) -> RunRow {
         headline: r.headline,
         ops_per_s: r.ops_per_s,
         p99_ms: r.p99_ms,
+        case: r.case,
     }
 }
 
@@ -240,6 +243,8 @@ pub struct ProfileModel {
     pub list_path: Option<view::ListView>,
     /// Stored proves for this run (`<id>.prove.json`), newest first.
     pub proves: Vec<super::jobs::Proved>,
+    /// The run's case (`App::case`): its state, where the change was saved, its verification.
+    pub case: Option<crate::app::Case>,
     pub warnings: Vec<String>,
     /// The run and its rows: what a range, a filter or a drill-down is recomputed from.
     pub rows: Rows,
@@ -358,6 +363,7 @@ pub fn profile(app: &App, id: &str) -> Result<ProfileModel> {
             .map(|p| super::jobs::Proved::from_output(p.clone()).with_tails(app, &p))
             .collect();
     }
+    m.case = app.case(&RunRef::from(id)).ok().flatten();
     Ok(m)
 }
 
@@ -462,6 +468,7 @@ fn of_rows(rows: Arc<Run>) -> ProfileModel {
         cache: view::CacheView::of(r),
         list_path: view::ListView::of(r, Some(run)),
         proves: Vec::new(),
+        case: None,
         warnings: r.warnings.clone(),
         rows: Rows(rows.clone()),
     }
@@ -612,176 +619,9 @@ fn heat_of(h: view::HeatmapView, t: &view::TimelineView) -> Option<Heat> {
 // The operator: its layers, read/write and HTTP settings as fields
 // ---------------------------------------------------------------------------------------
 
-/// What kind of value a field holds (decides its control).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FieldKind {
-    /// A layer in or out of the stack (`layers.NAME`).
-    Layer,
-    Count,
-    /// A decimal number (`layers.tail_cut.safety_factor`).
-    Number,
-    Size,
-    Duration,
-    Switch,
-    /// One of a few words (`http.version`).
-    Choice(&'static [&'static str]),
-}
-
-/// One editable value of the operator.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Field {
-    pub path: &'static str,
-    pub kind: FieldKind,
-    /// The OpenDAL API it sets.
-    pub api: &'static str,
-}
-
-const fn f(path: &'static str, kind: FieldKind, api: &'static str) -> Field {
-    Field { path, kind, api }
-}
-
-use FieldKind::*;
-
-/// The operator's sections, each with its fields (a layer first, then its parameters).
-pub const SECTIONS: &[(&str, &[Field])] = &[
-    (
-        "layers",
-        &[
-            f("layers.concurrent_limit", Layer, "ConcurrentLimitLayer"),
-            f(
-                "layers.concurrent_limit.http",
-                Count,
-                "with_http_concurrent_limit",
-            ),
-            f(
-                "layers.concurrent_limit.operations",
-                Count,
-                "ConcurrentLimitLayer::new",
-            ),
-            f("layers.retry", Layer, "RetryLayer"),
-            f("layers.retry.max_times", Count, "with_max_times"),
-            f("layers.retry.jitter", Switch, "with_jitter"),
-            f("layers.retry.min_delay", Duration, "with_min_delay"),
-            f("layers.retry.max_delay", Duration, "with_max_delay"),
-            f("layers.retry.factor", Number, "with_factor"),
-            f("layers.timeout", Layer, "TimeoutLayer"),
-            f("layers.timeout.op", Duration, "with_timeout"),
-            f("layers.timeout.io", Duration, "with_io_timeout"),
-            f("layers.tail_cut", Layer, "TailCutLayer"),
-            f("layers.tail_cut.percentile", Count, "percentile"),
-            f("layers.tail_cut.safety_factor", Number, "safety_factor"),
-            f("layers.tail_cut.min_samples", Count, "min_samples"),
-            f("layers.tail_cut.min_deadline", Duration, "min_deadline"),
-            f("layers.tail_cut.max_deadline", Duration, "max_deadline"),
-            f("layers.tail_cut.window", Duration, "window"),
-            f("layers.throttle", Layer, "ThrottleLayer"),
-            f("layers.throttle.bandwidth", Size, "bandwidth"),
-            f("layers.throttle.burst", Size, "burst"),
-            f("layers.cache", Layer, "FoyerLayer"),
-            f("layers.cache.memory", Size, "memory"),
-        ],
-    ),
-    (
-        "read",
-        &[
-            f("read.chunk", Size, "read_with().chunk()"),
-            f("read.concurrent", Count, "read_with().concurrent()"),
-            f("read.gap", Size, "read_with().gap()"),
-        ],
-    ),
-    (
-        "write",
-        &[
-            f("write.chunk", Size, "writer_with().chunk()"),
-            f("write.concurrent", Count, "writer_with().concurrent()"),
-        ],
-    ),
-    (
-        "http",
-        &[
-            f(
-                "http.version",
-                Choice(&["auto", "h1", "h2"]),
-                "ReqwestTransport",
-            ),
-            f("http.keep_alive", Switch, "ReqwestTransport"),
-        ],
-    ),
-];
-
-/// The layer a field belongs to (`layers.retry.jitter` → `layers.retry`), if any.
-pub fn layer_of(path: &str) -> Option<&str> {
-    let mut parts = path.splitn(3, '.');
-    match (parts.next(), parts.next(), parts.next()) {
-        (Some("layers"), Some(_), Some(_)) => path.rfind('.').map(|i| &path[..i]),
-        _ => None,
-    }
-}
-
-/// The current value of `path` in `s` as text (`""` when unset; `on`/`off` for layers and
-/// switches).
-pub fn value_of(s: &OperatorSpec, path: &str) -> String {
-    let on = |b: bool| if b { "on" } else { "off" }.to_owned();
-    let opt = |v: Option<String>| v.unwrap_or_default();
-    let l = &s.layers;
-    match path {
-        "layers.concurrent_limit" => on(l.concurrent_limit.is_some()),
-        "layers.concurrent_limit.http" => opt(l
-            .concurrent_limit
-            .as_ref()
-            .and_then(|c| c.http)
-            .map(|n| n.to_string())),
-        "layers.concurrent_limit.operations" => opt(l
-            .concurrent_limit
-            .as_ref()
-            .and_then(|c| c.operations)
-            .map(|n| n.to_string())),
-        "layers.retry" => on(l.retry.is_some()),
-        "layers.retry.max_times" => opt(l.retry.as_ref().map(|r| r.max_times.to_string())),
-        "layers.retry.jitter" => on(l.retry.as_ref().is_some_and(|r| r.jitter)),
-        "layers.retry.min_delay" => opt(l.retry.as_ref().map(|r| r.min_delay.to_string())),
-        "layers.retry.max_delay" => opt(l.retry.as_ref().map(|r| r.max_delay.to_string())),
-        "layers.retry.factor" => opt(l.retry.as_ref().map(|r| r.factor.to_string())),
-        "layers.timeout" => on(l.timeout.is_some()),
-        "layers.timeout.op" => opt(l.timeout.as_ref().map(|t| t.op.to_string())),
-        "layers.timeout.io" => opt(l.timeout.as_ref().map(|t| t.io.to_string())),
-        "layers.tail_cut" => on(l.tail_cut.is_some()),
-        "layers.tail_cut.percentile" => opt(l.tail_cut.as_ref().map(|t| t.percentile.to_string())),
-        "layers.tail_cut.safety_factor" => {
-            opt(l.tail_cut.as_ref().map(|t| t.safety_factor.to_string()))
-        }
-        "layers.tail_cut.min_samples" => {
-            opt(l.tail_cut.as_ref().map(|t| t.min_samples.to_string()))
-        }
-        "layers.tail_cut.min_deadline" => {
-            opt(l.tail_cut.as_ref().map(|t| t.min_deadline.to_string()))
-        }
-        "layers.tail_cut.max_deadline" => opt(l
-            .tail_cut
-            .as_ref()
-            .and_then(|t| t.max_deadline)
-            .map(|d| d.to_string())),
-        "layers.tail_cut.window" => opt(l.tail_cut.as_ref().map(|t| t.window.to_string())),
-        "layers.throttle" => on(l.throttle.is_some()),
-        "layers.throttle.bandwidth" => opt(l.throttle.as_ref().map(|t| t.bandwidth.to_string())),
-        "layers.throttle.burst" => opt(l.throttle.as_ref().map(|t| t.burst.to_string())),
-        "layers.cache" => on(l.cache.is_some()),
-        "layers.cache.memory" => opt(l.cache.as_ref().map(|c| c.memory.to_string())),
-        "read.chunk" => opt(s.read.chunk.map(|v| v.to_string())),
-        "read.concurrent" => opt(s.read.concurrent.map(|v| v.to_string())),
-        "read.gap" => opt(s.read.gap.map(|v| v.to_string())),
-        "write.chunk" => opt(s.write.chunk.map(|v| v.to_string())),
-        "write.concurrent" => opt(s.write.concurrent.map(|v| v.to_string())),
-        "http.version" => match s.http.version {
-            crate::net::HttpVersion::Auto => "auto",
-            crate::net::HttpVersion::H1 => "h1",
-            crate::net::HttpVersion::H2 => "h2",
-        }
-        .to_owned(),
-        "http.keep_alive" => on(s.http.keep_alive),
-        _ => String::new(),
-    }
-}
+// The operator's fields come from core's registry: one list for `--set`, the diff and this
+// editor.
+pub use crate::operator::fields::{Field, FieldKind, parent_layer as layer_of, sections, value_of};
 
 /// The edits as `PATH=VALUE` pairs in the order they apply (core's
 /// [`crate::operator::normalize_edits`]): the preview ([`apply`]) and `prove --with`
@@ -1017,18 +857,18 @@ mod tests {
     /// `layers.retry.factor`). The connection settings are not remedies and stay in the file.
     #[test]
     fn the_operator_view_shows_every_path_core_accepts() {
-        let shown: Vec<&str> = SECTIONS
-            .iter()
-            .flat_map(|(_, fs)| fs.iter().map(|f| f.path))
+        let shown: Vec<&str> = sections()
+            .into_iter()
+            .flat_map(|(_, fs)| fs.into_iter().map(|f| f.path))
             .collect();
-        for p in oprobe_core::operator::SET_PATHS {
+        for p in oprobe_core::operator::fields::set_paths() {
             if matches!(
-                *p,
+                p,
                 "url" | "options.KEY" | "http.proxy" | "http.ca_cert" | "http.insecure"
             ) {
                 continue;
             }
-            assert!(shown.contains(p), "{p} is not in the Operator view");
+            assert!(shown.contains(&p), "{p} is not in the Operator view");
         }
     }
 
@@ -1056,8 +896,8 @@ mod tests {
     #[test]
     fn every_field_reads_and_writes_back() {
         let base = OperatorSpec::from_url("memory://");
-        for (_, fields) in SECTIONS {
-            for fd in *fields {
+        for (_, fields) in sections() {
+            for fd in fields {
                 let v = value_of(&base, fd.path);
                 if fd.kind == FieldKind::Layer {
                     assert!(v == "on" || v == "off", "{}: {v}", fd.path);

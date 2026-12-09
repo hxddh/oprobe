@@ -14,6 +14,7 @@
 //! | `small_ranges` | `read.gap` / `read.concurrent` |
 //! | `slow_multipart` | `write.concurrent` (with `write.chunk`) |
 //! | `repeated_reads` | `layers.cache` |
+//! | `metadata_cost` | `list.limit`; a stat before each read is the application's (not a layer) |
 //! | `cold_connections` | `http.keep_alive` / `http.version` |
 //! | `client_bound` | none (reported) |
 //!
@@ -45,6 +46,7 @@ pub const CODES: &[&str] = &[
     "hung_requests",
     "small_ranges",
     "slow_multipart",
+    "metadata_cost",
     "repeated_reads",
     "cold_connections",
     "client_bound",
@@ -64,17 +66,17 @@ const VALID_ON_BROKEN_RUNS: &[&str] = &[
 ];
 
 /// The share of the effect a limit model must explain for `high` confidence (T8).
-pub const HIGH_EXPLAINS_RATIO: f64 = 0.7;
+pub(crate) const HIGH_EXPLAINS_RATIO: f64 = 0.7;
 
 /// What the remedy at `path` costs besides what it fixes, when it costs something (9.4): its
 /// key (`cache`, `tail_cut` or `concurrent_chunks`, the app's `tradeoff.*` catalog entries)
 /// and the note in words. `prove` measures the cost: requests per operation and bytes moved
 /// per byte read.
-pub fn trade_off(path: &str) -> Option<(&'static str, &'static str)> {
+pub(crate) fn trade_off(path: &str) -> Option<(&'static str, &'static str)> {
     if path.starts_with("layers.cache") {
         Some((
             "cache",
-            "FoyerLayer caches whole objects: a small range read fetches its whole object once, and a change written by another process is seen only after the entry is evicted",
+            "CacheLayer caches the aligned chunks a read touches: a small range read fetches its whole chunk once, and a change written by another process is seen only after the cached metadata expires (a minute)",
         ))
     } else if path.starts_with("layers.tail_cut") {
         Some((
@@ -92,14 +94,14 @@ pub fn trade_off(path: &str) -> Option<(&'static str, &'static str)> {
 }
 
 /// How [`remedy`] appends a trade-off note to the remedy's sentence.
-pub fn with_trade_off(text: &str, note: &str) -> String {
+pub(crate) fn with_trade_off(text: &str, note: &str) -> String {
     format!("{text}; trade-off: {note}")
 }
 
 /// The remedy of `code` (`variant` picks between the two paths of `small_ranges` and
 /// `cold_connections`): the path, the OpenDAL API, whether prove sizes it, and the sentence,
 /// with the remedy's trade-off when it has one (9.7: the JSON did not carry it).
-pub fn remedy(code: &str, variant: Option<&str>) -> Remedy {
+pub(crate) fn remedy(code: &str, variant: Option<&str>) -> Remedy {
     let r = |path: Option<&str>, with: &[&str], opendal: &str, sized: bool, text: &str| Remedy {
         path: path.map(str::to_owned),
         with: with.iter().map(|s| (*s).to_owned()).collect(),
@@ -163,10 +165,10 @@ pub fn remedy(code: &str, variant: Option<&str>) -> Remedy {
         ),
         ("hung_requests", _) => r(
             Some("layers.timeout.io"),
-            &[],
-            "TimeoutLayer::with_io_timeout",
+            &["layers.retry.min_delay"],
+            "TimeoutLayer::with_io_timeout + RetryLayer::with_min_delay",
             true,
-            "bound every I/O call with TimeoutLayer so a hung request is retried instead of waited on",
+            "bound every I/O call with TimeoutLayer so a hung request is retried at once instead of waited on",
         ),
         ("small_ranges", Some("concurrent")) => r(
             Some("read.concurrent"),
@@ -182,6 +184,27 @@ pub fn remedy(code: &str, variant: Option<&str>) -> Remedy {
             true,
             "coalesce nearby small ranges into fewer range requests",
         ),
+        ("metadata_cost", Some("stat")) => r(
+            None,
+            &[],
+            "",
+            false,
+            "skip the stat: read with a suffix range (`bytes=-N`) or a length the application already knows, one request fewer per read; this is the application's, not a layer",
+        ),
+        ("metadata_cost", _) => r(
+            Some("list.limit"),
+            &[],
+            "lister_with().limit()",
+            false,
+            "list with the service's own page size: every page is a request",
+        ),
+        ("slow_multipart", Some("single_put")) => r(
+            Some("write.chunk"),
+            &["write.concurrent"],
+            "writer_with().chunk().concurrent()",
+            true,
+            "split each large write into parts uploaded at once",
+        ),
         ("slow_multipart", _) => r(
             Some("write.concurrent"),
             &["write.chunk"],
@@ -194,14 +217,14 @@ pub fn remedy(code: &str, variant: Option<&str>) -> Remedy {
             &[],
             "",
             false,
-            "cache the ranges you re-read in the application: OpenDAL's FoyerLayer caches whole objects, which does not fit these reads, so this is advice, not a layer to prove",
+            "cache these reads outside OpenDAL (on disk, or in the application): one object read is larger than the in-memory CacheLayer oprobe sizes, so this is advice, not a layer to prove",
         ),
         ("repeated_reads", _) => r(
             Some("layers.cache"),
             &[],
-            "FoyerLayer (in-memory)",
+            "CacheLayer (in-memory foyer)",
             false,
-            "serve re-read bytes from an in-memory FoyerLayer cache",
+            "serve re-read bytes from CacheLayer over an in-memory foyer cache",
         ),
         ("cold_connections", Some("keep_alive")) => r(
             Some("http.keep_alive"),
@@ -209,6 +232,13 @@ pub fn remedy(code: &str, variant: Option<&str>) -> Remedy {
             "the HttpFetch client (keep-alive)",
             false,
             "turn keep-alive on so requests reuse their connections",
+        ),
+        ("cold_connections", Some("server_close")) => r(
+            None,
+            &[],
+            "",
+            false,
+            "keep connections alive on the service's side: the service or a proxy in front of it closes them after each response, which no client setting holds open, so this is not a layer",
         ),
         ("cold_connections", _) => r(
             Some("http.version"),
@@ -244,6 +274,34 @@ pub fn remedy(code: &str, variant: Option<&str>) -> Remedy {
             "RetryLayer::with_min_delay + RetryLayer::with_jitter",
             true,
             "retry transient failures after a short first backoff, with jitter: they do not follow the load, so a long backoff only adds latency",
+        ),
+        ("errors", Some("timeout_io")) => r(
+            Some("layers.timeout.io"),
+            &[],
+            "TimeoutLayer::with_io_timeout",
+            true,
+            "raise the I/O timeout above what the service takes to answer: a request cut at the timeout fails or is sent again instead of finishing",
+        ),
+        ("errors", Some("timeout_op")) => r(
+            Some("layers.timeout.op"),
+            &[],
+            "TimeoutLayer::with_timeout",
+            true,
+            "raise the operation timeout above what an operation takes: one cut at the timeout fails instead of finishing",
+        ),
+        ("errors", Some("no_retry")) => r(
+            Some("layers.retry"),
+            &[],
+            "RetryLayer",
+            false,
+            "retry transient failures with OpenDAL's RetryLayer: a server error or a lost connection usually succeeds when sent again",
+        ),
+        ("errors", Some("exhausted")) => r(
+            Some("layers.retry.max_times"),
+            &[],
+            "RetryLayer::with_max_times",
+            true,
+            "allow more retry attempts: these transient failures ran out of them",
         ),
         ("errors", Some("burst")) => r(
             None,
@@ -335,12 +393,15 @@ fn slowest_ops(run: &Run, ids: impl IntoIterator<Item = u64>) -> Vec<u64> {
 /// divided between the request stages in proportion to what its requests spent in each. 9.2
 /// summed the request rows instead, which have no row for an operation that waited before its
 /// first request: a run whose time was 97 % queue printed "slowest 1 %: server 99 %".
-pub fn tail_split(run: &Run) -> Vec<(&'static str, f64)> {
+pub(crate) fn tail_split(run: &Run) -> Vec<(&'static str, f64)> {
     tail_split_of(run, run.ops.iter().filter(|o| o.t_us >= 0).collect())
 }
 
 /// [`tail_split`] of `ops`, operations of `run` (a time range's, 9.9 O1).
-pub fn tail_split_of(run: &Run, mut ops: Vec<&crate::model::OpRow>) -> Vec<(&'static str, f64)> {
+pub(crate) fn tail_split_of(
+    run: &Run,
+    mut ops: Vec<&crate::model::OpRow>,
+) -> Vec<(&'static str, f64)> {
     if ops.is_empty() {
         return Vec::new();
     }
@@ -462,11 +523,11 @@ fn same_finding(a: HypothesisKind, b: HypothesisKind) -> bool {
 }
 
 /// Client CPU busy share of its cores.
-pub fn client_busy_ratio(r: &Report) -> f64 {
+pub(crate) fn client_busy_ratio(r: &Report) -> f64 {
     let p = &r.self_stats.process;
     r.self_stats
         .cpu_ratio
-        .unwrap_or(p.cpu_pct / 100.0 / p.cpu_cores.max(1) as f64)
+        .unwrap_or(p.cpu_ratio / p.cpu_cores.max(1) as f64)
 }
 
 /// Operations that failed as `rate_limited` in a run where the service throttled nothing.
@@ -474,7 +535,7 @@ pub fn client_busy_ratio(r: &Report) -> f64 {
 /// fails a write larger than `layers.throttle.burst` with that kind before it sends a byte.
 /// These are failures like any other, not throttling (9.2 dropped them from both, and a run
 /// in which every write failed had no finding at all).
-pub fn refused_by_client(r: &Report) -> u64 {
+pub(crate) fn refused_by_client(r: &Report) -> u64 {
     if r.resilience.throttled_responses > 0 {
         return 0;
     }
@@ -490,17 +551,17 @@ fn rate_limited_failures(r: &Report) -> u64 {
 }
 
 /// Operations that failed when their retries ran out against the service's throttling.
-fn throttled_out_of_retries(r: &Report) -> u64 {
+pub(crate) fn throttled_out_of_retries(r: &Report) -> u64 {
     rate_limited_failures(r) - refused_by_client(r)
 }
 
-/// The share of operation time (%) in the retry backoff that followed a throttled response
+/// The share of operation time (0–1) in the retry backoff that followed a throttled response
 /// (429/503). The retries are split by the status of the attempt they followed: a throttled
 /// response was retried unless its operation then failed out of retries. 9.3.3 charged the
 /// throttling with all the backoff, the backoff after 5xx included: `lab://noisy` reported 7
 /// throttled responses as 87% of operation time, the same 87% its `errors` finding claimed
 /// for 16 server errors.
-fn throttle_backoff_pct(r: &Report) -> f64 {
+fn throttle_backoff_ratio(r: &Report) -> f64 {
     let retries = r.resilience.retries;
     if retries == 0 {
         return 0.0;
@@ -510,7 +571,7 @@ fn throttle_backoff_pct(r: &Report) -> f64 {
         .throttled_responses
         .saturating_sub(throttled_out_of_retries(r))
         .min(retries);
-    r.stages.shares.retry_pct * after_throttle as f64 / retries as f64
+    r.stages.shares.retry_ratio * after_throttle as f64 / retries as f64
 }
 
 /// Failed operations by error class, most common first, without those the service's
@@ -529,7 +590,7 @@ fn failure_classes(r: &Report) -> Vec<(&str, u64)> {
 }
 
 /// Operations that failed for a reason other than the service's throttling (T10).
-pub fn non_throttle_failures(r: &Report) -> u64 {
+pub(crate) fn non_throttle_failures(r: &Report) -> u64 {
     r.summary
         .failed_ops
         .saturating_sub(throttled_out_of_retries(r))
@@ -584,6 +645,55 @@ fn errors(c: &Ctx, random_throttle: bool) -> Option<Finding> {
             && classes.iter().all(|(k, _)| transient(k)));
     // Most of the failures are writes the client's own ThrottleLayer refused.
     let burst = refused > 0 && refused * 2 >= failed;
+    // Most of the failures are the client's own TimeoutLayer cutting requests the service was
+    // still answering: the timeout is set below what the service takes (9.x said "fix
+    // credentials, permissions" of a 4 ms I/O timeout against a 5 ms service). The shorter of
+    // the two timeouts is the one that fired.
+    let timeouts = classes
+        .iter()
+        .find(|(k, _)| *k == "timeout")
+        .map_or(0, |(_, n)| *n);
+    let cut_by = c
+        .spec()
+        .layers
+        .timeout
+        .as_ref()
+        .filter(|_| !burst && failed > 0 && timeouts * 2 >= failed)
+        .map(|t| {
+            if t.io.get() <= t.op.get() {
+                ("timeout_io", "I/O", t.io)
+            } else {
+                ("timeout_op", "operation", t.op)
+            }
+        });
+    // Most failed operations are transient failures (a 5xx, a lost connection) that no retry
+    // recovered: the operator has no RetryLayer, or its attempts ran out (10.0 said "fix
+    // credentials, permissions" of 6 % failures behind `max_times = 0`). A reset the retries
+    // gave up on is marked permanent by OpenDAL and classed `unexpected`: as many of those as
+    // there were lost connections count as transient.
+    let class_count = |k: &str| classes.iter().find(|(c, _)| *c == k).map_or(0, |(_, n)| *n);
+    let transient_failed = class_count("server_error")
+        + class_count("network")
+        + class_count("connect")
+        + if random > 0 {
+            class_count("rate_limited")
+        } else {
+            0
+        }
+        + class_count("unexpected").min(network);
+    let retry = c.spec().layers.retry.as_ref();
+    // Independent failures at the requests' failure rate leave about `ops × rate^attempts`
+    // operations out of attempts; many more than that keep failing however often they are sent
+    // (a key the service cannot serve), and more attempts would not help them.
+    let rate = retried as f64 / requests as f64;
+    let expected_out = r.summary.ops as f64 * rate.powi(attempts.min(64) as i32);
+    let independent = failed as f64 <= 4.0 * expected_out + MIN_ERRORS as f64;
+    let exhausted = !burst
+        && cut_by.is_none()
+        && !recovered
+        && failed > 0
+        && transient_failed * 2 >= failed
+        && independent;
     let mut text = if failed > 0 {
         format!("{failed} of {} operations failed", r.summary.ops)
     } else {
@@ -608,22 +718,31 @@ fn errors(c: &Ctx, random_throttle: bool) -> Option<Finding> {
             }
         );
     }
-    if network > 0 {
-        text +=
-            &format!("; {network} of {requests} requests lost their connection before a response");
+    match cut_by {
+        Some((_, which, limit)) if network > 0 => {
+            text += &format!(
+                "; {network} of {requests} requests were cut by the {which} timeout ({limit}) before a response"
+            );
+        }
+        _ if network > 0 => {
+            text += &format!(
+                "; {network} of {requests} requests lost their connection before a response"
+            );
+        }
+        _ => {}
     }
     if recovered && retried > 0 {
         // The backoff after the throttled responses is the throttling finding's, unless the
         // throttling is random and reported here.
         let own = if random_throttle {
-            r.stages.shares.retry_pct
+            r.stages.shares.retry_ratio
         } else {
-            r.stages.shares.retry_pct - throttle_backoff_pct(r)
+            r.stages.shares.retry_ratio - throttle_backoff_ratio(r)
         };
-        text += &format!("; {own:.0}% of operation time in retry backoff");
+        text += &format!("; {:.0}% of operation time in retry backoff", own * 100.0);
     }
     let error_ratio = failed as f64 / r.summary.ops.max(1) as f64;
-    let retried_pct = retried as f64 * 100.0 / requests as f64;
+    let retried_ratio = retried as f64 / requests as f64;
     let cause = if burst {
         format!(
             "{:.2}% of operations failed: OpenDAL's ThrottleLayer refused {refused} writes larger than `layers.throttle.burst` (it sends none of them; the service throttled nothing).",
@@ -631,11 +750,31 @@ fn errors(c: &Ctx, random_throttle: bool) -> Option<Finding> {
         )
     } else if failed == 0 {
         format!(
-            "{retried_pct:.2}% of requests failed with a server error or a lost connection and were retried: the time goes to the retry backoff."
+            "{:.2}% of requests failed with a server error or a lost connection and were retried: the time goes to the retry backoff.",
+            retried_ratio * 100.0
+        )
+    } else if exhausted {
+        format!(
+            "{:.2}% of operations failed on transient failures (server errors, lost connections) {}.",
+            error_ratio * 100.0,
+            match retry {
+                None => "that no RetryLayer sent again".to_owned(),
+                Some(x) => format!(
+                    "that ran out of the operator's {} {}",
+                    x.max_times,
+                    if x.max_times == 1 { "retry" } else { "retries" }
+                ),
+            }
+        )
+    } else if let Some((_, which, limit)) = cut_by {
+        format!(
+            "{:.2}% of operations failed: the {which} timeout ({limit}) cut requests the service was still answering.",
+            error_ratio * 100.0
         )
     } else if recovered {
         format!(
-            "{retried_pct:.2}% of requests failed with a server error or a lost connection and were retried: the time goes to the retry backoff, and {failed} {} out of retries.",
+            "{:.2}% of requests failed with a server error or a lost connection and were retried: the time goes to the retry backoff, and {failed} {} out of retries.",
+            retried_ratio * 100.0,
             if failed == 1 {
                 "operation ran"
             } else {
@@ -653,12 +792,20 @@ fn errors(c: &Ctx, random_throttle: bool) -> Option<Finding> {
     // prove (K1). A write the client's own ThrottleLayer refuses is fixed in the operator.
     let variant = if burst {
         Some("burst")
+    } else if let Some((v, ..)) = cut_by {
+        Some(v)
+    } else if exhausted {
+        Some(if retry.is_none() {
+            "no_retry"
+        } else {
+            "exhausted"
+        })
     } else {
         recovered.then_some("retried")
     };
     Some(Finding {
         code: "errors".into(),
-        severity: if error_ratio > r.sla.max_error_ratio {
+        severity: if error_ratio > crate::analysis::diagnosis::MAX_ERROR_RATIO {
             Severity::Critical
         } else {
             Severity::Warning
@@ -734,10 +881,11 @@ fn throttle_family(c: &Ctx) -> (Option<Finding>, bool) {
         confidence = Confidence::Low;
     }
     let out_of_retries = throttled_out_of_retries(r);
-    let backoff_pct = throttle_backoff_pct(r);
+    let backoff_ratio = throttle_backoff_ratio(r);
     let mut text = format!(
-        "{thr} throttled responses (429/503) in {requests} requests ({:.2}%); {backoff_pct:.0}% of operation time in retry backoff after them",
+        "{thr} throttled responses (429/503) in {requests} requests ({:.2}%); {:.0}% of operation time in retry backoff after them",
         req_ratio * 100.0,
+        backoff_ratio * 100.0,
     );
     if out_of_retries > 0 {
         text += &format!("; {out_of_retries} operations failed when their retries ran out");
@@ -759,12 +907,12 @@ fn throttle_family(c: &Ctx) -> (Option<Finding>, bool) {
             h.explains_ratio * 100.0
         );
     }
-    let backoff_share = backoff_pct / 100.0;
+    let backoff_share = backoff_ratio;
     let failed_ratio = out_of_retries as f64 / r.summary.ops.max(1) as f64;
     let mut vals = vec![
         ("throttled_responses_count", thr as f64),
         ("throttled_request_ratio", req_ratio),
-        ("retry_pct", backoff_pct),
+        ("retry_ratio", backoff_ratio),
         ("rate_limited_failures_count", out_of_retries as f64),
         (COST_KEY, backoff_share),
     ];
@@ -802,9 +950,10 @@ fn throttle_family(c: &Ctx) -> (Option<Finding>, bool) {
         1 => "; 1 operation failed when its retries ran out".to_owned(),
         n => format!("; {n} operations failed when their retries ran out"),
     };
-    let cause = if backoff_pct >= 0.5 {
+    let cause = if backoff_ratio >= 0.005 {
         format!(
-            "{backoff_pct:.0}% of operation time is spent in retry backoff after 429/503: {what}{failed}."
+            "{:.0}% of operation time is spent in retry backoff after 429/503: {what}{failed}.",
+            backoff_ratio * 100.0
         )
     } else {
         let mut s = what;
@@ -821,7 +970,11 @@ fn throttle_family(c: &Ctx) -> (Option<Finding>, bool) {
     (
         Some(Finding {
             code: code.into(),
-            severity: throttle_severity(failed_ratio, backoff_share, r.sla.max_error_ratio),
+            severity: throttle_severity(
+                failed_ratio,
+                backoff_share,
+                crate::analysis::diagnosis::MAX_ERROR_RATIO,
+            ),
             confidence,
             cause,
             evidence: Evidence {
@@ -839,7 +992,7 @@ fn throttle_family(c: &Ctx) -> (Option<Finding>, bool) {
 /// Evidence value of the share of operation time a finding costs (retry backoff for the
 /// throttle family, the stragglers' wait beyond a typical request for `tail_stragglers`): it
 /// orders findings of one severity.
-pub const COST_KEY: &str = "time_cost_ratio";
+pub(crate) const COST_KEY: &str = "time_cost_ratio";
 
 /// Backoff share of operation time from which throttling is critical.
 const CRITICAL_BACKOFF_RATIO: f64 = 0.5;
@@ -850,7 +1003,11 @@ const WARNING_BACKOFF_RATIO: f64 = 0.05;
 /// operations failed out of retries than the run allows, or when half the operation time is
 /// retry backoff; a warning when some operations failed or the backoff is a noticeable share;
 /// otherwise informational (a few 429/503 that retries absorbed at no cost).
-pub fn throttle_severity(failed_ratio: f64, backoff_share: f64, max_error_ratio: f64) -> Severity {
+pub(crate) fn throttle_severity(
+    failed_ratio: f64,
+    backoff_share: f64,
+    max_error_ratio: f64,
+) -> Severity {
     if failed_ratio > max_error_ratio || backoff_share >= CRITICAL_BACKOFF_RATIO {
         Severity::Critical
     } else if failed_ratio > 0.0 || backoff_share >= WARNING_BACKOFF_RATIO {
@@ -873,7 +1030,7 @@ fn cost_ratio(f: &Finding) -> f64 {
 /// Most severe first; within one severity, a saturated client first (it makes the others'
 /// timing unreliable), then the costliest (a stable sort: findings that estimate no cost keep
 /// their order).
-pub fn rank(findings: &mut [Finding]) {
+pub(crate) fn rank(findings: &mut [Finding]) {
     let client = |f: &Finding| f.code == "client_bound";
     findings.sort_by(|a, b| {
         b.severity
@@ -1056,13 +1213,12 @@ fn remedy_setup(r: &Report) -> TailCutSetup {
     TailCutSetup {
         params,
         backoff_us: TAIL_CUT_REISSUE_US,
-        blind_until_us: i64::MIN,
     }
 }
 
 /// The retry backoff prove pairs with `layers.tail_cut` (µs): a cut request is re-issued at
 /// once, not after OpenDAL's default 1 s.
-pub const TAIL_CUT_REISSUE_US: u64 = 20_000;
+pub(crate) const TAIL_CUT_REISSUE_US: u64 = 20_000;
 
 /// Whether request `q` spent most of its time waiting for its first byte from the server.
 /// Through a transport the layer only wraps (`keep_http_transport`), connecting and sending
@@ -1077,15 +1233,9 @@ fn tail_stragglers(c: &Ctx) -> Option<Finding> {
     if run.reqs.len() < 50 {
         return None;
     }
-    // A configured layer is judged on what it let through once it could act: past its blind
-    // first 10 s (9.9 dropped the finding whenever the layer was configured, V2).
+    // A configured layer is judged on what it let through (9.9 dropped the finding whenever
+    // the layer was configured, V2).
     let configured = c.spec().layers.tail_cut.is_some();
-    let acting_from_us = if configured {
-        ((crate::engine::stack::TAIL_CUT_BLIND_START.as_secs_f64() - c.r.workload.warmup_s) * 1e6)
-            as i64
-    } else {
-        i64::MIN
-    };
     // Sampled rows over-weigh the tail (the slowest, failed and throttled operations are
     // always kept): the run's exact distribution, else the rows weighted by what they stand
     // for.
@@ -1132,12 +1282,7 @@ fn tail_stragglers(c: &Ctx) -> Option<Finding> {
             let over: Vec<&ReqRow> = run
                 .reqs
                 .iter()
-                .filter(|q| {
-                    q.api == api
-                        && !q.is_error()
-                        && q.total_us > deadline
-                        && q.t_us >= acting_from_us
-                })
+                .filter(|q| q.api == api && !q.is_error() && q.total_us > deadline)
                 .collect();
             let ttfb_bound = over.iter().filter(|q| waits_for_first_byte(q)).count();
             if over.len() < 3 || ttfb_bound * 2 < over.len() {
@@ -1153,7 +1298,6 @@ fn tail_stragglers(c: &Ctx) -> Option<Finding> {
         affected
     };
     let mut setup = remedy_setup(c.r);
-    setup.blind_until_us = acting_from_us;
     let mut affected = affected_with(&setup);
     // A configured deadline above the stragglers cuts none of them: the layer's defaults show
     // what a tighter one would (9.11 A2: the configured one was replayed, and nothing found).
@@ -1257,7 +1401,7 @@ fn tail_stragglers(c: &Ctx) -> Option<Finding> {
         evidence: Evidence {
             text,
             values: values(&[
-                ("straggler_pct", share),
+                ("straggler_ratio", share / 100.0),
                 ("straggler_ttfb_ms", wait),
                 ("typical_ttfb_ms", typ),
                 ("p50_ms", p50),
@@ -1447,7 +1591,8 @@ fn small_ranges(c: &Ctx, have_cap: bool) -> Option<Finding> {
                 values: values(&[
                     ("requests_per_op_mean", per_op),
                     ("mean_request_bytes", mean),
-                    ("ttfb_pct", ttfb * 100.0 / total),
+                    ("ttfb_ratio", ttfb / total),
+                    ("mean_ttfb_ms", ttfb / reads.len() as f64 / 1000.0),
                 ]),
                 ..Default::default()
             },
@@ -1475,7 +1620,8 @@ fn small_ranges(c: &Ctx, have_cap: bool) -> Option<Finding> {
                 values: values(&[
                     ("requests_per_op_mean", per_op),
                     ("mean_request_bytes", mean),
-                    ("ttfb_pct", ttfb * 100.0 / total),
+                    ("ttfb_ratio", ttfb / total),
+                    ("mean_ttfb_ms", ttfb / reads.len() as f64 / 1000.0),
                 ]),
                 ..Default::default()
             },
@@ -1503,7 +1649,8 @@ fn small_ranges(c: &Ctx, have_cap: bool) -> Option<Finding> {
                 values: values(&[
                     ("requests_per_op_mean", per_op),
                     ("mean_request_bytes", mean),
-                    ("ttfb_pct", ttfb * 100.0 / total),
+                    ("ttfb_ratio", ttfb / total),
+                    ("mean_ttfb_ms", ttfb / reads.len() as f64 / 1000.0),
                 ]),
                 ..Default::default()
             },
@@ -1533,7 +1680,7 @@ fn small_ranges(c: &Ctx, have_cap: bool) -> Option<Finding> {
                 ),
                 values: values(&[
                     ("mean_request_bytes", mean),
-                    ("body_pct", body * 100.0 / total),
+                    ("body_time_ratio", body / total),
                     ("stream_bytes_per_s", per_stream),
                 ]),
                 ..Default::default()
@@ -1544,12 +1691,64 @@ fn small_ranges(c: &Ctx, have_cap: bool) -> Option<Finding> {
     None
 }
 
+/// A single PUT at least this large is worth splitting into parts (twice S3's smallest part).
+const SINGLE_PUT_MIN_BYTES: u64 = 16 << 20;
+
+/// Large writes sent as one PUT, most of whose time is the upload: one stream carries them.
+fn single_put(c: &Ctx) -> Option<Finding> {
+    if c.spec().write.chunk.is_some() {
+        return None;
+    }
+    let puts: Vec<&ReqRow> = c
+        .reqs()
+        .filter(|q| {
+            q.api == crate::trace::Api::PutObject
+                && !q.is_error()
+                && q.op_id != 0
+                && q.bytes_up >= SINGLE_PUT_MIN_BYTES
+        })
+        .collect();
+    if puts.len() < 5 {
+        return None;
+    }
+    let up: f64 = puts.iter().map(|q| q.send_us as f64).sum();
+    let total: f64 = puts.iter().map(|q| q.total_us as f64).sum::<f64>().max(1.0);
+    if up / total < 0.5 {
+        return None;
+    }
+    let mean_mib =
+        puts.iter().map(|q| q.bytes_up as f64).sum::<f64>() / puts.len() as f64 / (1 << 20) as f64;
+    Some(Finding {
+        code: "slow_multipart".into(),
+        severity: Severity::Warning,
+        confidence: Confidence::Medium,
+        cause: "Large writes go up as one PUT, on one stream.".into(),
+        evidence: Evidence {
+            text: format!(
+                "{} writes of {mean_mib:.0} MiB on average sent in one request each; {:.0}% of their time is the upload",
+                puts.len(),
+                up * 100.0 / total
+            ),
+            values: values(&[
+                ("single_put_mib_mean", mean_mib),
+                ("upload_time_ratio", up / total),
+            ]),
+            op_ids: slowest_ops(c.run, puts.iter().map(|q| q.op_id)),
+            windows: Vec::new(),
+        },
+        remedy: remedy("slow_multipart", Some("single_put")),
+    })
+}
+
 fn slow_multipart(c: &Ctx) -> Option<Finding> {
     let parts: Vec<&ReqRow> = c
         .reqs()
         .filter(|q| q.api == crate::trace::Api::UploadPart && !q.is_error())
         .collect();
-    if parts.len() < 10 || c.spec().write_concurrent() > 1 {
+    if parts.len() < 10 {
+        return single_put(c);
+    }
+    if c.spec().write_concurrent() > 1 {
         return None;
     }
     let part_ops: std::collections::HashSet<u64> = parts
@@ -1592,12 +1791,121 @@ fn slow_multipart(c: &Ctx) -> Option<Finding> {
             ),
             values: values(&[
                 ("parts_per_op_mean", per_op),
-                ("upload_pct", up * 100.0 / total),
+                ("upload_time_ratio", up / total),
             ]),
             op_ids: slowest_ops(c.run, writes.iter().map(|o| o.op_id)),
             windows: Vec::new(),
         },
         remedy: remedy("slow_multipart", None),
+    })
+}
+
+/// `metadata_cost`: requests that carry no data cost the operations their time. Listings walk
+/// more pages than the service needs (`list.limit` below its page), or reads stat each object
+/// first (a HEAD before the GET).
+fn metadata_cost(c: &Ctx) -> Option<Finding> {
+    list_pages(c).or_else(|| stat_before_read(c))
+}
+
+/// Ops of the window by id, with the requests of each by API.
+fn ops_with<'a>(c: &Ctx<'a>, api: crate::trace::Api) -> HashMap<u64, Vec<&'a ReqRow>> {
+    let mut m: HashMap<u64, Vec<&ReqRow>> = HashMap::new();
+    for q in c
+        .run
+        .reqs
+        .iter()
+        .filter(|q| q.t_us >= 0 && q.op_id != 0 && q.api == api)
+    {
+        m.entry(q.op_id).or_default().push(q);
+    }
+    m
+}
+
+fn list_pages(c: &Ctx) -> Option<Finding> {
+    let limit = c.spec().list.limit?;
+    let pages = ops_with(c, crate::trace::Api::ListObjects);
+    let lists: Vec<&crate::model::OpRow> = c
+        .run
+        .ops
+        .iter()
+        .filter(|o| o.t_us >= 0 && o.ok && pages.contains_key(&o.op_id))
+        .collect();
+    if lists.len() < 10 {
+        return None;
+    }
+    let n: usize = lists.iter().map(|o| pages[&o.op_id].len()).sum();
+    let per_op = n as f64 / lists.len() as f64;
+    if per_op < 2.0 {
+        return None;
+    }
+    Some(Finding {
+        code: "metadata_cost".into(),
+        severity: Severity::Warning,
+        confidence: Confidence::High,
+        cause: "Listings walk many small pages, one request each.".into(),
+        evidence: Evidence {
+            text: format!("{per_op:.1} pages per listing at {limit} keys a page (list.limit)"),
+            values: values(&[
+                ("pages_per_list_mean", per_op),
+                ("list_limit_count", limit as f64),
+            ]),
+            op_ids: slowest_ops(c.run, lists.iter().map(|o| o.op_id)),
+            windows: Vec::new(),
+        },
+        remedy: remedy("metadata_cost", Some("list")),
+    })
+}
+
+/// Share of a read's time below which a stat before it is not worth a finding.
+const STAT_SHARE_RATIO: f64 = 0.1;
+
+fn stat_before_read(c: &Ctx) -> Option<Finding> {
+    let heads = ops_with(c, crate::trace::Api::HeadObject);
+    let gets = ops_with(c, crate::trace::Api::GetObject);
+    let reads: Vec<&crate::model::OpRow> = c
+        .run
+        .ops
+        .iter()
+        .filter(|o| {
+            o.t_us >= 0 && o.ok && heads.contains_key(&o.op_id) && gets.contains_key(&o.op_id)
+        })
+        .collect();
+    if reads.len() < 20 {
+        return None;
+    }
+    let head_us: f64 = reads
+        .iter()
+        .flat_map(|o| heads[&o.op_id].iter())
+        .map(|q| q.total_us as f64)
+        .sum();
+    let op_us: f64 = reads
+        .iter()
+        .map(|o| o.latency_us as f64)
+        .sum::<f64>()
+        .max(1.0);
+    let share = head_us / op_us;
+    if share < STAT_SHARE_RATIO {
+        return None;
+    }
+    Some(Finding {
+        code: "metadata_cost".into(),
+        severity: Severity::Info,
+        confidence: Confidence::High,
+        cause: "Reads stat each object before they read it.".into(),
+        evidence: Evidence {
+            text: format!(
+                "{} reads sent a HEAD before their GET; the HEAD took {:.0}% of their time",
+                reads.len(),
+                share * 100.0
+            ),
+            values: values(&[
+                ("stat_reads_count", reads.len() as f64),
+                ("stat_time_ratio", share),
+            ]),
+            op_ids: slowest_ops(c.run, reads.iter().map(|o| o.op_id)),
+            windows: Vec::new(),
+        },
+        remedy: remedy("metadata_cost", Some("stat")),
     })
 }
 
@@ -1615,7 +1923,7 @@ fn repeated_reads(c: &Ctx) -> Option<Finding> {
     if p.requests_per_1k_ops_delta > -300.0 {
         return None;
     }
-    // The same rule `prove` sizes the cache with: when no whole-object cache fits these reads,
+    // The same rule `prove` sizes the cache with: when no in-memory cache fits these reads,
     // the remedy is advice and says why.
     let fit = simulate::sized_cache(c.run);
     let mut text = format!(
@@ -1644,6 +1952,26 @@ fn repeated_reads(c: &Ctx) -> Option<Finding> {
     })
 }
 
+/// Below this share of requests on a reused connection, `cold_connections` holds whatever the
+/// time setup took (a pool that does not hold its connections).
+const REUSE_FLOOR_RATIO: f64 = 0.8;
+
+/// The service (or a proxy in front of it) closes the connections the client keeps alive: far
+/// more connections were opened than requests were ever in flight, and most requests found no
+/// connection to reuse. A pool that holds its connections opens about one per request in
+/// flight and reuses them from then on.
+fn server_closes(c: &Ctx, cold: usize, reuse_pct: f64) -> bool {
+    let workers = c.r.spec.profile.workload.concurrency.max(1);
+    let spec = c.spec();
+    let fanout = spec
+        .read
+        .concurrent
+        .unwrap_or(1)
+        .max(spec.write.concurrent.unwrap_or(1))
+        .max(1);
+    reuse_pct < 50.0 && cold > 4 * workers * fanout
+}
+
 fn cold_connections(c: &Ctx) -> Option<Finding> {
     if !c.network {
         return None;
@@ -1670,12 +1998,14 @@ fn cold_connections(c: &Ctx) -> Option<Finding> {
     let connect: f64 = cold.iter().map(|q| q.connect_us() as f64 * weight(q)).sum();
     let share = connect * 100.0 / total.max(1.0);
     let reuse = (reqs.len() - cold.len()) as f64 * 100.0 / reqs.len() as f64;
-    if share < 10.0 && !(reuse < 80.0 && reqs.len() > 50) {
+    if share < 10.0 && !(reuse < REUSE_FLOOR_RATIO * 100.0 && reqs.len() > 50) {
         return None;
     }
     let spec = c.spec();
     let variant = if !spec.http.keep_alive {
         "keep_alive"
+    } else if server_closes(c, cold.len(), reuse) {
+        "server_close"
     } else if spec.http.version == crate::net::HttpVersion::H2 {
         return None;
     } else {
@@ -1712,9 +2042,12 @@ fn cold_connections(c: &Ctx) -> Option<Finding> {
                 fmt_ms(tls)
             ),
             values: values(&[
-                ("connect_pct", share),
+                ("connect_ratio", connect / total.max(1.0)),
                 ("cold_requests_count", cold.len() as f64),
-                ("reuse_pct", reuse),
+                (
+                    "reuse_ratio",
+                    (reqs.len() - cold.len()) as f64 / reqs.len() as f64,
+                ),
                 ("dns_p50_ms", dns),
                 ("tcp_p50_ms", tcp),
                 ("tls_p50_ms", tls),
@@ -1855,8 +2188,44 @@ fn excess_latency_ms(f: &Finding) -> Option<f64> {
     }
 }
 
+/// Whether finding `f` stands beside a saturated client whose scheduling lag (p99) is
+/// `lag_ms`: rejections and failures do not read timing; a timing finding stands when the
+/// delay it reports dwarfs the lag. `small_ranges` needs only that the first byte take half of
+/// each range request's time: a lag below half the mean time to first byte cannot have made it
+/// (macOS CI: a lag of 5.38 ms at 9 % CPU dropped ranges whose first byte took ~20 ms).
+/// Findings that count stand: a pool that reused few connections, reads a cache would answer.
+fn survives_saturated_client(f: &Finding, lag_ms: f64) -> bool {
+    if matches!(
+        f.code.as_str(),
+        "errors" | "throttling" | "rate_limit" | "key_limit"
+    ) {
+        return true;
+    }
+    match f.code.as_str() {
+        // Counts, which a busy client cannot inflate: the share of requests that opened a
+        // connection, the reads a cache would have answered.
+        "cold_connections" => {
+            return f
+                .evidence
+                .values
+                .get("reuse_ratio")
+                .is_some_and(|r| *r < REUSE_FLOOR_RATIO);
+        }
+        "repeated_reads" => return true,
+        _ => {}
+    }
+    if f.code == "small_ranges" {
+        return f
+            .evidence
+            .values
+            .get("mean_ttfb_ms")
+            .is_some_and(|ttfb| *ttfb > 2.0 * lag_ms.max(1.0));
+    }
+    excess_latency_ms(f).is_some_and(|ms| ms > LAG_DWARF_FACTOR * lag_ms.max(1.0))
+}
+
 /// All findings of a run, one per code, most severe first, with each remedy's next command.
-pub fn derive(run: &Run) -> Vec<Finding> {
+pub(crate) fn derive(run: &Run) -> Vec<Finding> {
     let r = &run.report;
     let c = Ctx {
         run,
@@ -1890,6 +2259,7 @@ pub fn derive(run: &Run) -> Vec<Finding> {
     out.extend(tail_stragglers(&c));
     out.extend(small_ranges(&c, have_cap));
     out.extend(slow_multipart(&c));
+    out.extend(metadata_cost(&c));
     out.extend(cold_connections(&c));
     out.extend(repeated_reads(&c));
     // A saturated client makes latency findings unreliable (T7): it leads, and the findings
@@ -1897,12 +2267,7 @@ pub fn derive(run: &Run) -> Vec<Finding> {
     // client's own scheduling lag can add (a 300 ms straggler is not a 7 ms poll delay).
     if let Some(cb) = client {
         let lag_ms = r.self_stats.sched_lag_p99_ms.unwrap_or(0.0);
-        out.retain(|f| {
-            matches!(
-                f.code.as_str(),
-                "errors" | "throttling" | "rate_limit" | "key_limit"
-            ) || excess_latency_ms(f).is_some_and(|ms| ms > LAG_DWARF_FACTOR * lag_ms.max(1.0))
-        });
+        out.retain(|f| survives_saturated_client(f, lag_ms));
         out.insert(0, cb);
     }
     rank(&mut out);
@@ -1917,7 +2282,7 @@ pub fn derive(run: &Run) -> Vec<Finding> {
 /// (goodput): `p99` for an in-flight or rate limit. Capping the requests in flight takes the
 /// throttled operations' retry backoffs out of the tail, but cannot raise goodput while spare
 /// workers already keep the service at its limit.
-pub fn proof_objective(code: &str) -> Option<&'static str> {
+pub(crate) fn proof_objective(code: &str) -> Option<&'static str> {
     matches!(code, "throttling" | "rate_limit").then_some("p99")
 }
 
@@ -1925,7 +2290,7 @@ pub fn proof_objective(code: &str) -> Option<&'static str> {
 /// on) when the remedy is a change of the operator, else where to look. A remedy that is not a
 /// layer (`key_limit`: the key layout; a bandwidth cap on reads) has nothing to prove: the
 /// hot keys and the cap are in `show --detail`.
-pub fn next_command(run_id: &str, f: &Finding) -> String {
+pub(crate) fn next_command(run_id: &str, f: &Finding) -> String {
     match f.code.as_str() {
         "errors" if f.remedy.path.is_none() => format!("oprobe show {run_id} --by api"),
         _ if !f.remedy.provable() => format!("oprobe show {run_id} --detail"),
@@ -1937,19 +2302,22 @@ pub fn next_command(run_id: &str, f: &Finding) -> String {
 }
 
 /// Why a run cannot be judged on performance: it is invalid (no operation completed, more
-/// failed than the SLA allows for reasons other than throttling — T10), or it is partial and
+/// failed than a run is judged at for reasons other than throttling — T10), or it is partial and
 /// too short to judge.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Validity {
+pub(crate) struct Validity {
     pub invalid: Option<String>,
     /// Performance findings are suppressed.
     pub suppress: bool,
+    /// A partial run long enough to judge: it keeps the findings it is sure of (medium or
+    /// high confidence) and drops the low-confidence leads, which needed the rest of the window.
+    pub confident_only: bool,
 }
 
 impl Validity {
     /// Why the run cannot be judged on performance (invalid, or partial and too short), or
     /// `None` for a run that can: `prove` refuses such a run, and no finding suggests it.
-    pub fn unjudged(&self, r: &Report) -> Option<String> {
+    pub(crate) fn unjudged(&self, r: &Report) -> Option<String> {
         if let Some(why) = &self.invalid {
             return Some(why.clone());
         }
@@ -1964,18 +2332,18 @@ impl Validity {
 }
 
 /// The run's [`Validity`].
-pub fn run_validity(r: &Report) -> Validity {
+pub(crate) fn run_validity(r: &Report) -> Validity {
     let s = &r.summary;
     let window = r.run.window_s;
     let failed = non_throttle_failures(r);
     let error_ratio = failed as f64 / s.ops.max(1) as f64;
     let invalid = if s.ops == 0 {
         Some("no operation completed in the measurement window".to_owned())
-    } else if !r.is_trace() && error_ratio > r.sla.max_error_ratio {
+    } else if !r.is_trace() && error_ratio > crate::analysis::diagnosis::MAX_ERROR_RATIO {
         Some(format!(
-            "{:.1}% of operations failed for reasons other than throttling (the SLA allows {}%), so latency and throughput describe failures",
+            "{:.1}% of operations failed for reasons other than throttling (a run is judged at {}% or fewer), so latency and throughput describe failures",
             error_ratio * 100.0,
-            r.sla.max_error_ratio * 100.0
+            crate::analysis::diagnosis::MAX_ERROR_RATIO * 100.0
         ))
     } else if !r.is_trace()
         && r.workload.warmup_s > 0.0
@@ -1993,24 +2361,33 @@ pub fn run_validity(r: &Report) -> Validity {
         None
     };
     let too_short = window < r.workload.warmup_s.max(1.0);
+    // A budget or Ctrl-C cuts a window that was measuring fine: a second or more of it is
+    // judged (10.0 P2.2). A fatal error is not.
+    let partial = r.run.partial.as_ref();
     let suppress = invalid.is_some()
-        || r.run
-            .partial
-            .as_ref()
-            .is_some_and(|p| p.reason != crate::model::PartialReason::Budget || too_short);
-    Validity { invalid, suppress }
+        || partial.is_some_and(|p| p.reason == crate::model::PartialReason::Error || too_short);
+    Validity {
+        invalid,
+        suppress,
+        confident_only: partial.is_some() && !suppress,
+    }
 }
 
 /// Apply the run's [`Validity`] to `findings`: performance findings are dropped when the run
 /// cannot be judged, and `invalid_run` says why. It leads, and no finding suggests `prove`
 /// (which refuses such a run): a limit seen in a broken run is a lead, not a remedy to size.
 /// Idempotent.
-pub fn validity(r: &Report, findings: Vec<Finding>) -> (Vec<Finding>, Validity) {
+pub(crate) fn validity(r: &Report, findings: Vec<Finding>) -> (Vec<Finding>, Validity) {
     let v = run_validity(r);
     let mut out: Vec<Finding> = findings
         .into_iter()
         .filter(|f| f.code != "invalid_run")
         .filter(|f| !v.suppress || VALID_ON_BROKEN_RUNS.contains(&f.code.as_str()))
+        .filter(|f| {
+            !v.confident_only
+                || f.confidence != Confidence::Low
+                || VALID_ON_BROKEN_RUNS.contains(&f.code.as_str())
+        })
         .collect();
     rank(&mut out);
     let Some(why) = v.unjudged(r) else {
@@ -2073,6 +2450,36 @@ pub(crate) mod tests {
         assert_eq!(throttle_severity(0.0, 0.7, max), Severity::Critical);
     }
 
+    /// A saturated client distorts timing, not counts: a run that opened a connection for
+    /// most requests, or read the same bytes again and again, says so however busy the client
+    /// was (10.0: `--set http.keep_alive=false` on the lab found only `client_bound`, at 0 %
+    /// reuse — opening a connection per request is itself what kept the client busy).
+    #[test]
+    fn counted_findings_survive_a_saturated_client() {
+        let f = |code: &str, vals: &[(&str, f64)]| Finding {
+            code: code.into(),
+            evidence: Evidence {
+                values: values(vals),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let lag = 5.0;
+        assert!(survives_saturated_client(
+            &f("cold_connections", &[("reuse_ratio", 0.0)]),
+            lag
+        ));
+        // A share of time alone is timing: it falls with the rest.
+        assert!(!survives_saturated_client(
+            &f(
+                "cold_connections",
+                &[("reuse_ratio", 0.95), ("connect_ratio", 0.3)]
+            ),
+            lag
+        ));
+        assert!(survives_saturated_client(&f("repeated_reads", &[]), lag));
+    }
+
     #[test]
     fn findings_of_one_severity_rank_by_cost() {
         let f = |code: &str, sev, cost: Option<f64>| Finding {
@@ -2121,7 +2528,6 @@ pub(crate) mod tests {
                 ..Default::default()
             },
             effective_write: Default::default(),
-            sla: Default::default(),
             verdict: Default::default(),
             summary: Default::default(),
             stages: Default::default(),
@@ -2153,7 +2559,6 @@ pub(crate) mod tests {
         let mut run = straggler_run();
         run.report.run.id = "r1".into();
         run.report.run.window_s = 5.0;
-        run.report.sla.max_error_ratio = 0.01;
         run.report.connections.requests = 1000;
         run
     }
@@ -2185,24 +2590,23 @@ pub(crate) mod tests {
         assert!(!same_finding(TimeVarying, InflightLimit));
     }
 
-    /// A configured `TailCutLayer` does not hide stragglers it let through: past its blind
-    /// first 10 s they are still a finding (9.9 dropped the finding whenever the layer was
-    /// configured, so a run of a proven `op.toml` read "No finding" with p99 unchanged, V2).
-    /// Inside the blind start, the layer could not act, and nothing is judged.
+    /// A configured `TailCutLayer` does not hide stragglers it let through: they are still a
+    /// finding (9.9 dropped the finding whenever the layer was configured, so a run of a
+    /// proven `op.toml` read "No finding" with p99 unchanged, V2). OpenDAL 0.60's layer acts
+    /// from its first samples, so a short warm-up is judged too (0.59 ignored its first 10 s).
     #[test]
     fn stragglers_past_a_configured_tail_cut_are_still_a_finding() {
         let mut run = base();
         run.report.spec.profile.operator.layers.tail_cut = Some(Default::default());
-        run.report.workload.warmup_s = 11.5;
-        let f = derive(&run);
-        let t = f
-            .iter()
-            .find(|x| x.code == "tail_stragglers")
-            .unwrap_or_else(|| panic!("{f:#?}"));
-        assert!(t.cause.contains("TailCutLayer"), "{}", t.cause);
-        run.report.workload.warmup_s = 0.5;
-        let f = derive(&run);
-        assert!(!f.iter().any(|x| x.code == "tail_stragglers"), "{f:#?}");
+        for warmup_s in [2.0, 0.5] {
+            run.report.workload.warmup_s = warmup_s;
+            let f = derive(&run);
+            let t = f
+                .iter()
+                .find(|x| x.code == "tail_stragglers")
+                .unwrap_or_else(|| panic!("{f:#?}"));
+            assert!(t.cause.contains("TailCutLayer"), "{}", t.cause);
+        }
     }
 
     /// A configured `TailCutLayer` whose deadline sits above the stragglers cuts none of them:
@@ -2214,7 +2618,7 @@ pub(crate) mod tests {
         let loose: crate::operator::TailCut =
             toml::from_str("min_deadline = \"1h\"\nmax_deadline = \"2h\"").unwrap();
         run.report.spec.profile.operator.layers.tail_cut = Some(loose);
-        run.report.workload.warmup_s = 11.5;
+        run.report.workload.warmup_s = 2.0;
         let f = derive(&run);
         let t = f
             .iter()
@@ -2334,21 +2738,21 @@ pub(crate) mod tests {
             ("Requests saved per 1\u{202f}000 reads".to_owned(), n)
         );
         assert_eq!(rr.remedy.path.as_deref(), Some("layers.cache"));
-        // The same reads of 5 GiB objects: a whole-object cache does not fit, and the finding
-        // says so instead of offering a proof `prove` would refuse (9.2 pointed at `prove`).
+        // The same small reads of 5 GiB objects: `CacheLayer` caches the chunks they touch,
+        // so the cache is still the remedy (9.x's whole-object `FoyerLayer` did not fit).
         run.report.workload.dataset.object_size_bytes = 5 << 30;
         let f = derive(&run);
-        let rr = f
-            .iter()
-            .find(|x| x.code == "repeated_reads")
-            .unwrap_or_else(|| panic!("{f:#?}"));
-        assert_eq!(rr.remedy.path, None, "{:#?}", rr.remedy);
-        assert!(rr.remedy.text.contains("advice"), "{}", rr.remedy.text);
-        assert!(
-            rr.evidence.text.contains("FoyerLayer"),
-            "{}",
-            rr.evidence.text
-        );
+        let rr = f.iter().find(|x| x.code == "repeated_reads").unwrap();
+        assert_eq!(rr.remedy.path.as_deref(), Some("layers.cache"));
+        assert!(crate::analysis::simulate::sized_cache(&run).is_ok());
+        // Each read the whole 5 GiB object: no in-memory cache holds one, the replay saves
+        // nothing, and there is no finding (nor a cache `prove` would size, 9.2).
+        for o in run.ops.iter_mut().filter(|o| o.verb.starts_with("read")) {
+            o.bytes = 5 << 30;
+        }
+        assert!(!derive(&run).iter().any(|x| x.code == "repeated_reads"));
+        let why = crate::analysis::simulate::sized_cache(&run).unwrap_err();
+        assert!(why.contains("5GiB"), "{why}");
         assert!(crate::analysis::simulate::sized_cache(&run).is_err());
     }
 
@@ -2383,7 +2787,7 @@ pub(crate) mod tests {
         // Every throttled response was retried.
         run.report.resilience.retries = 100;
         // Throttling that costs: most of the operation time is retry backoff (critical).
-        run.report.stages.shares.retry_pct = 60.0;
+        run.report.stages.shares.retry_ratio = 0.6;
         run.report.capacity.hypotheses = vec![Hypothesis {
             kind,
             explains_ratio: explains,
@@ -2421,11 +2825,11 @@ pub(crate) mod tests {
         let mut run = throttled(HypothesisKind::InflightLimit, 0.95, Confidence::High);
         run.report.resilience.throttled_responses = 7;
         run.report.resilience.retries = 23;
-        run.report.stages.shares.retry_pct = 87.0;
+        run.report.stages.shares.retry_ratio = 0.87;
         let f = derive(&run);
         let t = f.iter().find(|x| x.code == "throttling").unwrap();
-        let own = 87.0 * 7.0 / 23.0;
-        assert!((t.evidence.values["retry_pct"] - own).abs() < 1e-9);
+        let own = 0.87 * 7.0 / 23.0;
+        assert!((t.evidence.values["retry_ratio"] - own).abs() < 1e-9);
         assert!(
             t.cause
                 .starts_with("26% of operation time is spent in retry backoff after 429/503"),
@@ -2452,7 +2856,7 @@ pub(crate) mod tests {
             f[0].cause
         );
         // Absorbed at no cost: said so.
-        run.report.stages.shares.retry_pct = 0.1;
+        run.report.stages.shares.retry_ratio = 0.001;
         let f = derive(&run);
         let t = f.iter().find(|x| x.code == "throttling").unwrap();
         assert_eq!(
@@ -2594,6 +2998,41 @@ pub(crate) mod tests {
         assert_eq!(non_throttle_failures(&run.report), 0);
     }
 
+    /// Independent transient failures that ran out of attempts name more attempts; as many
+    /// failures as requests, behind `max_times = 0`, are exactly that (10.0: "fix credentials").
+    #[test]
+    fn transient_failures_out_of_attempts_name_max_times() {
+        let mut run = base();
+        run.report.spec.profile.operator.layers.retry = Some(crate::operator::Retry {
+            max_times: 0,
+            ..Default::default()
+        });
+        run.report.summary.ops = 1000;
+        run.report.connections.requests = 1000;
+        run.report.resilience.server_errors = 40;
+        run.report.resilience.network_errors = 20;
+        run.report.summary.failed_ops = 60;
+        let classes = &mut run.report.resilience.error_classes;
+        classes.insert("server_error".into(), 40);
+        classes.insert("unexpected".into(), 20);
+        let f = derive(&run);
+        let e = f.iter().find(|x| x.code == "errors").unwrap();
+        assert_eq!(
+            e.remedy.path.as_deref(),
+            Some("layers.retry.max_times"),
+            "{e:#?}"
+        );
+        assert!(
+            e.cause.contains("ran out of the operator's 0 retries"),
+            "{}",
+            e.cause
+        );
+        run.report.spec.profile.operator.layers.retry = None;
+        let f = derive(&run);
+        let e = f.iter().find(|x| x.code == "errors").unwrap();
+        assert_eq!(e.remedy.path.as_deref(), Some("layers.retry"), "{e:#?}");
+    }
+
     /// K2-4: 1 of 4 default `lab://flaky` runs had one operation run out of retries, and the
     /// remedy flipped from the retry backoff to "fix credentials, permissions".
     #[test]
@@ -2733,7 +3172,15 @@ pub(crate) mod tests {
             .find(|x| x.code == "bandwidth_cap")
             .unwrap_or_else(|| panic!("{f:#?}\n{:#?}", run.report.capacity.hypotheses));
         assert!(cap.evidence.values["body_time_ratio"] > 0.5, "{cap:#?}");
-        assert!(!cap.evidence.values.contains_key("body_pct"));
+        assert_eq!(
+            cap.evidence
+                .values
+                .keys()
+                .filter(|k| k.starts_with("body"))
+                .count(),
+            1,
+            "{cap:#?}"
+        );
         assert!(!f.iter().any(|x| x.code == "hung_requests"), "{f:#?}");
         // The response bodies are capped: ThrottleLayer (writes only) is no remedy, also
         // when the workload writes beside its reads (9.3.2 offered it then).
@@ -2885,8 +3332,13 @@ pub(crate) mod tests {
     #[test]
     fn an_unjudged_run_leads_with_invalid_run_and_suggests_no_prove() {
         use crate::model::PartialReason;
-        for reason in [PartialReason::Interrupted, PartialReason::Error] {
+        // A fatal error, or Ctrl-C before a second of the window (10.0 judges a longer one).
+        for (reason, window_s) in [
+            (PartialReason::Error, 5.0),
+            (PartialReason::Interrupted, 0.8),
+        ] {
             let mut run = throttled(HypothesisKind::InflightLimit, 0.9, Confidence::High);
+            run.report.run.window_s = window_s;
             run.report.findings = derive(&run);
             assert!(
                 run.report.findings[0]
@@ -2930,6 +3382,43 @@ pub(crate) mod tests {
         }));
     }
 
+    /// 10.0 P2.2: Ctrl-C after 4.8 s and 4 818 operations discarded the run as `invalid_run`.
+    /// An interrupted run with a window of a second or more keeps the findings it is sure of
+    /// (medium or high confidence), and its remedy can be proved; a low-confidence lead is
+    /// dropped (it needed the rest of the window).
+    #[test]
+    fn an_interrupted_run_keeps_its_confident_findings() {
+        use crate::model::PartialReason;
+        let mut run = throttled(HypothesisKind::InflightLimit, 0.9, Confidence::High);
+        run.report.findings = derive(&run);
+        let mut lead = run.report.findings[0].clone();
+        lead.code = "tail_stragglers".into();
+        lead.confidence = Confidence::Low;
+        lead.cause = "a low-confidence lead".into();
+        lead.remedy.next = None;
+        run.report.findings.push(lead);
+        crate::model::build::mark_partial(&mut run, PartialReason::Interrupted);
+        let f = &run.report.findings;
+        assert_eq!(f[0].code, "throttling", "{f:#?}");
+        assert!(!f.iter().any(|x| x.code == "invalid_run"), "{f:#?}");
+        assert!(
+            !f.iter().any(|x| x.cause == "a low-confidence lead"),
+            "{f:#?}"
+        );
+        let next = f[0].remedy.next.as_deref().unwrap_or_default();
+        assert!(next.starts_with("oprobe prove"), "{next}");
+        let w = run
+            .report
+            .warnings
+            .iter()
+            .find(|w| w.starts_with("partial run: "));
+        assert!(
+            w.is_some_and(|w| w.contains("low-confidence findings are dropped")),
+            "{:?}",
+            run.report.warnings
+        );
+    }
+
     /// 6.3.0: `--max-requests 500` gave `[Critical] Run invalid`; the docs say a partial run is
     /// Review.
     #[test]
@@ -2954,6 +3443,28 @@ pub(crate) mod tests {
         assert_eq!(f[0].code, "client_bound", "{f:#?}");
         assert!(f[0].remedy.path.is_none());
         assert!(!f.iter().any(|x| x.code == "tail_stragglers"));
+    }
+
+    /// Serial ranges whose first byte takes ~20 ms are not the client's doing at a 5.38 ms
+    /// scheduling lag (macOS CI dropped them as `client_bound` at 9 % CPU); at a lag of half
+    /// their first-byte time or more, they could be, and are dropped.
+    #[test]
+    fn serial_ranges_far_slower_than_the_lag_survive_a_saturated_client() {
+        let mut f = Finding {
+            code: "small_ranges".into(),
+            ..Default::default()
+        };
+        f.evidence.values.insert("mean_ttfb_ms".into(), 19.0);
+        assert!(survives_saturated_client(&f, 5.38));
+        assert!(!survives_saturated_client(&f, 10.0));
+        f.evidence.values.clear();
+        assert!(!survives_saturated_client(&f, 5.38));
+        // The rest as before: rejections stand, a straggler must dwarf the lag.
+        let t = Finding {
+            code: "throttling".into(),
+            ..Default::default()
+        };
+        assert!(survives_saturated_client(&t, 50.0));
     }
 
     /// Streams sharing a cap take a quarter second each: a scheduling lag just over the

@@ -77,7 +77,7 @@ fn legacy(name: &str) -> (DatasetSpec, Vec<OpSpec>) {
                 partitions: 4,
                 ..DatasetSpec::default()
             },
-            one(OpKind::ListPaged { limit: 32 }),
+            one(OpKind::List { recursive: false }),
         ),
         "presign" => (ds(32, ByteSize::kib(256)), one(OpKind::PresignedRead)),
         "conditional" => (
@@ -140,6 +140,7 @@ async fn run_mix(
         max_ops: None,
         rate: None,
         trace_slow_ops: false,
+        censor_at_end: false,
     };
     let snap = s.run(&knobs, &opts, None).await.unwrap();
     let t = s.take_trace().unwrap();
@@ -245,8 +246,9 @@ async fn copies_paged_listings_and_presigned_reads() {
         });
         p.workload.mix = vec![OpSpec {
             weight: 1,
-            op: OpKind::ListPaged { limit: 8 },
+            op: OpKind::List { recursive: false },
         }];
+        p.operator.list.limit = Some(8);
     })
     .await;
     assert!(o.failed().is_empty(), "{:?}", o.failed());
@@ -290,6 +292,38 @@ async fn conditional_and_metadata_writes() {
         "{apis:?}"
     );
     assert!(o.warnings.is_empty(), "{:?}", o.warnings);
+}
+
+/// `dataset`: every file is read once per epoch, whichever worker reads it, so after any number
+/// of reads the files' counts differ by at most one. `lake`: suffix-range scans, stats and
+/// small manifest reads, and no HEAD before a scan.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_lake_and_dataset_presets() {
+    let o = run_mix("lab://clean/dataset", Preset::Dataset.defaults(), |p| {
+        p.workload.preset = Preset::Dataset;
+    })
+    .await;
+    assert!(o.failed().is_empty(), "{:?}", o.failed());
+    let mut per_key: BTreeMap<&str, usize> = BTreeMap::new();
+    for x in o.ops.iter().filter(|x| x.verb == "read.full") {
+        *per_key.entry(x.key.as_str()).or_default() += 1;
+    }
+    assert_eq!(per_key.len(), 32, "every file is read: {per_key:?}");
+    let (lo, hi) = (
+        per_key.values().min().unwrap(),
+        per_key.values().max().unwrap(),
+    );
+    assert!(hi - lo <= 1, "read once per epoch: {per_key:?}");
+
+    let o = run_mix("lab://clean/lake", Preset::Lake.defaults(), |p| {
+        p.workload.preset = Preset::Lake;
+    })
+    .await;
+    assert!(o.failed().is_empty(), "{:?}", o.failed());
+    let verbs: std::collections::BTreeSet<&str> = o.ops.iter().map(|x| x.verb.as_ref()).collect();
+    for v in ["parquet.scan.suffix", "stat", "read.range"] {
+        assert!(verbs.contains(v), "{v}: {verbs:?}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -428,6 +462,7 @@ async fn lab_scenarios_inject_their_faults() {
             max_ops: None,
             rate: None,
             trace_slow_ops: false,
+            censor_at_end: false,
         };
         let out = s.run(&knobs, &opts, None).await.unwrap();
         s.close().await;
@@ -522,12 +557,13 @@ fn a_streamed_run_keeps_memory_flat() {
             "list-stat",
             "-d",
             "10s",
-            "--warmup",
-            "0s",
+            "--set",
+            "warmup=0s",
             "-c",
             "8",
             "-o",
             "json",
+            "--detail",
         ])
         .env("OPROBE_DATA_DIR", dir.path())
         .env("OPROBE_CONFIG", dir.path().join("config.toml"))

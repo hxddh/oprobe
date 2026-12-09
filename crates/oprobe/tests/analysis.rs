@@ -87,8 +87,8 @@ fn lab_args(endpoint: &str) -> Vec<String> {
         "8",
         "--object-size",
         "16KiB",
-        "--warmup",
-        "0s",
+        "--set",
+        "warmup=0s",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -108,7 +108,7 @@ fn stragglers_are_found_explained_and_attributed() {
         .cmd()
         .arg("run")
         .args(lab_args(&lab.endpoint_url))
-        .args(["-c", "8", "-d", "3s", "-o", "json"])
+        .args(["-c", "8", "-d", "3s", "-o", "json", "--detail"])
         .output()
         .unwrap();
     assert!(o.status.success(), "{}", err(&o));
@@ -122,7 +122,7 @@ fn stragglers_are_found_explained_and_attributed() {
     // The injected stragglers wait 300 ms on top of a few ms, and a replay of the requests
     // through TailCutLayer's rule takes most of the p99 away — even on OpenDAL's default
     // retry (the remedy re-issues with a short backoff).
-    assert!(vals["straggler_pct"].as_f64().unwrap() > 0.0, "{tail}");
+    assert!(vals["straggler_ratio"].as_f64().unwrap() > 0.0, "{tail}");
     assert!(
         vals["straggler_ttfb_ms"].as_f64().unwrap() >= 250.0,
         "{tail}"
@@ -202,7 +202,7 @@ fn a_503_service_unavailable_is_counted_as_throttling() {
         .cmd()
         .arg("run")
         .args(lab_args(&lab.endpoint_url))
-        .args(["-c", "8", "-d", "2s", "-o", "json"])
+        .args(["-c", "8", "-d", "2s", "-o", "json", "--detail"])
         .output()
         .unwrap();
     assert!(o.status.success(), "{}", err(&o));
@@ -248,12 +248,13 @@ fn an_overloaded_open_loop_is_stalled_and_not_blamed_on_the_workers() {
             "2s",
             "-o",
             "json",
+            "--detail",
         ]);
         assert!(o.status.success(), "{}", err(&o));
         let r = &json(&o)["runs"][0]["report"];
-        // Stalled, with no limit set: the checks fail, the verdict is critical, and the
+        // Stalled, with no limit set: it is a problem of the run, the verdict is critical, and the
         // headline leads with the arithmetic and the run's own p99.
-        let breaches = r["verdict"]["sla"]["breaches"].as_array().unwrap();
+        let breaches = r["verdict"]["problems"].as_array().unwrap();
         assert_eq!(breaches.len(), 1, "{breaches:?}");
         let b = breaches[0].as_str().unwrap();
         assert!(b.contains("scheduled arrivals never completed"), "{b}");

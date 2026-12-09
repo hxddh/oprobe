@@ -1,10 +1,52 @@
 {
   "$defs": {
+    "CaseState": {
+      "description": "Where a run's case stands.",
+      "oneOf": [
+        {
+          "const": "found",
+          "description": "A finding names an operator remedy; nothing proved yet.",
+          "type": "string"
+        },
+        {
+          "const": "proved",
+          "description": "A prove improved the objective (or traded it off).",
+          "type": "string"
+        },
+        {
+          "const": "not_holding",
+          "description": "The prove found no gain, or the verifying run fell short of the proof.",
+          "type": "string"
+        },
+        {
+          "const": "saved",
+          "description": "The proven change was saved to an operator file or entry.",
+          "type": "string"
+        },
+        {
+          "const": "verified",
+          "description": "A run of the saved operator on the same workload matched the proof.",
+          "type": "string"
+        },
+        {
+          "const": "observed",
+          "description": "A production trace was taken with the change deployed.",
+          "type": "string"
+        }
+      ]
+    },
     "NextStep": {
       "description": "A suggested next step: what it does and the CLI command.",
       "properties": {
+        "argv": {
+          "description": "The same command as arguments, to run without a shell.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "cli": {
-          "description": "The command line (`oprobe …`).",
+          "description": "The command line (`oprobe …`), quoted for a POSIX shell.",
           "type": "string"
         },
         "title": {
@@ -14,7 +56,8 @@
       },
       "required": [
         "title",
-        "cli"
+        "cli",
+        "argv"
       ],
       "type": "object"
     },
@@ -80,16 +123,36 @@
     },
     "ProveVerdict": {
       "description": "The verdict on the objective.",
-      "enum": [
-        "improved",
-        "worse",
-        "inconclusive"
-      ],
-      "type": "string"
+      "oneOf": [
+        {
+          "enum": [
+            "improved",
+            "worse",
+            "inconclusive"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "trade_off",
+          "description": "The objective improved, and the other performance metric (goodput for a p99 objective,\np99 for a goodput one) regressed beyond its own interval: a choice, not a fix\n(design v10 P1.5).",
+          "type": "string"
+        }
+      ]
     },
     "RunSummary": {
       "description": "Sidecar summary of a run (`runs/<id>.json`).",
       "properties": {
+        "case": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CaseState"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The run's case state (filled in when listing; not stored)."
+        },
         "error_ratio": {
           "format": "double",
           "type": "number"
@@ -146,6 +209,12 @@
             "null"
           ]
         },
+        "remedies_count": {
+          "description": "Findings that name an operator remedy (a case to work on, 10.0 P4).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "started_at": {
           "type": "string"
         },
@@ -194,7 +263,8 @@
         "p99_ms",
         "error_ratio",
         "target_id",
-        "workload_hash"
+        "workload_hash",
+        "remedies_count"
       ],
       "type": "object"
     },

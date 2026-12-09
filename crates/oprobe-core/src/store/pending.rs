@@ -1,7 +1,7 @@
 //! Pending-cleanup markers (design v7 review, P3).
 //!
 //! A run that may write writes `<data>/pending/<run id>` before its first write: the target it
-//! writes to ([`TargetId`]) and its run prefix (`oprobe-run-<id>/`). The marker is removed once
+//! writes to (`TargetId`) and its run prefix (`oprobe-run-<id>/`). The marker is removed once
 //! the cleanup verified that nothing is left (or the user kept the data on purpose). A run that
 //! was killed hard (SIGKILL, a crash, a power cut) leaves its marker, and the next run against
 //! the same target deletes that prefix — only an `oprobe-run-*` prefix, never under
@@ -23,7 +23,7 @@ use crate::engine::cleanup::RUN_PREFIX;
 
 /// What a marker records.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Marker {
+pub(crate) struct Marker {
     /// The target's identity (`s3://bucket@host/root`).
     pub target: String,
     /// The prefix the run writes under, relative to the target's root.
@@ -37,7 +37,7 @@ pub struct Marker {
 impl Marker {
     /// The marker of a run of `target` under `run_prefix`; `None` for a target whose data does
     /// not outlive the process (`memory://`, `lab://`) or that has no identity.
-    pub fn of(target: &TargetSpec, run_prefix: &str) -> Option<Self> {
+    pub(crate) fn of(target: &TargetSpec, run_prefix: &str) -> Option<Self> {
         let id = TargetId::of(target).ok()?;
         if matches!(id.scheme.as_str(), "memory" | "lab") {
             return None;
@@ -50,7 +50,7 @@ impl Marker {
     }
 
     /// The prefix may be deleted by a sweep: one `oprobe-run-*` segment and nothing else.
-    pub fn sweepable(&self) -> bool {
+    pub(crate) fn sweepable(&self) -> bool {
         let p = &self.run_prefix;
         p.starts_with(RUN_PREFIX)
             && p.ends_with('/')
@@ -61,7 +61,7 @@ impl Marker {
 }
 
 /// The marker directory under a data directory.
-pub fn dir(data_dir: &Path) -> PathBuf {
+pub(crate) fn dir(data_dir: &Path) -> PathBuf {
     data_dir.join("pending")
 }
 
@@ -159,7 +159,7 @@ fn note_in(live: &mut [Live], paths: &[String]) {
 
 /// The marker of a live run, locked until [`Pending::finish`] (or the process ends).
 #[derive(Debug)]
-pub struct Pending {
+pub(crate) struct Pending {
     path: PathBuf,
     /// Held for its lock, until the run ends.
     _file: File,
@@ -167,7 +167,7 @@ pub struct Pending {
 
 impl Pending {
     /// Write and lock the marker `<dir>/<run id>`.
-    pub fn create(dir: &Path, run_id: &str, marker: &Marker) -> Result<Self> {
+    pub(crate) fn create(dir: &Path, run_id: &str, marker: &Marker) -> Result<Self> {
         super::create_private_dir_all(dir)
             .with_context(|| format!("cannot create `{}`", dir.display()))?;
         let path = dir.join(run_id);
@@ -188,7 +188,7 @@ impl Pending {
     /// Record `paths`, writes this run could not abort, beside its marker (with any open writes
     /// already recorded): the next run against the target names them once unless this one is
     /// saved saying so (9.9 E2).
-    pub fn note_unaborted(&self, paths: &[String]) {
+    pub(crate) fn note_unaborted(&self, paths: &[String]) {
         note_unaborted_in(
             &mut LIVE.lock().unwrap_or_else(|e| e.into_inner()),
             &self.path,
@@ -197,7 +197,7 @@ impl Pending {
     }
 
     /// The run's data is gone (or kept on purpose): remove the marker.
-    pub fn finish(self) {
+    pub(crate) fn finish(self) {
         let path = self.path.clone();
         // Closed first: Windows does not remove a file still open.
         drop(self);
@@ -229,7 +229,7 @@ fn note_unaborted_in(live: &mut [Live], marker: &Path, paths: &[String]) {
 }
 
 /// Whether `e` is [`Pending::create`]'s refusal of an id another run already holds.
-pub fn is_taken(e: &anyhow::Error) -> bool {
+pub(crate) fn is_taken(e: &anyhow::Error) -> bool {
     e.chain().any(|c| {
         c.downcast_ref::<std::io::Error>()
             .is_some_and(|io| io.kind() == std::io::ErrorKind::AlreadyExists)
@@ -239,7 +239,7 @@ pub fn is_taken(e: &anyhow::Error) -> bool {
 /// A marker left by a run that is no longer going (its lock is free), held locked while its
 /// prefix is swept.
 #[derive(Debug)]
-pub struct Stale {
+pub(crate) struct Stale {
     pub marker: Marker,
     pending: Pending,
 }
@@ -248,7 +248,7 @@ impl Stale {
     /// The prefix is gone: remove the marker, and the run file its run never finished
     /// (`runs/<id>.oprobe.tmp`): no run is writing it, and nothing else would remove it
     /// (9.10 E5: a killed run's stayed for good, unseen by `show --list`).
-    pub fn finish(self) {
+    pub(crate) fn finish(self) {
         if let (Some(pending), Some(id)) = (
             self.pending.path.parent(),
             self.pending.path.file_name().and_then(|n| n.to_str()),
@@ -274,7 +274,7 @@ fn young(file: &std::fs::File) -> bool {
         .is_some_and(|age| age < std::time::Duration::from_secs(60))
 }
 
-pub fn stale(dir: &Path, target: &str, own: &str) -> Vec<Stale> {
+pub(crate) fn stale(dir: &Path, target: &str, own: &str) -> Vec<Stale> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };

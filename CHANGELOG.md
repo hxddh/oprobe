@@ -4,6 +4,239 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## v10.0.0 — 2026-12-09
+
+The plan is `docs/design/v10.md`. 10.0 is built on OpenDAL 0.60. It reads no data of 9.x:
+stored 9.x runs are viewed with 9.x.
+
+### Changed (breaking)
+
+- **OpenDAL 0.60.** oprobe-trace needs OpenDAL 0.60, Rust 1.95 (OpenDAL 0.60's own minimum) and,
+  for `otel`, `opentelemetry` 0.33 (the version OpenDAL 0.60's metrics layer uses).
+- **The formats are `/10`:** `oprobe.run/10`, `oprobe.report/10`, `oprobe.prove/10`,
+  `oprobe.events/10` and `oprobe.trace/10`. Files of 9.x are refused with a hint. `op.toml`
+  stays `oprobe.operator/6`.
+- **`layers.cache` is OpenDAL's `CacheLayer`** over the `foyer` service (9.x: the deprecated
+  `FoyerLayer`). A read caches the aligned 1 MiB chunks it touches instead of the whole object,
+  only objects with an identity (an etag, a version, or a modification time with a length) are
+  cached, and cached metadata is trusted for a minute. So small ranges of large objects are now
+  a cache to propose: `repeated_reads` no longer turns them into advice, and `prove` refuses a
+  cache only when one object read is above its 1 GiB ceiling. The versioned-bucket stale read
+  of 9.x's cache is gone. The generated Rust builds `CacheLayer::new(Operator::new(Foyer..))`
+  and calls `opendal::install_default()` (the registry and the executor).
+
+- **The SLA is gone.** `verdict.problems` (fixed checks: corrupted data, errors over 1 %, no
+  operation, a stalled open loop) replaces `report.sla`, `verdict.sla`, the `sla.*` keys and
+  `--fail-on`.
+- **Shares are ratios (0–1):** every `*_pct` field is now `*_ratio`; the cost-model leftovers
+  (`monthly_usd`) are removed.
+- **A prove trial ends at its window.** An operation still in flight at the deadline is cut and
+  its latency is censored there (a lower bound), in both arms, instead of the trial waiting for
+  it. `summary.censored_ops_count` and `trials[].censored_ops_count` count them; a censored p99
+  prints as "≥". The requests a cut operation made still count. The warmup ends at its deadline
+  too (draining its retry backoffs took most of a trial's overhead); the measured window then
+  waits for the cut writes' aborts and about one service time, so what the cut left at the
+  service does not throttle it.
+- **`trade_off` verdict:** an improvement whose other performance metric (goodput on a p99
+  objective, the p99 on a goodput one) regresses beyond its own interval is a `trade_off`, with a
+  note naming the cost. 9.12 called a rate cap "improved on p99 −78 %" while goodput fell 22 %.
+  A proof whose objective decides while the other metric still leans worse, undecided, runs on
+  until it can tell.
+
+- **`run -o json` prints the brief.** Each run carries `brief` (the target, the verdict, the key
+  numbers, every finding with its remedy path and its next step as argv) instead of the whole
+  report; `--detail` adds the report (`run --detail` is new; in text it prints the whole profile).
+  The report of a stored run is `oprobe show RUN -o json`. The schemas that carry a report
+  (`run`, `show`, `events`) refer to `report.json` (`{"$ref": "report.json"}`, against their
+  `$id`) instead of embedding it: `schemas/` shrinks from 612 KB to 270 KB.
+
+### Added
+
+- **`layers.aimd`:** OpenDAL 0.60's `AimdLayer`, request rates that follow the service's 429s
+  and 503s, with `max_rate`, `min_rate`, `additive_increment` and `burst` (OpenDAL's defaults).
+  It is a layer to prove with `--with layers.aimd=on`, for a quota that moves; no finding
+  proposes it (see "Evaluated and not taken").
+- **The app's case model.** A finding is the unit of work: a run's case goes found → proved →
+  saved → verified → observed in production, or not holding. Core derives it from the run's
+  findings, its newest prove and a case record (`runs/<id>.case.json`: where `prove --save` or
+  the app's Save put the change, the run that verified it, a production trace that observed it).
+  The sidebar shows each run's case, Profile a case line with its next step, and `show` (text
+  and JSON) and `show --list` carry `case`.
+
+- **Verify in production.** The app's *Observe a Production Trace…* (`App::observe`) marks a
+  verified case observed in production by an oprobe-trace file taken after the deploy: the
+  trace's objective against the run's, with no interval.
+
+- **`run --prove`: the loop in one command.** The run, then the proof of its first provable
+  finding's remedy and the diff: in a terminal one after the other, in JSON one document (the
+  run set's new `prove`). The exit code is the proof's. In a terminal, a plain `run` with a
+  provable finding asks "prove it now? [Y/n]" after the brief.
+
+- **The loop has an end.** A run of a proven operator, on the proof's workload, says "verified:
+  matches the proof" (or how far short it fell) and suggests no further prove; `-o json` gives the
+  run's `verified`.
+
+- **Typed output for agents:** a prove's JSON carries its `lead` sentence and the change as
+  `settings` (`[{path, value}]`, numbers and booleans typed; until now the value lived only in
+  strings of Rust and TOML), and every `next` step carries its `argv`.
+
+### Changed
+
+- **`--dry-run` checks access.** Besides the plan, it sends the requests a run opens with (the
+  endpoint and its protocol; list one key; write and delete a 1-byte probe under the run prefix,
+  none with `--read-only`) and reports them (`plans[].access`). A target that refuses exits with
+  the error the run would fail with. 9.x planned an unreachable endpoint as cheerfully as a good
+  one.
+- **A first run on real storage has a time budget.** With no budget given (flag or config), the
+  first run on a target never measured gets `--max-duration` of twice the plan's ETA, at least a
+  minute more, and a warning that says so. A run that hangs or uploads far slower than planned
+  stops before it costs much.
+- **Plain words first.** A prove leads with one sentence: "Set `layers.concurrent_limit.http = 8`:
+  p99 ≥ 252ms → 64.0ms, goodput unchanged, high confidence." The interval, pairs, noise, sizing,
+  secondary metrics and notes moved behind the new `prove --detail` (and `show PROVE_ID`). A
+  companion setting the operator already has (`layers.retry.jitter` when it is on) is no longer
+  part of the change.
+- **Ctrl-C keeps what the run is sure of.** An interrupted run with a second or more of its window
+  keeps its medium- and high-confidence findings, and `prove` takes it, as a budget-stopped run
+  already did. 9.x discarded a 4.8 s run of 4 818 operations as `invalid_run`. A partial run of
+  either kind drops its low-confidence leads, which needed the rest of the window. A shorter run,
+  or one a fatal error ended, still leads with `invalid_run`.
+- **A budget too small is refused upfront**, with the size it needs: a `--max-duration` shorter
+  than the warmup and a second of the window, or a dataset whose upload alone would spend
+  `--max-requests`. 9.x started the run and saved a partial one too short to judge.
+- **One dataset per prove:** the first trial generates it under the prove's own prefix and every
+  later trial reads it; the prove deletes it when it ends (a killed prove's is swept by the next
+  run against the target).
+- **1 s trials, up to 12 pairs:** `prove` defaults to `--trial 1s` and `--pairs 12` (were 2 s and
+  6). A trial now costs about its window plus 0.5 s, so the same budget buys twice the pairs, and
+  a close call decides instead of ending `inconclusive`.
+- **One baseline:** when the run's slowest operations outlived a trial, the prove says why its A
+  trials show a shorter tail and fewer errors than the run (a note names the run's p99, its
+  longest operation and the errors that came after a trial's window), instead of disagreeing
+  silently.
+- **Sizing tolerates chance:** a trial is over `--max-throttle` only beyond chance (z > 2), as
+  the verdict judges it: 3 throttled answers in 1 300 no longer refuse a cap at the limit.
+- **Fit-first sizing:** a fitted in-flight, rate or bandwidth limit is tested with one step above
+  it (2 trials) instead of a bracket search (5–6); a fit that proves too high falls back to the
+  search.
+- **Internals:** one field registry for `--set`, the app's editor and the diff; one stats kernel
+  for every quantile; oprobe-core's public surface cut from 1444 to 543 items.
+
+### Fixed
+
+- **`TailCutLayer` acts from its first samples.** OpenDAL 0.59 ignored every latency of the
+  layer's first 10 s, and 9.10–9.12 warmed every run and trial with the layer up for 11.5 s past
+  that blind start, judged its stragglers only after it and warned about it. 0.60 counts them
+  from the start: the warm-up is 2 s (the layer's first 32 samples), and the blind-start model
+  is gone from the findings, the simulator and the warnings. A proof of `tail_cut` is about
+  10 s shorter per cold trial.
+- **A retry's backoff works under oprobe's executor.** oprobe-trace's scope-propagating executor
+  forwarded only `execute`: OpenDAL 0.60 asks the executor for timers, and every retry failed
+  with "RetryLayer requires an executor with a timer". It forwards `try_execute` and `sleep` now.
+- **A coalesced cache read is a miss.** `CacheLayer` fills a chunk on a task carrying the
+  reader's scope, and a second reader of that chunk waits for the fill; the waiter read as a
+  hit. A fetch in a lookup's own scope now holds its key in flight, as an adopted one did.
+- **Errors that follow no load no longer overturn a proof by chance.** The gate that makes a
+  verdict inconclusive when the changed operator throttles (or fails) more than the current one
+  took a difference beyond z = 2 as the change's doing: on `lab://noisy` (random 503s) the
+  baseline's 1.37 % against the candidate's 3.02 % (both average 3 %) overturned an
+  `improved` in CI, about one prove in 40. It asks z > 3 now (one in 700).
+- **A run stored as the app starts shows.** The app took its first fingerprint of the run store
+  on its first one-second tick, after it had listed the runs: a run the CLI stored in between
+  was taken into the fingerprint and never listed until the next change. The fingerprint is
+  taken before the first listing now.
+- **The app's 9.x defects.** Prove shows core's plan and ETA before its first trial (a new
+  `estimate` event) and its progress against them, not "0 trials finished" for 40 s; the run
+  store is watched, so runs the CLI makes appear without a restart; Compare orders by time
+  (newest first made a fix read +3864 %); Verify stays offered on a saved case after a later
+  notice. In Chinese the headline and each finding's meaning are Chinese. The terminal app gets
+  Alt+1/2 for its pages and keyboard drill in the heatmap.
+
+- **`hung_requests` proves its timeout.** A cut request is now retried at once
+  (`layers.retry.min_delay` beside `layers.timeout.io`): OpenDAL's first backoff, 1 s, held a
+  worker as long as the hang, and the timeout alone could not show a gain. `lab://hang` (one GET
+  in 100 stalls 2.5 s mid-body) proves it in a convergence test; its trials last twice the
+  longest hang, so that the baseline pays the hang in full instead of being cut at the window.
+
+- **A timeout set too short is named.** When most failures are the operator's own
+  `TimeoutLayer` cutting requests the service was still answering, `errors` names
+  `layers.timeout.io` (or `layers.timeout.op`, whichever is shorter) and says the timeout cut
+  them; prove sizes it upward from the one that fired. 9.x called a 4 ms I/O timeout against a
+  5 ms service lost connections and said "fix credentials, permissions". `invalid_run` no
+  longer mentions the SLA that 10.0 removed.
+- **Retries that are missing or run out are named.** When most failed operations are transient
+  failures (5xx, lost connections) that no retry recovered, `errors` names `layers.retry` (no
+  RetryLayer) or `layers.retry.max_times` (attempts ran out; prove sizes it). A reset the retries
+  gave up on, which OpenDAL marks permanent, counts as transient. 10.0 said "fix credentials,
+  permissions" of a flaky service behind `max_times = 0`.
+- **Presets `lake` and `dataset`.** `lake` is a table in a lake: parquet scans that read the
+  footer by suffix range, manifest stats and small manifest reads. `dataset` is a training scan:
+  whole reads of medium files, every file once per epoch in a shuffled order. The order is the new
+  access `shuffle` (`--set access=shuffle`), which `dataset` uses unless another access is given.
+- **A large write sent as one PUT is named.** Writes of 16 MiB or more that go up in one request,
+  most of whose time is the upload, are a `slow_multipart` that names `write.chunk` (with
+  `write.concurrent`): prove splits the write into parts, four at once, and sizes the part.
+  Proved on `lab://uplink` with 32 MiB single PUTs.
+- **New finding `metadata_cost`: requests that carry no data.** Listings that walk more pages
+  than the service needs name `list.limit` (prove returns it to the service's own page); reads
+  that stat each object before reading it are named as the application's to change (a suffix
+  range, a known length), not a layer. `list.limit` is a new `[list]` section of the operator
+  (`lister_with().limit()`), and the `list_paged` operation is gone: `list` pages by
+  `list.limit`. The new `lab://listing` (a list page costs 25 ms more than a GET) proves it.
+  Recursive against per-directory walks (planned) was not added: it changes what a listing
+  returns, so it is the application's choice, not a setting to size.
+- **A service that closes its connections is named, not blamed on the client.** When keep-alive
+  is on but most requests still open a connection, far more than were ever in flight,
+  `cold_connections` says the service (or a proxy in front of it) closes them, which is not a
+  layer, and `prove` refuses it. 10.0 named `http.version`, a remedy that would not hold a
+  connection the server drops. The new `lab://churn` (`Connection: close` after every response)
+  proves it in a convergence test. `http.pool_idle_timeout` and `http.pool_max_idle` (planned)
+  were not added: the client's pool keeps idle connections without limit for 90 s, longer than a
+  run, so only the service churns them.
+- **Counted findings stand beside a busy client.** `cold_connections` (when fewer than 80 % of
+  requests reused a connection) and `repeated_reads` count requests rather than time them, so a
+  saturated client no longer drops them. An operator with keep-alive off found only
+  `client_bound`, at 0 % reuse: opening a connection per request was what kept the client busy.
+- **Prove's default trial holds the run's operations.** Without `--trial`, a trial lasts long
+  enough for four operations at the run's median latency (within the run's own duration), with a
+  note. On a link that takes a second per 32 MiB write, the 1 s default finished no operation and
+  the prove judged nothing.
+- **Convergence for every remedy so far:** `http.keep_alive` (keep-alive off on the new
+  `lab://dial`, where every new connection costs a 20 ms handshake),
+  `layers.cache` (Zipf reads of small objects), `write.concurrent` (the new `lab://uplink`:
+  every upload stream is read at 32 MiB/s) and `read.gap` (column chunks 2 MiB apart) are now
+  proved end to end, like the rest.
+
+- **An in-flight cap through a change in service time:** the request-rate check that tells a
+  token bucket from a cap used the run's mean service time, so a cap whose service sped up
+  (a macOS runner stalled for the first 1.3 s) "served more than the cap carries" and was
+  refuted for a limit that "changed from ≈256 to ≈1357 requests/s". The check now applies
+  Little's law within each window, with the service times of the requests served there.
+
+- **Serial ranges beside a lagging client:** a scheduling lag just over the saturation threshold
+  (5.38 ms at 9 % CPU on macOS CI) dropped `small_ranges` whose first bytes took about 20 ms. It
+  stands now while the lag is below half its mean time to first byte.
+
+### Evaluated and not taken
+
+- **AIMD as the remedy for `rate_limit`.** On `lab://ratelimit` (a fixed 100 requests/s),
+  `AimdLayer` with OpenDAL's defaults ran at 33 operations/s with p99 ≥ 728 ms in 1 s trials and
+  38/s with p99 ≥ 1.06 s in 5 s trials, where the sized `concurrent_limit.http = 1` ran at 71/s
+  with p99 ≥ 228 ms: halving on every throttled second takes the rate well below the bucket.
+  The sized cap stays the remedy; `layers.aimd` is there for a quota that moves.
+- **Hedging (`HedgeLayer`) against `tail_cut`.** 400 reads with a 2 s straggler every 20th: no
+  layer 40.2 s (p99 2.0 s); `tail_cut` 3.2 s (p99 55 ms); a hedge after 50 ms 1.3 s (p99 53 ms;
+  it also catches the stragglers before tail-cut's 32 samples); after 200 ms 4.4 s (p99 203 ms).
+  A hedge is as good only with its fixed delay set by hand to what tail-cut learns (OpenDAL's
+  default is 5 s), and it covers reads and stats, not writes. `tail_cut` stays the remedy.
+- **`layers.concurrent_limit.{read,write,list}`:** no finding detects reads that starve writes,
+  and a field no finding proposes is not added (one finding, one remedy).
+- **Sizing batch deletes by the service's `batch_max_operations`:** OpenDAL 0.59 ignores the option
+  (deprecated). S3 batches up to 1 000 keys a request by default, the most it accepts, so there is
+  nothing to size. A workload that deletes one key a request is the application's to change (one
+  `Deleter` for many keys), not a layer.
+- **`http.pool_idle_timeout`, `http.pool_max_idle`, `list.recursive`:** see the findings above.
+
 ## v9.12.0 — 2026-12-03
 
 `docs/design/v10-plan.md`: the evaluation of oprobe 10 and of what the dependencies now offer. 9.12

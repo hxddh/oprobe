@@ -57,6 +57,7 @@ async fn exercise(t: OperatorSpec, expect_put: Api) {
                 max_ops: None,
                 rate: None,
                 trace_slow_ops: true,
+                censor_at_end: false,
             },
             None,
         )

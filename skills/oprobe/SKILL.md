@@ -1,6 +1,6 @@
 ---
 name: oprobe
-description: Profile an Apache OpenDAL operator (S3, GCS, Azure Blob, R2, MinIO, OSS, COS, B2, fs) with the oprobe CLI - what it does on the wire, which OpenDAL layer fixes it, and an A/B test that proves the fix. Use when asked why an OpenDAL-based service reads or writes storage slowly, which layer or option to change (ConcurrentLimitLayer, RetryLayer, TimeoutLayer, TailCutLayer, ThrottleLayer, FoyerLayer, read/write chunking, HTTP settings), or to open a .oprobe profile. Safe by default - plan first, run with budgets, never write without permission.
+description: Profile an Apache OpenDAL operator (S3, GCS, Azure Blob, R2, MinIO, OSS, COS, B2, fs) with the oprobe CLI - what it does on the wire, which OpenDAL layer fixes it, and an A/B test that proves the fix. Use when asked why an OpenDAL-based service reads or writes storage slowly, which layer or option to change (ConcurrentLimitLayer, RetryLayer, TimeoutLayer, TailCutLayer, ThrottleLayer, CacheLayer, read/write chunking, HTTP settings), or to open a .oprobe profile. Safe by default - plan first, run with budgets, never write without permission.
 ---
 
 # oprobe
@@ -18,11 +18,16 @@ repository's `schemas/` (`run`, `plan`, `report`, `prove`, `prove-plan`, `show`,
    objects under `<prefix>/oprobe-run-<id>/` and deletes them. Without permission use
    `--existing PREFIX` (read-only, existing objects), `lab://SCENARIO` or `memory://`.
 2. **Plan first**: `oprobe run OPERATOR --dry-run -o json` shows requests, bytes, objects written
-   and deleted, and the ETA. Tell the user before anything non-trivial.
+   and deleted, and the ETA, and checks access (`plans[].access`: list, write + delete of a
+   1-byte probe; a refused check exits non-zero with `access.error`). Tell the user before
+   anything non-trivial.
 3. **Always set budgets** on real storage: `--max-requests`, `--max-bytes`, `--max-duration`
    (exit 4, `safety.budget_exceeded`; the partial run is saved). For `prove`, `--max-duration`
-   is the wall-time budget of the whole proof.
+   is the wall-time budget of the whole proof. Without one, a first run on a target gets only
+   a time budget (twice the plan's ETA).
 4. **Parse JSON, not text**: `-o json`. Branch on exit codes and `error.code`, never on prose.
+   A run prints `runs[].brief`: `verdict`, `numbers`, and `findings[]` with `remedy.path` and
+   `next.argv` (run it as is). `--detail` adds the full `report`.
 5. Never pass credentials in arguments: they come from the environment (`AWS_*`,
    `GOOGLE_APPLICATION_CREDENTIALS`, `AZURE_STORAGE_*`) or from `[options]` in an operator file
    that references `${ENV_VARS}`.
@@ -42,6 +47,7 @@ oprobe show last --by stage -o json                   # where the time went, per
 oprobe show last --since 3s --until 8s -o json        # one time range (`range`), from the rows
 oprobe prove last throttling --objective p99 --max-duration 5m -o json   # findings[].remedy.next
 oprobe prove last --with layers.tail_cut=on --objective p99 -o json   # a change of your own
+oprobe run lab://throttle --prove -o json              # run, then prove its remedy: `prove` beside `runs`
 oprobe show --list -o json                            # history (prove trials hidden)
 oprobe show prod.oprobe -o json                       # a profile written by oprobe-trace
 ```
@@ -49,14 +55,14 @@ oprobe show prod.oprobe -o json                       # a profile written by opr
 `OPERATOR` is a URL (`s3://bucket/prefix`, `gcs://…`, `azblob://…`, `fs:///path`, `memory://`,
 `lab://demo`), an operator file (`op.toml`: `url`, `[options]`, `[layers]`, `[read]`, `[write]`,
 `[http]`) or a name from the config file's `[operators.NAME]`. Several operators in one `run`
-race on the same workload. Workload: `--preset small-files|large-objects|range-reads|list-stat`,
+race on the same workload. Workload: `--preset small-files|large-objects|range-reads|list-stat|lake|dataset`,
 `-c`, `-d`, `--objects`, `--object-size`, `--rate`, `--seed`, `--existing PREFIX`.
 
 `RUN` is a run id, an id prefix, `last`, `last~N` or a run's `.oprobe` file.
 
 ## Reading results
 
-- `run` / `show` (`oprobe.report/7`): `verdict.level` (`ok`, `review`, `attention`,
+- `run` / `show` (`oprobe.report/10`): `verdict.level` (`ok`, `review`, `attention`,
   `critical`) and `verdict.headline`; `findings[]` with `code`, `severity`, `cause`, `evidence`
   (numbers, operation ids, time windows) and `remedy`: `remedy.path` (the `op.toml` path it
   changes; absent when it is not a layer), `remedy.with` (paths changed with it), `remedy.text`
@@ -66,15 +72,18 @@ race on the same workload. Workload: `--preset small-files|large-objects|range-r
   429/503), `rate_limit` → `layers.concurrent_limit.http`, `key_limit` → key layout
   (advice), `bandwidth_cap` → `layers.throttle.bandwidth` (writes; on reads not a layer),
   `tail_stragglers` → `layers.tail_cut`,
-  `hung_requests` → `layers.timeout.io`, `small_ranges` → `read.gap` / `read.concurrent`,
+  `hung_requests` → `layers.timeout.io` (with a short `layers.retry.min_delay`), `small_ranges` → `read.gap` / `read.concurrent`,
   `slow_multipart` → `write.chunk` / `write.concurrent`, `repeated_reads` → `layers.cache`,
+  `metadata_cost` → `list.limit` (a stat before each read: the application's, not a layer),
   `cold_connections` → `http.keep_alive` / `http.version`, `client_bound` → none (the client is
   the bottleneck); also `errors` (→ `layers.retry.min_delay` + `layers.retry.jitter` when retries
   recovered the failures, raise `layers.throttle.burst` when ThrottleLayer refused writes larger
   than it, else none) and `invalid_run`.
-- `prove` (`oprobe.prove/9`): `verdict` (`improved`, `worse`, `inconclusive`), `objective`,
+- `prove` (`oprobe.prove/10`): `verdict` (`improved`, `trade_off`, `worse`, `inconclusive`), `objective`,
   `objective_delta` (estimate with interval), `pairs_count`, `secondary[]` (shown, never
-  decisive) and `diff` with the change as `rust` and `toml`. Hand the user the diff only when
+  decisive), `lead` (the result in one sentence), `settings` (the change typed:
+  `[{path, value}]`) and `diff` with the change as `rust` and `toml`. Every result's `next[]`
+  gives each step as `cli` and as `argv`. Hand the user the diff only when
   `verdict` is `improved`: otherwise the change is not proven (the text says so, and the JSON
   keeps the diff for reference). `--objective` defaults to the finding's own (p99 for
   `throttling` and `rate_limit`, goodput otherwise).
@@ -89,7 +98,7 @@ shared storage varies from run to run, so gate on it only with care. Two pattern
 ```sh
 # Stop when the profile is critical.
 oprobe run s3://bucket/bench --existing data/ --max-requests 20000 -o json \
-  | jq -e '.runs[0].report.verdict.level != "critical"'
+  | jq -e '.runs[0].brief.verdict.level != "critical"'
 # Stop when the change is worse: prove exits 3 (inconclusive and improved exit 0).
 oprobe prove last --with layers.retry.max_times=5 --max-duration 5m -o json > prove.json
 ```

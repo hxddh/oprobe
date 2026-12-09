@@ -24,6 +24,7 @@
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+use opendal::Hints;
 use opendal::raw::oio;
 use opendal::raw::{
     Layer, OpCompose, OpCopy, OpCreateDir, OpList, OpPresign, OpRead, OpRename, OpRestore, OpStat,
@@ -94,7 +95,7 @@ impl Shields {
 
 /// Puts [`ShieldWriter`]s beneath the layers stacked after it.
 #[derive(Clone)]
-pub struct AbortShieldLayer {
+pub(crate) struct AbortShieldLayer {
     shields: Arc<Shields>,
 }
 
@@ -144,6 +145,10 @@ impl Service for ShieldService {
 
     fn capability(&self) -> Capability {
         self.inner.capability()
+    }
+
+    fn hints(&self) -> Hints {
+        self.inner.hints()
     }
 
     async fn create_dir(
@@ -391,7 +396,7 @@ impl Slot {
 
 /// A writer whose abort no layer above can cut, and which the session can abort while it
 /// waits between two calls ([`Shields::abort_idle`]).
-pub struct ShieldWriter {
+pub(crate) struct ShieldWriter {
     slot: Arc<Slot>,
 }
 

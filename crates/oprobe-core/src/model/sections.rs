@@ -29,12 +29,12 @@ pub struct ScheduleStats {
 
 /// Missed-arrival share above which capacity advice is suppressed and `schedule_backlog`
 /// explains the backlog (design v5 §3).
-pub const SCHEDULE_BACKLOG_RATIO: f64 = 0.01;
+pub(crate) const SCHEDULE_BACKLOG_RATIO: f64 = 0.01;
 
 impl ScheduleStats {
     /// The schedule of a run: open-loop arrivals (intended, missed, the schedule stage), or a
     /// closed-loop run (`open_loop: false`: subject to coordinated omission).
-    pub fn from_open_loop(o: Option<&OpenLoopStats>, window_s: f64) -> Self {
+    pub(crate) fn from_open_loop(o: Option<&OpenLoopStats>, window_s: f64) -> Self {
         let Some(o) = o else {
             return Self::default();
         };
@@ -65,7 +65,8 @@ impl ScheduleStats {
 
     /// More than [`SCHEDULE_BACKLOG_RATIO`] of the arrivals never started: the latency tail
     /// holds censored values and the throughput is what the client managed, not the target.
-    pub fn backlogged(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn backlogged(&self) -> bool {
         self.open_loop && self.missed_arrivals_ratio > SCHEDULE_BACKLOG_RATIO
     }
 }
@@ -120,7 +121,7 @@ pub struct Dimensions {
 
 impl Dimensions {
     /// The report form of the recorder's dimension aggregates.
-    pub fn from_stats(d: Option<&crate::trace::dims::DimensionStats>) -> Self {
+    pub(crate) fn from_stats(d: Option<&crate::trace::dims::DimensionStats>) -> Self {
         let Some(d) = d else {
             return Self::default();
         };
@@ -186,7 +187,7 @@ pub struct Sampling {
 
 impl Sampling {
     /// What the whole-operation sampler kept.
-    pub fn from_stats(s: &crate::trace::SamplingStats) -> Self {
+    pub(crate) fn from_stats(s: &crate::trace::SamplingStats) -> Self {
         Self {
             kept_ops_count: s.kept_ops,
             seen_ops_count: s.seen_ops,
@@ -228,7 +229,7 @@ pub struct SelfStats {
 
 impl SelfStats {
     /// What 4.x measured (process CPU and peak RSS).
-    pub fn from_process(p: &ClientStats) -> Self {
+    pub(crate) fn from_process(p: &ClientStats) -> Self {
         Self {
             process: p.clone(),
             rss_peak_bytes: (p.rss_mib > 0.0).then_some((p.rss_mib * 1024.0 * 1024.0) as u64),
@@ -237,7 +238,10 @@ impl SelfStats {
     }
 
     /// The process stats plus what the self probe measured over the window.
-    pub fn from_observation(p: &ClientStats, o: Option<&crate::trace::SelfObservation>) -> Self {
+    pub(crate) fn from_observation(
+        p: &ClientStats,
+        o: Option<&crate::trace::SelfObservation>,
+    ) -> Self {
         let mut s = Self::from_process(p);
         let Some(o) = o else {
             return s;

@@ -41,7 +41,7 @@ pub struct Defaults {
 
 impl Defaults {
     /// Check every value with the parsers flags use (`crate::input`).
-    pub fn validate(&self) -> std::result::Result<(), OprobeError> {
+    pub(crate) fn validate(&self) -> std::result::Result<(), OprobeError> {
         if let Some(o) = &self.output
             && crate::output::OutputFormat::parse(o).is_none()
         {
@@ -87,12 +87,12 @@ pub struct BudgetDefaults {
 }
 
 impl BudgetDefaults {
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self == &Self::default()
     }
 
     /// Fill the budgets `b` leaves unset from these defaults.
-    pub fn apply(&self, b: &mut crate::guard::Budgets) -> Result<()> {
+    pub(crate) fn apply(&self, b: &mut crate::guard::Budgets) -> Result<()> {
         let bad = |k: &str, e: anyhow::Error| -> anyhow::Error {
             OprobeError::new(
                 ErrorCode::ConfigInvalid,
@@ -137,7 +137,7 @@ pub struct ConfigFile {
 
 /// The hint of a config file that does not parse (not the operator file's: 9.3.3 said "The
 /// operator file is not valid" of the config file).
-pub const CONFIG_HINT: &str =
+pub(crate) const CONFIG_HINT: &str =
     "fix the key named above; docs/operator.md (\"The config file\") lists the config file's keys";
 
 impl ConfigFile {
@@ -178,13 +178,14 @@ impl ConfigFile {
         Ok(cfg)
     }
 
-    pub fn save(&self, path: &Path) -> Result<()> {
+    #[cfg(test)]
+    pub(crate) fn save(&self, path: &Path) -> Result<()> {
         let text = toml::to_string_pretty(self).context("cannot serialize the config")?;
         super::atomic_write(path, text.as_bytes())
     }
 
     /// A configured operator by name.
-    pub fn operator(&self, name: &str) -> Option<&OperatorSpec> {
+    pub(crate) fn operator(&self, name: &str) -> Option<&OperatorSpec> {
         self.operators.get(name)
     }
 }

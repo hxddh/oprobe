@@ -20,13 +20,13 @@ pub mod exit {
     /// Runtime failure: auth, network, storage, internal.
     pub const RUNTIME: u8 = 1;
     /// Usage or configuration error.
-    pub const USAGE: u8 = 2;
+    pub(crate) const USAGE: u8 = 2;
     /// The change is worse on the objective (`prove` refuted it).
-    pub const GATE: u8 = 3;
+    pub(crate) const GATE: u8 = 3;
     /// A budget stopped the run.
     pub const BUDGET: u8 = 4;
     /// A safety rail refused the command.
-    pub const SAFETY: u8 = 5;
+    pub(crate) const SAFETY: u8 = 5;
     /// Interrupted (Ctrl-C).
     pub const INTERRUPTED: u8 = 130;
 }
@@ -41,9 +41,10 @@ macro_rules! codes {
 
         impl ErrorCode {
             /// Every code, in contract order.
-            pub const ALL: &'static [ErrorCode] = &[$(ErrorCode::$variant),*];
+            #[cfg(test)]
+            pub(crate) const ALL: &'static [ErrorCode] = &[$(ErrorCode::$variant),*];
 
-            pub fn as_str(self) -> &'static str {
+            pub(crate) fn as_str(self) -> &'static str {
                 match self { $(ErrorCode::$variant => $s,)* }
             }
 
@@ -53,11 +54,11 @@ macro_rules! codes {
             }
 
             /// Whether retrying the same command later may succeed.
-            pub fn retryable(self) -> bool {
+            pub(crate) fn retryable(self) -> bool {
                 match self { $(ErrorCode::$variant => $retry,)* }
             }
 
-            pub fn parse(s: &str) -> Option<Self> {
+            pub(crate) fn parse(s: &str) -> Option<Self> {
                 match s { $($s => Some(ErrorCode::$variant),)* _ => None }
             }
         }
@@ -96,7 +97,7 @@ impl fmt::Display for ErrorCode {
 
 impl ErrorCode {
     /// The code of an operation that failed with error class `class` (`engine::ops::error_class`).
-    pub fn from_class(class: &str) -> Self {
+    pub(crate) fn from_class(class: &str) -> Self {
         match class {
             "rate_limited" => Self::StorageThrottled,
             "permission_denied" => Self::AuthDenied,
@@ -109,24 +110,12 @@ impl ErrorCode {
         }
     }
 
-    /// The code of a backend request answered with HTTP `status` (0: no response).
-    pub fn from_status(status: u16) -> Option<Self> {
-        match status {
-            0 => Some(Self::NetUnreachable),
-            429 | 503 => Some(Self::StorageThrottled),
-            401 | 403 => Some(Self::AuthDenied),
-            404 => Some(Self::StorageNotFound),
-            400..=499 => Some(Self::Internal),
-            500..=599 => Some(Self::Internal),
-            _ => None,
-        }
-    }
-
     /// The code of a non-storage HTTP API (GitHub releases, an OTLP collector) answering
     /// `status`: rate limits (429, or 403 with an exhausted quota) are `net.rate_limited`,
     /// anything else `net.http`. Never `storage.*` or `auth.*`: the storage target's
     /// credentials are not involved (design v4 §8).
-    pub fn from_api_status(status: u16, rate_limited: bool) -> Self {
+    #[cfg(test)]
+    pub(crate) fn from_api_status(status: u16, rate_limited: bool) -> Self {
         match status {
             0 => Self::NetUnreachable,
             429 => Self::NetRateLimited,
@@ -138,7 +127,7 @@ impl ErrorCode {
     /// Documentation anchor for the code.
     /// The troubleshooting section of this code, as this version shipped it (pinned to the
     /// version tag, like the glossary).
-    pub fn docs(self) -> String {
+    pub(crate) fn docs(self) -> String {
         crate::util::docs_url(&format!(
             "docs/troubleshooting.md#{}",
             self.as_str().replace('.', "-")
@@ -163,7 +152,7 @@ pub struct ErrorBody {
 }
 
 impl ErrorBody {
-    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: ErrorCode, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
@@ -193,7 +182,7 @@ impl ErrorBody {
         self
     }
 
-    pub fn exit_code(&self) -> u8 {
+    pub(crate) fn exit_code(&self) -> u8 {
         self.code.exit_code()
     }
 }
@@ -225,7 +214,7 @@ impl OprobeError {
         self
     }
 
-    pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
+    pub(crate) fn with_detail(mut self, detail: impl Into<String>) -> Self {
         self.detail = Some(detail.into());
         self
     }
@@ -254,24 +243,6 @@ macro_rules! fail {
     };
 }
 
-/// Attach a classification to any fallible result.
-pub trait Classify<T> {
-    fn code(self, code: ErrorCode) -> anyhow::Result<T>;
-}
-
-impl<T, E: Into<anyhow::Error>> Classify<T> for Result<T, E> {
-    fn code(self, code: ErrorCode) -> anyhow::Result<T> {
-        self.map_err(|e| {
-            let e: anyhow::Error = e.into();
-            if e.downcast_ref::<OprobeError>().is_some() {
-                return e;
-            }
-            let msg = format!("{e:#}");
-            anyhow::Error::new(OprobeError::new(code, msg))
-        })
-    }
-}
-
 /// The value of XML element `tag` in `s` (`<Code>SlowDown</Code>`).
 fn xml_value<'a>(s: &'a str, tag: &str) -> Option<&'a str> {
     let open = format!("<{tag}>");
@@ -291,14 +262,14 @@ fn debug_field<'a>(s: &'a str, name: &str) -> Option<&'a str> {
 /// The provider's error code and message in an error chain (S3 and Azure XML bodies, OpenDAL's
 /// debug-printed service errors), as a short lead: what happened, then the code and message.
 /// `None` when the chain carries no provider code.
-pub fn provider_lead(chain: &str, code: ErrorCode) -> Option<String> {
+pub(crate) fn provider_lead(chain: &str, code: ErrorCode) -> Option<String> {
     let (what, rest) = provider_parts(chain, code)?;
     Some(format!("{what}: {rest}"))
 }
 
 /// [`provider_lead`] in two parts: what happened (`credentials rejected`) and the provider's
 /// code and message (`InvalidAccessKeyId: The AWS Access Key Id …`).
-pub fn provider_parts(chain: &str, code: ErrorCode) -> Option<(&'static str, String)> {
+pub(crate) fn provider_parts(chain: &str, code: ErrorCode) -> Option<(&'static str, String)> {
     let (pcode, pmsg) = match (xml_value(chain, "Code"), debug_field(chain, "code")) {
         (Some(c), _) => (c, xml_value(chain, "Message")),
         (None, Some(c)) => (c, debug_field(chain, "message")),
@@ -421,7 +392,7 @@ fn no_credentials(oe: &opendal::Error) -> bool {
 /// (`failed to load signing credential`, `no valid credential found`: OpenDAL raises these as
 /// `ConfigInvalid` or `Unexpected` depending on the service) are `auth.no_credentials`.
 /// `None` when the error says nothing more specific than "unexpected".
-pub fn opendal_code(oe: &opendal::Error) -> Option<ErrorCode> {
+pub(crate) fn opendal_code(oe: &opendal::Error) -> Option<ErrorCode> {
     use opendal::ErrorKind as K;
     let credential = no_credentials(oe);
     Some(match oe.kind() {

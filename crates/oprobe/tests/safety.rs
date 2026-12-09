@@ -276,7 +276,8 @@ async fn a_byte_budget_holds_inside_a_multipart_operation() {
 }
 
 /// Dataset preparation counts against the budgets (9.1 did not count it at all): a dataset
-/// the budget has no room for stops there, with exit 4 and nothing left behind.
+/// the budget has no room for is refused before its upload starts (10.0 P2.2: 9.x uploaded
+/// until the budget stopped it), with exit 4, the size it needs and nothing left behind.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_budget_covers_the_dataset_upload() {
     let lab = lab(None).await;
@@ -301,14 +302,17 @@ async fn a_budget_covers_the_dataset_upload() {
     let e = measure(req)
         .await
         .err()
-        .expect("the budget stops the upload");
+        .expect("the budget refuses the upload");
     let c = oprobe::errors::classify(&e, "s3");
     assert_eq!(
         c.code,
         oprobe::errors::ErrorCode::SafetyBudgetExceeded,
         "{e:#}"
     );
-    assert_eq!(guard.usage().0, 12);
+    assert!(c.message.contains("needs 40 requests"), "{}", c.message);
+    // The preflight's probe, and no object of the dataset.
+    assert!(guard.usage().0 < 12, "{:?}", guard.usage());
+    assert_eq!(lab.multipart_counts().created, 0);
     assert_nothing_left(&lab);
 }
 
@@ -343,6 +347,7 @@ async fn large_conditional_and_metadata_writes_write_their_size() {
         max_ops: Some(24),
         rate: None,
         trace_slow_ops: false,
+        censor_at_end: false,
     };
     let snap = s.run(&knobs, &opts, None).await.unwrap();
     assert_eq!(snap.summary.failed_ops, 0, "{:?}", snap.resilience);
@@ -476,7 +481,7 @@ mod binary {
         c.env("OPROBE_DATA_DIR", home.join("data"))
             .env("OPROBE_CONFIG", home.join("config.toml"))
             .env_remove("OPROBE_OUTPUT")
-            .args(["run", "s3://bkt/x", "-d", "120s", "--warmup", "0s"])
+            .args(["run", "s3://bkt/x", "-d", "120s", "--set", "warmup=0s"])
             .args(["--objects", "8", "--object-size", "64KiB"])
             .args(["--set", &format!("options.endpoint={}", lab.endpoint_url)])
             .args(["--set", "http.proxy=none"])
@@ -1033,4 +1038,58 @@ fn a_persisted_dataset_is_reused_whatever_the_byte_budget() {
     let stderr = String::from_utf8_lossy(&o.stderr);
     assert!(!stderr.contains("does not fit the byte budget"), "{stderr}");
     assert_eq!(o.status.code(), Some(0), "{stderr}");
+}
+
+/// First contact: the first run on real storage with no budget given gets a duration budget
+/// (twice the plan's ETA, at least a minute more) and says so; the next run on that target, or
+/// a run with a budget of its own, does not.
+#[cfg(unix)]
+#[test]
+fn a_first_run_on_real_storage_gets_a_duration_budget() {
+    let rt = binary::runtime();
+    let lab = rt.block_on(lab(None));
+    let home = tempfile::tempdir().unwrap();
+    let cmd = |home: &std::path::Path| {
+        let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_oprobe"));
+        c.env("OPROBE_DATA_DIR", home.join("data"))
+            .env("OPROBE_CONFIG", home.join("config.toml"))
+            .env_remove("OPROBE_OUTPUT")
+            .args(["run", "s3://bkt/x", "-d", "300ms", "--set", "warmup=0s"])
+            .args(["--preset", "small-files", "--objects", "4", "-c", "2"])
+            .args(["--object-size", "16KiB", "-o", "json"])
+            .args(["--set", &format!("options.endpoint={}", lab.endpoint_url)])
+            .args(["--set", "http.proxy=none"])
+            .args(["--set", "options.region=us-east-1"])
+            .args(["--set", "options.access_key_id=x"])
+            .args(["--set", "options.secret_access_key=x"])
+            .stdin(std::process::Stdio::null());
+        c
+    };
+    let run = || cmd(home.path()).output().unwrap();
+    let o = run();
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert_eq!(o.status.code(), Some(0), "{out}\n{stderr}");
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let warnings = v["warnings"].to_string();
+    assert!(
+        warnings.contains("first run on s3://bkt") && warnings.contains("--max-duration"),
+        "{warnings}"
+    );
+    // A small run's ETA is about a second: the budget is the ETA plus a minute.
+    assert!(warnings.contains("--max-duration 6"), "{warnings}");
+    // The target is known now.
+    let o = run();
+    assert_eq!(o.status.code(), Some(0));
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert!(!v["warnings"].to_string().contains("first run"), "{v}");
+    // A budget given is the user's own, on a new target too.
+    let other = tempfile::tempdir().unwrap();
+    let o = cmd(other.path())
+        .args(["--max-requests", "100000"])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(0));
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert!(!v["warnings"].to_string().contains("first run"), "{v}");
 }

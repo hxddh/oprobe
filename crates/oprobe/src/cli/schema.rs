@@ -53,13 +53,13 @@ pub fn entries() -> Vec<Entry> {
     vec![
         Entry {
             name: "report",
-            description: "Report v7 (oprobe.report/7): the profile of one run, as `run -o json` and `show -o json` carry it",
+            description: "Report v7 (oprobe.report/10): the profile of one run, as `show -o json` and `run --detail -o json` carry it (the other schemas refer to it)",
             input: false,
             build: gen_for::<crate::model::Report>,
         },
         Entry {
             name: "run",
-            description: "The result of `oprobe run -o json` (and `demo`): one run per operator, each with its report, and the comparison when there are several; `oprobe show A B -o json` prints the same document",
+            description: "The result of `oprobe run -o json` (and `demo`): one run per operator, each with its brief (and its report with `--detail`), and the comparison when there are several; `oprobe show A B -o json` prints the same document",
             input: false,
             build: gen_cmd::<crate::app::RunSet>,
         },
@@ -119,7 +119,7 @@ pub fn entries() -> Vec<Entry> {
         },
         Entry {
             name: "events",
-            description: "One event of a running command (oprobe.events/9), as the app receives them",
+            description: "One event of a running command (oprobe.events/10), as the app receives them",
             input: false,
             build: gen_for::<crate::events::Event>,
         },
@@ -146,7 +146,58 @@ pub fn generate(e: &Entry) -> Value {
     if let Some(t) = inner_title {
         s.insert("x-rust-type".into(), t);
     }
-    s.to_value()
+    let mut v = s.to_value();
+    if e.name != "report" {
+        share_report(&mut v);
+    }
+    v
+}
+
+/// One report definition: a schema that carries a report refers to `report.json` (resolved
+/// against its `$id`) instead of embedding it, and keeps only the definitions it still reaches.
+fn share_report(v: &mut Value) {
+    let Some(defs) = v.get_mut("$defs").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let Some(report) = defs.get_mut("Report") else {
+        return;
+    };
+    *report = serde_json::json!({ "$ref": "report.json" });
+    // The definitions reachable from the schema outside `$defs`.
+    fn refs(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::Object(m) => {
+                for (k, x) in m {
+                    match (k.as_str(), x) {
+                        ("$ref", Value::String(r)) => {
+                            if let Some(name) = r.strip_prefix("#/$defs/") {
+                                out.push(name.to_owned());
+                            }
+                        }
+                        _ => refs(x, out),
+                    }
+                }
+            }
+            Value::Array(a) => a.iter().for_each(|x| refs(x, out)),
+            _ => {}
+        }
+    }
+    let defs = v["$defs"].take();
+    let mut todo = Vec::new();
+    refs(v, &mut todo);
+    let mut kept = serde_json::Map::new();
+    while let Some(name) = todo.pop() {
+        if kept.contains_key(&name) {
+            continue;
+        }
+        if let Some(d) = defs.get(&name) {
+            refs(d, &mut todo);
+            kept.insert(name, d.clone());
+        }
+    }
+    let mut sorted: Vec<_> = kept.into_iter().collect();
+    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+    v["$defs"] = Value::Object(sorted.into_iter().collect());
 }
 
 /// The names of every schema.

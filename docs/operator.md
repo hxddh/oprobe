@@ -15,8 +15,9 @@ concurrent_limit = { http = 24 }                    # ConcurrentLimitLayer
 retry = { max_times = 3, jitter = true, min_delay = "50ms", max_delay = "5s" }   # RetryLayer
 timeout = { op = "30s", io = "10s" }                # TimeoutLayer
 tail_cut = { percentile = 95 }                      # TailCutLayer
+aimd = { max_rate = 500 }                           # AimdLayer
 throttle = { bandwidth = "100MiB", burst = "16MiB" }  # ThrottleLayer
-cache = { memory = "256MiB" }                       # FoyerLayer (in-memory)
+cache = { memory = "256MiB" }                       # CacheLayer (in-memory foyer)
 [read]
 chunk = "8MiB"
 concurrent = 4
@@ -65,8 +66,9 @@ OpenDAL recommends:
 | `retry` | `RetryLayer` | `max_times` (3), `jitter` (false), `min_delay` ("1s"), `max_delay` ("60s"), `factor` (2.0) |
 | `timeout` | `TimeoutLayer` | `op`: one operation ("60s"); `io`: one read or write call ("10s") |
 | `tail_cut` | `TailCutLayer` | cancel and re-issue requests slower than `percentile` (95, within 50..99) of the recent latencies × `safety_factor` (1.5, within 1..5), once `min_samples` (32) latencies are recorded within `window` ("60s", at most 120 s); the deadline is clamped to `min_deadline` ("50ms") .. `max_deadline` (unset: the shorter of `layers.timeout.op` and `layers.timeout.io`, the timeouts that sever the same calls, so the ceiling is one the layer can reach; 60 s without the timeout layer). These defaults are oprobe's, not OpenDAL's (1.3, 200, "500ms", "30s"); generated Rust spells out every value that differs from OpenDAL's, so pasted code behaves as measured |
+| `aimd` | `AimdLayer` | request rates that follow the service's throttling: each category (reads and stats, writes, deletes, lists) has a token bucket whose rate is halved after a second with a 429 or 503 and raised by `additive_increment` (300) after a busy second without one, within `min_rate` (1) .. `max_rate` (5000) requests per second; `burst` (100) requests are admitted at once. The defaults are OpenDAL's. No finding proposes it: on `lab://ratelimit` (a fixed 100 requests/s) it ran at 38 operations/s where the sized `concurrent_limit.http` ran at 71; prove it for a quota that moves with `--with layers.aimd=on` |
 | `throttle` | `ThrottleLayer` | `bandwidth` ("100MiB" per second), `burst` ("16MiB") |
-| `cache` | `FoyerLayer` over an in-memory foyer cache, each entry weighed by its size | `memory` ("256MiB" of cached data): any object no larger than `memory` is cached whole; a larger one is read through |
+| `cache` | `CacheLayer` over the `foyer` service, an in-memory foyer cache with each entry weighed by its size | `memory` ("256MiB" of cached data): a read caches the aligned 1 MiB chunks it touches |
 
 ### The order of the stack
 
@@ -74,7 +76,7 @@ The layers are stacked in one fixed order, whatever the order of the keys. A cal
 from the outside in:
 
 ```text
-cache → retry → throttle → concurrent_limit → tail_cut → timeout → service
+cache → retry → throttle → aimd → concurrent_limit → tail_cut → timeout → service
 ```
 
 The operator oprobe measures and the Rust it generates are both built from this one list, so
@@ -86,6 +88,10 @@ pasted code stacks the layers exactly as they were measured.
 - **Waiting for an operation permit is not timed.** `concurrent_limit` is outside both timers: a
   call that queues for `operations` neither runs into a timeout nor counts as a slow call that
   `tail_cut` would cut and re-issue into the same queue.
+- **`aimd` sees every attempt.** It is inside `retry` and `throttle`, as OpenDAL asks: each
+  retried attempt is admitted again, its 429 or 503 cuts the rate, and a bandwidth throttle's
+  own `rate_limited` errors do not. Its token is taken in the HTTP transport, before the HTTP
+  permit of `concurrent_limit.http`; the profile shows the wait as queue time.
 - **A throttled write waits before it takes a permit.** `throttle` is outside the limiter and the
   timers, so its wait is neither a held permit nor a slow call.
 - **A write larger than `throttle.burst` fails; it does not wait.** `ThrottleLayer` refuses a
@@ -109,40 +115,33 @@ Two things OpenDAL's design leaves as they are:
 
 ### The cache
 
-`cache = { memory = "256MiB" }` is one byte budget. The foyer cache behind it has a single
-shard, weighs each entry by its object's size and admits any object no larger than `memory`;
-`FoyerLayer` gets the same size limit, so a larger object is read through with ordinary ranged
-requests and is never fetched or buffered whole. (Foyer's default of 8 shards splits the budget
-by key hash: an object above an eighth of it could not be cached, and a budget that covers the
-objects read still evicted whenever one shard filled first.) The generated Rust builds the
-same cache: `.with_shards(1)`, the weighter, and `.with_size_limit(..=memory)`.
+`cache = { memory = "256MiB" }` is one byte budget. OpenDAL 0.60's `CacheLayer` stores what it
+caches in another operator; oprobe gives it the `foyer` service over an in-memory foyer cache
+with a single shard, each entry weighed by its size. (Foyer's default of 8 shards splits the
+budget by key hash, and a budget that covers the chunks read still evicts whenever one shard
+fills first.) The generated Rust builds the same cache: `Foyer::new().cache(..)` with
+`.with_shards(1)` and the weighter, under `CacheLayer::new`.
 
-What `FoyerLayer` costs, as OpenDAL 0.59 implements it:
+What `CacheLayer` does, as OpenDAL 0.60 implements it:
 
-- **A ranged read caches the whole object.** The first read of an object, of any range, fetches
-  the object whole and keeps it; later reads are slices of it. A cache therefore pays off for
-  objects that are read again, and costs more than it saves for a few small ranges of large
-  objects.
-- **A `HEAD` before every read that misses.** The layer asks for the object's size first. An
-  object larger than `memory` is then read through, and the next read of it asks again: one
-  extra `HEAD` per read of an oversize object.
-- **A write is buffered until it is closed.** A write through the layer is also kept in memory,
-  up to `memory`, and enters the cache when the writer closes. A writer of a larger object
-  stops buffering once it passes `memory`.
-- **Nothing expires.** An entry stays until the budget evicts it. An object that another client
-  changes or deletes is served from the cache as it was.
+- **It caches chunks, not objects.** A read fetches and keeps the aligned 1 MiB chunks it
+  touches (a budget under 1 MiB is its own chunk size). A small range of a large object costs
+  one chunk, and later reads of the same bytes are served from memory. (9.x's `FoyerLayer`
+  fetched the whole object on its first read.)
+- **Only objects with an identity are cached.** The source must return an etag, a version, or
+  a modification time with a length: S3, GCS and Azure do. Reads of a service without one (the
+  `memory` service) pass through.
+- **Metadata is trusted for a minute.** A change written by another process is seen once the
+  cached metadata expires (60 s). A write, delete or rename through the same operator
+  invalidates the path at once.
+- **Concurrent misses share one fetch.** Reads of a chunk that is being fetched wait for it;
+  the profile counts them as misses (they waited on the backend).
+- **The budget also holds the metadata entries.** `prove` sizes a quarter of headroom.
 
-`prove` sizes `memory` from the distinct objects the run read, with a quarter of headroom, up to
-1 GiB. It sizes no cache at all, and says why, when the largest object read is above 1 GiB, or
-when the reads are ranges of objects that hold more bytes than the run read of them: the layer
-would fetch more than it could save. `--with layers.cache.memory=SIZE` still tests any cache.
-
-**Known issue (OpenDAL 0.59, versioned buckets): a stale read after a write.** The layer keys a
-written object by the version the service returns for the write, and an ordinary read by no
-version. On a bucket with versioning on, an object that was read, then overwritten through the
-same operator, is still served as it was before the write, until the old entry is evicted. On a
-bucket without versioning the write replaces the entry. Do not put `cache` on an operator that
-overwrites objects it also reads in a versioned bucket.
+`prove` sizes `memory` from the chunks the run's reads touched, with a quarter of headroom, up
+to 1 GiB. It sizes no cache at all, and says why, when one object read is above 1 GiB: an
+in-memory cache that size streams the object through and keeps none of it.
+`--with layers.cache.memory=SIZE` still tests any cache.
 
 ## `[read]` and `[write]`
 
@@ -155,6 +154,14 @@ The options of `read_with` / `reader_with` and `writer_with`; unset means OpenDA
 | `read.gap` | merge ranges closer than this into one request |
 | `write.chunk` | multipart part size (OpenDAL clamps it to the service's limits; the profile shows the effective value). Unset, OpenDAL fixes no part size: it buffers up to the service's minimum and sends each write as it comes, so the parts are as large as the caller's writes, and the profile shows the parts that were uploaded |
 | `write.concurrent` | parts uploaded at once |
+
+## `[list]`
+
+`lister_with(path)` options (unset: OpenDAL's default, the service's own page).
+
+| Key | Meaning |
+|---|---|
+| `list.limit` | keys per page; every page is a request |
 
 ## `[http]`
 
@@ -174,7 +181,7 @@ OpenDAL's HTTP transport (`ReqwestTransport`, installed with
 `--set PATH=VALUE` (repeatable) changes one value of the operator before a run; `prove --with`
 takes the same paths. The paths: `url`, `options.KEY`, `layers.NAME` (`on`/`off`),
 `layers.NAME.FIELD`, `read.chunk`, `read.concurrent`, `read.gap`, `write.chunk`,
-`write.concurrent`, `http.version`, `http.keep_alive`, `http.proxy`, `http.ca_cert`,
+`write.concurrent`, `list.limit`, `http.version`, `http.keep_alive`, `http.proxy`, `http.ca_cert`,
 `http.insecure`. `none` removes an optional value, except for `http.proxy`, where it means no proxy
 (`unset` goes back to the environment's).
 

@@ -3,13 +3,12 @@
 //! A [`RunSpec`] is the fully resolved profile of a run (the operator's secrets redacted), the
 //! operator as the user named it (a URL, an `op.toml` path or a configured name), the seed, the
 //! `--existing` prefix and the label. Every report carries one (`report.spec`), so any run can
-//! be replayed exactly — `prove` replays a run's spec — or with a change: [`RunSpec::with`]
-//! applies [`Overrides`] (the `--set PATH=VALUE` vocabulary), [`RunSpec::command`] prints an
-//! equivalent `oprobe run …` command line and [`crate::app::App::replaying`] gives the request
+//! be replayed exactly — `prove` replays a run's spec — or with a change (`Overrides`, the `--set PATH=VALUE` vocabulary); [`RunSpec::command`]
+//! prints an equivalent `oprobe run …` command line and [`crate::app::App::replaying`] gives the request
 //! that runs it again.
 //!
-//! [`RunSpec::hash`] identifies the measured configuration (workload + operator + target
-//! identity); [`RunSpec::workload_hash`] the workload alone.
+//! `RunSpec::hash` identifies the measured configuration (workload + operator + target
+//! identity); `RunSpec::workload_hash` the workload alone.
 
 use std::collections::BTreeMap;
 
@@ -24,7 +23,7 @@ use crate::operator::OperatorSpec;
 use crate::util::HumanDuration;
 
 /// The value secrets are replaced with.
-pub const REDACTED: &str = "<redacted>";
+pub(crate) const REDACTED: &str = "<redacted>";
 
 /// One replayable definition of a run.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -58,7 +57,7 @@ fn is_env_reference(v: &str) -> bool {
 
 /// `o` as a spec stores it: URL credentials and secret query parameters stripped, secret
 /// options redacted.
-pub fn redact_operator(o: &OperatorSpec) -> OperatorSpec {
+pub(crate) fn redact_operator(o: &OperatorSpec) -> OperatorSpec {
     let mut o = o.clone();
     o.url = crate::util::redact_url(&o.url);
     o.options.remove("ca_cert_pem");
@@ -95,7 +94,7 @@ pub fn shell_quote(a: &str) -> String {
 }
 
 /// `oprobe` followed by `args`, quoted for a POSIX shell.
-pub fn command_line(args: &[String]) -> String {
+pub(crate) fn command_line(args: &[String]) -> String {
     let mut s = "oprobe".to_owned();
     for a in args {
         s.push(' ');
@@ -106,7 +105,7 @@ pub fn command_line(args: &[String]) -> String {
 
 impl RunSpec {
     /// The spec of a run of `profile` at `operator_ref` (secrets removed from both).
-    pub fn new(profile: &Profile, operator_ref: impl Into<String>) -> Self {
+    pub(crate) fn new(profile: &Profile, operator_ref: impl Into<String>) -> Self {
         let mut p = profile.clone();
         p.operator = redact_operator(&p.operator);
         let existing = p.workload.effective_dataset().existing_prefix;
@@ -121,7 +120,7 @@ impl RunSpec {
 
     /// The profile with `seed`, `existing` and `label` applied (they win over the profile's own
     /// values). Its secrets are still redacted: replay re-resolves credentials.
-    pub fn resolved_profile(&self) -> Profile {
+    pub(crate) fn resolved_profile(&self) -> Profile {
         let mut p = self.profile.clone();
         p.workload.seed = self.seed;
         p.name = self.label.clone();
@@ -140,7 +139,8 @@ impl RunSpec {
 
     /// `sha256:<16 hex>` over the workload, the operator and the target identity (not the
     /// label, nor the seed): two runs with the same hash measured the same configuration.
-    pub fn hash(&self) -> String {
+    #[cfg(test)]
+    pub(crate) fn hash(&self) -> String {
         let p = self.resolved_profile();
         #[derive(Serialize)]
         struct H<'a> {
@@ -168,7 +168,7 @@ impl RunSpec {
 
     /// `sha256:<16 hex>` over the workload only: dataset, mix, access, rate, warmup, duration
     /// (and `max_ops`), with preset defaults resolved.
-    pub fn workload_hash(&self) -> String {
+    pub(crate) fn workload_hash(&self) -> String {
         sha16(&WorkloadKey::of(&self.resolved_profile().workload))
     }
 
@@ -182,13 +182,13 @@ impl RunSpec {
 
     /// The arguments of [`Self::command`] after `oprobe`: those of the request that runs
     /// this spec again ([`crate::app::RunRequest::args`]).
-    pub fn args(&self) -> Vec<String> {
+    pub(crate) fn args(&self) -> Vec<String> {
         self.args_on(&OperatorSpec::from_url(self.profile.operator.url.clone()))
     }
 
     /// [`Self::args`] on top of `given`, the operator its reference names
     /// ([`Self::replay_on`]).
-    pub fn args_on(&self, given: &OperatorSpec) -> Vec<String> {
+    pub(crate) fn args_on(&self, given: &OperatorSpec) -> Vec<String> {
         let (workload, set) = self.replay_on(given);
         crate::app::RunRequest {
             operators: vec![self.operator_ref.clone()],
@@ -202,7 +202,7 @@ impl RunSpec {
     /// What runs this spec again, the operator taken as the default operator of its URL
     /// (what a URL names): see [`Self::replay_on`]. [`Self::args`] is these as a command
     /// line.
-    pub fn replay(&self) -> (crate::app::WorkloadInput, Vec<String>) {
+    pub(crate) fn replay(&self) -> (crate::app::WorkloadInput, Vec<String>) {
         self.replay_on(&OperatorSpec::from_url(self.profile.operator.url.clone()))
     }
 
@@ -214,7 +214,10 @@ impl RunSpec {
     /// value that differs from `given`'s. What the file or the config file says is not
     /// repeated: it is read again when the run is. Redacted secrets are left out.
     /// [`crate::app::App::replaying`] is these as a request.
-    pub fn replay_on(&self, given: &OperatorSpec) -> (crate::app::WorkloadInput, Vec<String>) {
+    pub(crate) fn replay_on(
+        &self,
+        given: &OperatorSpec,
+    ) -> (crate::app::WorkloadInput, Vec<String>) {
         let p = self.resolved_profile();
         let def = crate::config::defaults();
         let w = &p.workload;
@@ -301,7 +304,8 @@ impl RunSpec {
     /// This spec with `o` applied. Overrides are validated when they are built
     /// ([`Overrides::set`]); a value that does not apply here is skipped (see
     /// [`Self::try_with`] for the error).
-    pub fn with(&self, o: &Overrides) -> RunSpec {
+    #[cfg(test)]
+    pub(crate) fn with(&self, o: &Overrides) -> RunSpec {
         match self.try_with(o) {
             Ok(s) => s,
             Err(_) => {
@@ -317,7 +321,8 @@ impl RunSpec {
     }
 
     /// [`Self::with`], failing on the first override that does not apply.
-    pub fn try_with(&self, o: &Overrides) -> Result<RunSpec, OprobeError> {
+    #[cfg(test)]
+    pub(crate) fn try_with(&self, o: &Overrides) -> Result<RunSpec, OprobeError> {
         let mut p = self.resolved_profile();
         let mut label = self.label.clone();
         o.apply(&mut p, &mut label)?;
@@ -328,7 +333,8 @@ impl RunSpec {
     }
 
     /// `oprobe prove RUN --with …`: prove the change `o` on the stored run `run_id`.
-    pub fn prove_command(run_id: &str, o: &Overrides) -> String {
+    #[cfg(test)]
+    pub(crate) fn prove_command(run_id: &str, o: &Overrides) -> String {
         let mut args = vec!["prove".to_owned(), run_id.to_owned()];
         for (k, v) in o.entries() {
             args.push("--with".into());
@@ -414,156 +420,49 @@ impl WorkloadKey {
 /// Which part of the profile a `--set` key changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum Section {
+pub(crate) enum Section {
     Workload,
-    Sla,
     Run,
 }
 
-/// One `--set` key of the workload, the SLA or the run (operator paths are
-/// [`crate::operator::SET_PATHS`]).
+/// One `--set` key of the workload or the run (operator paths are
+/// [`crate::operator::fields::set_paths`]).
 #[derive(Clone, Copy, Debug)]
-pub struct SetKey {
+pub(crate) struct SetKey {
     pub name: &'static str,
     pub section: Section,
     pub aliases: &'static [&'static str],
-    pub help: &'static str,
 }
 
-const fn key(
-    name: &'static str,
-    section: Section,
-    aliases: &'static [&'static str],
-    help: &'static str,
-) -> SetKey {
+const fn key(name: &'static str, section: Section, aliases: &'static [&'static str]) -> SetKey {
     SetKey {
         name,
         section,
         aliases,
-        help,
     }
 }
 
 /// Every non-operator `--set` key.
-pub const SET_KEYS: &[SetKey] = &[
-    key(
-        "concurrency",
-        Section::Workload,
-        &["c"],
-        "concurrent operations",
-    ),
-    key(
-        "preset",
-        Section::Workload,
-        &[],
-        "workload preset (resets dataset and mix)",
-    ),
-    key("duration", Section::Workload, &["d"], "measurement window"),
-    key("warmup", Section::Workload, &[], "warmup before measuring"),
-    key(
-        "max_ops",
-        Section::Workload,
-        &[],
-        "stop after N measured operations (0 = no limit)",
-    ),
-    key(
-        "rate",
-        Section::Workload,
-        &[],
-        "open-loop arrival rate in ops/s (0 = closed loop)",
-    ),
-    key(
-        "access",
-        Section::Workload,
-        &[],
-        "uniform, zipf:S or hotset:F/P",
-    ),
-    key(
-        "objects",
-        Section::Workload,
-        &[],
-        "dataset objects to generate",
-    ),
-    key(
-        "object_size",
-        Section::Workload,
-        &[],
-        "size of each generated object",
-    ),
-    key(
-        "partitions",
-        Section::Workload,
-        &[],
-        "dataset partitions (part=NN/ prefixes)",
-    ),
-    key(
-        "existing",
-        Section::Workload,
-        &["existing_prefix"],
-        "profile existing objects under this prefix (empty: generate)",
-    ),
-    key(
-        "persist",
-        Section::Workload,
-        &["persist_dataset"],
-        "keep the generated dataset (on/off)",
-    ),
-    key(
-        "verify",
-        Section::Workload,
-        &[],
-        "CRC32C verification (on/off)",
-    ),
-    key(
-        "cleanup",
-        Section::Workload,
-        &[],
-        "delete test data at the end (on/off)",
-    ),
-    key(
-        "seed",
-        Section::Workload,
-        &[],
-        "dataset and key-choice seed",
-    ),
-    key(
-        "arrivals",
-        Section::Workload,
-        &[],
-        "open-loop arrival process: constant or poisson",
-    ),
-    key(
-        "shape",
-        Section::Workload,
-        &["rate_shape"],
-        "time-varying open-loop rate: ramp:FROM..TO/D, step:R1,R2/D, diurnal[:MIN..MAX/P], or none",
-    ),
-    key(
-        "mix",
-        Section::Workload,
-        &[],
-        "operation mix as JSON ([{\"op\":\"read\",\"weight\":1}]), or empty for the preset's",
-    ),
-    key(
-        "max_error_rate",
-        Section::Sla,
-        &[],
-        "SLA: max share of failed operations",
-    ),
-    key(
-        "max_throttle_rate",
-        Section::Sla,
-        &[],
-        "SLA: max share of throttled operations (none: unchecked)",
-    ),
-    key(
-        "p99_ms",
-        Section::Sla,
-        &[],
-        "removed: a p99 limit (a stalled open loop is judged without one)",
-    ),
-    key("sla", Section::Sla, &[], "enforce or none"),
-    key("label", Section::Run, &[], "label stored with the run"),
+pub(crate) const SET_KEYS: &[SetKey] = &[
+    key("concurrency", Section::Workload, &["c"]),
+    key("preset", Section::Workload, &[]),
+    key("duration", Section::Workload, &["d"]),
+    key("warmup", Section::Workload, &[]),
+    key("max_ops", Section::Workload, &[]),
+    key("rate", Section::Workload, &[]),
+    key("access", Section::Workload, &[]),
+    key("objects", Section::Workload, &[]),
+    key("object_size", Section::Workload, &[]),
+    key("partitions", Section::Workload, &[]),
+    key("existing", Section::Workload, &["existing_prefix"]),
+    key("persist", Section::Workload, &["persist_dataset"]),
+    key("verify", Section::Workload, &[]),
+    key("cleanup", Section::Workload, &[]),
+    key("seed", Section::Workload, &[]),
+    key("arrivals", Section::Workload, &[]),
+    key("shape", Section::Workload, &["rate_shape"]),
+    key("mix", Section::Workload, &[]),
+    key("label", Section::Run, &[]),
 ];
 
 /// Short names of operator values (the 5.x `--set` keys) and the operator paths they set.
@@ -604,7 +503,7 @@ fn alias_paths(name: &str, v: &str) -> Option<Vec<(&'static str, String)>> {
 
 /// Whether the `--set` pair `pair` changes the operator (an operator path or one of its short
 /// names) and not the workload.
-pub fn is_operator_set(pair: &str) -> bool {
+pub(crate) fn is_operator_set(pair: &str) -> bool {
     let key = pair.split_once('=').map_or(pair, |(k, _)| k);
     let key = key.trim().to_ascii_lowercase().replace('-', "_");
     is_operator_path(&key) || alias_paths(&key, "").is_some()
@@ -613,13 +512,13 @@ pub fn is_operator_set(pair: &str) -> bool {
 /// Whether `name` is an operator path (`url`, `options.KEY`, `layers.…`, `read.…`, …).
 pub(crate) fn is_operator_path(name: &str) -> bool {
     name == "url"
-        || ["options.", "layers.", "read.", "write.", "http."]
+        || ["options.", "layers.", "read.", "write.", "list.", "http."]
             .iter()
             .any(|p| name.starts_with(p))
 }
 
 /// The non-operator `--set` key `name` (or an alias; `-` spellings accepted).
-pub fn set_key(name: &str) -> Result<&'static SetKey, OprobeError> {
+pub(crate) fn set_key(name: &str) -> Result<&'static SetKey, OprobeError> {
     let n = name.trim().to_ascii_lowercase().replace('-', "_");
     if let Some(k) = SET_KEYS
         .iter()
@@ -630,7 +529,7 @@ pub fn set_key(name: &str) -> Result<&'static SetKey, OprobeError> {
     let names: Vec<&str> = SET_KEYS
         .iter()
         .map(|k| k.name)
-        .chain(crate::operator::SET_PATHS.iter().copied())
+        .chain(crate::operator::fields::set_paths())
         .collect();
     let hint = match input::suggest(&n, names.iter().copied()) {
         Some(s) => format!("did you mean `{s}`?"),
@@ -738,20 +637,6 @@ fn apply_one(
                 mix
             }
         }
-        "max_error_rate" => p.sla.max_error_rate = input::share(&what, v)?,
-        "max_throttle_rate" => {
-            p.sla.max_throttle_rate = if none_word(v) {
-                None
-            } else {
-                Some(input::share(&what, v)?)
-            }
-        }
-        // The p99 limit is gone (9.3): no run stores the key (`--set` refuses it), and a
-        // stalled open loop is judged without one.
-        "p99_ms" => {}
-        "sla" => {
-            p.sla.enforce = input::choice("SLA mode", v, &[("enforce", true), ("none", false)])?
-        }
         "label" => *label = (!v.is_empty()).then(|| v.to_owned()),
         other => {
             return Err(OprobeError::new(
@@ -763,29 +648,28 @@ fn apply_one(
     Ok(())
 }
 
-/// A change to a run: operator paths, workload and SLA keys, and the label. Built with
+/// A change to a run: operator paths, workload keys, and the label. Built with
 /// [`Overrides::set`], which validates.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct Overrides {
+pub(crate) struct Overrides {
     /// Operator paths (`layers.retry.max_times`, `read.gap`, `options.region`, …).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub operator: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub workload: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub sla: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
 }
 
 impl Overrides {
-    pub fn new() -> Self {
+    #[cfg(test)]
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 
-    /// Set `key` (an operator path, a workload/SLA key, or a short alias such as `tail_cut`)
+    /// Set `key` (an operator path, a workload key, or a short alias such as `tail_cut`)
     /// to `value`, validated.
-    pub fn set(&mut self, key: &str, value: &str) -> Result<&mut Self, OprobeError> {
+    pub(crate) fn set(&mut self, key: &str, value: &str) -> Result<&mut Self, OprobeError> {
         let k = key.trim().to_ascii_lowercase().replace('-', "_");
         let v = value.trim().to_owned();
         if let Some(paths) = alias_paths(&k, &v) {
@@ -799,23 +683,11 @@ impl Overrides {
             return Ok(self);
         }
         let sk = set_key(&k)?;
-        if sk.section == Section::Sla {
-            return Err(input::invalid(format!(
-                "`--set {}` was removed: oprobe 6 has no SLA",
-                sk.name
-            ))
-            .with_hint(
-                "drop it; findings judge a run, and prove's --max-throttle bounds the throttling a sized change may cause",
-            ));
-        }
         let mut p = Profile::from_url("memory://");
         apply_one(&mut p, &mut None, sk, &v)?;
         match sk.section {
             Section::Workload => {
                 self.workload.insert(sk.name.into(), v);
-            }
-            Section::Sla => {
-                self.sla.insert(sk.name.into(), v);
             }
             Section::Run => self.label = Some(v),
         }
@@ -839,14 +711,15 @@ impl Overrides {
 
     /// Builder form of [`Self::set`] for values known to be valid (an invalid pair is
     /// dropped, with a debug assertion).
-    pub fn with_set(mut self, key: &str, value: &str) -> Self {
+    #[cfg(test)]
+    pub(crate) fn with_set(mut self, key: &str, value: &str) -> Self {
         let r = self.set(key, value).map(|_| ());
         debug_assert!(r.is_ok(), "invalid override {key}={value}: {r:?}");
         self
     }
 
     /// Parse `KEY=VALUE` strings (`--set` arguments).
-    pub fn parse<S: AsRef<str>>(sets: &[S]) -> Result<Self, OprobeError> {
+    pub(crate) fn parse<S: AsRef<str>>(sets: &[S]) -> Result<Self, OprobeError> {
         let mut o = Self::default();
         for s in sets {
             let (k, v) = input::key_value("--set", s.as_ref())?;
@@ -855,13 +728,9 @@ impl Overrides {
         Ok(o)
     }
 
-    pub fn is_empty(&self) -> bool {
-        self == &Self::default()
-    }
-
     /// Every pair as `(key, value)`, in application order (preset first, so a dataset or mix
     /// override given with it survives the preset's reset; a whole layer before its fields).
-    pub fn entries(&self) -> Vec<(String, String)> {
+    pub(crate) fn entries(&self) -> Vec<(String, String)> {
         let mut v: Vec<(String, String)> = Vec::new();
         if let Some(p) = self.workload.get("preset") {
             v.push(("preset".into(), p.clone()));
@@ -874,32 +743,18 @@ impl Overrides {
         let mut ops: Vec<(&String, &String)> = self.operator.iter().collect();
         ops.sort_by_key(|(k, _)| (k.matches('.').count(), k.as_str().to_owned()));
         v.extend(ops.into_iter().map(|(k, val)| (k.clone(), val.clone())));
-        for (k, val) in &self.sla {
-            v.push((k.clone(), val.clone()));
-        }
         if let Some(l) = &self.label {
             v.push(("label".into(), l.clone()));
         }
         v
     }
 
-    /// `["--set", "k=v", …]`.
-    pub fn to_set_args(&self) -> Vec<String> {
-        self.entries()
-            .into_iter()
-            .flat_map(|(k, v)| ["--set".to_owned(), format!("{k}={v}")])
-            .collect()
-    }
-
-    /// Add `other`'s pairs (they win).
-    pub fn merge(&mut self, other: &Overrides) {
-        for (k, v) in other.entries() {
-            let _ = self.set(&k, &v);
-        }
-    }
-
     /// Apply to a profile (and the run label).
-    pub fn apply(&self, p: &mut Profile, label: &mut Option<String>) -> Result<(), OprobeError> {
+    pub(crate) fn apply(
+        &self,
+        p: &mut Profile,
+        label: &mut Option<String>,
+    ) -> Result<(), OprobeError> {
         let mut operator = Vec::new();
         for (k, v) in self.entries() {
             if is_operator_path(&k) {
@@ -910,15 +765,6 @@ impl Overrides {
         }
         // The operator pairs as one change (order-independent, validated once).
         p.operator.apply_edits(&operator)
-    }
-
-    /// A one-line summary: `concurrency=8 layers.tail_cut=on`.
-    pub fn summary(&self) -> String {
-        self.entries()
-            .into_iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect::<Vec<_>>()
-            .join(" ")
     }
 }
 
@@ -1098,23 +944,17 @@ mod tests {
         }
     }
 
-    /// The 5.x SLA keys are refused with a clear error, and a command never names them.
+    /// oprobe 10 has no SLA: its keys are unknown `--set` keys.
     #[test]
-    fn sla_keys_are_refused() {
-        for bad in [
-            "sla=none",
-            "max_error_rate=0.1",
-            "max_throttle_rate=0.01",
-            "p99_ms=50",
-        ] {
+    fn sla_keys_are_unknown() {
+        for bad in ["sla=none", "max_error_rate=0.1", "max_throttle_rate=0.01"] {
             let e = Overrides::parse(&[bad]).unwrap_err();
             assert_eq!(e.code, ErrorCode::UsageInvalidArgument, "{bad}");
-            assert!(e.message.contains("no SLA"), "{bad}: {}", e.message);
-            assert!(e.hint.is_some());
+            assert!(
+                e.message.contains("unknown --set key"),
+                "{bad}: {}",
+                e.message
+            );
         }
-        let mut p = Profile::from_url("memory://");
-        p.sla.enforce = false;
-        let cmd = RunSpec::new(&p, "memory://").command();
-        assert!(!cmd.contains("sla") && !cmd.contains("p99_ms"), "{cmd}");
     }
 }
