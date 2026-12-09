@@ -231,6 +231,24 @@ fn trust_notice(m: &ProfileModel) -> Option<View> {
     )
 }
 
+/// The headline in the app's language: core's sentence in English; in Chinese, the titles of
+/// the run's findings (core's sentence is English, 9.x defect 7).
+fn headline(m: &ProfileModel) -> String {
+    use crate::ui::i18n::{Lang, current};
+    if current() != Lang::Zh {
+        return m.headline.clone();
+    }
+    if m.findings.is_empty() {
+        return tr("headline.clean").to_owned();
+    }
+    m.findings
+        .iter()
+        .take(3)
+        .map(|f| finding_title(&f.code))
+        .collect::<Vec<_>>()
+        .join("；")
+}
+
 /// The verdict and its one-line headline (the run's id and operator are the toolbar's title).
 fn head(_s: Store, m: &ProfileModel) -> View {
     view()
@@ -239,12 +257,7 @@ fn head(_s: Store, m: &ProfileModel) -> View {
         .items_center()
         .gap_3()
         .child(verdict_badge(m.verdict))
-        .child(
-            body(m.headline.clone())
-                .selectable(true)
-                .flex_1()
-                .min_w(px(0.0)),
-        )
+        .child(body(headline(m)).selectable(true).flex_1().min_w(px(0.0)))
 }
 
 /// The run's case (10.0 P4): where it stands, what that stands on, and its next step —
@@ -1584,6 +1597,13 @@ fn finding(s: Store, m: &ProfileModel, f: FindingRow) -> View {
                 ))
                 .child(strong(finding_title(&f.code)).flex_1().min_w(px(0.0)))
                 .child(mono(f.code.clone()).text_color(move || theme().muted_foreground)),
+        )
+        // In Chinese, what the finding means first: core's cause (with its numbers) is English.
+        .child(
+            (crate::ui::i18n::current() == crate::ui::i18n::Lang::Zh)
+                .then(|| tr_dyn(&format!("meaning.{}", f.code)))
+                .flatten()
+                .map(|m| body(m).selectable(true)),
         )
         .child(f.card.cause.clone().map(|c| body(c).selectable(true)))
         .child(f.card.evidence.clone().map(|e| small(e).selectable(true)))

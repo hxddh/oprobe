@@ -38,6 +38,17 @@ accumulate here.
 
 ### Added
 
+- **The app's case model.** A finding is the unit of work: a run's case goes found → proved →
+  saved → verified → observed in production, or not holding. Core derives it from the run's
+  findings, its newest prove and a case record (`runs/<id>.case.json`: where `prove --save` or
+  the app's Save put the change, the run that verified it, a production trace that observed it).
+  The sidebar shows each run's case, Profile a case line with its next step, and `show` (text
+  and JSON) and `show --list` carry `case`.
+
+- **Verify in production.** The app's *Observe a Production Trace…* (`App::observe`) marks a
+  verified case observed in production by an oprobe-trace file taken after the deploy: the
+  trace's objective against the run's, with no interval.
+
 - **`run --prove`: the loop in one command.** The run, then the proof of its first provable
   finding's remedy and the diff: in a terminal one after the other, in JSON one document (the
   run set's new `prove`). The exit code is the proof's. In a terminal, a plain `run` with a
@@ -94,6 +105,13 @@ accumulate here.
   for every quantile; oprobe-core's public surface cut from 1444 to 543 items.
 
 ### Fixed
+
+- **The app's 9.x defects.** Prove shows core's plan and ETA before its first trial (a new
+  `estimate` event) and its progress against them, not "0 trials finished" for 40 s; the run
+  store is watched, so runs the CLI makes appear without a restart; Compare orders by time
+  (newest first made a fix read +3864 %); Verify stays offered on a saved case after a later
+  notice. In Chinese the headline and each finding's meaning are Chinese. The terminal app gets
+  Alt+1/2 for its pages and keyboard drill in the heatmap.
 
 - **`hung_requests` proves its timeout.** A cut request is now retried at once
   (`layers.retry.min_delay` beside `layers.timeout.io`): OpenDAL's first backoff, 1 s, held a

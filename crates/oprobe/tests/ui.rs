@@ -182,6 +182,12 @@ fn the_window_reads_in_both_languages() {
     choose(&mut app, "简体中文");
     wait_long(&mut app, "text:时间花在哪里");
     assert!(app.shows(&id), "ids stay as they are");
+    // 10.0 P4: the headline is Chinese too (9.x showed core's English sentence).
+    let en = App::new(cx.paths())
+        .summary(&oprobe::app::RunRef::from(id.as_str()))
+        .unwrap()
+        .headline;
+    assert!(!app.shows(&en), "English headline in zh: {en}");
     app.press("id:new-run").unwrap();
     wait_long(&mut app, "id:new-run-dialog");
     wait_long(&mut app, "text:新建运行");
