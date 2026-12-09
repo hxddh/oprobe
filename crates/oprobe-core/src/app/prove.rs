@@ -1903,9 +1903,10 @@ impl Feasible {
     /// `requests` throttled, `error_ratio` of its operations failed, at `requests_per_s`.
     ///
     /// The throttled share is over `max_throttle` only beyond chance: a one-sided test of the
-    /// share against the limit, z > 2, as the A/B gate judges ([`share_gate`]). A few
-    /// throttled answers in a 1 s trial are noise, and refusing the value they fell on sized a
-    /// cap below the limit it was fitted at (an in-flight limit of 8 sized 7: −11 % goodput).
+    /// share against the limit, z > 2 (the A/B gate, which overturns a verdict, asks more). A
+    /// few throttled answers in a 1 s trial are noise, and refusing the value they fell on
+    /// sized a cap below the limit it was fitted at (an in-flight limit of 8 sized 7: −11 %
+    /// goodput).
     fn admits(
         &self,
         ops: u64,
@@ -2667,9 +2668,15 @@ fn pair_orders(trials: &[ProveTrial], pairs: u64) -> Vec<bool> {
         .collect()
 }
 
+/// How far beyond chance a gate's share must be before it overturns a verdict the A/B test
+/// decided: a one-sided two-proportion z. At z > 2 one prove in 40 whose operators throttle
+/// alike was turned inconclusive by chance alone (10.0: `lab://noisy` in CI); z > 3 is one
+/// in 700, and a change that causes its throttling stands far beyond it.
+const GATE_Z: f64 = 3.0;
+
 /// Whether a share of the changed operator's (`kb` events in `nb`) is the change's own doing:
 /// over `limit`, more than the current operator's (`ka` in `na`) by more than `limit` allows,
-/// and beyond chance (a one-sided two-proportion test, z > 2). `(current, changed)` shares
+/// and beyond chance (a one-sided two-proportion test, z > [`GATE_Z`]). `(current, changed)` shares
 /// when so. What both operators suffer alike — service errors that follow no load
 /// (`lab://noisy`) — passes. The one test of [`throttle_gate`] and [`error_gate`].
 fn share_gate((ka, na): (f64, f64), (kb, nb): (f64, f64), limit: f64) -> Option<(f64, f64)> {
@@ -2689,7 +2696,7 @@ fn share_gate((ka, na): (f64, f64), (kb, nb): (f64, f64), limit: f64) -> Option<
     } else {
         f64::INFINITY
     };
-    (b > limit && b - a > limit && z > 2.0).then_some((a, b))
+    (b > limit && b - a > limit && z > GATE_Z).then_some((a, b))
 }
 
 /// A candidate that throttles beyond `--max-throttle`, and more than the current operator,
@@ -4582,6 +4589,37 @@ mod tests {
         );
     }
 
+    /// Random 503s that follow no load (`lab://noisy`), with OpenDAL's 1 s backoff against
+    /// 20 ms: CI counted 3, 2 and 3 throttles in the baseline's 584 requests (1.37 %) and 68
+    /// in the candidate's 2 251 (3.02 %), where both average 3 % over a dozen proves. That is
+    /// z = 2.2: one-sided z > 2 overturns about one decided verdict in 40 by chance alone.
+    #[test]
+    fn a_throttled_share_apart_by_chance_does_not_overturn_a_verdict() {
+        let t = |kind: TrialKind, requests: u64, throttled: u64| ProveTrial {
+            kind,
+            pair: Some(0),
+            requests_count: requests,
+            throttled_count: throttled,
+            throttled_request_ratio: throttled as f64 / requests as f64,
+            ..trial(10.0, 5.0, true)
+        };
+        let a = [
+            t(TrialKind::Baseline, 166, 3),
+            t(TrialKind::Baseline, 188, 2),
+            t(TrialKind::Baseline, 230, 3),
+        ];
+        let b = [
+            t(TrialKind::Candidate, 762, 18),
+            t(TrialKind::Candidate, 735, 28),
+            t(TrialKind::Candidate, 754, 22),
+        ];
+        let (a, b): (Vec<&ProveTrial>, Vec<&ProveTrial>) = (a.iter().collect(), b.iter().collect());
+        assert_eq!(
+            throttle_gate(ProveVerdict::Improved, &a, &b, 0.001),
+            (ProveVerdict::Improved, None)
+        );
+    }
+
     /// 6.3.0 said "improved" while the candidate throttled 4.36 % against a 0.10 % limit.
     #[test]
     fn a_candidate_over_max_throttle_is_inconclusive() {
@@ -5626,8 +5664,8 @@ mod tests {
 
     /// A throttled share over `--max-throttle` by chance alone is feasible: a cap at an
     /// in-flight limit of 8 that saw 3 throttled answers in 1 300 requests (0.23 %, against
-    /// 0.1 %) was refused, sized at 7, and cost 11 % goodput. Beyond chance (z > 2, as the A/B
-    /// gate judges) it is not.
+    /// 0.1 %) was refused, sized at 7, and cost 11 % goodput. Beyond chance (z > 2) it is
+    /// not.
     #[test]
     fn a_throttled_share_over_the_limit_by_chance_is_feasible() {
         let limits = Feasible {

@@ -136,6 +136,11 @@ stored 9.x runs are viewed with 9.x.
 - **A coalesced cache read is a miss.** `CacheLayer` fills a chunk on a task carrying the
   reader's scope, and a second reader of that chunk waits for the fill; the waiter read as a
   hit. A fetch in a lookup's own scope now holds its key in flight, as an adopted one did.
+- **Errors that follow no load no longer overturn a proof by chance.** The gate that makes a
+  verdict inconclusive when the changed operator throttles (or fails) more than the current one
+  took a difference beyond z = 2 as the change's doing: on `lab://noisy` (random 503s) the
+  baseline's 1.37 % against the candidate's 3.02 % (both average 3 %) overturned an
+  `improved` in CI, about one prove in 40. It asks z > 3 now (one in 700).
 - **A run stored as the app starts shows.** The app took its first fingerprint of the run store
   on its first one-second tick, after it had listed the runs: a run the CLI stored in between
   was taken into the fingerprint and never listed until the next change. The fingerprint is
