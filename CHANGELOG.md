@@ -146,6 +146,12 @@ accumulate here.
   every upload stream is read at 32 MiB/s) and `read.gap` (column chunks 2 MiB apart) are now
   proved end to end, like the rest.
 
+- **An in-flight cap through a change in service time:** the request-rate check that tells a
+  token bucket from a cap used the run's mean service time, so a cap whose service sped up
+  (a macOS runner stalled for the first 1.3 s) "served more than the cap carries" and was
+  refuted for a limit that "changed from ≈256 to ≈1357 requests/s". The check now applies
+  Little's law within each window, with the service times of the requests served there.
+
 - **Serial ranges beside a lagging client:** a scheduling lag just over the saturation threshold
   (5.38 ms at 9 % CPU on macOS CI) dropped `small_ranges` whose first bytes took about 20 ms. It
   stands now while the lag is below half its mean time to first byte.

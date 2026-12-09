@@ -610,10 +610,10 @@ const CAP_RATE_RATIO: f64 = 1.5;
 /// The window of [`peak_served_ratio`], in mean service times.
 const CAP_WINDOW_SERVICES: f64 = 8.0;
 
-/// Request-rate evidence against an in-flight cap of `c` (design 6.3 A1): the most requests
-/// the service served (arrivals of served requests) within any window of
-/// [`CAP_WINDOW_SERVICES`] mean service times, as a multiple of what `c` requests in flight
-/// carry in it (`c / S` per second, Little's law), and the window (µs). A cap never serves
+/// Request-rate evidence against an in-flight cap of `c` (design 6.3 A1): the most service the
+/// requests served (by arrival) within any window of [`CAP_WINDOW_SERVICES`] mean service
+/// times took, as a multiple of what `c` requests in flight hold in it (`c × window`, Little's
+/// law with each request's own service time), and the window (µs). A cap never serves
 /// much more than that, however blurred its client-side in-flight counts are (arrival times
 /// stay exact); a token bucket that refilled during a lull serves its whole burst at once.
 fn peak_served_ratio(obs: &[Obs], c: f64, service_s: f64) -> (f64, i64) {
@@ -621,15 +621,25 @@ fn peak_served_ratio(obs: &[Obs], c: f64, service_s: f64) -> (f64, i64) {
         return (0.0, 0);
     }
     let window_us = ((service_s * CAP_WINDOW_SERVICES * 1e6) as i64).max(1);
-    let served: Vec<i64> = obs.iter().filter(|o| !o.thr).map(|o| o.t).collect();
-    let (mut j, mut peak) = (0usize, 0usize);
+    // Little's law in each window, with the service times of the requests served there: a cap
+    // of `c` holds at most `c × window` of service in it. The run's mean service time alone
+    // refuted a cap when the service sped up (10.0, macOS CI: a runner stalled for the first
+    // 1.3 s, then the same cap served 1.6× what 24 requests carry at the run's mean).
+    let served: Vec<(i64, i64)> = obs
+        .iter()
+        .filter(|o| !o.thr)
+        .map(|o| (o.t, o.svc_us.max(0)))
+        .collect();
+    let (mut j, mut busy, mut peak) = (0usize, 0i64, 0i64);
     for i in 0..served.len() {
-        while served[i] - served[j] >= window_us {
+        busy += served[i].1;
+        while served[i].0 - served[j].0 >= window_us {
+            busy -= served[j].1;
             j += 1;
         }
-        peak = peak.max(i + 1 - j);
+        peak = peak.max(busy);
     }
-    (peak as f64 / (c * CAP_WINDOW_SERVICES), window_us)
+    (peak as f64 / (c * window_us as f64), window_us)
 }
 
 /// A clean in-flight step: `(ceiling, log-likelihood, share throttled at or below, above)`.
@@ -2088,6 +2098,18 @@ pub(crate) mod tests {
         late_ms: f64,
         backoff_ms: f64,
         dur_ms: f64,
+        admit: impl FnMut(f64, usize) -> bool,
+    ) -> (Vec<ReqRow>, Vec<OpRow>) {
+        closed_loop_over(workers, |_| svc_ms, late_ms, backoff_ms, dur_ms, admit)
+    }
+
+    /// [`closed_loop`] with a service time that depends on the arrival (ms).
+    fn closed_loop_over(
+        workers: usize,
+        svc_ms: impl Fn(f64) -> f64,
+        late_ms: f64,
+        backoff_ms: f64,
+        dur_ms: f64,
         mut admit: impl FnMut(f64, usize) -> bool,
     ) -> (Vec<ReqRow>, Vec<OpRow>) {
         let mut x = 0x9e3779b97f4a7c15u64;
@@ -2116,7 +2138,7 @@ pub(crate) mod tests {
             let end = if thr {
                 a + 0.3
             } else {
-                let e = a + svc_ms * (0.6 + 0.8 * rnd());
+                let e = a + svc_ms(a) * (0.6 + 0.8 * rnd());
                 busy.push(e);
                 e
             };
@@ -2196,6 +2218,33 @@ pub(crate) mod tests {
         // A rate no cap of 24 carries at this service time is a bucket's own.
         let mut fits = vec![bucket(vec![4000.0, 3600.0], 48)];
         assert_eq!(rate_restatement(&obs, &mut fits, step), None);
+    }
+
+    /// macOS CI (10.0, `lab://parquet`, 12 scans of 4 ranges against a cap of 24): the runner
+    /// stalled for the first 1.3 s, every request took several times longer there, and the
+    /// fit read a limit that "changed from ≈256 to ≈1357 requests/s". A cap carries fewer
+    /// requests a second when each takes longer: the same cap on both sides.
+    #[test]
+    fn a_cap_through_a_stalled_start_is_still_the_cap() {
+        for slow in [3.0, 6.0] {
+            let (reqs, ops) = closed_loop_over(
+                48,
+                |a| if a < 1300.0 { 10.0 * slow } else { 10.0 },
+                1.0,
+                1000.0,
+                2500.0,
+                |_, n| n < 24,
+            );
+            let hs = fit(&reqs, &ops, (i64::MIN, i64::MAX), &FitInputs::default());
+            let s = selected(&hs);
+            assert_eq!(
+                s.kind,
+                HypothesisKind::InflightLimit,
+                "slow ×{slow}: {hs:#?}"
+            );
+            let c = s.params.ceiling_inflight_count.unwrap();
+            assert!((22..=32).contains(&c), "slow ×{slow}: {c}");
+        }
     }
 
     /// 9.6: a cap throttles nothing at or below its ceiling on either side of a change point;
