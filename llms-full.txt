@@ -134,6 +134,7 @@ operators renders as Rust and as TOML. [The reference →](docs/operator.md)
 | `errors` | 5xx or lost connections that retries recovered | `layers.retry.min_delay`, plus `layers.retry.jitter` |
 | `errors` | writes larger than `layers.throttle.burst`, refused by `ThrottleLayer` | raise `layers.throttle.burst` |
 | `errors` | requests cut by the operator's own timeout | `layers.timeout.io` (or `layers.timeout.op`) |
+| `errors` | transient failures no retry recovered | `layers.retry`, or `layers.retry.max_times` |
 | `errors` | other failures that reached the application | none: fix their cause (`show RUN --by api`) |
 
 `run` names the remedy; only `prove` puts a number on it.
@@ -505,6 +506,8 @@ measured). The remedy of `errors` follows what failed:
   fail as `timeout`): raise the shorter of `layers.timeout.io` and `layers.timeout.op`, which
   prove sizes upward from the one that fired (a run that failed more than 1 % of its operations
   is `invalid_run` first: correct the timeout and run again);
+- transient failures that reached the application because no `RetryLayer` sent them again
+  (`layers.retry`) or its attempts ran out (`layers.retry.max_times`, sized by prove);
 - anything else (credentials, permissions, the endpoint): not a layer.
 
 ## Remedy

@@ -107,6 +107,11 @@ accumulate here.
   them; prove sizes it upward from the one that fired. 9.x called a 4 ms I/O timeout against a
   5 ms service lost connections and said "fix credentials, permissions". `invalid_run` no
   longer mentions the SLA that 10.0 removed.
+- **Retries that are missing or run out are named.** When most failed operations are transient
+  failures (5xx, lost connections) that no retry recovered, `errors` names `layers.retry` (no
+  RetryLayer) or `layers.retry.max_times` (attempts ran out; prove sizes it). A reset the retries
+  gave up on, which OpenDAL marks permanent, counts as transient. 10.0 said "fix credentials,
+  permissions" of a flaky service behind `max_times = 0`.
 - **Counted findings stand beside a busy client.** `cold_connections` (when fewer than 80 % of
   requests reused a connection) and `repeated_reads` count requests rather than time them, so a
   saturated client no longer drops them. An operator with keep-alive off found only

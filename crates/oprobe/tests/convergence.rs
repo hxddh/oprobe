@@ -559,6 +559,36 @@ fn a_timeout_shorter_than_the_service_is_named() {
     );
 }
 
+/// A flaky service (4 % 500, 2 % resets) behind an operator that does not retry, or retries
+/// zero times: the transient failures reach the application. `errors` names the retry
+/// (`layers.retry`, or `layers.retry.max_times`), not "fix credentials, permissions" as 10.0
+/// did; with 6 % of operations failed the run is `invalid_run` first.
+#[test]
+fn transient_failures_that_reach_the_application_name_the_retry() {
+    let env = Env::new();
+    for (set, path) in [
+        ("layers.retry=off", "layers.retry"),
+        ("layers.retry.max_times=0", "layers.retry.max_times"),
+    ] {
+        let r = env.run_finding(
+            &[
+                "lab://flaky",
+                "-d",
+                "2s",
+                "--set",
+                "layers.retry=on",
+                "--set",
+                set,
+            ],
+            "errors",
+        );
+        let f = finding(&r, "errors").unwrap();
+        assert_eq!(f["remedy"]["path"], path, "{set}: {f:#}");
+        let cause = f["cause"].as_str().unwrap();
+        assert!(cause.contains("transient"), "{set}: {cause}");
+    }
+}
+
 /// Every response stream shares 16 MiB/s: a bandwidth cap, named as such, with the fitted cap
 /// in its evidence. OpenDAL's ThrottleLayer shapes writes only, so on this read workload the
 /// cap is not a layer (K16: 7.0 named `layers.throttle.bandwidth`, which cannot help reads)

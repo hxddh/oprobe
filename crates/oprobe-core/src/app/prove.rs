@@ -1388,6 +1388,14 @@ const REMEDY_TEMPLATES: &[RemedyTemplate] = &[
             start_why: "a short first backoff: the failures do not follow the load",
         }),
     },
+    // Transient failures that reached the application through an operator without retries.
+    RemedyTemplate {
+        code: "errors",
+        remedy_path: Some("layers.retry"),
+        needs_retry: false,
+        fixed: &[("layers.retry", "on")],
+        sized: None,
+    },
     // A 7.0 run's remedy for retried 5xx.
     RemedyTemplate {
         code: "errors",
@@ -1633,6 +1641,24 @@ fn remedy_change_of(run: &Run, f: &Finding) -> Result<Change> {
                 },
                 start: (current * 4).max(current + 1),
                 start_why: "four times the timeout that cut the requests".into(),
+                follow: no_follow,
+                unmeasured: None,
+                fitted: false,
+            });
+        }
+        // Transient failures ran out of the operator's retries: more attempts, from one more
+        // than it has (OpenDAL's default is three).
+        "errors" if f.remedy.path.as_deref() == Some("layers.retry.max_times") => {
+            let current = spec.layers.retry.as_ref().map_or(0, |x| x.max_times) as u64;
+            c.sized = Some(SizedPath {
+                path: "layers.retry.max_times".into(),
+                domain: Domain::Count {
+                    min: current + 1,
+                    max: (current + 1).max(10),
+                },
+                start: (current + 1).max(3),
+                start_why: "OpenDAL's default three attempts, or one more than the operator's"
+                    .into(),
                 follow: no_follow,
                 unmeasured: None,
                 fitted: false,
@@ -4201,6 +4227,34 @@ mod tests {
             "{:?}",
             s.domain
         );
+    }
+
+    /// Retries that ran out are given more attempts; an operator without retries gets them.
+    #[test]
+    fn transient_failures_that_reach_the_application_get_retries() {
+        let mut run = crate::report::fixture::run();
+        let f = |v| Finding {
+            code: "errors".into(),
+            remedy: crate::analysis::findings::remedy("errors", Some(v)),
+            ..Default::default()
+        };
+        run.report
+            .spec
+            .profile
+            .operator
+            .set("layers.retry.max_times", "1")
+            .unwrap();
+        let s = remedy_change(&run, &f("exhausted")).unwrap().sized.unwrap();
+        assert_eq!((s.path.as_str(), s.start), ("layers.retry.max_times", 3));
+        assert!(
+            matches!(s.domain, Domain::Count { min: 2, .. }),
+            "{:?}",
+            s.domain
+        );
+        run.report.spec.profile.operator.layers.retry = None;
+        let c = remedy_change(&run, &f("no_retry")).unwrap();
+        assert_eq!(c.fixed, vec![("layers.retry".to_owned(), "on".to_owned())]);
+        assert!(c.sized.is_none());
     }
 
     /// The stragglers' remedy on a run that already carries `tail_cut` is the layer's default

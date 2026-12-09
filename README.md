@@ -127,6 +127,7 @@ operators renders as Rust and as TOML. [The reference →](docs/operator.md)
 | `errors` | 5xx or lost connections that retries recovered | `layers.retry.min_delay`, plus `layers.retry.jitter` |
 | `errors` | writes larger than `layers.throttle.burst`, refused by `ThrottleLayer` | raise `layers.throttle.burst` |
 | `errors` | requests cut by the operator's own timeout | `layers.timeout.io` (or `layers.timeout.op`) |
+| `errors` | transient failures no retry recovered | `layers.retry`, or `layers.retry.max_times` |
 | `errors` | other failures that reached the application | none: fix their cause (`show RUN --by api`) |
 
 `run` names the remedy; only `prove` puts a number on it.

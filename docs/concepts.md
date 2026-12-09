@@ -142,6 +142,8 @@ measured). The remedy of `errors` follows what failed:
   fail as `timeout`): raise the shorter of `layers.timeout.io` and `layers.timeout.op`, which
   prove sizes upward from the one that fired (a run that failed more than 1 % of its operations
   is `invalid_run` first: correct the timeout and run again);
+- transient failures that reached the application because no `RetryLayer` sent them again
+  (`layers.retry`) or its attempts ran out (`layers.retry.max_times`, sized by prove);
 - anything else (credentials, permissions, the endpoint): not a layer.
 
 ## Remedy

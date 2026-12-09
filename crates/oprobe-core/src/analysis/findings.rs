@@ -259,6 +259,20 @@ pub(crate) fn remedy(code: &str, variant: Option<&str>) -> Remedy {
             true,
             "raise the operation timeout above what an operation takes: one cut at the timeout fails instead of finishing",
         ),
+        ("errors", Some("no_retry")) => r(
+            Some("layers.retry"),
+            &[],
+            "RetryLayer",
+            false,
+            "retry transient failures with OpenDAL's RetryLayer: a server error or a lost connection usually succeeds when sent again",
+        ),
+        ("errors", Some("exhausted")) => r(
+            Some("layers.retry.max_times"),
+            &[],
+            "RetryLayer::with_max_times",
+            true,
+            "allow more retry attempts: these transient failures ran out of them",
+        ),
         ("errors", Some("burst")) => r(
             None,
             &[],
@@ -622,6 +636,24 @@ fn errors(c: &Ctx, random_throttle: bool) -> Option<Finding> {
                 ("timeout_op", "operation", t.op)
             }
         });
+    // Most failed operations are transient failures (a 5xx, a lost connection) that no retry
+    // recovered: the operator has no RetryLayer, or its attempts ran out (10.0 said "fix
+    // credentials, permissions" of 6 % failures behind `max_times = 0`). A reset the retries
+    // gave up on is marked permanent by OpenDAL and classed `unexpected`: as many of those as
+    // there were lost connections count as transient.
+    let class_count = |k: &str| classes.iter().find(|(c, _)| *c == k).map_or(0, |(_, n)| *n);
+    let transient_failed = class_count("server_error")
+        + class_count("network")
+        + class_count("connect")
+        + if random > 0 {
+            class_count("rate_limited")
+        } else {
+            0
+        }
+        + class_count("unexpected").min(network);
+    let retry = c.spec().layers.retry.as_ref();
+    let exhausted =
+        !burst && cut_by.is_none() && !recovered && failed > 0 && transient_failed * 2 >= failed;
     let mut text = if failed > 0 {
         format!("{failed} of {} operations failed", r.summary.ops)
     } else {
@@ -681,6 +713,19 @@ fn errors(c: &Ctx, random_throttle: bool) -> Option<Finding> {
             "{:.2}% of requests failed with a server error or a lost connection and were retried: the time goes to the retry backoff.",
             retried_ratio * 100.0
         )
+    } else if exhausted {
+        format!(
+            "{:.2}% of operations failed on transient failures (server errors, lost connections) {}.",
+            error_ratio * 100.0,
+            match retry {
+                None => "that no RetryLayer sent again".to_owned(),
+                Some(x) => format!(
+                    "that ran out of the operator's {} {}",
+                    x.max_times,
+                    if x.max_times == 1 { "retry" } else { "retries" }
+                ),
+            }
+        )
     } else if let Some((_, which, limit)) = cut_by {
         format!(
             "{:.2}% of operations failed: the {which} timeout ({limit}) cut requests the service was still answering.",
@@ -709,6 +754,12 @@ fn errors(c: &Ctx, random_throttle: bool) -> Option<Finding> {
         Some("burst")
     } else if let Some((v, ..)) = cut_by {
         Some(v)
+    } else if exhausted {
+        Some(if retry.is_none() {
+            "no_retry"
+        } else {
+            "exhausted"
+        })
     } else {
         recovered.then_some("retried")
     };
