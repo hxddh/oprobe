@@ -719,6 +719,19 @@ fn cli_runs_appear_and_compare_orders_by_time() {
     wait_long(&mut app, &format!("id:compare-col1-{b}"));
 }
 
+/// A run the CLI stores before the app's first look at the store still shows. 10.0 took the
+/// store's first fingerprint on the first one-second tick, after the run list was read: a run
+/// stored in between was in the fingerprint and never listed.
+#[test]
+fn a_run_stored_before_the_first_look_at_the_store_shows() {
+    let cx = Ctx::new();
+    let a = cx.seed("lab://demo");
+    let mut app = cx.start();
+    let b = cx.seed("lab://demo");
+    wait_long(&mut app, &format!("id:run-{a}"));
+    wait_long(&mut app, &format!("id:run-{b}"));
+}
+
 /// T6. The menu bar is rebuilt only when something it shows changes. 9.2 rebuilt it whenever
 /// the selection changed, and nsh gives the items of a rebuilt bar new ids: a shortcut typed
 /// right after an arrow key in the sidebar named an item that was gone and did nothing.

@@ -298,24 +298,25 @@ async fn show_opens_a_production_trace_and_prove_refuses_it() {
 }
 
 /// Older and later major trace formats are refused cleanly with `usage.invalid_argument` and a
-/// hint (9.0 reads `oprobe.trace/10` only).
+/// hint (10.0 reads `oprobe.trace/10` only).
 #[tokio::test(flavor = "multi_thread")]
 async fn other_trace_majors_are_refused_with_a_hint() {
     let dir = tempfile::tempdir().unwrap();
-    let v9 = dir.path().join("v9.oprobe");
+    let own = dir.path().join("own.oprobe");
     traced_workload(
-        &v9,
+        &own,
         LabConfig::default(),
         oprobe::trace::Config::default(),
         1,
     )
     .await;
-    let doc: Value = serde_json::from_str(&std::fs::read_to_string(&v9).unwrap()).unwrap();
+    let doc: Value = serde_json::from_str(&std::fs::read_to_string(&own).unwrap()).unwrap();
     for fmt in [
         "oprobe.trace/6",
         "oprobe.trace/7",
         "oprobe.trace/8",
-        "oprobe.trace/10",
+        "oprobe.trace/9",
+        "oprobe.trace/11",
     ] {
         let mut d = doc.clone();
         d["format"] = fmt.into();

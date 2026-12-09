@@ -337,6 +337,7 @@ impl Store {
             stop_grace: stored(l.stop_grace.unwrap_or(crate::app::STOP_GRACE)),
             load_seq: stored(0),
         };
+        s.store_print.replace(Some(s.store_print_now()));
         s.refresh();
         // A run to open, else the newest run is selected.
         match l.open {
@@ -461,11 +462,22 @@ impl Store {
     /// Reload the run history when the run store changed on disk (another process ran or
     /// removed runs): its files' names and modification times, compared to the last look.
     fn watch_store(&self) {
+        let print = self.store_print_now();
+        let before = self.store_print.with(|p| *p);
+        self.store_print.replace(Some(print));
+        if before != Some(print) {
+            self.refresh();
+        }
+    }
+
+    /// The run store's fingerprint: its stored files' names and modification times. The first
+    /// is taken before the first listing, so a run stored between the two is listed on the
+    /// next tick rather than taken into the fingerprint unseen.
+    fn store_print_now(&self) -> u64 {
         let dir = self.app().store().run_path("x");
-        let Some(dir) = dir.parent() else {
-            return;
-        };
-        let mut seen: Vec<(String, std::time::SystemTime)> = std::fs::read_dir(dir)
+        let mut seen: Vec<(String, std::time::SystemTime)> = dir
+            .parent()
+            .and_then(|dir| std::fs::read_dir(dir).ok())
             .map(|rd| {
                 rd.filter_map(|e| e.ok())
                     .filter_map(|e| {
@@ -480,12 +492,7 @@ impl Store {
         seen.sort();
         let mut h = std::collections::hash_map::DefaultHasher::new();
         std::hash::Hash::hash(&seen, &mut h);
-        let print = std::hash::Hasher::finish(&h);
-        let before = self.store_print.with(|p| *p);
-        self.store_print.replace(Some(print));
-        if before.is_some_and(|b| b != print) {
-            self.refresh();
-        }
+        std::hash::Hasher::finish(&h)
     }
 
     /// Reload the run history.

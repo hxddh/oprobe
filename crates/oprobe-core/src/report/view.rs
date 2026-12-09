@@ -3514,7 +3514,7 @@ mod tests {
             v.timeline.t_s.len(),
             r.timeline.iter().filter(|p| p.t_s < r.run.window_s).count()
         );
-        assert_eq!(v.operator.layers.len(), 6);
+        assert_eq!(v.operator.layers.len(), 7);
         let cl = v
             .operator
             .layers

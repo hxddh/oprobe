@@ -136,6 +136,10 @@ stored 9.x runs are viewed with 9.x.
 - **A coalesced cache read is a miss.** `CacheLayer` fills a chunk on a task carrying the
   reader's scope, and a second reader of that chunk waits for the fill; the waiter read as a
   hit. A fetch in a lookup's own scope now holds its key in flight, as an adopted one did.
+- **A run stored as the app starts shows.** The app took its first fingerprint of the run store
+  on its first one-second tick, after it had listed the runs: a run the CLI stored in between
+  was taken into the fingerprint and never listed until the next change. The fingerprint is
+  taken before the first listing now.
 - **The app's 9.x defects.** Prove shows core's plan and ETA before its first trial (a new
   `estimate` event) and its progress against them, not "0 trials finished" for 40 s; the run
   store is watched, so runs the CLI makes appear without a restart; Compare orders by time
