@@ -138,6 +138,10 @@ measured). The remedy of `errors` follows what failed:
 - writes that OpenDAL's `ThrottleLayer` refused because they are larger than
   `layers.throttle.burst` (they fail as rate-limited with no 429/503 from the service): raise
   the burst to at least the largest write;
+- requests the operator's own `TimeoutLayer` cut while the service was still answering (they
+  fail as `timeout`): raise the shorter of `layers.timeout.io` and `layers.timeout.op`, which
+  prove sizes upward from the one that fired (a run that failed more than 1 % of its operations
+  is `invalid_run` first: correct the timeout and run again);
 - anything else (credentials, permissions, the endpoint): not a layer.
 
 ## Remedy

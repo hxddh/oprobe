@@ -523,6 +523,42 @@ fn far_apart_small_ranges_are_coalesced() {
     improved(&p);
 }
 
+/// An I/O timeout below the service's 5 ms: every request is cut, and operations fail with
+/// `timeout`. `errors` names `layers.timeout.io` and says the timeout cut them (9.x and 10.0
+/// said "fix credentials, permissions"). A run that failed nearly every operation is no
+/// baseline: `invalid_run` leads, and nothing points at prove.
+#[test]
+fn a_timeout_shorter_than_the_service_is_named() {
+    let env = Env::new();
+    let r = env.run_finding(
+        &[
+            "lab://stragglers",
+            "-d",
+            "2s",
+            "--set",
+            "layers.retry=on",
+            "--set",
+            "layers.timeout.io=4ms",
+        ],
+        "errors",
+    );
+    let f = finding(&r, "errors").unwrap();
+    assert_eq!(f["remedy"]["path"], "layers.timeout.io", "{f:#}");
+    assert!(f["remedy"]["next"].is_null(), "{f:#}");
+    let cause = f["cause"].as_str().unwrap();
+    assert!(
+        cause.contains("the I/O timeout (4ms) cut requests"),
+        "{cause}"
+    );
+    let text = f["evidence"]["text"].as_str().unwrap();
+    assert!(text.contains("cut by the I/O timeout"), "{text}");
+    assert_eq!(
+        r["findings"][0]["code"], "invalid_run",
+        "{:#}",
+        r["findings"]
+    );
+}
+
 /// Every response stream shares 16 MiB/s: a bandwidth cap, named as such, with the fitted cap
 /// in its evidence. OpenDAL's ThrottleLayer shapes writes only, so on this read workload the
 /// cap is not a layer (K16: 7.0 named `layers.throttle.bandwidth`, which cannot help reads)

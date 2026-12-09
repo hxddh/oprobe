@@ -245,6 +245,20 @@ pub(crate) fn remedy(code: &str, variant: Option<&str>) -> Remedy {
             true,
             "retry transient failures after a short first backoff, with jitter: they do not follow the load, so a long backoff only adds latency",
         ),
+        ("errors", Some("timeout_io")) => r(
+            Some("layers.timeout.io"),
+            &[],
+            "TimeoutLayer::with_io_timeout",
+            true,
+            "raise the I/O timeout above what the service takes to answer: a request cut at the timeout fails or is sent again instead of finishing",
+        ),
+        ("errors", Some("timeout_op")) => r(
+            Some("layers.timeout.op"),
+            &[],
+            "TimeoutLayer::with_timeout",
+            true,
+            "raise the operation timeout above what an operation takes: one cut at the timeout fails instead of finishing",
+        ),
         ("errors", Some("burst")) => r(
             None,
             &[],
@@ -587,6 +601,27 @@ fn errors(c: &Ctx, random_throttle: bool) -> Option<Finding> {
             && classes.iter().all(|(k, _)| transient(k)));
     // Most of the failures are writes the client's own ThrottleLayer refused.
     let burst = refused > 0 && refused * 2 >= failed;
+    // Most of the failures are the client's own TimeoutLayer cutting requests the service was
+    // still answering: the timeout is set below what the service takes (9.x said "fix
+    // credentials, permissions" of a 4 ms I/O timeout against a 5 ms service). The shorter of
+    // the two timeouts is the one that fired.
+    let timeouts = classes
+        .iter()
+        .find(|(k, _)| *k == "timeout")
+        .map_or(0, |(_, n)| *n);
+    let cut_by = c
+        .spec()
+        .layers
+        .timeout
+        .as_ref()
+        .filter(|_| !burst && failed > 0 && timeouts * 2 >= failed)
+        .map(|t| {
+            if t.io.get() <= t.op.get() {
+                ("timeout_io", "I/O", t.io)
+            } else {
+                ("timeout_op", "operation", t.op)
+            }
+        });
     let mut text = if failed > 0 {
         format!("{failed} of {} operations failed", r.summary.ops)
     } else {
@@ -611,9 +646,18 @@ fn errors(c: &Ctx, random_throttle: bool) -> Option<Finding> {
             }
         );
     }
-    if network > 0 {
-        text +=
-            &format!("; {network} of {requests} requests lost their connection before a response");
+    match cut_by {
+        Some((_, which, limit)) if network > 0 => {
+            text += &format!(
+                "; {network} of {requests} requests were cut by the {which} timeout ({limit}) before a response"
+            );
+        }
+        _ if network > 0 => {
+            text += &format!(
+                "; {network} of {requests} requests lost their connection before a response"
+            );
+        }
+        _ => {}
     }
     if recovered && retried > 0 {
         // The backoff after the throttled responses is the throttling finding's, unless the
@@ -637,6 +681,11 @@ fn errors(c: &Ctx, random_throttle: bool) -> Option<Finding> {
             "{:.2}% of requests failed with a server error or a lost connection and were retried: the time goes to the retry backoff.",
             retried_ratio * 100.0
         )
+    } else if let Some((_, which, limit)) = cut_by {
+        format!(
+            "{:.2}% of operations failed: the {which} timeout ({limit}) cut requests the service was still answering.",
+            error_ratio * 100.0
+        )
     } else if recovered {
         format!(
             "{:.2}% of requests failed with a server error or a lost connection and were retried: the time goes to the retry backoff, and {failed} {} out of retries.",
@@ -658,6 +707,8 @@ fn errors(c: &Ctx, random_throttle: bool) -> Option<Finding> {
     // prove (K1). A write the client's own ThrottleLayer refuses is fixed in the operator.
     let variant = if burst {
         Some("burst")
+    } else if let Some((v, ..)) = cut_by {
+        Some(v)
     } else {
         recovered.then_some("retried")
     };
@@ -1993,7 +2044,7 @@ pub(crate) fn next_command(run_id: &str, f: &Finding) -> String {
 }
 
 /// Why a run cannot be judged on performance: it is invalid (no operation completed, more
-/// failed than the SLA allows for reasons other than throttling — T10), or it is partial and
+/// failed than a run is judged at for reasons other than throttling — T10), or it is partial and
 /// too short to judge.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Validity {
@@ -2032,7 +2083,7 @@ pub(crate) fn run_validity(r: &Report) -> Validity {
         Some("no operation completed in the measurement window".to_owned())
     } else if !r.is_trace() && error_ratio > crate::analysis::diagnosis::MAX_ERROR_RATIO {
         Some(format!(
-            "{:.1}% of operations failed for reasons other than throttling (the SLA allows {}%), so latency and throughput describe failures",
+            "{:.1}% of operations failed for reasons other than throttling (a run is judged at {}% or fewer), so latency and throughput describe failures",
             error_ratio * 100.0,
             crate::analysis::diagnosis::MAX_ERROR_RATIO * 100.0
         ))

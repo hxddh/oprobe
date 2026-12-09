@@ -101,6 +101,12 @@ accumulate here.
   in 100 stalls 2.5 s mid-body) proves it in a convergence test; its trials last twice the
   longest hang, so that the baseline pays the hang in full instead of being cut at the window.
 
+- **A timeout set too short is named.** When most failures are the operator's own
+  `TimeoutLayer` cutting requests the service was still answering, `errors` names
+  `layers.timeout.io` (or `layers.timeout.op`, whichever is shorter) and says the timeout cut
+  them; prove sizes it upward from the one that fired. 9.x called a 4 ms I/O timeout against a
+  5 ms service lost connections and said "fix credentials, permissions". `invalid_run` no
+  longer mentions the SLA that 10.0 removed.
 - **Counted findings stand beside a busy client.** `cold_connections` (when fewer than 80 % of
   requests reused a connection) and `repeated_reads` count requests rather than time them, so a
   saturated client no longer drops them. An operator with keep-alive off found only

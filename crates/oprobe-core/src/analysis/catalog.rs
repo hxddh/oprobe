@@ -148,12 +148,13 @@ const ENTRIES: &[Entry] = &[
         code: "errors",
         title: "Requests or operations failed",
         severity: Severity::Warning,
-        meaning: "Operations failed for reasons other than throttling, or requests failed with a 5xx (including 503s that follow no load pattern) or a lost connection and retries absorbed them. When retries recovered the failures (every operation, or all but a few that ran out of attempts on the same 5xx or lost connections), the time goes to the retry backoff (OpenDAL waits a full second first): the remedy is a shorter first backoff with jitter, `layers.retry.min_delay` sized by prove. Writes that OpenDAL's ThrottleLayer refuses because they are larger than `layers.throttle.burst` fail as rate-limited with no 429/503 from the service: raise the burst. Other failures that reach the application are not a layer: fix their cause.",
+        meaning: "Operations failed for reasons other than throttling, or requests failed with a 5xx (including 503s that follow no load pattern) or a lost connection and retries absorbed them. When retries recovered the failures (every operation, or all but a few that ran out of attempts on the same 5xx or lost connections), the time goes to the retry backoff (OpenDAL waits a full second first): the remedy is a shorter first backoff with jitter, `layers.retry.min_delay` sized by prove. Writes that OpenDAL's ThrottleLayer refuses because they are larger than `layers.throttle.burst` fail as rate-limited with no 429/503 from the service: raise the burst. Requests that the operator's own TimeoutLayer cut while the service was still answering fail as `timeout`: raise `layers.timeout.io` (or `layers.timeout.op`, whichever is shorter), sized by prove when the run can be judged. Other failures that reach the application are not a layer: fix their cause.",
         causes: &[
             "missing permissions or wrong credentials",
             "objects or buckets that do not exist",
             "an unhealthy service or a noisy neighbour",
             "`layers.throttle.burst` below the size of a write",
+            "`layers.timeout.io` or `layers.timeout.op` below what the service takes",
         ],
     },
     Entry {

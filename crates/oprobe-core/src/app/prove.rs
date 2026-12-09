@@ -1611,6 +1611,33 @@ fn remedy_change_of(run: &Run, f: &Finding) -> Result<Change> {
                 fitted: false,
             });
         }
+        // The client's own timeout cut requests the service was still answering: raise it,
+        // from four times the one that fired (the search climbs while a longer one does
+        // better), never to it or below.
+        "errors"
+            if matches!(
+                f.remedy.path.as_deref(),
+                Some("layers.timeout.io" | "layers.timeout.op")
+            ) =>
+        {
+            let path = f.remedy.path.clone().unwrap_or_default();
+            let current = spec.layers.timeout.as_ref().map_or(10_000, |t| {
+                let d = if path.ends_with(".io") { t.io } else { t.op };
+                d.get().as_millis() as u64
+            });
+            c.sized = Some(SizedPath {
+                path,
+                domain: Domain::Millis {
+                    min: current + 1,
+                    max: 600_000,
+                },
+                start: (current * 4).max(current + 1),
+                start_why: "four times the timeout that cut the requests".into(),
+                follow: no_follow,
+                unmeasured: None,
+                fitted: false,
+            });
+        }
         "repeated_reads" => {
             // A whole-object cache that would fetch more than the run read, or hold an
             // object above the ceiling, is advice against itself (K3-7): nothing is sized.
@@ -4146,6 +4173,33 @@ mod tests {
             c.fixed.iter().all(|(p, _)| p != "layers.retry"),
             "{:?}",
             c.fixed
+        );
+    }
+
+    /// A timeout that cut requests the service was still answering is raised: from four
+    /// times the one that fired, never to it or below.
+    #[test]
+    fn a_short_timeout_is_sized_up_from_itself() {
+        let mut run = crate::report::fixture::run();
+        let f = Finding {
+            code: "errors".into(),
+            remedy: crate::analysis::findings::remedy("errors", Some("timeout_io")),
+            ..Default::default()
+        };
+        run.report
+            .spec
+            .profile
+            .operator
+            .set("layers.timeout.io", "40ms")
+            .unwrap();
+        let c = remedy_change(&run, &f).unwrap();
+        let s = c.sized.unwrap();
+        assert_eq!(s.path, "layers.timeout.io");
+        assert_eq!(s.start, 160);
+        assert!(
+            matches!(s.domain, Domain::Millis { min: 41, .. }),
+            "{:?}",
+            s.domain
         );
     }
 
