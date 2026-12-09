@@ -150,6 +150,14 @@ accumulate here.
   (5.38 ms at 9 % CPU on macOS CI) dropped `small_ranges` whose first bytes took about 20 ms. It
   stands now while the lag is below half its mean time to first byte.
 
+### Evaluated and not taken
+
+- **Sizing batch deletes by the service's `batch_max_operations`:** OpenDAL 0.59 ignores the option
+  (deprecated). S3 batches up to 1 000 keys a request by default, the most it accepts, so there is
+  nothing to size. A workload that deletes one key a request is the application's to change (one
+  `Deleter` for many keys), not a layer.
+- **`http.pool_idle_timeout`, `http.pool_max_idle`, `list.recursive`:** see the findings above.
+
 ## v9.12.0 — 2026-12-03
 
 `docs/design/v10-plan.md`: the evaluation of oprobe 10 and of what the dependencies now offer. 9.12
