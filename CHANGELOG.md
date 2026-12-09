@@ -98,7 +98,8 @@ accumulate here.
 - **`hung_requests` proves its timeout.** A cut request is now retried at once
   (`layers.retry.min_delay` beside `layers.timeout.io`): OpenDAL's first backoff, 1 s, held a
   worker as long as the hang, and the timeout alone could not show a gain. `lab://hang` (one GET
-  in 100 stalls 3 s mid-body) proves it in a convergence test.
+  in 100 stalls 2.5 s mid-body) proves it in a convergence test; its trials last twice the
+  longest hang, so that the baseline pays the hang in full instead of being cut at the window.
 
 - **Counted findings stand beside a busy client.** `cold_connections` (when fewer than 80 % of
   requests reused a connection) and `repeated_reads` count requests rather than time them, so a

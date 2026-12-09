@@ -67,12 +67,14 @@ const TRIAL_OPS_PER_WORKER: f64 = 4.0;
 
 /// The trial window, and why it is longer than the default: the user's `--trial`, else the
 /// default lengthened to [`TRIAL_OPS_PER_WORKER`] operations at the run's median latency
-/// (`op_p50_ms`); never longer than the run (`run_window`), never under half a second.
+/// (`op_p50_ms`), or to the change's own minimum; never longer than the run (`run_window`),
+/// never under half a second.
 fn trial_window(
     given: Option<&str>,
     default: Duration,
     run_window: Duration,
     op_p50_ms: f64,
+    min_window: Option<(Duration, &str)>,
 ) -> Result<(Duration, Option<String>)> {
     let cap = run_window.max(Duration::from_millis(500));
     if let Some(d) = given {
@@ -83,6 +85,19 @@ fn trial_window(
     } else {
         Duration::ZERO
     };
+    if let Some((min, why)) = min_window.filter(|(m, _)| *m > default.max(need)) {
+        let w = min.min(cap);
+        return Ok((
+            w,
+            (w > default).then(|| {
+                format!(
+                    "each trial lasts {}, not the default {}: {why} (--trial sets it)",
+                    crate::util::fmt_ms(w.as_secs_f64() * 1000.0),
+                    crate::util::fmt_ms(default.as_secs_f64() * 1000.0),
+                )
+            }),
+        ));
+    }
     if need <= default {
         return Ok((default.min(cap), None));
     }
@@ -1186,6 +1201,9 @@ struct Change {
     long_warmup: bool,
     /// The request rate the finding fitted as the service's limit ([`Feasible`]).
     max_requests_per_s: Option<f64>,
+    /// The shortest trial window that shows what the change removes, and why (a hang the
+    /// baseline must pay in full, not cut short at the window).
+    min_window: Option<(Duration, &'static str)>,
     notes: Vec<String>,
 }
 
@@ -1428,6 +1446,7 @@ fn remedy_change_of(run: &Run, f: &Finding) -> Result<Change> {
         sized: None,
         long_warmup: false,
         max_requests_per_s: None,
+        min_window: None,
         notes: Vec::new(),
     };
     let limit = |start: u64, why: String, fitted: bool| SizedPath {
@@ -1570,6 +1589,15 @@ fn remedy_change_of(run: &Run, f: &Finding) -> Result<Change> {
                 .push(("layers.retry.min_delay".into(), format!("{}ms", us / 1000)));
             let median = evidence(f, "median_request_ms").unwrap_or(100.0);
             let start = ((median * 20.0) as u64).clamp(200, 30_000);
+            // A trial cuts its operations at the window: a hang longer than half of it costs
+            // the baseline only what is left, and no timeout can show a gain (10.0: macOS CI,
+            // 1 s trials against 3 s hangs, a timeout of 982 ms proved nothing).
+            if let Some(worst) = evidence(f, "slowest_request_ms").filter(|w| *w > 0.0) {
+                c.min_window = Some((
+                    Duration::from_secs_f64(worst * 2.0 / 1000.0),
+                    "twice the longest hang, so that a trial without the timeout pays it in full",
+                ));
+            }
             c.sized = Some(SizedPath {
                 path: "layers.timeout.io".into(),
                 domain: Domain::Millis {
@@ -1639,6 +1667,7 @@ fn choose_change(run: &Run, req: &ProveRequest) -> Result<Change> {
             sized: None,
             long_warmup,
             max_requests_per_s: None,
+            min_window: None,
             notes: Vec::new(),
         });
     }
@@ -3498,6 +3527,7 @@ async fn prove_run(
         defaults.trial_duration.get(),
         base.workload.duration.get(),
         run.report.summary.latency.p50,
+        change.min_window,
     )?;
     base.workload.duration = crate::util::HumanDuration(trial_window);
     let mut warmup = defaults
@@ -3878,20 +3908,40 @@ mod tests {
         let s = Duration::from_secs;
         let ms = Duration::from_millis;
         // Fast operations: the default.
-        assert_eq!(trial_window(None, s(1), s(10), 5.0).unwrap(), (s(1), None));
+        assert_eq!(
+            trial_window(None, s(1), s(10), 5.0, None).unwrap(),
+            (s(1), None)
+        );
         // 2 s operations: four of them, within the run's 10 s.
-        let (w, why) = trial_window(None, s(1), s(10), 2000.0).unwrap();
+        let (w, why) = trial_window(None, s(1), s(10), 2000.0, None).unwrap();
         assert_eq!(w, s(8));
         let why = why.unwrap();
         assert!(why.contains("2.00s at the median"), "{why}");
         // Never longer than the run.
-        assert_eq!(trial_window(None, s(1), s(3), 2000.0).unwrap().0, s(3));
+        assert_eq!(
+            trial_window(None, s(1), s(3), 2000.0, None).unwrap().0,
+            s(3)
+        );
         // The user's window stands, and a run shorter than half a second still gets that.
         assert_eq!(
-            trial_window(Some("1s"), s(1), s(10), 2000.0).unwrap(),
+            trial_window(Some("1s"), s(1), s(10), 2000.0, None).unwrap(),
             (s(1), None)
         );
-        assert_eq!(trial_window(None, s(1), ms(100), 5.0).unwrap().0, ms(500));
+        assert_eq!(
+            trial_window(None, s(1), ms(100), 5.0, None).unwrap().0,
+            ms(500)
+        );
+        // A change that needs a longer window (a hang the baseline must pay in full) gets it,
+        // within the run, and says why.
+        let (w, why) = trial_window(None, s(1), s(10), 5.0, Some((s(3), "two hangs"))).unwrap();
+        assert_eq!(w, s(3));
+        assert!(why.unwrap().contains("two hangs"));
+        assert_eq!(
+            trial_window(None, s(1), s(2), 5.0, Some((s(3), "two hangs")))
+                .unwrap()
+                .0,
+            s(2)
+        );
     }
 
     /// v10 P1.5 (defect 1): an improvement that costs the other performance metric beyond its

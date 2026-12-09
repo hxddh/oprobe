@@ -384,20 +384,36 @@ fn stragglers_are_cut() {
     improved(&p);
 }
 
-/// One object GET in 100 stalls 3 s halfway through its body: hung requests, cut by an I/O
+/// One object GET in 100 stalls 2.5 s halfway through its body: hung requests, cut by an I/O
 /// timeout and retried at once (OpenDAL's first backoff, 1 s, is as long as a trial: the cut
 /// alone frees no worker within it).
 #[test]
 fn hung_gets_are_cut_by_an_io_timeout() {
     let env = Env::new();
-    let r = env.run_finding(&["lab://hang", "-d", "2s"], "hung_requests");
+    let r = env.run_finding(&["lab://hang", "-d", "5s"], "hung_requests");
     check_finding(&r, "hung_requests", Some("layers.timeout.io"));
-    let p = env.prove(r["run"]["id"].as_str().unwrap(), "hung_requests", &[]);
+    // Prove's own window: twice the hang, so that a trial without the timeout pays the whole
+    // hang (macOS CI: 1 s trials against 3 s hangs cut both arms short, and nothing showed).
+    let id = r["run"]["id"].as_str().unwrap();
+    let p = env.json(&["prove", id, "hung_requests", "--pairs", "6"]);
+    let notes = p["notes"].to_string();
+    assert!(notes.contains("twice the longest hang"), "{notes}");
     let change = p["change"].to_string();
     assert!(change.contains("layers.retry.min_delay="), "{p:#}");
     let ms = crate::millis(&sized(&p));
-    assert!(ms < 3000, "sized {ms} ms: a timeout must cut the 3 s stall");
+    assert!(
+        ms < 2500,
+        "sized {ms} ms: a timeout must cut the 2.5 s stall"
+    );
     improved(&p);
+}
+
+/// `250ms`, `2s` → milliseconds.
+fn millis(v: &str) -> u64 {
+    match v.strip_suffix("ms") {
+        Some(n) => n.parse().unwrap(),
+        None => (v.trim_end_matches('s').parse::<f64>().unwrap() * 1000.0) as u64,
+    }
 }
 
 /// An operator with keep-alive off opens a connection for every request: `cold_connections`
@@ -464,14 +480,6 @@ fn parts_uploaded_one_by_one_go_concurrent() {
     assert!(notes.contains("each trial lasts"), "{notes}");
     assert!(sized(&p).parse::<u64>().unwrap() >= 2, "{p:#}");
     improved(&p);
-}
-
-/// `250ms`, `2s` → milliseconds.
-fn millis(v: &str) -> u64 {
-    match v.strip_suffix("ms") {
-        Some(n) => n.parse().unwrap(),
-        None => (v.trim_end_matches('s').parse::<f64>().unwrap() * 1000.0) as u64,
-    }
 }
 
 /// Every response stream shares 16 MiB/s: a bandwidth cap, named as such, with the fitted cap
