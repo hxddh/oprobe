@@ -97,7 +97,7 @@ async fn traced_workload_saved(
     ];
     let (layer, handle) = oprobe::trace::layer(cfg.proxy(None));
     assert!(handle.transport_error().is_none());
-    opendal::init_default_registry();
+    opendal::install_default();
     let op = opendal::Operator::via_iter("s3", opts.map(|(k, v)| (k.to_owned(), v.to_owned())))
         .unwrap()
         .layer(layer)
@@ -147,7 +147,7 @@ async fn show_opens_a_production_trace_and_prove_refuses_it() {
     // Keys are hashed (docs/privacy.md): the first path segment, never the key.
     assert!(!text.contains("logs/k1"), "a key is in the file");
     let doc: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(doc["format"], "oprobe.trace/9");
+    assert_eq!(doc["format"], "oprobe.trace/10");
     assert_eq!(doc["service"]["scheme"], "s3");
     assert_eq!(doc["service"]["name"], "app-bucket");
     assert_eq!(doc["service"]["http_version"], "auto");
@@ -298,7 +298,7 @@ async fn show_opens_a_production_trace_and_prove_refuses_it() {
 }
 
 /// Older and later major trace formats are refused cleanly with `usage.invalid_argument` and a
-/// hint (9.0 reads `oprobe.trace/9` only).
+/// hint (9.0 reads `oprobe.trace/10` only).
 #[tokio::test(flavor = "multi_thread")]
 async fn other_trace_majors_are_refused_with_a_hint() {
     let dir = tempfile::tempdir().unwrap();
@@ -660,7 +660,7 @@ async fn a_trace_of_the_operators_own_client_says_its_connections_were_not_obser
         opendal::OperationContext::new().with_http_transport(opendal::HttpTransporter::new(own));
     let cfg = oprobe::trace::Config::default().keep_http_transport(true);
     let (layer, handle) = oprobe::trace::layer(cfg);
-    opendal::init_default_registry();
+    opendal::install_default();
     let op = opendal::Operator::via_iter("s3", opts.map(|(k, v)| (k.to_owned(), v.to_owned())))
         .unwrap()
         .with_context(context)

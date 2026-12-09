@@ -456,16 +456,6 @@ pub fn build_run(i: ReportInput<'_>) -> Run {
             crate::util::ByteSize(effective.write_chunk_size)
         ));
     }
-    if knobs.tail_cut {
-        let blind = (crate::engine::stack::TAIL_CUT_BLIND_START.as_secs_f64() - workload.warmup_s)
-            .clamp(0.0, snapshot.elapsed_s.max(0.0));
-        if blind > 0.0 {
-            warnings.push(format!(
-                "tail-cut cut nothing during the first {blind:.1} s of the {:.1} s window: OpenDAL's TailCutLayer ignores the latencies of its first 10 s (a long-lived client is unaffected; measure longer to see its effect)",
-                snapshot.elapsed_s
-            ));
-        }
-    }
     // A problem of the run is reported, not an exit code (design v6 §8: 3 is Prove's "refuted").
     let exit_code = if interrupted {
         exit::INTERRUPTED

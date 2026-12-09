@@ -1,4 +1,4 @@
-//! Report v7 (`oprobe.report/7`, design v3 §6, v4 §1/§3 and v5 §2; the v9 formats): the
+//! Report v7 (`oprobe.report/10`, design v3 §6, v4 §1/§3 and v5 §2; the v9 formats): the
 //! machine-clean result of one run, with the run's replayable spec (`spec`) and the capacity
 //! estimate (`capacity`).
 //!
@@ -22,7 +22,7 @@ use crate::trace::{
 };
 
 /// Schema id of [`Report`].
-pub const REPORT_SCHEMA: &str = "oprobe.report/7";
+pub const REPORT_SCHEMA: &str = "oprobe.report/10";
 
 /// Unit suffixes a numeric report field name ends with (design §6). Each names its unit:
 /// `_us` / `_ms` / `_s` time; `_bytes`, `_mib`, `_gib` sizes (`_mib`/`_gib` only where the
@@ -344,7 +344,7 @@ pub enum RunSource {
     /// A workload `oprobe run` drove (replayable: `oprobe prove` can A/B it).
     #[default]
     Run,
-    /// A production trace written by the `oprobe-trace` layer (`oprobe.trace/9`): the
+    /// A production trace written by the `oprobe-trace` layer (`oprobe.trace/10`): the
     /// application's own traffic, with no workload to replay.
     Trace,
 }
@@ -855,7 +855,6 @@ pub(crate) fn evidence_label(key: &str, v: f64) -> (String, String) {
         "saved_requests_per_1k_ops_mean" => Some("Requests saved per 1\u{202f}000 reads"),
         "mean_request_bytes" => Some("Mean request size"),
         "tail_cut_deadline_ms" => Some("Tail-cut deadline"),
-        "tail_cut_blind_s" => Some("Tail-cut blind for"),
         "accepted_requests_per_s" => Some("Accepted while throttled"),
         "affected_apis_count" => Some("APIs affected"),
         "p50_ms" => Some("Operation p50"),
@@ -1017,7 +1016,7 @@ mod tests {
             "{h}"
         );
         let (m, h) = err(serde_json::json!({
-            "schema": "oprobe.prove/9", "prove_id": "20261120-143005-a1b2",
+            "schema": "oprobe.prove/10", "prove_id": "20261120-143005-a1b2",
             "run_id": "20261120-140000-0001", "verdict": "improved"
         }));
         assert!(m.contains("prove result"), "{m}");
@@ -1038,8 +1037,8 @@ mod tests {
             h.contains("`.oprobe` file") && !h.contains("versions"),
             "{h}"
         );
-        let (m, h) = err(serde_json::json!({"schema": "oprobe.events/9"}));
-        assert!(m.contains("oprobe.events/9"), "{m}");
+        let (m, h) = err(serde_json::json!({"schema": "oprobe.events/10"}));
+        assert!(m.contains("oprobe.events/10"), "{m}");
         assert!(!h.contains("versions"), "{h}");
         // A report of another version still says so.
         let (_, h) = err(serde_json::json!({"schema": "oprobe.report/6"}));

@@ -4,6 +4,44 @@
       "description": "Key popularity: `uniform`, `zipf:S` (e.g. `zipf:1.1`), `hotset:F/P` (e.g. `hotset:0.2/0.8`) or `shuffle` (every key once per epoch).",
       "type": "string"
     },
+    "Aimd": {
+      "additionalProperties": false,
+      "description": "`AimdLayer` (OpenDAL 0.60): each category of requests (reads and stats, writes, deletes,\nlists) gets a token bucket whose rate is halved after a second with a 429 or 503 response,\nand raised by `additive_increment` after a busy second without one, within\n`min_rate..=max_rate` requests per second. The defaults are OpenDAL's.",
+      "properties": {
+        "additive_increment": {
+          "default": 300.0,
+          "description": "Requests per second added after a second without throttling.",
+          "format": "double",
+          "type": "number"
+        },
+        "burst": {
+          "default": 100,
+          "description": "Requests admitted at once (each bucket's capacity).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_rate": {
+          "default": 5000.0,
+          "description": "The highest rate, requests per second per category.",
+          "format": "double",
+          "type": "number"
+        },
+        "min_rate": {
+          "default": 1.0,
+          "description": "The lowest rate, requests per second per category.",
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "max_rate",
+        "min_rate",
+        "additive_increment",
+        "burst"
+      ],
+      "type": "object"
+    },
     "Api": {
       "description": "Storage API name, e.g. GetObject (OpenDAL ServiceOperation)",
       "type": "string"
@@ -226,7 +264,7 @@
     },
     "Cache": {
       "additionalProperties": false,
-      "description": "`FoyerLayer` over an in-memory foyer cache of `memory` bytes of data: any object no larger\nthan `memory` is cached whole, a larger one is read through.",
+      "description": "`CacheLayer` over an in-memory foyer cache of `memory` bytes of data: a read caches the\naligned 1 MiB chunks it touches (OpenDAL 0.60; 9.x's `FoyerLayer` cached whole objects).",
       "properties": {
         "memory": {
           "$ref": "#/$defs/ByteSize",
@@ -1428,6 +1466,17 @@
       "additionalProperties": false,
       "description": "The layer stack: each key is one OpenDAL layer.",
       "properties": {
+        "aimd": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Aimd"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`AimdLayer`: request rates that adapt to the service's throttling (off by default)."
+        },
         "cache": {
           "anyOf": [
             {
@@ -1437,7 +1486,7 @@
               "type": "null"
             }
           ],
-          "description": "`FoyerLayer` with an in-memory cache (off by default)."
+          "description": "`CacheLayer` over an in-memory foyer cache (off by default)."
         },
         "concurrent_limit": {
           "anyOf": [
@@ -2658,7 +2707,7 @@
         },
         {
           "const": "trace",
-          "description": "A production trace written by the `oprobe-trace` layer (`oprobe.trace/9`): the\napplication's own traffic, with no workload to replay.",
+          "description": "A production trace written by the `oprobe-trace` layer (`oprobe.trace/10`): the\napplication's own traffic, with no workload to replay.",
           "type": "string"
         }
       ]
@@ -4074,7 +4123,7 @@
   },
   "$id": "https://github.com/hxddh/oprobe/schemas/9/report.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "Report v7 (oprobe.report/7): the profile of one run, as `show -o json` and `run --detail -o json` carry it (the other schemas refer to it)",
+  "description": "Report v7 (oprobe.report/10): the profile of one run, as `show -o json` and `run --detail -o json` carry it (the other schemas refer to it)",
   "properties": {
     "apis": {
       "items": {

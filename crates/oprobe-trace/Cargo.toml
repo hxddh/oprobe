@@ -2,9 +2,9 @@
 name = "oprobe-trace"
 version.workspace = true
 edition.workspace = true
-# OpenDAL 0.59's own floor (`opendal-core` declares 1.91), not the workspace's: the workbench needs a
+# OpenDAL 0.60's own floor (`opendal-core` declares 1.95), not the workspace's: the workbench needs a
 # newer compiler for its UI toolkit, an embedder of this crate does not.
-rust-version = "1.91"
+rust-version = "1.95"
 license.workspace = true
 repository.workspace = true
 documentation = "https://docs.rs/oprobe-trace"
@@ -29,7 +29,7 @@ schemars = ["dep:schemars"]
 __internal = ["schemars", "dep:tokio-rustls"]
 
 [dependencies]
-opendal-core = { workspace = true, features = ["executors-tokio"] }
+opendal-core = { workspace = true }
 # `RetryInterceptor`, for `Handle::retry_notify` (the crate OpenDAL's `RetryLayer` comes from).
 opendal-layer-retry.workspace = true
 await-tree.workspace = true
@@ -56,19 +56,20 @@ anyhow.workspace = true
 libc.workspace = true
 schemars = { workspace = true, optional = true }
 tokio-rustls = { workspace = true, optional = true }
-opentelemetry = { version = "0.32", default-features = false, features = ["metrics"], optional = true }
+opentelemetry = { version = "0.33", default-features = false, features = ["metrics"], optional = true }
 
 [target."cfg(windows)".dependencies]
 windows-sys.workspace = true
 
 [dev-dependencies]
-opendal-core = { workspace = true, features = ["executors-tokio", "services-memory"] }
-opentelemetry_sdk = { version = "0.32", default-features = false, features = ["metrics", "testing"] }
+opendal-core = { workspace = true, features = ["services-memory"] }
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["metrics", "testing"] }
 tokio = { version = "1.52", features = ["rt-multi-thread", "macros", "net", "io-util"] }
 # The overhead bench's HTTP line: OpenDAL's `http` service and its default reqwest client.
-opendal-service-http = "0.59"
-opendal-service-fs = "0.59"
-opendal-http-transport-reqwest = "0.59"
+opendal-service-http = "0.60"
+opendal-service-fs = "0.60"
+opendal-http-transport-reqwest = "0.60"
+opendal-executor-tokio = "0.60"
 # The in-process HTTP/1.1 and HTTP/2 server of the transport's tests.
 hyper.workspace = true
 hyper-util.workspace = true

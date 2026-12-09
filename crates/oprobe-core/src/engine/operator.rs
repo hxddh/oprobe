@@ -19,7 +19,7 @@ use crate::trace::layer::{InProcessObserveLayer, TraceContextLayer};
 static REGISTRY: Once = Once::new();
 
 fn ensure_registry() {
-    REGISTRY.call_once(opendal::init_default_registry);
+    REGISTRY.call_once(opendal::install_default);
 }
 
 /// The raw backend shared by every operator of a session (essential for `memory://`).

@@ -294,6 +294,10 @@ impl Service for ObserveService {
         self.inner.capability()
     }
 
+    fn hints(&self) -> Hints {
+        self.inner.hints()
+    }
+
     async fn create_dir(
         &self,
         ctx: &OperationContext,
@@ -564,8 +568,8 @@ impl oio::Copy for ObserveCopier {
     }
 }
 
-/// Observes a local cache layer (`FoyerLayer`, `MokaLayer`, …) placed beneath it:
-/// `op.layer(trace).layer(FoyerLayer::new(cache)).layer(handle.cache_layer())`.
+/// Observes a local cache layer (`CacheLayer`, …) placed beneath it:
+/// `op.layer(trace).layer(CacheLayer::new(cache)?).layer(handle.cache_layer())`.
 ///
 /// A read or stat answered without issuing any backend request counts as a cache hit
 /// (`cache_hits`, `cache_hit_bytes`, `cache_lookup_us`); one that issues backend requests
@@ -644,6 +648,10 @@ impl Service for CacheObserveService {
 
     fn capability(&self) -> Capability {
         self.inner.capability()
+    }
+
+    fn hints(&self) -> Hints {
+        self.inner.hints()
     }
 
     async fn create_dir(
@@ -927,6 +935,10 @@ impl Service for CacheFetchService {
         self.inner.capability()
     }
 
+    fn hints(&self) -> Hints {
+        self.inner.hints()
+    }
+
     async fn create_dir(
         &self,
         ctx: &OperationContext,
@@ -940,6 +952,8 @@ impl Service for CacheFetchService {
         Ok(CacheFetchReader {
             adopted: self.adopt(path),
             inner: self.inner.read(ctx, path, args)?,
+            fetches: self.fetches.clone(),
+            key: crate::scope::cache_key(&self.inner.info(), path),
         })
     }
 
@@ -1017,12 +1031,35 @@ type Adopted = (
 pub struct CacheFetchReader {
     inner: oio::Reader,
     adopted: Option<Adopted>,
+    fetches: Arc<crate::scope::CacheFetches>,
+    key: String,
+}
+
+impl CacheFetchReader {
+    /// A fetch in an operation's own scope, held in flight while it reads
+    /// ([`crate::scope::CacheFetches::in_scope`]).
+    fn in_scope(&self) -> Option<Arc<crate::scope::FetchInFlight>> {
+        if self.fetches.idle() || OpScope::current().is_none() {
+            return None;
+        }
+        self.fetches.in_scope(&self.key)
+    }
 }
 
 impl oio::Read for CacheFetchReader {
     async fn open(&self, range: BytesRange) -> Result<(RpRead, Box<dyn oio::ReadStreamDyn>)> {
         let Some((scope, probe, fetching)) = self.adopted.clone() else {
-            return self.inner.open(range).await;
+            let Some(fetching) = self.in_scope() else {
+                return self.inner.open(range).await;
+            };
+            let (rp, stream) = self.inner.open(range).await?;
+            return Ok((
+                rp,
+                Box::new(InScopeFetchStream {
+                    inner: stream,
+                    _fetching: fetching,
+                }) as Box<dyn oio::ReadStreamDyn>,
+            ));
         };
         let (rp, stream) =
             crate::scope::in_fetch(scope.clone(), probe.clone(), self.inner.open(range)).await?;
@@ -1042,8 +1079,23 @@ impl oio::Read for CacheFetchReader {
             Some((scope, probe, _fetching)) => {
                 crate::scope::in_fetch(scope, probe, self.inner.read(range)).await
             }
-            None => self.inner.read(range).await,
+            None => {
+                let _fetching = self.in_scope();
+                self.inner.read(range).await
+            }
         }
+    }
+}
+
+/// The body of a fetch in an operation's own scope: in flight while it streams.
+pub struct InScopeFetchStream {
+    inner: Box<dyn oio::ReadStreamDyn>,
+    _fetching: Arc<crate::scope::FetchInFlight>,
+}
+
+impl oio::ReadStream for InScopeFetchStream {
+    async fn read(&mut self) -> Result<Buffer> {
+        self.inner.read_dyn().await
     }
 }
 

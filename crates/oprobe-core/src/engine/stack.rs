@@ -23,11 +23,11 @@ pub(crate) fn effective_write_chunk(cap: &opendal::Capability, requested: usize)
         return 0;
     }
     let mut size = requested;
-    if let Some(max) = cap.write_multi_max_size {
-        size = size.min(max);
+    if let Some(max) = cap.write_multi_max_size() {
+        size = size.min(max as usize);
     }
-    if let Some(min) = cap.write_multi_min_size {
-        size = size.max(min);
+    if let Some(min) = cap.write_multi_min_size() {
+        size = size.max(min as usize);
     }
     size
 }
@@ -37,8 +37,8 @@ pub(crate) fn effective_knobs(cap: &opendal::Capability, k: &Knobs) -> Effective
     EffectiveKnobs {
         requested_chunk_size: k.chunk_size.0,
         write_chunk_size: effective_write_chunk(cap, k.chunk_size.as_usize()) as u64,
-        service_min_part_size: cap.write_multi_min_size.map(|v| v as u64),
-        service_max_part_size: cap.write_multi_max_size.map(|v| v as u64),
+        service_min_part_size: cap.write_multi_min_size(),
+        service_max_part_size: cap.write_multi_max_size(),
     }
 }
 
@@ -82,7 +82,10 @@ impl TailCutParams {
     /// (`h`): none below `min_samples`, else the `percentile` of the histogram (its
     /// power-of-two bucket's upper bound) × `safety_factor`, clamped to
     /// `[min_deadline, max_deadline]`. This is the layer's own rule (`opendal-layer-tail-cut`
-    /// 0.59 `calculate_deadline`); the simulator replays traces with it.
+    /// 0.60 `calculate_deadline_for`); the simulator replays traces with it. (0.60 times a
+    /// streamed read's open, its time to first byte, apart from whole reads: the replay uses
+    /// each request's total time, which for the stragglers it cuts, requests that wait for
+    /// their first byte, is that time.)
     pub(crate) fn deadline(&self, h: &TailCutHistogram) -> Option<Duration> {
         if (h.total() as usize) < self.min_samples {
             return None;
@@ -93,20 +96,10 @@ impl TailCutParams {
     }
 }
 
-/// How long `TailCutLayer` cuts nothing after the client is built.
-///
-/// OpenDAL 0.59's windowed histogram only counts time slices whose start time is set, and the
-/// first slice's never is: every latency recorded during the layer's first 10 s slice is
-/// ignored, so the layer has no samples, and so no deadline, until 10 s (plus `min_samples`
-/// calls) after the operator was built. A run shorter than that is never tail-cut; a
-/// long-lived client is unaffected. (Measured on the lab: a 10 s run cut 8 of ~270
-/// stragglers, all in its last half second.)
-pub(crate) const TAIL_CUT_BLIND_START: Duration = Duration::from_secs(10);
-
 /// Buckets of `TailCutLayer`'s latency histogram (power-of-two milliseconds, 1 ms to 64 s).
 const TAIL_CUT_BUCKETS: usize = 17;
 
-/// A replica of `TailCutLayer`'s latency histogram (`opendal-layer-tail-cut` 0.59
+/// A replica of `TailCutLayer`'s latency histogram (`opendal-layer-tail-cut` 0.60
 /// `WindowedHistogram`, one window): bucket `b` holds latencies in `[2^(b-1), 2^b)` ms and
 /// reads back as `2^b` ms.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -222,11 +215,9 @@ mod tests {
     /// ones it uploaded. Unset, OpenDAL fixes no part size.
     #[test]
     fn an_unset_write_chunk_is_no_part_size() {
-        let cap = opendal::Capability {
-            write_multi_min_size: Some(5 << 20),
-            write_multi_max_size: Some(5 << 30),
-            ..Default::default()
-        };
+        let cap = opendal::Capability::new()
+            .with_write_multi_min_size(Some(5 << 20))
+            .with_write_multi_max_size(Some(5 << 30));
         assert_eq!(effective_write_chunk(&cap, 0), 0);
         let mut k = Knobs {
             chunk_size: crate::util::ByteSize(0),

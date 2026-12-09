@@ -1,4 +1,4 @@
-//! Events (`oprobe.events/9`, design §7): what a running command reports while it works.
+//! Events (`oprobe.events/10`, design §7): what a running command reports while it works.
 //!
 //! One [`Event`] enum feeds every in-process consumer (the app, Prove's live pairs). Producers emit
 //! into an [`EventBus`].
@@ -17,7 +17,7 @@ use crate::trace::Phase;
 
 /// Schema id of the event stream.
 #[cfg(test)]
-pub(crate) const EVENTS_SCHEMA: &str = "oprobe.events/9";
+pub(crate) const EVENTS_SCHEMA: &str = "oprobe.events/10";
 
 /// Log level of a `log` event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -349,7 +349,7 @@ mod tests {
             .collect();
         assert_eq!(lines[0]["type"], "version");
         // The events changed shape in 9.0: their version follows the other v9 formats.
-        assert_eq!(lines[0]["schema"], "oprobe.events/9");
+        assert_eq!(lines[0]["schema"], "oprobe.events/10");
         for l in &lines {
             assert!(l["type"].is_string());
             assert!(l["ts"].as_str().unwrap().ends_with('Z'));

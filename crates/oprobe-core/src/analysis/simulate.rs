@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use super::stats::{Rng, quantile_us_ms};
 #[cfg(test)]
-use crate::engine::stack::{RetryParams, TAIL_CUT_BLIND_START};
+use crate::engine::stack::RetryParams;
 use crate::engine::stack::{TailCutHistogram, TailCutParams};
 use crate::model::{OpRow, ReqRow, Run};
 
@@ -66,20 +66,17 @@ fn reqs_by_op(reqs: &[ReqRow]) -> HashMap<u64, Vec<&ReqRow>> {
 
 /// How the measured client's `TailCutLayer` would behave on a run: the layer's parameters
 /// (`engine::stack`, the same values the client is built with), the retry backoff a cut
-/// request waits before it is re-issued, and when the layer starts cutting.
+/// request waits before it is re-issued.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct TailCutSetup {
     pub params: TailCutParams,
     /// Mean wait before the re-issue (the retry layer's first backoff), µs.
     pub backoff_us: u64,
-    /// Requests that start before this time (µs from the window start) are never cut and
-    /// never counted: the layer is blind for its first 10 s ([`TAIL_CUT_BLIND_START`]).
-    pub blind_until_us: i64,
 }
 
 impl TailCutSetup {
-    /// The layer on the run's operator (tail-cut switched on), built when the warmup began.
-    /// `None` when retries are off: a cut request would fail instead of being re-issued.
+    /// The layer on the run's operator (tail-cut switched on). `None` when retries are off: a
+    /// cut request would fail instead of being re-issued.
     #[cfg(test)]
     pub(crate) fn of(r: &crate::model::Report) -> Option<Self> {
         let op = &r.spec.profile.operator;
@@ -93,22 +90,7 @@ impl TailCutSetup {
         Some(Self {
             params,
             backoff_us: retry.first_backoff_mean().as_micros() as u64,
-            blind_until_us: ((TAIL_CUT_BLIND_START.as_secs_f64() - r.workload.warmup_s) * 1e6)
-                as i64,
         })
-    }
-
-    /// The same layer on a long-lived client (no blind start): the steady state.
-    #[cfg(test)]
-    pub(crate) fn steady(mut self) -> Self {
-        self.blind_until_us = i64::MIN;
-        self
-    }
-
-    /// Seconds of the window `[0, window_s)` the layer was blind for.
-    #[cfg(test)]
-    pub(crate) fn blind_s(&self, window_s: f64) -> f64 {
-        (self.blind_until_us as f64 / 1e6).clamp(0.0, window_s.max(0.0))
     }
 }
 
@@ -121,8 +103,6 @@ pub(crate) struct TailCutReplay {
     pub deadline_us: Option<u64>,
     /// Requests the layer cut and re-issued.
     pub cut_count: u64,
-    /// Requests slower than the final deadline that started while the layer was blind.
-    pub blind_count: u64,
 }
 
 /// Replay `api`'s requests (in start order) through `TailCutLayer`: each successful request
@@ -163,14 +143,8 @@ pub(crate) fn tail_cut(
     let mut rng = Rng::new(0x7a11_c075);
     let mut hist = TailCutHistogram::default();
     let mut saving: HashMap<u64, u64> = HashMap::new();
-    let (mut cut, mut blind_over) = (0u64, Vec::new());
+    let mut cut = 0u64;
     for q in &rows {
-        if q.t_us < setup.blind_until_us {
-            if !q.is_error() {
-                blind_over.push(q.total_us);
-            }
-            continue;
-        }
         let deadline = setup.params.deadline(&hist).map(|d| d.as_micros() as u64);
         match deadline {
             Some(d) if !q.is_error() && q.total_us > d => {
@@ -191,16 +165,6 @@ pub(crate) fn tail_cut(
         }
     }
     let deadline_us = setup.params.deadline(&hist).map(|d| d.as_micros() as u64);
-    // Stragglers the blind layer let through, judged by the deadline it would have held
-    // (from every successful request when it never armed).
-    let reference = deadline_us.or_else(|| {
-        let mut all = TailCutHistogram::default();
-        for t in &ok {
-            all.record(Duration::from_micros(*t));
-        }
-        setup.params.deadline(&all).map(|d| d.as_micros() as u64)
-    });
-    let blind_count = reference.map_or(0, |d| blind_over.iter().filter(|t| **t > d).count()) as u64;
     let before = op_p99_ms(affected.iter().map(|o| o.latency_us));
     let after = op_p99_ms(affected.iter().map(|o| {
         o.latency_us
@@ -229,7 +193,6 @@ pub(crate) fn tail_cut(
         },
         deadline_us,
         cut_count: cut,
-        blind_count,
     })
 }
 
@@ -239,23 +202,26 @@ pub(crate) fn tail_cut(
 pub(crate) fn sized_cache(run: &Run) -> Result<crate::operator::Cache, String> {
     let r = &run.report;
     let obj_bytes = r.workload.dataset.object_size_bytes;
-    let mut seen: std::collections::HashMap<&str, u64> = std::collections::HashMap::new();
-    // What the run read of those objects in all.
-    let mut read = 0u64;
+    // Per object: its size and its largest read; what `CacheLayer` fetches of it is the read
+    // in whole chunks (`cache_fetch_bytes`).
+    let mut objects: std::collections::HashMap<&str, (u64, u64)> = std::collections::HashMap::new();
     for o in run
         .ops
         .iter()
         .filter(|o| o.t_us >= 0 && (o.verb.starts_with("read") || o.verb.contains("parquet")))
     {
-        let entry = seen.entry(o.key.as_str()).or_insert(0);
-        *entry = (*entry).max(o.bytes).max(obj_bytes);
-        read += o.bytes;
+        let e = objects.entry(o.key.as_str()).or_insert((0, 0));
+        e.0 = e.0.max(o.bytes).max(obj_bytes);
+        e.1 = e.1.max(o.bytes);
     }
+    let seen: std::collections::HashMap<&str, u64> = objects
+        .iter()
+        .map(|(k, (size, got))| (*k, crate::operator::build::cache_fetch_bytes(*size, *got)))
+        .collect();
     let mut set: u64 = seen.values().sum();
     if r.run.sampled && r.sampling.kept_ratio > 0.0 && r.sampling.kept_ratio < 1.0 {
         let kept = r.sampling.kept_ratio.max(0.05);
         // The rows are a sample of the reads; every object may still be among them.
-        read = (read as f64 / kept).round() as u64;
         let scaled = (set as f64 / kept).round() as u64;
         let ds_cap = r
             .workload
@@ -269,8 +235,7 @@ pub(crate) fn sized_cache(run: &Run) -> Result<crate::operator::Cache, String> {
         };
     }
     let largest = seen.values().copied().max().unwrap_or(obj_bytes);
-    crate::operator::Cache::fit(seen.values().sum(), read)
-        .and_then(|()| crate::operator::Cache::sized_for(set, largest))
+    crate::operator::Cache::sized_for(set, largest)
 }
 
 /// Replay the read operations' keys through an LRU cache of `capacity_bytes` (object size =
@@ -330,7 +295,7 @@ pub(crate) fn cache(run: &Run, capacity_bytes: u64) -> Option<Prediction> {
         requests_per_1k_ops_delta: -(saved_reqs as f64) * 1000.0 / reads.len() as f64,
         replayed_ops_count: reads.len() as u64,
         note: format!(
-            "estimate: replayed {} reads through an LRU; {:.0}% would hit (whole objects as they were read; real hit rates depend on how ranges are cached)",
+            "estimate: replayed {} reads through an LRU; {:.0}% would hit (the bytes each read returned; CacheLayer caches the 1 MiB chunks a read touches)",
             reads.len(),
             hits as f64 * 100.0 / reads.len() as f64
         ),
@@ -396,8 +361,9 @@ pub(crate) mod tests {
     fn tail_cut_replay_follows_the_layer() {
         let run = straggler_run();
         let setup = TailCutSetup::of(&run.report).unwrap();
-        // A long-lived client: 2.5 % stragglers, the deadline sits at the 50 ms floor.
-        let t = tail_cut(&run, crate::trace::Api::GetObject, &setup.steady()).unwrap();
+        // 2.5 % stragglers: the deadline sits at the 50 ms floor, from the layer's first 32
+        // samples (OpenDAL 0.59's layer ignored its first 10 s, and cut nothing in this 5 s run).
+        let t = tail_cut(&run, crate::trace::Api::GetObject, &setup).unwrap();
         assert_eq!(t.deadline_us, Some(50_000));
         let p = &t.prediction;
         assert!(p.current > 800.0, "{p:?}");
@@ -405,13 +371,7 @@ pub(crate) mod tests {
         assert!(p.predicted < 200.0, "{p:?}");
         assert!(p.predicted_lo <= p.predicted && p.predicted <= p.predicted_hi);
         assert!((20.0..30.0).contains(&p.requests_per_1k_ops_delta), "{p:?}");
-        assert_eq!(t.blind_count, 0);
-        // The first 10 s of a fresh client (this run is 5 s long, no warmup): nothing is cut.
-        let blind = tail_cut(&run, crate::trace::Api::GetObject, &setup).unwrap();
-        assert_eq!(blind.cut_count, 0);
-        assert!(blind.blind_count >= 20, "{blind:?}");
-        assert_eq!(blind.prediction.predicted, blind.prediction.current);
-        assert!((setup.blind_s(5.0) - 5.0).abs() < 1e-9);
+        assert!(t.cut_count >= 20, "{t:?}");
         // Without retries a cut request would fail: no estimate.
         let mut r = run.report.clone();
         r.spec.profile.operator.layers.retry = None;
@@ -427,7 +387,7 @@ pub(crate) mod tests {
                 q.ttfb_us = 839_990;
             }
         }
-        let setup = TailCutSetup::of(&run.report).unwrap().steady();
+        let setup = TailCutSetup::of(&run.report).unwrap();
         let t = tail_cut(&run, crate::trace::Api::GetObject, &setup).unwrap();
         assert!(t.deadline_us.unwrap() > 840_000, "{t:?}");
         assert!(t.cut_count < 10, "{t:?}");

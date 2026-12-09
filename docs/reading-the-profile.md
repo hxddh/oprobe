@@ -26,7 +26,7 @@ The app's Profile view shows the same sections with charts ([app](app.md)).
         peers, after a short retry backoff (TailCutLayer + RetryLayer::with_min_delay)
       next: oprobe prove 20261123-135409-4b57 tail_stragglers
   1733.6 ops/s · 97.6 MiB/s · p50 9.65ms · p99 261ms · errors 0.00%
-  full profile: oprobe show 20261123-135409-4b57 --detail · terms: https://github.com/hxddh/oprobe/blob/v9.12.0/docs/concepts.md#glossary
+  full profile: oprobe show 20261123-135409-4b57 --detail · terms: https://github.com/hxddh/oprobe/blob/v10.0.0/docs/concepts.md#glossary
 ```
 
 (`oprobe demo`; your numbers differ from run to run.)
@@ -177,18 +177,18 @@ Each operation's wall time is split exactly; an instant counts once even when re
 ## JSON
 
 `-o json` prints one document on stdout. `run` and `show` print the report
-(`"schema": "oprobe.report/7"`), `prove` the prove result (`"schema": "oprobe.prove/9"`),
+(`"schema": "oprobe.report/10"`), `prove` the prove result (`"schema": "oprobe.prove/10"`),
 `show --list` the run list. Numeric fields carry their unit in the name (`_ms`, `_bytes`,
 `_ratio`, `_count`), enums are `snake_case`, and fields are only ever added within 9.x. Errors are
 `{"type":"error","error":{"code","message","hint","retryable","docs"}}`.
 
 ## Files
 
-A stored run lives in `<data dir>/oprobe/runs/` as one `.oprobe` file (format `oprobe.run/7`: a
+A stored run lives in `<data dir>/oprobe/runs/` as one `.oprobe` file (format `oprobe.run/10`: a
 zstd stream of the header with the operator spec and workload, columnar segments of operation and
-request rows, the per-second timeline, and the report). `oprobe-trace` writes `oprobe.trace/9`
+request rows, the per-second timeline, and the report). `oprobe-trace` writes `oprobe.trace/10`
 files (one JSON document: the aggregates, service posture and sampled rows). `oprobe show FILE`
-and the app open both, as well as standalone `.prove.json` (`oprobe.prove/9`) files.
+and the app open both, as well as standalone `.prove.json` (`oprobe.prove/10`) files.
 
 A run file keeps every row up to `max_requests` rows (`[defaults]`, 1 000 000). Past that the
 rows are thinned, each kept row carrying the operations it stands for; failed and throttled

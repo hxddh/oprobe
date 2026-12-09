@@ -24,22 +24,22 @@ pub(crate) fn adapt_mix(mix: &mut Vec<OpSpec>, cap: &Capability, scheme: &str) -
     };
     mix.retain_mut(|m| {
         match &mut m.op {
-            OpKind::ParquetScan { suffix, .. } if *suffix && !cap.read_with_suffix => {
+            OpKind::ParquetScan { suffix, .. } if *suffix && !cap.read_with_suffix() => {
                 *suffix = false;
                 warn(format!(
                     "`{scheme}` cannot read suffix ranges: parquet scans stat each file and read the footer by offset"
                 ));
             }
-            OpKind::List { .. } if !cap.list => {
+            OpKind::List { .. } if !cap.list() => {
                 warn(format!("`{scheme}` cannot list: list operations were removed"));
                 return false;
             }
             OpKind::Delete { batch } => {
-                if !cap.delete {
+                if !cap.delete() {
                     warn(format!("`{scheme}` cannot delete: delete operations were removed"));
                     return false;
                 }
-                let per_req = cap.delete_max_size.unwrap_or(1).max(1);
+                let per_req = cap.delete_max_size().unwrap_or(1).max(1) as usize;
                 if (*batch as usize) > per_req {
                     warn(format!(
                         "`{scheme}` deletes at most {per_req} key(s) per request: a batch of {batch} takes {} requests",
@@ -47,27 +47,27 @@ pub(crate) fn adapt_mix(mix: &mut Vec<OpSpec>, cap: &Capability, scheme: &str) -
                     ));
                 }
             }
-            OpKind::Copy if !cap.copy => {
+            OpKind::Copy if !cap.copy() => {
                 m.op = OpKind::Read { size: None };
                 warn(format!(
                     "`{scheme}` has no server-side copy: measured whole-object reads of the sources instead"
                 ));
             }
-            OpKind::PresignedRead if !cap.presign_read => {
+            OpKind::PresignedRead if !cap.presign_read() => {
                 m.op = OpKind::Read { size: None };
                 warn(format!(
                     "`{scheme}` cannot presign: measured signed reads instead of presigned ones"
                 ));
             }
             OpKind::ConditionalWrite { size }
-                if !cap.write_with_if_not_exists && !cap.write_with_if_match =>
+                if !cap.write_with_if_not_exists() && !cap.write_with_if_match() =>
             {
                 m.op = OpKind::Write { size: *size };
                 warn(format!(
                     "`{scheme}` has no conditional writes: measured unconditional writes instead"
                 ));
             }
-            OpKind::MetadataWrite { size, .. } if !cap.write_with_user_metadata => {
+            OpKind::MetadataWrite { size, .. } if !cap.write_with_user_metadata() => {
                 m.op = OpKind::Write { size: *size };
                 warn(format!(
                     "`{scheme}` cannot store user metadata: measured plain writes instead"
@@ -84,7 +84,7 @@ pub(crate) fn adapt_mix(mix: &mut Vec<OpSpec>, cap: &Capability, scheme: &str) -
 /// batches at `delete_max_size`; services without batch deletes take one request per key).
 #[cfg(test)]
 pub(crate) fn delete_requests(cap: &Capability, batch: u32) -> u64 {
-    (batch as u64).div_ceil(cap.delete_max_size.unwrap_or(1).max(1) as u64)
+    (batch as u64).div_ceil(cap.delete_max_size().unwrap_or(1).max(1))
 }
 
 /// Mutable state of one measurement window's newer operations.
@@ -162,15 +162,13 @@ mod tests {
 
     #[test]
     fn unsupported_operations_are_adapted_with_a_warning() {
-        let cap = Capability {
-            read: true,
-            write: true,
-            list: true,
-            delete: true,
-            stat: true,
-            delete_max_size: Some(1000),
-            ..Default::default()
-        };
+        let cap = Capability::new()
+            .with_read(true)
+            .with_write(true)
+            .with_list(true)
+            .with_delete(true)
+            .with_stat(true)
+            .with_delete_max_size(Some(1000));
         let mut mix = vec![
             spec(OpKind::Copy),
             spec(OpKind::PresignedRead),
@@ -204,10 +202,7 @@ mod tests {
 
         // No batch deletes: a batch costs one request per key, and says so.
         let mut mix = vec![spec(OpKind::Delete { batch: 10 })];
-        let one = Capability {
-            delete: true,
-            ..Default::default()
-        };
+        let one = Capability::new().with_delete(true);
         let w = adapt_mix(&mut mix, &one, "y");
         assert!(w[0].contains("10 requests"), "{w:?}");
         assert_eq!(delete_requests(&one, 10), 10);

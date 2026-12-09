@@ -53,9 +53,12 @@ use crate::util::{ByteSize, HumanDuration};
 
 pub(crate) use diff::OperatorDiff;
 
-/// OpenDAL's `TailCutLayer` cuts nothing in its first 10 s: an operator that carries it is
-/// measured only after this warm-up, by `run` and by `prove`'s trials alike (9.10 V1).
-pub(crate) const TAIL_CUT_WARMUP: std::time::Duration = std::time::Duration::from_millis(11_500);
+/// `TailCutLayer` sets no deadline before its first `min_samples` (32) successful calls: an
+/// operator that carries it is measured only after this warm-up, by `run` and by `prove`'s
+/// trials alike (9.10 V1), which gives the layer its samples at any rate above 16 calls/s.
+/// OpenDAL 0.59 also ignored every latency of the layer's first 10 s, and 9.10–9.12 warmed up
+/// for 11.5 s; 0.60 counts them from the start.
+pub(crate) const TAIL_CUT_WARMUP: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// One OpenDAL operator: service, layers, read/write options, HTTP client settings.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -125,6 +128,15 @@ pub struct Layers {
     )]
     #[schemars(with = "Option<TailCut>")]
     pub tail_cut: Option<TailCut>,
+    /// `AimdLayer`: request rates that adapt to the service's throttling (off by default).
+    #[serde(
+        default,
+        deserialize_with = "layer::de_off",
+        serialize_with = "layer::ser_off",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "Option<Aimd>")]
+    pub aimd: Option<Aimd>,
     /// `ThrottleLayer` (off by default).
     #[serde(
         default,
@@ -134,7 +146,7 @@ pub struct Layers {
     )]
     #[schemars(with = "Option<Throttle>")]
     pub throttle: Option<Throttle>,
-    /// `FoyerLayer` with an in-memory cache (off by default).
+    /// `CacheLayer` over an in-memory foyer cache (off by default).
     #[serde(
         default,
         deserialize_with = "layer::de_off",
@@ -152,6 +164,7 @@ impl Default for Layers {
             retry: Some(Retry::default()),
             timeout: Some(Timeout::default()),
             tail_cut: None,
+            aimd: None,
             throttle: None,
             cache: None,
         }
@@ -285,6 +298,34 @@ impl TailCut {
     }
 }
 
+/// `AimdLayer` (OpenDAL 0.60): each category of requests (reads and stats, writes, deletes,
+/// lists) gets a token bucket whose rate is halved after a second with a 429 or 503 response,
+/// and raised by `additive_increment` after a busy second without one, within
+/// `min_rate..=max_rate` requests per second. The defaults are OpenDAL's.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct Aimd {
+    /// The highest rate, requests per second per category.
+    pub max_rate: f64,
+    /// The lowest rate, requests per second per category.
+    pub min_rate: f64,
+    /// Requests per second added after a second without throttling.
+    pub additive_increment: f64,
+    /// Requests admitted at once (each bucket's capacity).
+    pub burst: u32,
+}
+
+impl Default for Aimd {
+    fn default() -> Self {
+        Self {
+            max_rate: 5000.0,
+            min_rate: 1.0,
+            additive_increment: 300.0,
+            burst: 100,
+        }
+    }
+}
+
 /// `ThrottleLayer` (bytes per second, and the largest burst).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, default)]
@@ -302,8 +343,8 @@ impl Default for Throttle {
     }
 }
 
-/// `FoyerLayer` over an in-memory foyer cache of `memory` bytes of data: any object no larger
-/// than `memory` is cached whole, a larger one is read through.
+/// `CacheLayer` over an in-memory foyer cache of `memory` bytes of data: a read caches the
+/// aligned 1 MiB chunks it touches (OpenDAL 0.60; 9.x's `FoyerLayer` cached whole objects).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct Cache {
@@ -597,6 +638,21 @@ impl OperatorSpec {
                 return Err(invalid(
                     "layers.tail_cut.max_deadline must be > 0 and not below min_deadline",
                 ));
+            }
+        }
+        if let Some(a) = &l.aimd {
+            // OpenDAL's builder refuses these (`AimdLayerBuilder::build`).
+            let positive = |v: f64| v.is_finite() && v > 0.0;
+            if !positive(a.min_rate) || !positive(a.max_rate) || a.min_rate > a.max_rate {
+                return Err(invalid(
+                    "layers.aimd rates must be > 0, with min_rate not above max_rate",
+                ));
+            }
+            if !positive(a.additive_increment) {
+                return Err(invalid("layers.aimd.additive_increment must be > 0"));
+            }
+            if a.burst == 0 {
+                return Err(invalid("layers.aimd.burst must be at least 1"));
             }
         }
         if let Some(t) = &l.throttle {

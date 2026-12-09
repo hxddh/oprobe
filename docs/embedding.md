@@ -7,18 +7,20 @@ timed by stage and aggregated in bounded memory. Save a `.oprobe` file and open 
 
 It is the only crate oprobe publishes, and it has a semver promise.
 
-**Requirements.** OpenDAL 0.59 (`opendal` or `opendal-core`; another minor shows up as trait
-errors about `Layer` or `Servicer`), the Tokio runtime, Rust 1.91 or later (OpenDAL 0.59's own
+**Requirements.** OpenDAL 0.60 (`opendal` or `opendal-core`; another minor shows up as trait
+errors about `Layer` or `Service`), the Tokio runtime, Rust 1.95 or later (OpenDAL 0.60's own
 minimum; the oprobe workbench itself needs 1.97), and, for the `otel` feature, `opentelemetry`
-0.32. It is the version OpenDAL 0.59's `opendal-layer-otelmetrics` uses, so one meter provider
+0.33. It is the version OpenDAL 0.60's `opendal-layer-otelmetrics` uses, so one meter provider
 feeds both layers. Each OpenTelemetry 0.x minor is a separate crate with its own provider types and
-global, and oprobe-trace moves with OpenDAL (9.4.0 took 0.33, and 9.6 went back to 0.32).
+global, and oprobe-trace moves with OpenDAL (9.6 took 0.32 with OpenDAL 0.59, 10.0 takes 0.33).
+With `opendal-core` alone (no `opendal` facade), install an executor before building operators,
+`opendal_executor_tokio::install_default()`: `RetryLayer`'s backoff needs its timer.
 
 ## Three lines
 
 ```toml
 [dependencies]
-oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v9.12.0" }
+oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v10.0.0" }
 ```
 
 `oprobe-trace` is not on crates.io yet: the git dependency above is the one that resolves today
@@ -46,11 +48,11 @@ let op = Operator::new(builder)?
 ```
 
 Without the notifier every attempt is an operation of its own, and retries are not counted.
-When you use a local cache layer (`FoyerLayer`, `MokaLayer`), wrap it with `handle.cache_layer()`
+When you use a local cache layer (`CacheLayer`), wrap it with `handle.cache_layer()`
 so cache hits, hit bytes and lookup latency are recorded in `snapshot.cache` and `snapshot.bytes`:
 
 ```rust
-let op = op.layer(foyer_layer).layer(handle.cache_layer());
+let op = op.layer(cache_layer).layer(handle.cache_layer());
 ```
 
 ## Where the layer goes
@@ -323,10 +325,10 @@ oprobe binary and has no semver promise; do not enable it.
 
 ## The file
 
-`oprobe.trace/9` is one JSON document, readable without oprobe:
+`oprobe.trace/10` is one JSON document, readable without oprobe:
 
 ```text
-{ "format": "oprobe.trace/9", "oprobe_trace_version": "9.12.0", "created_at": "…",
+{ "format": "oprobe.trace/10", "oprobe_trace_version": "10.0.0", "created_at": "…",
   "service": { "scheme": "s3", "name": "my-bucket", "root": "/data/", "http_version": "auto", "keep_alive": true },
   "snapshot": { … }, "rows": { "ops": [ … ], "reqs": [ … ], "info": { … }, "sampling": { … } } }
 ```

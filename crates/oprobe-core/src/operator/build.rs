@@ -7,9 +7,10 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use opendal::Operator;
 use opendal::layers::{
-    ConcurrentLimitLayer, FoyerKey, FoyerLayer, FoyerValue, RetryLayer, TailCutLayer,
-    ThrottleLayer, TimeoutLayer,
+    AimdLayer, CacheLayer, ConcurrentLimitLayer, RetryLayer, TailCutLayer, ThrottleLayer,
+    TimeoutLayer,
 };
+use opendal::services::{Foyer, FoyerKey, FoyerValue};
 
 use super::diff::{LAYER_ORDER, UNLIMITED_OPERATIONS};
 use super::*;
@@ -97,7 +98,7 @@ impl Param {
 /// measured operator ([`apply_layers`]) and the generated code ([`super::diff`]) are made from
 /// this list, so what is measured is what is emitted.
 ///
-/// The OpenDAL defaults are those of OpenDAL 0.59.5.
+/// The OpenDAL defaults are those of OpenDAL 0.60.0.
 pub(crate) fn layer_params(s: &OperatorSpec, name: &str) -> Option<Vec<Param>> {
     use Arg::*;
     let l = &s.layers;
@@ -161,6 +162,15 @@ pub(crate) fn layer_params(s: &OperatorSpec, name: &str) -> Option<Vec<Param>> {
             let c = l.cache.as_ref()?;
             vec![Param::ctor("memory", Bytes(c.memory.0))]
         }
+        "aimd" => {
+            let a = l.aimd.as_ref()?;
+            vec![
+                Param::with("max_rate", F64(a.max_rate), F64(5000.0)),
+                Param::with("min_rate", F64(a.min_rate), F64(1.0)),
+                Param::with("additive_increment", F64(a.additive_increment), F64(300.0)),
+                Param::with("burst", Count(a.burst as usize), Count(100)),
+            ]
+        }
         _ => return None,
     })
 }
@@ -182,6 +192,21 @@ fn bytes(p: &[Param], method: &str) -> u64 {
             _ => None,
         })
         .unwrap_or_default()
+}
+
+/// `AimdLayer` from its applied parameters.
+pub(crate) fn aimd_layer(params: &[Param]) -> Result<AimdLayer> {
+    let mut b = AimdLayer::builder();
+    for p in params {
+        b = match (p.method, p.value) {
+            ("max_rate", Arg::F64(v)) => b.max_rate(v),
+            ("min_rate", Arg::F64(v)) => b.min_rate(v),
+            ("additive_increment", Arg::F64(v)) => b.additive_increment(v),
+            ("burst", Arg::Count(n)) => b.burst(n as u32),
+            other => unreachable!("aimd parameter {other:?}"),
+        };
+    }
+    b.build().context("cannot build the AIMD layer")
 }
 
 /// `TailCutLayer` from its applied parameters.
@@ -285,6 +310,15 @@ pub(crate) async fn apply_layers_with_recorder(
                     op
                 }
             }
+            "aimd" => {
+                let op = op.layer(aimd_layer(&p)?);
+                // Stamped before it waits for a token: the wait is queue time.
+                if observe {
+                    op.layer(oprobe_trace::QueueStampLayer)
+                } else {
+                    op
+                }
+            }
             "throttle" => op.layer(ThrottleLayer::new(
                 bytes(&p, "bandwidth") as u32,
                 bytes(&p, "burst") as u32,
@@ -314,16 +348,13 @@ pub(crate) async fn apply_layers_with_recorder(
             }
             "cache" => {
                 let memory = bytes(&p, "memory") as usize;
-                let cache = memory_cache(memory).await?;
                 // The cache fetches a miss on its own task: beneath it, the fetch rejoins the
                 // read that missed (9.10 T1).
                 let op = match &recorder {
                     Some(rec) if observe => op.layer(crate::trace::CacheFetchLayer::new(rec)),
                     _ => op,
                 };
-                let op = op.layer(
-                    FoyerLayer::new(cache).with_size_limit(..=cache_max_entry_bytes(memory)),
-                );
+                let op = op.layer(cache_layer(memory).await?);
                 match &recorder {
                     Some(rec) if observe => {
                         op.layer(crate::trace::CacheObserveLayer::new(rec.clone()))
@@ -339,40 +370,40 @@ pub(crate) async fn apply_layers_with_recorder(
 
 /// Shards of the in-memory cache: one, so `layers.cache.memory` is one byte budget.
 ///
-/// `FoyerLayer` caches whole objects and each entry weighs its object's size. Foyer splits its
-/// capacity evenly between its shards (8 by default) and picks an entry's shard by hash: an
-/// object larger than a shard's share cannot be kept, and a budget that covers the objects
-/// read still evicts whenever the hash fills one shard before the others. With one shard, the
-/// budget holds any set of objects that fits it.
+/// Each entry weighs its chunk's size. Foyer splits its capacity evenly between its shards (8
+/// by default) and picks an entry's shard by hash: a budget that covers the chunks read still
+/// evicts whenever the hash fills one shard before the others. With one shard, the budget
+/// holds any set of chunks that fits it.
 pub(crate) const CACHE_SHARDS: usize = 1;
 
-/// The largest object a cache of `memory_bytes` admits: any object that fits the budget. The
-/// one admission rule of `layers.cache`, used by the measured cache, by the generated Rust
-/// and by `prove` when it sizes the budget.
+/// `CacheLayer`'s chunk: OpenDAL's default, 1 MiB. A read fetches and caches the aligned chunks
+/// it touches.
+pub(crate) const CACHE_CHUNK_BYTES: u64 = 1 << 20;
+
+/// The chunk a cache of `memory_bytes` uses: OpenDAL's default, or the whole budget when it is
+/// smaller (a chunk larger than the budget could never be kept).
+pub(crate) fn cache_chunk_bytes(memory_bytes: usize) -> usize {
+    (CACHE_CHUNK_BYTES as usize).min(cache_max_entry_bytes(memory_bytes).max(1))
+}
+
+/// The largest entry a cache of `memory_bytes` admits: anything that fits the budget. The one
+/// admission rule of `layers.cache`, used by the measured cache and by the generated Rust.
 pub(crate) fn cache_max_entry_bytes(memory_bytes: usize) -> usize {
     memory_bytes / CACHE_SHARDS
 }
 
-/// The largest budget `prove` proposes for `layers.cache`: `FoyerLayer` caches whole objects in
-/// memory, and above this an object is not something to fetch and hold whole.
+/// The largest budget `prove` proposes for `layers.cache` (an in-memory cache).
 pub(crate) const CACHE_MAX_SIZED_BYTES: u64 = 1 << 30;
 
-impl Cache {
-    /// Whether a whole-object cache fits reads that touched objects holding `objects_bytes`
-    /// in all and transferred `read_bytes` of them. `FoyerLayer` fetches an object whole at
-    /// its first read, a ranged one too: when the objects hold more than the run read at
-    /// all, the cache would transfer more than it could ever save. `Err` says why.
-    pub(crate) fn fit(objects_bytes: u64, read_bytes: u64) -> Result<(), String> {
-        if objects_bytes > read_bytes {
-            return Err(format!(
-                "the reads are ranges of objects that hold {} in all, and the run read {} of them: FoyerLayer fetches an object whole at its first read",
-                ByteSize(objects_bytes),
-                ByteSize(read_bytes)
-            ));
-        }
-        Ok(())
-    }
+/// What `CacheLayer` fetches of an object of `size_bytes` whose largest read was `read_bytes`:
+/// the read rounded up to whole chunks, plus a chunk for the alignment of a range, never more
+/// than the object (the rows carry no offsets, so this is the most a range can cost).
+pub(crate) fn cache_fetch_bytes(size_bytes: u64, read_bytes: u64) -> u64 {
+    let chunks = read_bytes.div_ceil(CACHE_CHUNK_BYTES) + u64::from(read_bytes < size_bytes);
+    size_bytes.min(chunks.max(1) * CACHE_CHUNK_BYTES)
+}
 
+impl Cache {
     /// The budget `prove` gives a cache for a run that read `read_set_bytes` of distinct
     /// objects, the largest of `largest_object_bytes`: the read set with a quarter of headroom,
     /// between 16 MiB and [`CACHE_MAX_SIZED_BYTES`], which the admission rule
@@ -386,7 +417,7 @@ impl Cache {
     ) -> Result<Self, String> {
         if largest_object_bytes.saturating_mul(CACHE_SHARDS as u64) > CACHE_MAX_SIZED_BYTES {
             return Err(format!(
-                "the largest object read is {}: FoyerLayer caches whole objects in memory, and oprobe sizes no cache above {}",
+                "the reads touched {} of one object: oprobe sizes no in-memory cache above {}",
                 ByteSize(largest_object_bytes),
                 ByteSize(CACHE_MAX_SIZED_BYTES)
             ));
@@ -401,9 +432,8 @@ impl Cache {
 /// The in-memory foyer cache of `layers.cache.memory`: at most `memory_bytes` of cached data.
 /// Each entry weighs its value's length (foyer's default weighs every entry 1, so "1 KiB" held
 /// 1024 objects of any size), and an object larger than [`cache_max_entry_bytes`] is not
-/// admitted (foyer would keep an entry heavier than its shard). The layer over it gets the
-/// same limit (`FoyerLayer::with_size_limit`), so OpenDAL does not fetch or buffer a whole
-/// object the cache will not keep.
+/// admitted (foyer would keep an entry heavier than its shard). `CacheLayer` stores chunks
+/// ([`cache_chunk_bytes`]) and its metadata in it.
 pub(crate) async fn memory_cache(
     memory_bytes: usize,
 ) -> Result<foyer::HybridCache<FoyerKey, FoyerValue>> {
@@ -419,21 +449,31 @@ pub(crate) async fn memory_cache(
         .context("cannot build the in-memory foyer cache")
 }
 
+/// `layers.cache`: OpenDAL 0.60's `CacheLayer` over an in-memory foyer cache of
+/// `memory_bytes` ([`memory_cache`]). It caches the aligned chunks a read touches, not whole
+/// objects, so a range read caches its range.
+pub(crate) async fn cache_layer(memory_bytes: usize) -> Result<CacheLayer> {
+    let store = Operator::new(Foyer::new().cache(memory_cache(memory_bytes).await?))
+        .context("cannot build the foyer cache operator")?;
+    Ok(CacheLayer::new(store)
+        .context("cannot build the cache layer")?
+        .with_chunk_size(cache_chunk_bytes(memory_bytes)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// `FoyerLayer` fetches a miss on a task of its own: the miss counts as a miss, inside the
+    /// `CacheLayer` fetches a miss on a task of its own: the miss counts as a miss, inside the
     /// read that missed, and opens no operation of its own (9.9 counted every miss a hit, with
     /// the fetch's requests outside the read and, beneath the cache, two more operations).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_cache_miss_fetched_on_the_caches_task_is_a_miss() {
         let (trace, handle) = oprobe_trace::layer(oprobe_trace::Config::default());
-        let cache = memory_cache(1500).await.unwrap();
         let op = opendal::Operator::new(opendal::services::Memory::default())
             .unwrap()
             .layer(trace)
-            .layer(FoyerLayer::new(cache).with_size_limit(..=cache_max_entry_bytes(1500)))
+            .layer(cache_layer(1500).await.unwrap())
             .layer(handle.cache_layer());
         op.write("a", vec![1u8; 1024]).await.unwrap();
         op.write("b", vec![2u8; 1024]).await.unwrap();
@@ -448,7 +488,7 @@ mod tests {
         assert_eq!(snap.summary.ops, 22, "{:?}", snap.summary);
     }
 
-    /// A read that joins a fetch already streaming (foyer's herd waiter) is a miss too: 9.10
+    /// A read that joins a fetch in flight (`CacheLayer`'s coalesced waiter) is a miss too: 9.10
     /// marked only the lookups registered when the fetch began, so a later one counted as a
     /// hit, its wait as cache time (9.11 A1).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -464,16 +504,16 @@ mod tests {
         let (trace, handle) = oprobe_trace::layer(oprobe_trace::Config::default());
         let base = base.layer(trace);
         base.write("a", vec![1u8; 4096]).await.unwrap();
-        let cache = memory_cache(1 << 20).await.unwrap();
         let op = base
-            .layer(FoyerLayer::new(cache).with_size_limit(..=cache_max_entry_bytes(1 << 20)))
+            .layer(cache_layer(1 << 20).await.unwrap())
             .layer(handle.cache_layer());
         let first = {
             let op = op.clone();
             tokio::spawn(async move { op.read("a").await.unwrap().len() })
         };
-        // The stat takes 300 ms, the GET 300 ms more: at 450 ms the fetch is streaming.
-        tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+        // `CacheLayer` fetches the first chunk with one ranged GET (300 ms to its first byte):
+        // at 150 ms the second read joins that fetch.
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         assert_eq!(op.read("a").await.unwrap().len(), 4096);
         assert_eq!(first.await.unwrap(), 4096);
         let snap = handle.snapshot();
@@ -502,9 +542,8 @@ mod tests {
             .unwrap()
             .layer(trace);
         other.write("k", vec![2u8; 16]).await.unwrap();
-        let cache = memory_cache(1 << 20).await.unwrap();
         let cached = cached_base
-            .layer(FoyerLayer::new(cache).with_size_limit(..=cache_max_entry_bytes(1 << 20)))
+            .layer(cache_layer(1 << 20).await.unwrap())
             .layer(handle.cache_layer());
         let miss = {
             let op = cached.clone();
@@ -529,7 +568,6 @@ mod tests {
             cache.insert(
                 FoyerKey {
                     path: format!("k{i}"),
-                    version: None,
                 },
                 FoyerValue(opendal::Buffer::from(vec![0u8; 64 * 1024])),
             );
@@ -542,7 +580,6 @@ mod tests {
         // A small value fits and is served.
         let key = FoyerKey {
             path: "small".into(),
-            version: None,
         };
         cache.insert(
             key.clone(),
@@ -578,14 +615,29 @@ mod tests {
 
     /// Any object that fits `layers.cache.memory` is cached and served from the cache. 9.1
     /// split the budget in 8 shards and admitted only objects up to an eighth of it: a cache
-    /// "sized" to hold the objects could hold none of them.
-    #[tokio::test]
+    /// "sized" to hold the objects could hold none of them. 10.0 caches 1 MiB chunks
+    /// (`CacheLayer`), and only objects with an identity (S3's etag; the memory service has
+    /// none, and its reads pass through).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_object_within_the_cache_budget_is_admitted_and_served() {
+        use crate::lab::{LabConfig, LabServer};
         const BUDGET: usize = 2 << 20;
-        let (service, op) = stack("cache = { memory = \"2MiB\" }").await;
+        let lab = LabServer::spawn("127.0.0.1:0", LabConfig::default())
+            .await
+            .unwrap();
+        let target = lab.profile("b").operator.target().unwrap();
+        // The trace layer carries the HTTP transport (oprobe's instrumented one).
+        let service = crate::engine::operator::base_operator(&target)
+            .unwrap()
+            .layer(oprobe_trace::layer(oprobe_trace::Config::default()).0);
+        let spec =
+            OperatorSpec::parse("url = \"memory://\"\n[layers]\ncache = { memory = \"2MiB\" }\n")
+                .unwrap();
+        let op = apply_layers(service.clone(), &spec, false).await.unwrap();
         assert_eq!(cache_max_entry_bytes(BUDGET), BUDGET);
-        // More than an eighth of the budget, and the whole budget.
-        for (key, len) in [("quarter", BUDGET / 4), ("whole", BUDGET)] {
+        // More than an eighth of the budget, then half of it beside the first (the budget also
+        // holds `CacheLayer`'s metadata entries: `prove` sizes a quarter of headroom).
+        for (key, len) in [("quarter", BUDGET / 4), ("half", BUDGET / 2)] {
             let data = vec![len as u8; len];
             service.write(key, data.clone()).await.unwrap();
             assert_eq!(op.read(key).await.unwrap().to_vec(), data);
@@ -594,12 +646,9 @@ mod tests {
             assert_eq!(op.read(key).await.unwrap().to_vec(), data, "{key}");
             assert_eq!(op.read_with(key).range(5..9).await.unwrap().len(), 4);
         }
-        // One byte over the budget: read through, never cached.
+        // Over the budget: read through, whole.
         service.write("over", vec![0u8; BUDGET + 1]).await.unwrap();
         assert_eq!(op.read("over").await.unwrap().len(), BUDGET + 1);
-        service.delete("over").await.unwrap();
-        let gone = op.read("over").await.unwrap_err();
-        assert_eq!(gone.kind(), opendal::ErrorKind::NotFound);
     }
 
     /// The budget `prove` sizes admits the largest object the run read. 9.1 sized from the
@@ -631,7 +680,7 @@ mod tests {
 
     /// K3-7: 9.2 sized `memory = 5GiB` for reads of a 5 GiB object (asserted here until 9.3:
     /// "one object above the cap: the budget is that object"), and a cache for ranged reads
-    /// that would fetch every object whole. Neither is a cache to propose.
+    /// that fetched every object whole (`FoyerLayer`; 10.0's `CacheLayer` fetches chunks).
     #[test]
     fn a_cache_that_would_fetch_huge_objects_whole_is_not_sized() {
         const MIB: u64 = 1 << 20;
@@ -642,13 +691,49 @@ mod tests {
             Cache::sized_for(1024 * MIB, 1024 * MIB).unwrap().memory.0,
             1024 * MIB
         );
-        // 1 MiB ranges of four 256 MiB objects, 40 MiB read in all.
-        let why = Cache::fit(1024 * MIB, 40 * MIB).unwrap_err();
-        assert!(why.contains("1GiB") && why.contains("40MiB"), "{why}");
-        assert!(why.contains("whole"), "{why}");
-        // Whole objects read again and again: the cache fits.
-        Cache::fit(64 * MIB, 640 * MIB).unwrap();
-        Cache::fit(64 * MIB, 64 * MIB).unwrap();
+        // A 4 KiB range of a 5 GiB object: `CacheLayer` fetches its chunks (at most two),
+        // not the object (`FoyerLayer` fetched 5 GiB), and the cache is sized.
+        let fetched = cache_fetch_bytes(5120 * MIB, 4096);
+        assert_eq!(fetched, 2 * MIB);
+        assert_eq!(
+            Cache::sized_for(100 * fetched, fetched).unwrap().memory.0,
+            250 * MIB
+        );
+        // Whole 64 MiB objects: the chunks are the object.
+        assert_eq!(cache_fetch_bytes(64 * MIB, 64 * MIB), 64 * MIB);
+    }
+
+    /// OpenDAL 0.60's `TailCutLayer` acts from its first samples: 0.59 ignored every latency
+    /// of its first 10 s (its first slice had no start time), and 9.10–9.12 warmed every run
+    /// and trial with the layer up for 11.5 s past that blind start.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn tail_cut_cuts_within_its_first_seconds() {
+        use crate::lab::{LabConfig, LabServer};
+        let faults = LabConfig {
+            straggler_every_n: 20,
+            straggler_delay: Duration::from_secs(2),
+            ..Default::default()
+        };
+        let lab = LabServer::spawn("127.0.0.1:0", faults).await.unwrap();
+        let target = lab.profile("b").operator.target().unwrap();
+        // The trace layer carries the HTTP transport.
+        let service = crate::engine::operator::base_operator(&target)
+            .unwrap()
+            .layer(oprobe_trace::layer(oprobe_trace::Config::default()).0);
+        service.write("k", vec![1u8; 1024]).await.unwrap();
+        let spec = OperatorSpec::parse(
+            "url = \"memory://\"\n[layers]\ntail_cut = true\nretry = { min_delay = \"1ms\" }\n",
+        )
+        .unwrap();
+        let op = apply_layers(service, &spec, false).await.unwrap();
+        let t0 = std::time::Instant::now();
+        for _ in 0..200 {
+            assert_eq!(op.read("k").await.unwrap().len(), 1024);
+        }
+        let elapsed = t0.elapsed();
+        // Ten stragglers of 2 s: uncut, they alone take 20 s; the layer (32 samples, a 50 ms
+        // floor) cuts the ones after its first 32 reads.
+        assert!(elapsed < Duration::from_secs(8), "{elapsed:?}");
     }
 
     /// `ThrottleLayer` is outside `ConcurrentLimitLayer` and the timers: a write that waits

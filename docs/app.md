@@ -236,7 +236,8 @@ place (preserving credentials and `${ENV}` references). The notice then offers *
 Saved Operator**: New Run on the saved file with the run's own workload (the run itself keeps
 the operator it ran with). When that run ends it opens beside the run it was proved on, and
 Compare says what the prove expected and what this run observed. A change that needs
-`TailCutLayer` warms up past the layer's first 10 s, in that run as in the trials.
+`TailCutLayer` warms up for 2 s, so the layer has its first samples, in that run as in the
+trials.
 
 On a **production trace** there is no workload to prove a change on, and **Reproduce This
 Workload** takes Prove's place. It opens New Run on a run like the trace's against the same

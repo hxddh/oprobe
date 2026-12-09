@@ -46,7 +46,7 @@ use crate::report::style::{bold, dim, green, red, yellow};
 use crate::util::ByteSize;
 
 /// Schema id of [`ProveOutput`].
-pub const PROVE_SCHEMA: &str = "oprobe.prove/9";
+pub const PROVE_SCHEMA: &str = "oprobe.prove/10";
 
 /// A value within this share of the best objective is as good: the knee is the smallest one.
 pub(crate) const KNEE_RATIO: f64 = 0.03;
@@ -59,7 +59,7 @@ const COOL_DOWN_MAX: Duration = Duration::from_secs(5);
 /// The first retry backoffs prove searches for transient failures (ms): from a short 20 ms up
 /// to half a second.
 const RETRY_MIN_DELAY_MS: (u64, u64) = (20, 500);
-/// OpenDAL's TailCutLayer ignores its first 10 s: trials of a tail-cut change warm up longer.
+/// TailCutLayer sets no deadline before its first samples: trials of a tail-cut change warm up.
 use crate::operator::TAIL_CUT_WARMUP;
 
 /// Operations each worker should finish in a default trial window, at the run's median.
@@ -1197,7 +1197,7 @@ struct Change {
     finding: Option<String>,
     fixed: Vec<(String, String)>,
     sized: Option<SizedPath>,
-    /// Trials need a long warmup (tail-cut's blind start).
+    /// Trials need the tail-cut warm-up (the layer's first samples, `TAIL_CUT_WARMUP`).
     long_warmup: bool,
     /// The request rate the finding fitted as the service's limit ([`Feasible`]).
     max_requests_per_s: Option<f64>,
@@ -1603,7 +1603,7 @@ fn remedy_change_of(run: &Run, f: &Finding) -> Result<Change> {
             }
             c.long_warmup = true;
             c.notes.push(
-                "TailCutLayer re-issues through RetryLayer: its first backoff is shortened so a cut request is retried at once; trials warm up 11.5 s because the layer ignores its first 10 s"
+                "TailCutLayer re-issues through RetryLayer: its first backoff is shortened so a cut request is retried at once; trials warm up 2 s so the layer has its first samples"
                     .into(),
             );
         }
@@ -1798,7 +1798,7 @@ struct Trials<'a> {
     per_trial: [Expected; 2],
     /// Wall time of one cold tail-cut trial (`TAIL_CUT_WARMUP`).
     per_cold_tail_cut: Expected,
-    /// Short trial warmup used when no cold `TailCutLayer` needs 11.5 s priming.
+    /// Short trial warmup used when no cold `TailCutLayer` needs priming (`TAIL_CUT_WARMUP`).
     short_warmup: Duration,
     /// Warmed `TailCutLayer` for Baseline A trials (isolated from Candidate/Sizing).
     warmed_baseline_tc: Option<(OperatorSpec, opendal::layers::TailCutLayer, Instant)>,
@@ -3631,7 +3631,7 @@ async fn prove_run(
     let (estimate, times) = {
         let rails = super::run::rails(ctx, &base, &req.safety)?;
         let mut plan = rails.plan(&base);
-        // The trials' warmup is prove's choice (tail-cut's blind start), not the user's (U6).
+        // The trials' warmup is prove's choice (tail-cut's first samples), not the user's (U6).
         if let Some(w) = crate::guard::warmup_warning(&base) {
             plan.warnings.retain(|x| *x != w);
         }

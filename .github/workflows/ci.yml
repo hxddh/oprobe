@@ -253,17 +253,17 @@ jobs:
           echo "== minio"; tail -n 80 "$RUNNER_TEMP/minio.log" || true
           for c in gcs azurite; do echo "== $c"; docker logs --tail 80 $c || true; done
 
-  # oprobe-trace is the crate other programs embed: its floor is OpenDAL 0.59's (1.91), not the
+  # oprobe-trace is the crate other programs embed: its floor is OpenDAL 0.60's (1.95), not the
   # workbench's. Checked alone, as an embedder builds it (no `__internal`), with and without
   # its features.
   msrv-trace:
-    name: MSRV of oprobe-trace (1.91)
+    name: MSRV of oprobe-trace (1.95)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
-          toolchain: "1.91"
+          toolchain: "1.95"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo check -p oprobe-trace --locked --all-targets --features otel,schemars
       - run: cargo check -p oprobe-trace --locked

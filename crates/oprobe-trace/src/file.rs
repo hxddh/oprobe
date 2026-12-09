@@ -1,13 +1,13 @@
 //! The `.oprobe` file a traced operator writes ([`crate::Handle::save`],
-//! [`crate::Snapshot::save`]): format `oprobe.trace/9`, which `oprobe show FILE` and the
+//! [`crate::Snapshot::save`]): format `oprobe.trace/10`, which `oprobe show FILE` and the
 //! workbench open like any other profile.
 //!
 //! It is one JSON document, so it can be read without oprobe:
 //!
 //! ```text
 //! {
-//!   "format": "oprobe.trace/9",
-//!   "oprobe_trace_version": "9.1.0",
+//!   "format": "oprobe.trace/10",
+//!   "oprobe_trace_version": "10.0.0",
 //!   "created_at": "2026-11-25T10:00:00Z",
 //!   "service": { "scheme": "s3", "name": "my-bucket", "root": "/data/",
 //!                "http_version": "auto", "keep_alive": true },              // optional
@@ -16,7 +16,7 @@
 //! }
 //! ```
 //!
-//! The format is stable across 9.x: fields are only ever added. `oprobe.trace/9` holds the
+//! The format is stable across 10.x: fields are only ever added. `oprobe.trace/10` holds the
 //! application's operations (`rows.ops`), each request linked to the operation that issued it.
 //!
 //! A layer that kept the operator's own HTTP transport (`Config::keep_http_transport`) writes
@@ -34,7 +34,7 @@ use crate::rows::{OpRow, ReqRow, TraceInfo};
 use crate::sample::SamplingStats;
 
 /// The `format` of a file written by `oprobe-trace`.
-pub const TRACE_FORMAT: &str = "oprobe.trace/9";
+pub const TRACE_FORMAT: &str = "oprobe.trace/10";
 
 /// The formats [`TraceFile`] reads.
 pub const TRACE_FORMATS_READ: &[&str] = &[TRACE_FORMAT];
@@ -386,11 +386,11 @@ mod tests {
 
     #[test]
     fn this_major_reads_and_rejects_others() {
-        assert_eq!(TRACE_FORMAT, "oprobe.trace/9");
-        let t = TraceFile::from_slice(&doc("oprobe.trace/9"), "x").unwrap();
-        assert_eq!(t.format, "oprobe.trace/9");
+        assert_eq!(TRACE_FORMAT, "oprobe.trace/10");
+        let t = TraceFile::from_slice(&doc("oprobe.trace/10"), "x").unwrap();
+        assert_eq!(t.format, "oprobe.trace/10");
         assert!(t.has_rows());
-        for other in ["oprobe.trace/8", "oprobe.trace/7", "oprobe.trace/6", "oprobe.run/7"] {
+        for other in ["oprobe.trace/9", "oprobe.trace/8", "oprobe.trace/7", "oprobe.trace/6", "oprobe.run/10"] {
             let e = TraceFile::from_slice(&doc(other), "x").unwrap_err();
             assert!(e.to_string().contains(other), "{e}");
         }

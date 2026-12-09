@@ -76,7 +76,7 @@ pub(crate) fn trade_off(path: &str) -> Option<(&'static str, &'static str)> {
     if path.starts_with("layers.cache") {
         Some((
             "cache",
-            "FoyerLayer caches whole objects: a small range read fetches its whole object once, and a change written by another process is seen only after the entry is evicted",
+            "CacheLayer caches the aligned chunks a read touches: a small range read fetches its whole chunk once, and a change written by another process is seen only after the cached metadata expires (a minute)",
         ))
     } else if path.starts_with("layers.tail_cut") {
         Some((
@@ -217,14 +217,14 @@ pub(crate) fn remedy(code: &str, variant: Option<&str>) -> Remedy {
             &[],
             "",
             false,
-            "cache the ranges you re-read in the application: OpenDAL's FoyerLayer caches whole objects, which does not fit these reads, so this is advice, not a layer to prove",
+            "cache these reads outside OpenDAL (on disk, or in the application): one object read is larger than the in-memory CacheLayer oprobe sizes, so this is advice, not a layer to prove",
         ),
         ("repeated_reads", _) => r(
             Some("layers.cache"),
             &[],
-            "FoyerLayer (in-memory)",
+            "CacheLayer (in-memory foyer)",
             false,
-            "serve re-read bytes from an in-memory FoyerLayer cache",
+            "serve re-read bytes from CacheLayer over an in-memory foyer cache",
         ),
         ("cold_connections", Some("keep_alive")) => r(
             Some("http.keep_alive"),
@@ -1213,7 +1213,6 @@ fn remedy_setup(r: &Report) -> TailCutSetup {
     TailCutSetup {
         params,
         backoff_us: TAIL_CUT_REISSUE_US,
-        blind_until_us: i64::MIN,
     }
 }
 
@@ -1234,15 +1233,9 @@ fn tail_stragglers(c: &Ctx) -> Option<Finding> {
     if run.reqs.len() < 50 {
         return None;
     }
-    // A configured layer is judged on what it let through once it could act: past its blind
-    // first 10 s (9.9 dropped the finding whenever the layer was configured, V2).
+    // A configured layer is judged on what it let through (9.9 dropped the finding whenever
+    // the layer was configured, V2).
     let configured = c.spec().layers.tail_cut.is_some();
-    let acting_from_us = if configured {
-        ((crate::engine::stack::TAIL_CUT_BLIND_START.as_secs_f64() - c.r.workload.warmup_s) * 1e6)
-            as i64
-    } else {
-        i64::MIN
-    };
     // Sampled rows over-weigh the tail (the slowest, failed and throttled operations are
     // always kept): the run's exact distribution, else the rows weighted by what they stand
     // for.
@@ -1289,12 +1282,7 @@ fn tail_stragglers(c: &Ctx) -> Option<Finding> {
             let over: Vec<&ReqRow> = run
                 .reqs
                 .iter()
-                .filter(|q| {
-                    q.api == api
-                        && !q.is_error()
-                        && q.total_us > deadline
-                        && q.t_us >= acting_from_us
-                })
+                .filter(|q| q.api == api && !q.is_error() && q.total_us > deadline)
                 .collect();
             let ttfb_bound = over.iter().filter(|q| waits_for_first_byte(q)).count();
             if over.len() < 3 || ttfb_bound * 2 < over.len() {
@@ -1310,7 +1298,6 @@ fn tail_stragglers(c: &Ctx) -> Option<Finding> {
         affected
     };
     let mut setup = remedy_setup(c.r);
-    setup.blind_until_us = acting_from_us;
     let mut affected = affected_with(&setup);
     // A configured deadline above the stragglers cuts none of them: the layer's defaults show
     // what a tighter one would (9.11 A2: the configured one was replayed, and nothing found).
@@ -1936,7 +1923,7 @@ fn repeated_reads(c: &Ctx) -> Option<Finding> {
     if p.requests_per_1k_ops_delta > -300.0 {
         return None;
     }
-    // The same rule `prove` sizes the cache with: when no whole-object cache fits these reads,
+    // The same rule `prove` sizes the cache with: when no in-memory cache fits these reads,
     // the remedy is advice and says why.
     let fit = simulate::sized_cache(c.run);
     let mut text = format!(
@@ -2603,24 +2590,23 @@ pub(crate) mod tests {
         assert!(!same_finding(TimeVarying, InflightLimit));
     }
 
-    /// A configured `TailCutLayer` does not hide stragglers it let through: past its blind
-    /// first 10 s they are still a finding (9.9 dropped the finding whenever the layer was
-    /// configured, so a run of a proven `op.toml` read "No finding" with p99 unchanged, V2).
-    /// Inside the blind start, the layer could not act, and nothing is judged.
+    /// A configured `TailCutLayer` does not hide stragglers it let through: they are still a
+    /// finding (9.9 dropped the finding whenever the layer was configured, so a run of a
+    /// proven `op.toml` read "No finding" with p99 unchanged, V2). OpenDAL 0.60's layer acts
+    /// from its first samples, so a short warm-up is judged too (0.59 ignored its first 10 s).
     #[test]
     fn stragglers_past_a_configured_tail_cut_are_still_a_finding() {
         let mut run = base();
         run.report.spec.profile.operator.layers.tail_cut = Some(Default::default());
-        run.report.workload.warmup_s = 11.5;
-        let f = derive(&run);
-        let t = f
-            .iter()
-            .find(|x| x.code == "tail_stragglers")
-            .unwrap_or_else(|| panic!("{f:#?}"));
-        assert!(t.cause.contains("TailCutLayer"), "{}", t.cause);
-        run.report.workload.warmup_s = 0.5;
-        let f = derive(&run);
-        assert!(!f.iter().any(|x| x.code == "tail_stragglers"), "{f:#?}");
+        for warmup_s in [2.0, 0.5] {
+            run.report.workload.warmup_s = warmup_s;
+            let f = derive(&run);
+            let t = f
+                .iter()
+                .find(|x| x.code == "tail_stragglers")
+                .unwrap_or_else(|| panic!("{f:#?}"));
+            assert!(t.cause.contains("TailCutLayer"), "{}", t.cause);
+        }
     }
 
     /// A configured `TailCutLayer` whose deadline sits above the stragglers cuts none of them:
@@ -2632,7 +2618,7 @@ pub(crate) mod tests {
         let loose: crate::operator::TailCut =
             toml::from_str("min_deadline = \"1h\"\nmax_deadline = \"2h\"").unwrap();
         run.report.spec.profile.operator.layers.tail_cut = Some(loose);
-        run.report.workload.warmup_s = 11.5;
+        run.report.workload.warmup_s = 2.0;
         let f = derive(&run);
         let t = f
             .iter()
@@ -2752,21 +2738,21 @@ pub(crate) mod tests {
             ("Requests saved per 1\u{202f}000 reads".to_owned(), n)
         );
         assert_eq!(rr.remedy.path.as_deref(), Some("layers.cache"));
-        // The same reads of 5 GiB objects: a whole-object cache does not fit, and the finding
-        // says so instead of offering a proof `prove` would refuse (9.2 pointed at `prove`).
+        // The same small reads of 5 GiB objects: `CacheLayer` caches the chunks they touch,
+        // so the cache is still the remedy (9.x's whole-object `FoyerLayer` did not fit).
         run.report.workload.dataset.object_size_bytes = 5 << 30;
         let f = derive(&run);
-        let rr = f
-            .iter()
-            .find(|x| x.code == "repeated_reads")
-            .unwrap_or_else(|| panic!("{f:#?}"));
-        assert_eq!(rr.remedy.path, None, "{:#?}", rr.remedy);
-        assert!(rr.remedy.text.contains("advice"), "{}", rr.remedy.text);
-        assert!(
-            rr.evidence.text.contains("FoyerLayer"),
-            "{}",
-            rr.evidence.text
-        );
+        let rr = f.iter().find(|x| x.code == "repeated_reads").unwrap();
+        assert_eq!(rr.remedy.path.as_deref(), Some("layers.cache"));
+        assert!(crate::analysis::simulate::sized_cache(&run).is_ok());
+        // Each read the whole 5 GiB object: no in-memory cache holds one, the replay saves
+        // nothing, and there is no finding (nor a cache `prove` would size, 9.2).
+        for o in run.ops.iter_mut().filter(|o| o.verb.starts_with("read")) {
+            o.bytes = 5 << 30;
+        }
+        assert!(!derive(&run).iter().any(|x| x.code == "repeated_reads"));
+        let why = crate::analysis::simulate::sized_cache(&run).unwrap_err();
+        assert!(why.contains("5GiB"), "{why}");
         assert!(crate::analysis::simulate::sized_cache(&run).is_err());
     }
 

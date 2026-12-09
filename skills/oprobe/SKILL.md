@@ -1,6 +1,6 @@
 ---
 name: oprobe
-description: Profile an Apache OpenDAL operator (S3, GCS, Azure Blob, R2, MinIO, OSS, COS, B2, fs) with the oprobe CLI - what it does on the wire, which OpenDAL layer fixes it, and an A/B test that proves the fix. Use when asked why an OpenDAL-based service reads or writes storage slowly, which layer or option to change (ConcurrentLimitLayer, RetryLayer, TimeoutLayer, TailCutLayer, ThrottleLayer, FoyerLayer, read/write chunking, HTTP settings), or to open a .oprobe profile. Safe by default - plan first, run with budgets, never write without permission.
+description: Profile an Apache OpenDAL operator (S3, GCS, Azure Blob, R2, MinIO, OSS, COS, B2, fs) with the oprobe CLI - what it does on the wire, which OpenDAL layer fixes it, and an A/B test that proves the fix. Use when asked why an OpenDAL-based service reads or writes storage slowly, which layer or option to change (ConcurrentLimitLayer, RetryLayer, TimeoutLayer, TailCutLayer, ThrottleLayer, CacheLayer, read/write chunking, HTTP settings), or to open a .oprobe profile. Safe by default - plan first, run with budgets, never write without permission.
 ---
 
 # oprobe
@@ -62,7 +62,7 @@ race on the same workload. Workload: `--preset small-files|large-objects|range-r
 
 ## Reading results
 
-- `run` / `show` (`oprobe.report/7`): `verdict.level` (`ok`, `review`, `attention`,
+- `run` / `show` (`oprobe.report/10`): `verdict.level` (`ok`, `review`, `attention`,
   `critical`) and `verdict.headline`; `findings[]` with `code`, `severity`, `cause`, `evidence`
   (numbers, operation ids, time windows) and `remedy`: `remedy.path` (the `op.toml` path it
   changes; absent when it is not a layer), `remedy.with` (paths changed with it), `remedy.text`
@@ -79,7 +79,7 @@ race on the same workload. Workload: `--preset small-files|large-objects|range-r
   the bottleneck); also `errors` (→ `layers.retry.min_delay` + `layers.retry.jitter` when retries
   recovered the failures, raise `layers.throttle.burst` when ThrottleLayer refused writes larger
   than it, else none) and `invalid_run`.
-- `prove` (`oprobe.prove/9`): `verdict` (`improved`, `trade_off`, `worse`, `inconclusive`), `objective`,
+- `prove` (`oprobe.prove/10`): `verdict` (`improved`, `trade_off`, `worse`, `inconclusive`), `objective`,
   `objective_delta` (estimate with interval), `pairs_count`, `secondary[]` (shown, never
   decisive), `lead` (the result in one sentence), `settings` (the change typed:
   `[{path, value}]`) and `diff` with the change as `rust` and `toml`. Every result's `next[]`

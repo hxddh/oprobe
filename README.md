@@ -57,7 +57,7 @@ each with its remedy as an `op.toml` path, and the next command:
         one had started its body
       next: oprobe prove 20261130-102347-bb72 tail_stragglers
   1001.7 ops/s · 56.4 MiB/s · p50 9.71ms · p99 261ms · errors 0.00%
-  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v9.12.0/docs/concepts.md#glossary
+  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v10.0.0/docs/concepts.md#glossary
 ```
 
 `prove last` runs trials of the current operator (A) and of the remedy (B), interleaved, and ends
@@ -121,7 +121,7 @@ operators renders as Rust and as TOML. [The reference →](docs/operator.md)
 | `hung_requests` | requests that never finish | `layers.timeout.io`, plus a short `layers.retry.min_delay` |
 | `small_ranges` | many small range reads | `read.gap` / `read.concurrent` |
 | `slow_multipart` | multipart uploads that crawl, or a large write in one PUT | `write.concurrent`; for one PUT `write.chunk` with `write.concurrent` |
-| `repeated_reads` | the same bytes read again and again | `layers.cache` (`FoyerLayer`) |
+| `repeated_reads` | the same bytes read again and again | `layers.cache` (`CacheLayer`) |
 | `metadata_cost` | listings in small pages, a stat before every read | `list.limit`; skipping the stat is the application's (not a layer) |
 | `cold_connections` | handshakes on the critical path, HTTP version | `http.keep_alive` / `http.version` (a service that closes connections: not a layer) |
 | `client_bound` | your process is the bottleneck | none in storage; reported as such |
@@ -139,7 +139,7 @@ Add one layer to your own operator and save a profile the workbench opens like a
 
 ```toml
 [dependencies]
-oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v9.12.0" }   # not on crates.io yet
+oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v10.0.0" }   # not on crates.io yet
 ```
 
 ```rust
@@ -187,7 +187,7 @@ oprobe prove last --with layers.retry.max_times=5 --max-duration 5m -o json > pr
 | macOS / Linux | `curl -fsSL https://github.com/hxddh/oprobe/releases/latest/download/install.sh \| sh` (`-s -- --cli` for the CLI without the app) |
 | Windows | `irm https://github.com/hxddh/oprobe/releases/latest/download/install.ps1 \| iex` or the `.msi` |
 | Debian / Ubuntu, Fedora / RHEL | `.deb` / `.rpm` from the release page |
-| Rust (from source) | `cargo install --locked --git https://github.com/hxddh/oprobe --tag v9.12.0 oprobe` (`--no-default-features --features cli` for the CLI only, `--features gui` for native windows on Linux) |
+| Rust (from source) | `cargo install --locked --git https://github.com/hxddh/oprobe --tag v10.0.0 oprobe` (`--no-default-features --features cli` for the CLI only, `--features gui` for native windows on Linux) |
 
 The macOS and Windows packages are **not code-signed**: the first open needs one confirmation
 ([how](docs/install.md#first-open-of-unsigned-packages)). Every asset has a SHA-256 in `SHA256SUMS`

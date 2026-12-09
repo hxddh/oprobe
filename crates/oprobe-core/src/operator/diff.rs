@@ -7,7 +7,10 @@ use std::time::Duration;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::build::{Arg, CACHE_SHARDS, OpendalDefault, cache_max_entry_bytes, layer_params};
+use super::build::{
+    Arg, CACHE_CHUNK_BYTES, CACHE_SHARDS, OpendalDefault, cache_chunk_bytes, cache_max_entry_bytes,
+    layer_params,
+};
 use super::*;
 use crate::model::spec::REDACTED;
 
@@ -104,6 +107,7 @@ pub(super) fn values(s: &OperatorSpec) -> BTreeMap<String, String> {
     layer("retry", l.retry.as_ref().map(|v| doc(v)));
     layer("timeout", l.timeout.as_ref().map(|v| doc(v)));
     layer("tail_cut", l.tail_cut.as_ref().map(|v| doc(v)));
+    layer("aimd", l.aimd.as_ref().map(|v| doc(v)));
     layer("throttle", l.throttle.as_ref().map(|v| doc(v)));
     layer("cache", l.cache.as_ref().map(|v| doc(v)));
     flatten("read", &doc(&s.read), &mut out);
@@ -257,28 +261,38 @@ pub(crate) fn layer_rust(s: &OperatorSpec, name: &str) -> Option<String> {
         "tail_cut" if calls.is_empty() => "TailCutLayer::new()".to_owned(),
         "tail_cut" => format!("TailCutLayer::builder(){calls}.build()"),
         "throttle" => format!("ThrottleLayer::new({ctor})"),
+        "aimd" if calls.is_empty() => "AimdLayer::default()".to_owned(),
+        "aimd" => format!("AimdLayer::builder(){calls}.build()?"),
         "cache" => cache_rust(params.first()?.value),
         _ => return None,
     })
 }
 
-/// The cache layer as [`super::build::memory_cache`] builds it and `apply_layers` installs it:
-/// the same budget, shards, weighter and admission limit.
+/// The cache layer as [`super::build::cache_layer`] builds it: `CacheLayer` over the foyer
+/// service, on the in-memory cache [`super::build::memory_cache`] builds (the same budget,
+/// shards, weighter and admission limit), with the same chunk.
 fn cache_rust(memory: Arg) -> String {
     let Arg::Bytes(memory_bytes) = memory else {
         unreachable!("cache parameter {memory:?}")
     };
     let memory = rust_arg(memory);
     let max_entry = rust_size(ByteSize(cache_max_entry_bytes(memory_bytes as usize) as u64));
+    let chunk = cache_chunk_bytes(memory_bytes as usize) as u64;
+    // OpenDAL's default chunk is left out.
+    let chunk = if chunk == CACHE_CHUNK_BYTES {
+        String::new()
+    } else {
+        format!(".with_chunk_size({})", rust_size(ByteSize(chunk)))
+    };
     format!(
-        "FoyerLayer::new(HybridCacheBuilder::new().memory({memory}).with_shards({CACHE_SHARDS}).with_weighter(|_: &FoyerKey, v: &FoyerValue| v.len()).with_filter(|_: &FoyerKey, v: &FoyerValue| v.len() <= {max_entry}).storage().build().await?).with_size_limit(..={max_entry})"
+        "CacheLayer::new(Operator::new(Foyer::new().cache(HybridCacheBuilder::new().memory({memory}).with_shards({CACHE_SHARDS}).with_weighter(|_: &FoyerKey, v: &FoyerValue| v.len()).with_filter(|_: &FoyerKey, v: &FoyerValue| v.len() <= {max_entry}).storage().build().await?))?)?{chunk}"
     )
 }
 
 /// The layer names in the order oprobe stacks them, innermost first: the one order the
 /// measured operator is built in ([`super::build::apply_layers`]) and the generated Rust is
 /// written in. Read outermost first, a call passes
-/// `cache → retry → throttle → concurrent_limit → tail_cut → timeout → service`:
+/// `cache → retry → throttle → aimd → concurrent_limit → tail_cut → timeout → service`:
 ///
 /// - `timeout` and `tail_cut` time one call to the service and nothing else. `tail_cut` is
 ///   the outer of the two, so its default ceiling is the timeout that severs the same call
@@ -286,6 +300,10 @@ fn cache_rust(memory: Arg) -> String {
 /// - `concurrent_limit` is outside both timers: waiting for an operation permit neither
 ///   consumes a timeout nor counts as latency that `tail_cut` would cut (and re-issue into
 ///   the same queue).
+/// - `aimd` is outside the limiter and inside `throttle` and `retry`, as OpenDAL asks: it
+///   sees every attempt's 429 or 503 (a retry is admitted again), and a bandwidth throttle's
+///   own `RateLimited` errors do not cut its rates. Its token is taken in the HTTP transport,
+///   before the HTTP permit of `concurrent_limit.http`.
 /// - `throttle` is outside the limiter and the timers: a write waits for its bytes before it
 ///   takes an operation permit, and the wait is not a slow call. (OpenDAL keeps the permit
 ///   of a writer, a lister or a deleter from its first call until it is dropped, so the later
@@ -298,10 +316,11 @@ fn cache_rust(memory: Arg) -> String {
 /// One wait cannot be moved: the HTTP permit of `concurrent_limit.http` is taken inside the
 /// service (OpenDAL wraps the HTTP transport), so it is always inside `timeout` and
 /// `tail_cut`.
-pub(crate) const LAYER_ORDER: [&str; 6] = [
+pub(crate) const LAYER_ORDER: [&str; 7] = [
     "timeout",
     "tail_cut",
     "concurrent_limit",
+    "aimd",
     "throttle",
     "retry",
     "cache",
@@ -533,6 +552,10 @@ fn toml_diff(b: &OperatorSpec, changes: &[Change]) -> String {
                         .throttle
                         .as_ref()
                         .map(|x| changed_fields(x.toml(), Throttle::default().toml())),
+                    "aimd" => l
+                        .aimd
+                        .as_ref()
+                        .map(|x| changed_fields(x.toml(), Aimd::default().toml())),
                     "cache" => l
                         .cache
                         .as_ref()
@@ -731,12 +754,12 @@ pub fn to_rust(s: &OperatorSpec) -> String {
         .iter()
         .flat_map(|(name, _)| match *name {
             "throttle" => &["ThrottleLayer"][..],
+            "aimd" => &["AimdLayer"],
             "concurrent_limit" => &["ConcurrentLimitLayer"],
             "timeout" => &["TimeoutLayer"],
             "tail_cut" => &["TailCutLayer"],
             "retry" => &["RetryLayer"],
-            // The cache's weighter names its key and value types.
-            "cache" => &["FoyerKey", "FoyerLayer", "FoyerValue"],
+            "cache" => &["CacheLayer"],
             _ => unreachable!(),
         })
         .copied()
@@ -748,6 +771,10 @@ pub fn to_rust(s: &OperatorSpec) -> String {
         _ => format!("use {module}::{{{}}};\n", names.join(", ")),
     };
     out += &import("opendal::layers", &layer_types);
+    if cache {
+        // The cache's store, and its weighter's key and value types.
+        out += &import("opendal::services", &["Foyer", "FoyerKey", "FoyerValue"]);
+    }
     let mut types = vec!["Operator"];
     if need_http {
         types.extend(["HttpTransporter", "OperationContext"]);
@@ -779,10 +806,11 @@ pub fn to_rust(s: &OperatorSpec) -> String {
         out,
         "\n/// The operator as oprobe measured it.\npub {asyncness}fn build_operator() -> {result} {{"
     );
-    // `Operator::from_uri` and `via_iter` find a service in OpenDAL's registry, which only
-    // `auto-register-services` (a default feature) fills before `main`: with
-    // `default-features = false` it starts empty. Filling it again is a no-op.
-    out.push_str("    opendal::init_default_registry();\n");
+    // `Operator::from_uri` and `via_iter` find a service in OpenDAL's registry, and a layer's
+    // timers need an executor: only `auto-register-services` (a default feature) installs both
+    // before `main`, so with `default-features = false` neither is there. Installing them
+    // again is a no-op.
+    out.push_str("    opendal::install_default();\n");
     let _ = write!(out, "    let op = {service}");
     // A multi-line service expression ends at the statement's own indent.
     let indent = if service.ends_with("\n    )?") {
@@ -944,15 +972,16 @@ mod tests {
         );
         assert!(r.contains(".layer(RetryLayer::new())"), "{r}");
         // The cache's budget is bytes: each entry weighs its value's length, as oprobe builds
-        // it (foyer's default weighs every entry 1).
+        // it (foyer's default weighs every entry 1). `CacheLayer` over the foyer service, with
+        // OpenDAL's default chunk.
         assert!(
             r.contains(
-                "FoyerLayer::new(HybridCacheBuilder::new().memory(256 * 1024 * 1024).with_shards(1).with_weighter(|_: &FoyerKey, v: &FoyerValue| v.len()).with_filter(|_: &FoyerKey, v: &FoyerValue| v.len() <= 256 * 1024 * 1024).storage().build().await?).with_size_limit(..=256 * 1024 * 1024)"
+                "CacheLayer::new(Operator::new(Foyer::new().cache(HybridCacheBuilder::new().memory(256 * 1024 * 1024).with_shards(1).with_weighter(|_: &FoyerKey, v: &FoyerValue| v.len()).with_filter(|_: &FoyerKey, v: &FoyerValue| v.len() <= 256 * 1024 * 1024).storage().build().await?))?)?)"
             ),
             "{r}"
         );
         assert!(
-            r.contains("use opendal::layers::{") && r.contains("FoyerKey, FoyerLayer, FoyerValue"),
+            r.contains("use opendal::services::{Foyer, FoyerKey, FoyerValue};"),
             "{r}"
         );
         assert!(r.contains("op.reader_with(path).concurrent(4)"), "{r}");
@@ -968,12 +997,12 @@ mod tests {
             "TailCutLayer",
             "ThrottleLayer",
             "RetryLayer",
-            "FoyerLayer",
+            "CacheLayer",
         ];
         assert!(order.windows(2).all(|w| at(w[0]) < at(w[1])), "{r}");
     }
 
-    /// The one order of the stack, outermost first: cache, retry, throttle, the limiter, then
+    /// The one order of the stack, outermost first: cache, retry, throttle, AIMD, the limiter, then
     /// the two timers around the service. The measured operator is built by walking it
     /// (`apply_layers`) and so is the generated Rust, so they cannot disagree.
     #[test]
@@ -985,13 +1014,14 @@ mod tests {
                 "cache",
                 "retry",
                 "throttle",
+                "aimd",
                 "concurrent_limit",
                 "tail_cut",
                 "timeout"
             ]
         );
         let s = OperatorSpec::parse(
-            "url = \"memory://\"\n[layers]\nconcurrent_limit = { http = 4 }\ntail_cut = true\nthrottle = true\ncache = true\n",
+            "url = \"memory://\"\n[layers]\nconcurrent_limit = { http = 4 }\ntail_cut = true\naimd = true\nthrottle = true\ncache = true\n",
         )
         .unwrap();
         let r = to_rust(&s);
@@ -1006,9 +1036,10 @@ mod tests {
                 "TimeoutLayer",
                 "TailCutLayer",
                 "ConcurrentLimitLayer",
+                "AimdLayer",
                 "ThrottleLayer",
                 "RetryLayer",
-                "FoyerLayer"
+                "CacheLayer"
             ]
         );
         // The wait OpenDAL's design leaves inside the timers is said where the code is read.
@@ -1065,8 +1096,8 @@ mod tests {
     }
 
     /// The generated cache is the measured cache: one admission rule
-    /// ([`cache_max_entry_bytes`]) and one shard count, in the cache's filter and in the
-    /// layer's size limit.
+    /// ([`cache_max_entry_bytes`]) and one shard count in the cache's filter, and one chunk
+    /// ([`cache_chunk_bytes`]: the budget, when it is under OpenDAL's 1 MiB default).
     #[test]
     fn the_generated_cache_is_the_measured_cache() {
         let s = OperatorSpec::parse("url = \"s3://b\"\n[layers]\ncache = { memory = \"3MiB\" }\n")
@@ -1084,10 +1115,17 @@ mod tests {
             format!(".with_shards({CACHE_SHARDS})"),
             ".with_weighter(|_: &FoyerKey, v: &FoyerValue| v.len())".to_owned(),
             ".with_filter(|_: &FoyerKey, v: &FoyerValue| v.len() <= 3 * 1024 * 1024)".to_owned(),
-            ".with_size_limit(..=3 * 1024 * 1024)".to_owned(),
         ] {
             assert!(rust.contains(&part), "{part} not in {rust}");
         }
+        assert!(!rust.contains("with_chunk_size"), "{rust}");
+        // A budget under a chunk: the chunk is the budget, as measured.
+        let s =
+            OperatorSpec::parse("url = \"s3://b\"\n[layers]\ncache = { memory = \"512KiB\" }\n")
+                .unwrap();
+        let rust = layer_rust(&s, "cache").unwrap();
+        assert_eq!(cache_chunk_bytes(512 << 10), 512 << 10);
+        assert!(rust.ends_with(".with_chunk_size(512 * 1024)"), "{rust}");
     }
 
     /// Evaluate one argument of generated Rust.

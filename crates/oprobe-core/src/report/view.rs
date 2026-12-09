@@ -1613,7 +1613,7 @@ impl WritePathView {
     }
 }
 
-/// Client cache (`FoyerLayer` / hybrid cache) lookups, hits, bytes served and lookup latency.
+/// Client cache (`CacheLayer` / foyer) lookups, hits, bytes served and lookup latency.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CacheView {
     pub lookups_count: u64,

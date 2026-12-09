@@ -518,6 +518,9 @@ mod tests {
     /// exported, so an OTel-only user saw no retries at all).
     #[tokio::test]
     async fn body_sizes_and_retries_are_exported() {
+        // Bare `opendal-core` installs no executor (the `opendal` facade installs Tokio's), and
+        // RetryLayer's backoff needs its timer.
+        opendal_executor_tokio::install_default();
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let server = {
             let calls = calls.clone();

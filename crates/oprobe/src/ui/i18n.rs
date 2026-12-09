@@ -218,7 +218,6 @@ static EN: &[(&str, &str)] = &[
     ),
     ("ev.mean_request_bytes", "Mean request size"),
     ("ev.tail_cut_deadline_ms", "Tail-cut deadline"),
-    ("ev.tail_cut_blind_s", "Tail-cut blind for"),
     ("ev.accepted_requests_per_s", "Accepted while throttled"),
     ("ev.server_errors_count", "Server errors"),
     ("ev.network_errors_count", "Network errors"),
@@ -283,7 +282,7 @@ static EN: &[(&str, &str)] = &[
     ("profile.trade_off", "Trade-off"),
     (
         "tradeoff.cache",
-        "FoyerLayer caches whole objects: a small range read fetches its whole object once, and a change written by another process is seen only after the entry is evicted",
+        "CacheLayer caches the aligned chunks a read touches: a small range read fetches its whole chunk once, and a change written by another process is seen only after the cached metadata expires (a minute)",
     ),
     (
         "tradeoff.tail_cut",
@@ -1149,7 +1148,6 @@ static ZH: &[(&str, &str)] = &[
     ),
     ("ev.mean_request_bytes", "平均请求大小"),
     ("ev.tail_cut_deadline_ms", "Tail-cut 截止时间"),
-    ("ev.tail_cut_blind_s", "Tail-cut 盲区"),
     ("ev.accepted_requests_per_s", "限流期间被接受的请求"),
     ("ev.server_errors_count", "服务端错误"),
     ("ev.network_errors_count", "网络错误"),
@@ -1205,7 +1203,7 @@ static ZH: &[(&str, &str)] = &[
     ("profile.trade_off", "代价"),
     (
         "tradeoff.cache",
-        "FoyerLayer 缓存整个对象：小范围读会先取回整个对象一次；其他进程写入的变更要等缓存项被淘汰后才可见",
+        "CacheLayer 按对齐的分块缓存读到的数据：小范围读会先取回所在的整个分块一次；其他进程写入的变更要等缓存的元数据过期（一分钟）后才可见",
     ),
     (
         "tradeoff.tail_cut",

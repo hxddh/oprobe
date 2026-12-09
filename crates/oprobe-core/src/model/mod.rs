@@ -25,7 +25,7 @@ pub(crate) use trace::{OpBreakdownUs, TcpRow, TlsRow, TraceInfo, WireProtocol};
 pub use trace::{OpRow, ReqDetail, ReqRow};
 
 /// Format id of a run file (design §4).
-pub(crate) const RUN_FORMAT: &str = "oprobe.run/7";
+pub(crate) const RUN_FORMAT: &str = "oprobe.run/10";
 
 /// One complete run: its report and trace rows (what a `.oprobe` file holds).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]

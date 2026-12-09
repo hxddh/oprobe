@@ -36,7 +36,7 @@ pub fn note_backend_request() {
 
 /// Cache lookups waiting on a fetch, by path (9.10 T1).
 ///
-/// A cache layer such as `FoyerLayer` fetches a miss on a task of its own (`tokio::spawn`): the
+/// A cache layer may fetch a miss on a task of its own (`tokio::spawn`, as `FoyerLayer` did): the
 /// lookup's task-locals (its [`OpScope`] and cache probe) do not reach that task, so the miss
 /// read as a hit and its backend requests belonged to no operation. A lookup registers here
 /// while it waits; a call beneath the cache that arrives without a scope, on a path a lookup
@@ -170,6 +170,28 @@ impl CacheFetches {
                 key: key.to_owned(),
             }),
         ))
+    }
+}
+
+impl CacheFetches {
+    /// A fetch of `key` beneath the cache that runs in an operation's own scope (OpenDAL 0.60's
+    /// `CacheLayer` fills a chunk on a task carrying the lookup's scope): held in flight until
+    /// the guard drops, so a lookup that joins it meanwhile (the cache's coalesced waiter) is a
+    /// miss, as with [`CacheFetches::adopt`]. `None` when no lookup waits on `key`.
+    pub fn in_scope(self: &Arc<Self>, key: &str) -> Option<Arc<FetchInFlight>> {
+        if self.pending.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        let k = map.get_mut(key)?;
+        for (_, _, p) in &k.waiting {
+            p.fetch_add(1, Ordering::AcqRel);
+        }
+        k.fetching += 1;
+        Some(Arc::new(FetchInFlight {
+            fetches: self.clone(),
+            key: key.to_owned(),
+        }))
     }
 }
 
@@ -466,40 +488,66 @@ impl ScopePropagatingExecutor {
     }
 }
 
+impl ScopePropagatingExecutor {
+    /// The task, carrying the spawning task's scope and cache probe.
+    fn scoped(&self, f: BoxedStaticFuture<()>) -> BoxedStaticFuture<()> {
+        let fut: BoxedStaticFuture<()> = match CACHE_PROBE.try_with(|p| p.clone()).ok() {
+            Some(p) => Box::pin(async move { CACHE_PROBE.scope(p, f).await }),
+            None => f,
+        };
+        let Some(scope) = OpScope::current() else {
+            return fut;
+        };
+        let reg = scope.tree.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        match reg {
+            Some(reg) => {
+                let n = scope.subtasks.fetch_add(1, Ordering::Relaxed);
+                let root = reg.register(SubTaskKey(scope.id, n), "opendal::background_task");
+                Box::pin(async move { root.instrument(CURRENT.scope(scope, fut)).await })
+            }
+            None => Box::pin(async move { CURRENT.scope(scope, fut).await }),
+        }
+    }
+}
+
 impl Execute for ScopePropagatingExecutor {
     fn execute(&self, f: BoxedStaticFuture<()>) {
-        let probe = CACHE_PROBE.try_with(|p| p.clone()).ok();
-        let wrap_probe = |fut: BoxedStaticFuture<()>| -> BoxedStaticFuture<()> {
-            match probe {
-                Some(p) => Box::pin(async move { CACHE_PROBE.scope(p, fut).await }),
-                None => fut,
-            }
-        };
-        match OpScope::current() {
-            Some(scope) => {
-                let reg = scope.tree.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                match reg {
-                    Some(reg) => {
-                        let n = scope.subtasks.fetch_add(1, Ordering::Relaxed);
-                        let root =
-                            reg.register(SubTaskKey(scope.id, n), "opendal::background_task");
-                        let fut = wrap_probe(f);
-                        self.inner.execute(Box::pin(async move {
-                            root.instrument(CURRENT.scope(scope, fut)).await
-                        }))
-                    }
-                    None => {
-                        let fut = wrap_probe(f);
-                        self.inner
-                            .execute(Box::pin(async move { CURRENT.scope(scope, fut).await }))
-                    }
-                }
-            }
-            None => self.inner.execute(wrap_probe(f)),
-        }
+        self.inner.execute(self.scoped(f))
+    }
+
+    fn try_execute(&self, f: BoxedStaticFuture<()>) -> opendal_core::Result<()> {
+        self.inner.try_execute(self.scoped(f))
+    }
+
+    // OpenDAL 0.60 asks the executor for timers (RetryLayer's backoff): a wrapper that does not
+    // forward them leaves every retry failing with "requires an executor with a timer".
+    fn sleep(&self, duration: std::time::Duration) -> Option<BoxedStaticFuture<()>> {
+        self.inner.sleep(duration)
     }
 
     fn timeout(&self) -> Option<BoxedStaticFuture<()>> {
         self.inner.timeout()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_scope_wrapper_keeps_the_inner_executors_timer() {
+        let exec = ScopePropagatingExecutor::wrap(Executor::with(
+            opendal_executor_tokio::TokioExecutor::default(),
+        ));
+        let sleep = exec.inner().sleep(std::time::Duration::from_millis(1));
+        assert!(sleep.is_some(), "a retry's backoff needs the timer");
+        sleep.unwrap().await;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        exec.inner()
+            .try_execute(Box::pin(async move {
+                let _ = tx.send(());
+            }))
+            .unwrap();
+        rx.await.unwrap();
     }
 }

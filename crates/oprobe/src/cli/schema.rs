@@ -53,7 +53,7 @@ pub fn entries() -> Vec<Entry> {
     vec![
         Entry {
             name: "report",
-            description: "Report v7 (oprobe.report/7): the profile of one run, as `show -o json` and `run --detail -o json` carry it (the other schemas refer to it)",
+            description: "Report v7 (oprobe.report/10): the profile of one run, as `show -o json` and `run --detail -o json` carry it (the other schemas refer to it)",
             input: false,
             build: gen_for::<crate::model::Report>,
         },
@@ -119,7 +119,7 @@ pub fn entries() -> Vec<Entry> {
         },
         Entry {
             name: "events",
-            description: "One event of a running command (oprobe.events/9), as the app receives them",
+            description: "One event of a running command (oprobe.events/10), as the app receives them",
             input: false,
             build: gen_for::<crate::events::Event>,
         },

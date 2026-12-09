@@ -24,6 +24,7 @@ macro_rules! fixtures {
 }
 
 fixtures! {
+    aimd,
     cache,
     concurrent_limit_http,
     concurrent_limit_operations,
@@ -65,7 +66,7 @@ async fn round_trip(op: &Operator) {
 
 #[test]
 fn every_generated_operator_compiles() {
-    assert_eq!(builders(), 26);
+    assert_eq!(builders(), 27);
     // The reader of the operator that sets an HTTP client too (not built: it needs S3).
     let _ = http_every_option::reader;
 }
@@ -82,6 +83,7 @@ async fn the_generated_layers_build_and_serve() {
         concurrent_limit_operations::build_operator(),
         throttle::build_operator(),
         retry::build_operator(),
+        aimd::build_operator(),
     ] {
         round_trip(&op.unwrap()).await;
     }

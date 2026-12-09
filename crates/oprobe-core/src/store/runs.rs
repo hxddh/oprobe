@@ -1,4 +1,4 @@
-//! The run store: `runs/<id>.oprobe` (segmented zstd stream, format `oprobe.run/7`,
+//! The run store: `runs/<id>.oprobe` (segmented zstd stream, format `oprobe.run/10`,
 //! [`super::runfile`]) plus a
 //! `runs/<id>.json` sidecar summary for fast listing, and RUNREF resolution (design §2).
 
@@ -144,7 +144,7 @@ impl RunSummary {
     }
 }
 
-/// Encode a run as `oprobe.run/7` in memory (tests and small exports; the store streams to
+/// Encode a run as `oprobe.run/10` in memory (tests and small exports; the store streams to
 /// disk with [`super::runfile::write_run`]).
 #[cfg(test)]
 pub(crate) fn encode_run(run: &Run) -> Result<Vec<u8>> {
@@ -167,7 +167,7 @@ fn tempdir_for_encode() -> Result<PathBuf> {
     Ok(d)
 }
 
-/// Decode an `oprobe.run/7` stream (other versions are refused with a hint; a damaged or
+/// Decode an `oprobe.run/10` stream (other versions are refused with a hint; a damaged or
 /// truncated file of this version says so, not that it is of another version).
 pub(crate) fn decode_run(r: impl Read) -> Result<Run> {
     super::runfile::read_run(r).map_err(|e| {
@@ -802,7 +802,7 @@ fn json_document(path: &Path) -> Option<(Vec<u8>, String)> {
     Some((bytes, format.unwrap_or_default()))
 }
 
-/// Load a run file, a production trace written by `oprobe-trace` (`oprobe.trace/9`; whatever
+/// Load a run file, a production trace written by `oprobe-trace` (`oprobe.trace/10`; whatever
 /// its extension: recognised by its content), or a report `.json` (without trace rows).
 pub(crate) fn load_path(path: &Path) -> Result<Run> {
     let doc = json_document(path);
@@ -855,12 +855,12 @@ pub(crate) mod tests {
     fn the_format_is_read_from_the_start_of_a_document() {
         let f = |s: &str| format_in_prefix(s.as_bytes());
         assert_eq!(
-            f(r#"{"format":"oprobe.trace/9","x":1}"#).as_deref(),
-            Some("oprobe.trace/9")
+            f(r#"{"format":"oprobe.trace/10","x":1}"#).as_deref(),
+            Some("oprobe.trace/10")
         );
         assert_eq!(
-            f("{ \"format\" : \"oprobe.report/7\" }").as_deref(),
-            Some("oprobe.report/7")
+            f("{ \"format\" : \"oprobe.report/10\" }").as_deref(),
+            Some("oprobe.report/10")
         );
         assert_eq!(f(r#"{"x":1}"#), None);
         assert_eq!(f(r#"{"format":"oprobe.tr"#), None);

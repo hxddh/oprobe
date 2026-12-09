@@ -209,13 +209,13 @@ fn run_saves_the_run_and_prints_one_json_document() {
     let run = &v["runs"][0];
     let report = &run["report"];
     validate("report", report);
-    assert_eq!(report["schema"], "oprobe.report/7");
+    assert_eq!(report["schema"], "oprobe.report/10");
     assert_eq!(report["spec"]["operator_ref"], "memory://");
     assert_eq!(report["spec"]["profile"]["operator"]["url"], "memory://");
     assert_eq!(report["workload"]["preset"], "small-files");
     assert!(v["next"].is_array() && v["warnings"].is_array());
     assert_eq!(env.runs().len(), 2);
-    // The run file is oprobe.run/7 and opens with `show`.
+    // The run file is oprobe.run/10 and opens with `show`.
     let id = run["run_id"].as_str().unwrap();
     let o = env.run(&["show", id, "-o", "json"]);
     assert_eq!(code(&o), 0, "{}", stderr(&o));
@@ -1932,7 +1932,7 @@ fn show_compares_multiple_runs_and_prove_saves_when_improved() {
     let pv = wv;
     assert_eq!(code(&last_p), 0, "{}", stderr(&last_p));
     assert_eq!(json(&last_p)["prove_id"], pv["prove_id"]);
-    assert_eq!(json(&last_p)["schema"], "oprobe.prove/9");
+    assert_eq!(json(&last_p)["schema"], "oprobe.prove/10");
     // Run-only flags on a prove result are refused cleanly instead of silently ignored.
     for extra in [
         &["--by", "stage"][..],
@@ -2026,7 +2026,7 @@ fn files_that_are_not_runs_say_what_they_are() {
     std::fs::write(
         &fake,
         format!(
-            r#"{{"schema":"oprobe.prove/9","prove_id":"20200101-000000-0001","run_id":"{run_id}","verdict":"improved"}}"#
+            r#"{{"schema":"oprobe.prove/10","prove_id":"20200101-000000-0001","run_id":"{run_id}","verdict":"improved"}}"#
         ),
     )
     .unwrap();
@@ -2203,12 +2203,12 @@ fn a_run_of_several_operators_names_its_runs() {
     }
 }
 
-/// A run whose operator carries `layers.tail_cut` warms up past the layer's blind first 10 s,
+/// A run whose operator carries `layers.tail_cut` warms up until the layer has its samples,
 /// as `prove`'s trials do: 9.9 measured an 8 s run of a proven `op.toml` before the layer cut
 /// anything (p99 unchanged) and reported "No finding" (9.10 V1). The warm-up holds against a
 /// `--set warmup` too: `next` lines carry one.
 #[test]
-fn a_run_with_tail_cut_warms_up_past_the_layers_blind_start() {
+fn a_run_with_tail_cut_warms_up_for_the_layers_samples() {
     let env = Env::new();
     let base = ["run", "lab://demo", "-d", "2s", "--dry-run", "-o", "json"];
     for extra in [
@@ -2223,7 +2223,7 @@ fn a_run_with_tail_cut_warms_up_past_the_layers_blind_start() {
         assert_eq!(code(&o), 0, "{}", stderr(&o));
         let v = json(&o);
         validate("plan", &v);
-        assert!(v["plans"][0]["warmup_s"].as_f64().unwrap() >= 11.5, "{v}");
+        assert!(v["plans"][0]["warmup_s"].as_f64().unwrap() >= 2.0, "{v}");
         assert!(v["warnings"].to_string().contains("TailCutLayer"), "{v}");
     }
     // Without the layer, the warm-up is as before.

@@ -1,4 +1,4 @@
-//! The run file `oprobe.run/7` (design v5 §2): a zstd stream of framed blocks, written while
+//! The run file `oprobe.run/10` (design v5 §2): a zstd stream of framed blocks, written while
 //! the run is in progress and read back block by block. The process never encodes the whole
 //! file in memory.
 //!
@@ -1330,7 +1330,7 @@ fn read_exact_or_eof(r: &mut impl Read, buf: &mut [u8]) -> Result<bool> {
     Ok(true)
 }
 
-/// Write a finished run as `oprobe.run/7` (rows in segments of [`SEGMENT_ROWS`], by time).
+/// Write a finished run as `oprobe.run/10` (rows in segments of [`SEGMENT_ROWS`], by time).
 pub(crate) fn write_run(path: &Path, run: &Run) -> Result<PathBuf> {
     let header = RunHeader::new(run.report.run.id.clone(), run.report.spec.clone());
     let mut w = RunFileWriter::create(path, &header)?;
@@ -1717,7 +1717,7 @@ impl crate::trace::RowSink for RunFileStream {
     }
 }
 
-/// Read a whole `oprobe.run/7` file into a [`Run`] (rows sorted by start time).
+/// Read a whole `oprobe.run/10` file into a [`Run`] (rows sorted by start time).
 pub(crate) fn read_run(r: impl Read) -> Result<Run> {
     read_run_within(r, Limits::default())
 }

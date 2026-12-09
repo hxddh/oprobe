@@ -481,7 +481,7 @@ async fn execute_more(
             let slot_path = format!("{}cw-{slot:05}.bin", ctx.scratch_prefix);
             let meta = match ctx.state.etag(slot).filter(|e| !e.is_empty()) {
                 // Optimistic update of the object this slot wrote last.
-                Some(etag) if cap.write_with_if_match => {
+                Some(etag) if cap.write_with_if_match() => {
                     key.clone_from(&slot_path);
                     let w = ctx.op.writer_with(&slot_path).if_match(&etag);
                     upload_whole(ctx, w.await?, &slot_path, data).await?
@@ -490,7 +490,7 @@ async fn execute_more(
                     // Conditional create. On the slot's key when an overwrite can follow
                     // (If-Match); a fresh key when the service only creates conditionally or
                     // the slot's object has no known etag.
-                    let fresh = !cap.write_with_if_match || ctx.state.etag(slot).is_some();
+                    let fresh = !cap.write_with_if_match() || ctx.state.etag(slot).is_some();
                     let path = if fresh {
                         format!(
                             "{}cw-{slot:05}-{}.bin",
@@ -501,7 +501,7 @@ async fn execute_more(
                         slot_path.clone()
                     };
                     key.clone_from(&path);
-                    let w = if cap.write_with_if_not_exists {
+                    let w = if cap.write_with_if_not_exists() {
                         ctx.op.writer_with(&path).if_not_exists(true).await?
                     } else {
                         ctx.op.writer_with(&path).if_none_match("*").await?
@@ -604,7 +604,7 @@ pub(crate) fn is_connect_failure(e: &opendal::Error) -> bool {
 
 /// Short, stable error class for aggregation (`rate_limited`, `not_found`, `timeout`, ...).
 ///
-/// Every OpenDAL 0.59 [`opendal::ErrorKind`] maps to its own class. `Unexpected` errors are
+/// Every OpenDAL 0.60 [`opendal::ErrorKind`] maps to its own class. `Unexpected` errors are
 /// refined from `last_status` (the HTTP status of the operation's last backend request, when
 /// one got a response), the typed source chain (timeouts and connection failures from reqwest,
 /// hyper, oprobe's dialer and I/O), the exact messages of OpenDAL's own timeout and tail-cut

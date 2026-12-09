@@ -4,12 +4,26 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## Unreleased — 10.0
+## v10.0.0 — 2026-12-09
 
-The plan is `docs/design/v10.md`. 10.0 is released with OpenDAL 0.60; until then the milestones
-accumulate here.
+The plan is `docs/design/v10.md`. 10.0 is built on OpenDAL 0.60. It reads no data of 9.x:
+stored 9.x runs are viewed with 9.x.
 
 ### Changed (breaking)
+
+- **OpenDAL 0.60.** oprobe-trace needs OpenDAL 0.60, Rust 1.95 (OpenDAL 0.60's own minimum) and,
+  for `otel`, `opentelemetry` 0.33 (the version OpenDAL 0.60's metrics layer uses).
+- **The formats are `/10`:** `oprobe.run/10`, `oprobe.report/10`, `oprobe.prove/10`,
+  `oprobe.events/10` and `oprobe.trace/10`. Files of 9.x are refused with a hint. `op.toml`
+  stays `oprobe.operator/6`.
+- **`layers.cache` is OpenDAL's `CacheLayer`** over the `foyer` service (9.x: the deprecated
+  `FoyerLayer`). A read caches the aligned 1 MiB chunks it touches instead of the whole object,
+  only objects with an identity (an etag, a version, or a modification time with a length) are
+  cached, and cached metadata is trusted for a minute. So small ranges of large objects are now
+  a cache to propose: `repeated_reads` no longer turns them into advice, and `prove` refuses a
+  cache only when one object read is above its 1 GiB ceiling. The versioned-bucket stale read
+  of 9.x's cache is gone. The generated Rust builds `CacheLayer::new(Operator::new(Foyer..))`
+  and calls `opendal::install_default()` (the registry and the executor).
 
 - **The SLA is gone.** `verdict.problems` (fixed checks: corrupted data, errors over 1 %, no
   operation, a stalled open loop) replaces `report.sla`, `verdict.sla`, the `sla.*` keys and
@@ -38,6 +52,10 @@ accumulate here.
 
 ### Added
 
+- **`layers.aimd`:** OpenDAL 0.60's `AimdLayer`, request rates that follow the service's 429s
+  and 503s, with `max_rate`, `min_rate`, `additive_increment` and `burst` (OpenDAL's defaults).
+  It is a layer to prove with `--with layers.aimd=on`, for a quota that moves; no finding
+  proposes it (see "Evaluated and not taken").
 - **The app's case model.** A finding is the unit of work: a run's case goes found → proved →
   saved → verified → observed in production, or not holding. Core derives it from the run's
   findings, its newest prove and a case record (`runs/<id>.case.json`: where `prove --save` or
@@ -106,6 +124,18 @@ accumulate here.
 
 ### Fixed
 
+- **`TailCutLayer` acts from its first samples.** OpenDAL 0.59 ignored every latency of the
+  layer's first 10 s, and 9.10–9.12 warmed every run and trial with the layer up for 11.5 s past
+  that blind start, judged its stragglers only after it and warned about it. 0.60 counts them
+  from the start: the warm-up is 2 s (the layer's first 32 samples), and the blind-start model
+  is gone from the findings, the simulator and the warnings. A proof of `tail_cut` is about
+  10 s shorter per cold trial.
+- **A retry's backoff works under oprobe's executor.** oprobe-trace's scope-propagating executor
+  forwarded only `execute`: OpenDAL 0.60 asks the executor for timers, and every retry failed
+  with "RetryLayer requires an executor with a timer". It forwards `try_execute` and `sleep` now.
+- **A coalesced cache read is a miss.** `CacheLayer` fills a chunk on a task carrying the
+  reader's scope, and a second reader of that chunk waits for the fill; the waiter read as a
+  hit. A fetch in a lookup's own scope now holds its key in flight, as an adopted one did.
 - **The app's 9.x defects.** Prove shows core's plan and ETA before its first trial (a new
   `estimate` event) and its progress against them, not "0 trials finished" for 40 s; the run
   store is watched, so runs the CLI makes appear without a restart; Compare orders by time
@@ -180,6 +210,18 @@ accumulate here.
 
 ### Evaluated and not taken
 
+- **AIMD as the remedy for `rate_limit`.** On `lab://ratelimit` (a fixed 100 requests/s),
+  `AimdLayer` with OpenDAL's defaults ran at 33 operations/s with p99 ≥ 728 ms in 1 s trials and
+  38/s with p99 ≥ 1.06 s in 5 s trials, where the sized `concurrent_limit.http = 1` ran at 71/s
+  with p99 ≥ 228 ms: halving on every throttled second takes the rate well below the bucket.
+  The sized cap stays the remedy; `layers.aimd` is there for a quota that moves.
+- **Hedging (`HedgeLayer`) against `tail_cut`.** 400 reads with a 2 s straggler every 20th: no
+  layer 40.2 s (p99 2.0 s); `tail_cut` 3.2 s (p99 55 ms); a hedge after 50 ms 1.3 s (p99 53 ms;
+  it also catches the stragglers before tail-cut's 32 samples); after 200 ms 4.4 s (p99 203 ms).
+  A hedge is as good only with its fixed delay set by hand to what tail-cut learns (OpenDAL's
+  default is 5 s), and it covers reads and stats, not writes. `tail_cut` stays the remedy.
+- **`layers.concurrent_limit.{read,write,list}`:** no finding detects reads that starve writes,
+  and a field no finding proposes is not added (one finding, one remedy).
 - **Sizing batch deletes by the service's `batch_max_operations`:** OpenDAL 0.59 ignores the option
   (deprecated). S3 batches up to 1 000 keys a request by default, the most it accepts, so there is
   nothing to size. A workload that deletes one key a request is the application's to change (one

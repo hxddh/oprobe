@@ -88,10 +88,10 @@ http.workspace = true
 reqwest.workspace = true
 nsh-engine = { version = "0.8", default-features = false }
 nsh-testing = { version = "0.8", default-features = false }
-opendal-http-transport-reqwest = "0.59"
+opendal-http-transport-reqwest = "0.60"
 tempfile.workspace = true
 jsonschema = { version = "0.64", default-features = false }
-opendal-core = { workspace = true, features = ["executors-tokio", "services-memory"] }
+opendal-core = { workspace = true, features = ["services-memory"] }
 await-tree.workspace = true
 toml.workspace = true
 libc.workspace = true

@@ -24,6 +24,7 @@
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+use opendal::Hints;
 use opendal::raw::oio;
 use opendal::raw::{
     Layer, OpCompose, OpCopy, OpCreateDir, OpList, OpPresign, OpRead, OpRename, OpRestore, OpStat,
@@ -144,6 +145,10 @@ impl Service for ShieldService {
 
     fn capability(&self) -> Capability {
         self.inner.capability()
+    }
+
+    fn hints(&self) -> Hints {
+        self.inner.hints()
     }
 
     async fn create_dir(

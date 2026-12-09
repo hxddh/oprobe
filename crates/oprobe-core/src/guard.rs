@@ -675,7 +675,7 @@ pub(crate) fn workload_warnings(profile: &Profile) -> Vec<String> {
         && profile.workload.warmup.get() >= need
     {
         return vec![format!(
-            "warming up {}: TailCutLayer cuts nothing in its first 10 s, so the run is measured after it",
+            "warming up {}: TailCutLayer sets no deadline before its first calls, so the run is measured after it",
             crate::util::HumanDuration(need)
         )];
     }

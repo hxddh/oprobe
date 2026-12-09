@@ -36,7 +36,7 @@ with 16 workers for 8 seconds:
         one had started its body
       next: oprobe prove 20261130-102347-bb72 tail_stragglers
   1001.7 ops/s · 56.4 MiB/s · p50 9.71ms · p99 261ms · errors 0.00%
-  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v9.12.0/docs/concepts.md#glossary
+  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v10.0.0/docs/concepts.md#glossary
 ```
 
 The brief that `run` prints has three parts:
@@ -94,8 +94,8 @@ tail_cut = true
 ```
 
 The diff is Rust you can paste into your operator, and the same change as `op.toml`. TailCutLayer
-ignores its first 10 seconds, so the first candidate trial warms it up for 11.5 s and the later
-ones reuse it: this proof took 22 seconds. To prove a change of your own: `oprobe prove last --with layers.retry.jitter=on`.
+sets no deadline before its first samples, so the first candidate trial warms it up for 2 s and
+the later ones reuse it. To prove a change of your own: `oprobe prove last --with layers.retry.jitter=on`.
 
 ## 4. Open the app
 

@@ -25,7 +25,7 @@
 //! ```
 //!
 //! **Long work.** `run` and `prove` are `async` and take a [`Cancel`]; progress and log lines go
-//! to the [`EventSink`] (`sink.bus()` carries the `oprobe.events/9` events the app draws from).
+//! to the [`EventSink`] (`sink.bus()` carries the `oprobe.events/10` events the app draws from).
 //!
 //! The other modules hold the commands' work: `run` and `runs` (measuring and the run
 //! history), [`prove`], `lab`, `profile` (profile assembly).
