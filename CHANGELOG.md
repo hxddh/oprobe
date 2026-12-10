@@ -148,6 +148,10 @@ stored 9.x runs are viewed with 9.x.
   12–15 on a lab limited at 24), and the ceiling's bracket closed below it about one run in 20
   (9.x as much as 10.0). A burst's requests now arrive together, the clean before the
   throttled.
+- **Sequential uploads survive a busy client.** On a client whose scheduling lag just crossed
+  the saturation threshold (5.35 ms at 15 % CPU on a macOS runner), `slow_multipart` was dropped
+  beside `client_bound`, though each part took a quarter second to send. Its evidence now carries
+  `upload_ms_mean`, and it stands when that dwarfs the lag, as `bandwidth_cap` does.
 - **A run stored as the app starts shows.** The app took its first fingerprint of the run store
   on its first one-second tick, after it had listed the runs: a run the CLI stored in between
   was taken into the fingerprint and never listed until the next change. The fingerprint is

@@ -1732,6 +1732,7 @@ fn single_put(c: &Ctx) -> Option<Finding> {
             values: values(&[
                 ("single_put_mib_mean", mean_mib),
                 ("upload_time_ratio", up / total),
+                ("upload_ms_mean", up / puts.len() as f64 / 1000.0),
             ]),
             op_ids: slowest_ops(c.run, puts.iter().map(|q| q.op_id)),
             windows: Vec::new(),
@@ -1792,6 +1793,7 @@ fn slow_multipart(c: &Ctx) -> Option<Finding> {
             values: values(&[
                 ("parts_per_op_mean", per_op),
                 ("upload_time_ratio", up / total),
+                ("upload_ms_mean", up / parts.len() as f64 / 1000.0),
             ]),
             op_ids: slowest_ops(c.run, writes.iter().map(|o| o.op_id)),
             windows: Vec::new(),
@@ -2184,6 +2186,10 @@ fn excess_latency_ms(f: &Finding) -> Option<f64> {
         // one transfer's time cannot have made it (macOS CI: a lag of 5.06 ms, just over the
         // saturation threshold, dropped the cap of transfers that take a quarter second).
         "bandwidth_cap" => v("typical_transfer_ms"),
+        // Uploads one after another spend their time sending: a lag far below one request's
+        // upload cannot have made it (macOS CI: a lag of 5.35 ms at 15 % CPU dropped parts
+        // that take a quarter second to send).
+        "slow_multipart" => v("upload_ms_mean"),
         _ => None,
     }
 }
@@ -3488,6 +3494,48 @@ pub(crate) mod tests {
         run.report.self_stats.sched_lag_p99_ms = Some(transfer_ms);
         let f = derive(&run);
         assert!(!f.iter().any(|x| x.code == "bandwidth_cap"), "{f:#?}");
+    }
+
+    /// Parts uploaded one after another stand beside a saturated client whose lag is far
+    /// below one part's upload (macOS CI: a lag of 5.35 ms at 15 % CPU dropped the finding on
+    /// `lab://uplink`, whose parts take ~250 ms to send).
+    #[test]
+    fn sequential_parts_that_dwarf_the_clients_lag_survive_a_saturated_client() {
+        let mut reqs = Vec::new();
+        let mut ops = Vec::new();
+        for w in 0..10u64 {
+            let t0 = w as i64 * 1_100_000;
+            let mut o = crate::analysis::simulate::tests::op(w + 1, t0, 1_000_000);
+            o.verb = std::borrow::Cow::Borrowed("write");
+            o.requests = 4;
+            ops.push(o);
+            for p in 0..4i64 {
+                let mut q = crate::analysis::outliers::test_req(t0 + p * 250_000, 250_000);
+                q.op_id = w + 1;
+                q.api = crate::trace::Api::UploadPart;
+                q.method = std::borrow::Cow::Borrowed("PUT");
+                q.send_us = 240_000;
+                q.ttfb_us = 9_990;
+                reqs.push(q);
+            }
+        }
+        let mut run = with_capacity(base(), reqs.clone(), ops.clone());
+        run.reqs = reqs;
+        run.ops = ops;
+        let f = derive(&run)
+            .into_iter()
+            .find(|x| x.code == "slow_multipart")
+            .expect("parts uploaded one after another");
+        let upload_ms = excess_latency_ms(&f).expect("an upload time");
+        assert!((upload_ms - 240.0).abs() < 1.0, "{upload_ms}");
+        run.report.self_stats.client_saturated = true;
+        run.report.self_stats.sched_lag_p99_ms = Some(5.35);
+        let f = derive(&run);
+        assert_eq!(f[0].code, "client_bound", "{f:#?}");
+        assert!(f.iter().any(|x| x.code == "slow_multipart"), "{f:#?}");
+        // A lag of the same order as a part's upload could have made it: it goes.
+        run.report.self_stats.sched_lag_p99_ms = Some(upload_ms);
+        assert!(!derive(&run).iter().any(|x| x.code == "slow_multipart"));
     }
 
     #[test]
