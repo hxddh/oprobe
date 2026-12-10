@@ -142,6 +142,45 @@ fn has(app: &Headless, sel: &str) -> bool {
     app.screen().matches(sel).unwrap_or(false)
 }
 
+/// Wait until the wall clock is past the second run `id` is stamped with
+/// (`YYYYMMDD-HHMMSS-tag`), so that a run started next sorts after it.
+fn next_second(id: &str) {
+    let stamp = &id[..15];
+    loop {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        let secs = now.as_secs() as i64;
+        let (y, m, d) = civil(secs.div_euclid(86_400));
+        let r = secs.rem_euclid(86_400);
+        let cur = format!(
+            "{y:04}{m:02}{d:02}-{:02}{:02}{:02}",
+            r / 3600,
+            r % 3600 / 60,
+            r % 60
+        );
+        if cur.as_str() > stamp {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(
+            1_000 - u64::from(now.subsec_millis()),
+        ));
+    }
+}
+
+/// The civil date of a day number since 1970-01-01 (Howard Hinnant's algorithm).
+fn civil(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (yoe + era * 400 + i64::from(m <= 2), m, d)
+}
+
 fn wait_long(app: &mut Headless, sel: &str) {
     app.wait_for_within(sel, LONG)
         .unwrap_or_else(|e| panic!("{sel}: {e}\n{:?}", app.screen().texts()));
@@ -708,7 +747,9 @@ fn cli_runs_appear_and_compare_orders_by_time() {
     let mut app = cx.start();
     choose(&mut app, "English");
     wait_long(&mut app, &format!("id:run-{a}"));
-    // Made by another process (the CLI) while the app is open.
+    // Made by another process (the CLI) while the app is open, in a later second: a start is
+    // stamped to the second, and runs of one second are ordered by their ids' random tags.
+    next_second(&a);
     let b = cx.seed("lab://demo");
     wait_long(&mut app, &format!("id:run-{b}"));
     // Newest first in the sidebar: select b, then extend to a.
