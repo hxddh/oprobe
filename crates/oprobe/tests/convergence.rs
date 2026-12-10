@@ -384,7 +384,7 @@ fn stragglers_are_cut() {
     improved(&p);
 }
 
-/// One object GET in 100 stalls 2.5 s halfway through its body: hung requests, cut by an I/O
+/// One object GET in 50 stalls 2.5 s halfway through its body: hung requests, cut by an I/O
 /// timeout and retried at once (OpenDAL's first backoff, 1 s, is as long as a trial: the cut
 /// alone frees no worker within it).
 #[test]

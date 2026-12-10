@@ -329,8 +329,10 @@ pub enum Scenario {
     TimeVarying,
     /// 5% random 5xx unrelated to the load (half 503 SlowDown, half 500 InternalError).
     Noisy,
-    /// One object GET in 100 stalls 2.5 s halfway through its body (20 ms latency: 16 workers
-    /// leave the client idle, so a hung worker is goodput lost).
+    /// One object GET in 50 stalls 2.5 s halfway through its body (20 ms latency: 16 workers
+    /// leave the client idle, so a hung worker is goodput lost). Not 1 in 100: the stalls were
+    /// then the p99 itself, and whether a cut-and-retried GET (≈90 ms) or a fast one sat at the
+    /// p99 was a coin toss that read as a p99 cost of the timeout about one prove in five.
     Hang,
     /// Every upload stream is read at 32 MiB/s (a link that limits each connection): parts sent
     /// one after another add up.
@@ -441,7 +443,7 @@ impl Scenario {
                  default workload: reads of 64 × 16 KiB, 8 workers"
             }
             Scenario::Hang => {
-                "20 ms latency, one object GET in 100 stalls 2.5 s halfway through its body; \
+                "20 ms latency, one object GET in 50 stalls 2.5 s halfway through its body; \
                  default workload: reads of 64 × 64 KiB, 16 workers"
             }
             Scenario::Uplink => {
@@ -561,7 +563,7 @@ impl Scenario {
             Scenario::Hang => LabConfig {
                 base_ttfb_delay: ms(20),
                 get_stall: Some(GetStall {
-                    every_n: 100,
+                    every_n: 50,
                     stall: ms(2500),
                 }),
                 ..base

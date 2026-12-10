@@ -169,7 +169,7 @@ stored 9.x runs are viewed with 9.x.
 - **`hung_requests` proves its timeout.** A cut request is now retried at once
   (`layers.retry.min_delay` beside `layers.timeout.io`): OpenDAL's first backoff, 1 s, held a
   worker as long as the hang, and the timeout alone could not show a gain. `lab://hang` (one GET
-  in 100 stalls 2.5 s mid-body) proves it in a convergence test; its trials last twice the
+  in 50 stalls 2.5 s mid-body) proves it in a convergence test; its trials last twice the
   longest hang, so that the baseline pays the hang in full instead of being cut at the window.
 
 - **A timeout set too short is named.** When most failures are the operator's own
