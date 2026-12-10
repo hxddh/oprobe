@@ -105,6 +105,10 @@ The window works like other professional tools on your platform (design:
 - **Signals.** SIGTERM (`kill`, a logout), SIGHUP (the terminal or SSH session closed) and SIGINT
   stop the app the same way, in a window and in a terminal: the jobs stop and remove their test
   data, then the app exits with code 130. A second signal leaves at once.
+- **A bucket's address**: drag a bucket's or prefix's link out of a browser (the S3, GCS or
+  Azure console, or an `https://BUCKET.s3.amazonaws.com/…` address) onto the window: New Run
+  opens on its storage URL (`s3://BUCKET/PREFIX`) and plans it. A link that names no bucket
+  opens nothing.
 - **Run files**: open a `.oprobe`, `.prove.json`, report `.json` or `op.toml` file with File ▸ Open Run File… (the
   system's open dialog, filtered to those types), drop it on the window (the window is outlined
   while a file is dragged over it), or double-click a `.oprobe` / `.json` file: `oprobe.app` (macOS), the `.msi`

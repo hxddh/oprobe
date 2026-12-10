@@ -4,6 +4,22 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Added
+
+- **Drop a bucket's link on the app.** A link dragged out of a browser onto the window (the S3,
+  GCS or Azure console, an `https://BUCKET.s3.amazonaws.com/…` address) opens New Run on its
+  storage URL, planned first; a link that names no bucket opens nothing. nsh 0.9 hands a drop's
+  web links to the app.
+
+### Changed
+
+- **Dependencies.** nsh 0.9 (the app's toolkit: a layout cache, fixes to lists, overlays and
+  menus; its clipboard call is now `set_clipboard_text`), windows-sys 0.101, jsonschema 0.65
+  (tests only), and the compatible updates of the lock file (hyper 1.13.1, hyper-util 0.1.22,
+  http 1.6, rustls 0.23.48, rcgen 0.14.12, rand 0.10.5).
+
 ## v10.0.0 — 2026-12-09
 
 The plan is `docs/design/v10.md`. 10.0 is built on OpenDAL 0.60. It reads no data of 9.x:
