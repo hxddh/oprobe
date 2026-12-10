@@ -775,6 +775,20 @@ fn a_bucket_link_dropped_on_the_window_opens_new_run_on_it() {
     wait_long(&mut app, "text:s3://bkt/data");
 }
 
+/// A link copied from a cloud console names its bucket too.
+#[test]
+fn a_console_link_dropped_on_the_window_opens_new_run_on_its_bucket() {
+    let cx = Ctx::new();
+    let mut app = cx.start();
+    app.drop_files(
+        "id:sidebar",
+        vec!["https://console.cloud.google.com/storage/browser/bkt/tables?project=p1".into()],
+    )
+    .unwrap();
+    wait_long(&mut app, "id:new-run-dialog");
+    wait_long(&mut app, "text:gs://bkt/tables");
+}
+
 /// A link that names no storage opens nothing.
 #[test]
 fn a_web_link_that_is_no_storage_is_ignored() {

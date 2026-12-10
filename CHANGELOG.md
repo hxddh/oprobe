@@ -8,10 +8,14 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
-- **Drop a bucket's link on the app.** A link dragged out of a browser onto the window (the S3,
-  GCS or Azure console, an `https://BUCKET.s3.amazonaws.com/…` address) opens New Run on its
-  storage URL, planned first; a link that names no bucket opens nothing. nsh 0.9 hands a drop's
-  web links to the app.
+- **Drop a bucket's link on the app.** A link dragged out of a browser onto the window (a
+  bucket's page in the S3 or GCS console, an `https://BUCKET.s3.amazonaws.com/…` or Azure Blob
+  address) opens New Run on its storage URL, planned first; a link that names no bucket opens
+  nothing. nsh 0.9 hands a drop's web links to the app.
+- **Console links as the OPERATOR.** A bucket's page in the S3 console
+  (`https://REGION.console.aws.amazon.com/s3/buckets/BUCKET?prefix=…`) or the GCS console
+  (`https://console.cloud.google.com/storage/browser/BUCKET/…`) reads as its `s3://` or `gs://`
+  URL, wherever a pasted bucket address does.
 
 ### Changed
 
