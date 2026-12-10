@@ -80,6 +80,14 @@ jobs:
           tool: cargo-nextest
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo nextest run --workspace --locked --all-targets --no-fail-fast
+      # Each build the release ships, on its own: a workspace build unifies features, so a
+      # dependency of the app (nsh) can turn on a windows-sys feature the CLI-only build and
+      # oprobe-trace need and never ask for (10.1.0: `Win32_System_IO`, which `WSAIoctl` needs).
+      - name: The CLI-only build and oprobe-trace, each on its own
+        shell: bash
+        run: |
+          cargo check --locked -p oprobe-trace
+          cargo check --locked -p oprobe --no-default-features --features cli
       # nextest does not run doctests.
       - run: cargo test --workspace --locked --doc
       - name: CLI smoke (demo, run, show, prove)

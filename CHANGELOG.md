@@ -20,7 +20,8 @@ All notable changes to this project are documented here. The format follows
 ### Changed
 
 - **Dependencies.** nsh 0.9 (the app's toolkit: a layout cache, fixes to lists, overlays and
-  menus; its clipboard call is now `set_clipboard_text`), windows-sys 0.101, jsonschema 0.65
+  menus; its clipboard call is now `set_clipboard_text`), windows-sys 0.101 (oprobe-trace now asks for
+  `Win32_System_IO` itself, which `WSAIoctl` needs), jsonschema 0.65
   (tests only), and the compatible updates of the lock file (hyper 1.13.1, hyper-util 0.1.22,
   http 1.6, rustls 0.23.48, rcgen 0.14.12, rand 0.10.5).
 
