@@ -865,6 +865,7 @@ pub(crate) fn evidence_label(key: &str, v: f64) -> (String, String) {
         "slowest_request_ms" => Some("Slowest request"),
         "body_time_ratio" => Some("Time receiving the body"),
         "upload_time_ratio" => Some("Time uploading"),
+        "upload_ms_mean" => Some("Mean upload time"),
         "busiest_inflight_count" => Some("Busiest level (in flight)"),
         "busiest_queue_wait_ms" => Some("Wait in the queue there"),
         "busiest_ttfb_ms" => Some("Time to first byte there"),

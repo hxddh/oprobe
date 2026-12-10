@@ -1080,7 +1080,10 @@ fn concurrent_limit_toggle_seeds_default_and_stored_proves_reload_and_compare_tr
             run: id_a.clone(),
             with: vec!["layers.retry.jitter=on".into()],
             trial_duration: Some("300ms".into()),
-            budget: Some("1s".into()),
+            // Three pairs, whatever the machine: a budget of 1 s ran out before one pair on a
+            // slow Windows runner, and the prove had no A/B trials to show or compare.
+            pairs: 3,
+            budget: Some("2m".into()),
             ..Default::default()
         };
         let _ = rt
@@ -1121,7 +1124,10 @@ fn standalone_prove_json_opens_without_origin_run_and_fields_clear_without_snapb
             run: id.clone(),
             with: vec!["layers.retry.jitter=on".into()],
             trial_duration: Some("300ms".into()),
-            budget: Some("1s".into()),
+            // Three pairs, whatever the machine: a budget of 1 s ran out before one pair on a
+            // slow Windows runner, and the prove had no A/B trials to show or compare.
+            pairs: 3,
+            budget: Some("2m".into()),
             ..Default::default()
         };
         let out = match rt
