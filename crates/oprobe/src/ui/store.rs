@@ -1500,14 +1500,15 @@ impl Store {
                 match res {
                     Some(Ok(mut ms)) => {
                         // By time, oldest first, whatever the selection's order: the first is
-                        // the baseline the others change from (9.x defect 5).
+                        // the baseline the others change from (9.x defect 5). A start is
+                        // stamped to the second; runs of the same second go by id, as the
+                        // store lists them (the selection's order made the baseline whichever
+                        // was picked first).
                         ms.sort_by(|a, b| {
-                            a.rows
-                                .0
-                                .report
-                                .run
-                                .started_at
-                                .cmp(&b.rows.0.report.run.started_at)
+                            let key = |m: &ProfileModel| {
+                                (m.rows.0.report.run.started_at.clone(), m.id.clone())
+                            };
+                            key(a).cmp(&key(b))
                         });
                         s.compared.set(ms.into_iter().map(Rc::new).collect())
                     }

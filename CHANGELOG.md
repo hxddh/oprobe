@@ -148,6 +148,9 @@ stored 9.x runs are viewed with 9.x.
   12–15 on a lab limited at 24), and the ceiling's bracket closed below it about one run in 20
   (9.x as much as 10.0). A burst's requests now arrive together, the clean before the
   throttled.
+- **Compare's baseline for runs of one second.** A run's start is stamped to the second; two
+  runs of the same second were compared in the order they were picked, so the baseline could be
+  the newer. They now go by id, as the sidebar lists them.
 - **Sequential uploads survive a busy client.** On a client whose scheduling lag just crossed
   the saturation threshold (5.35 ms at 15 % CPU on a macOS runner), `slow_multipart` was dropped
   beside `client_bound`, though each part took a quarter second to send. Its evidence now carries
@@ -166,7 +169,7 @@ stored 9.x runs are viewed with 9.x.
 - **`hung_requests` proves its timeout.** A cut request is now retried at once
   (`layers.retry.min_delay` beside `layers.timeout.io`): OpenDAL's first backoff, 1 s, held a
   worker as long as the hang, and the timeout alone could not show a gain. `lab://hang` (one GET
-  in 100 stalls 2.5 s mid-body) proves it in a convergence test; its trials last twice the
+  in 50 stalls 2.5 s mid-body) proves it in a convergence test; its trials last twice the
   longest hang, so that the baseline pays the hang in full instead of being cut at the window.
 
 - **A timeout set too short is named.** When most failures are the operator's own

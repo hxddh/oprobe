@@ -256,6 +256,35 @@ fn release_notes_name_only_the_release_assets() {
 /// The release workflow tags a version only after its tests and builds passed: `plan` (which
 /// runs first) never creates or pushes a tag, and the job that does needs every build. 9.3.1
 /// was tagged by `plan` before its tests failed, and the version could not be released again.
+/// The release smoke test looks for the report a 10.x binary writes, in `show last` (`run -o json`
+/// is the brief, which names no format): a check of `run`'s output for `oprobe.report/7` failed
+/// every packaged binary of 10.0.0 after its tests had passed.
+#[test]
+fn the_release_smoke_test_looks_for_the_current_report_format() {
+    let src =
+        std::fs::read_to_string(root().join("crates/oprobe-core/src/model/report.rs")).unwrap();
+    let schema = src
+        .lines()
+        .find_map(|l| l.strip_prefix("pub const REPORT_SCHEMA: &str = \""))
+        .and_then(|rest| rest.split('"').next())
+        .expect("REPORT_SCHEMA in report.rs");
+    let yml = std::fs::read_to_string(root().join(".github/workflows/release.yml")).unwrap();
+    let looked_for: Vec<&str> = yml
+        .match_indices("\"oprobe.report/")
+        .map(|(i, _)| yml[i + 1..].split('"').next().unwrap())
+        .collect();
+    assert!(
+        !looked_for.is_empty(),
+        "the release smoke test looks for no report"
+    );
+    for found in looked_for {
+        assert_eq!(
+            found, schema,
+            "release.yml looks for {found}; the binary writes {schema}"
+        );
+    }
+}
+
 #[test]
 fn the_release_is_tagged_only_after_it_was_built() {
     let yml = std::fs::read_to_string(root().join(".github/workflows/release.yml")).unwrap();
