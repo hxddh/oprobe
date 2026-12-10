@@ -62,7 +62,7 @@ pub fn shell() -> impl IntoElement {
         .flex_1()
         .min_h(px(0.0))
         .flex_row()
-        .on_file_drop(move |e: &FileDropEvent| s.open_dropped(&e.uris))
+        .on_file_drop(move |e: &FileDropEvent| s.open_dropped(&e.uris, &e.links))
         .on_file_drag_enter(move || s.drag_over.set(true))
         .on_file_drag_leave(move || s.drag_over.set(false))
         .child(dynamic(move || {

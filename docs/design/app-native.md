@@ -115,6 +115,8 @@ The shortcuts use the platform's modifier (`mod`: ⌘ on macOS, Ctrl elsewhere).
   `.json`) and opens the file where it is. Files opened from Finder or Explorer
   (`next_open_files`) and files dropped on the window open too; the window is outlined while a
   file is dragged over it.
+- A web link dropped on the window (nsh 0.9's `FileDropEvent::links`) that names a bucket opens
+  New Run on its storage URL (`App::storage_target_of_link`), planned first.
 - A running job shows its progress on the Dock icon or taskbar button; when it ends with the
   window in the background, a notification says so and the Dock or taskbar asks for attention.
   Run, Prove and Save carry an accessibility hint, and Run and Prove read as busy while they go.

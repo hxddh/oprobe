@@ -760,6 +760,46 @@ fn cli_runs_appear_and_compare_orders_by_time() {
     wait_long(&mut app, &format!("id:compare-col1-{b}"));
 }
 
+/// A bucket's address dragged out of a browser (nsh 0.9 hands a drop's web links to the app)
+/// opens New Run on it: the cloud address is the bucket's URL, as when it is pasted.
+#[test]
+fn a_bucket_link_dropped_on_the_window_opens_new_run_on_it() {
+    let cx = Ctx::new();
+    let mut app = cx.start();
+    app.drop_files(
+        "id:sidebar",
+        vec!["https://bkt.s3.amazonaws.com/data".into()],
+    )
+    .unwrap();
+    wait_long(&mut app, "id:new-run-dialog");
+    wait_long(&mut app, "text:s3://bkt/data");
+}
+
+/// A link copied from a cloud console names its bucket too.
+#[test]
+fn a_console_link_dropped_on_the_window_opens_new_run_on_its_bucket() {
+    let cx = Ctx::new();
+    let mut app = cx.start();
+    app.drop_files(
+        "id:sidebar",
+        vec!["https://console.cloud.google.com/storage/browser/bkt/tables?project=p1".into()],
+    )
+    .unwrap();
+    wait_long(&mut app, "id:new-run-dialog");
+    wait_long(&mut app, "text:gs://bkt/tables");
+}
+
+/// A link that names no storage opens nothing.
+#[test]
+fn a_web_link_that_is_no_storage_is_ignored() {
+    let cx = Ctx::new();
+    let mut app = cx.start();
+    app.drop_files("id:sidebar", vec!["https://example.com/page".into()])
+        .unwrap();
+    app.wait_for_within("id:new-run-dialog", std::time::Duration::from_millis(500))
+        .unwrap_err();
+}
+
 /// A run the CLI stores before the app's first look at the store still shows. 10.0 took the
 /// store's first fingerprint on the first one-second tick, after the run list was read: a run
 /// stored in between was in the fingerprint and never listed.

@@ -700,6 +700,13 @@ impl Store {
         self.load_run(id);
     }
 
+    /// New Run on the operator `target` (a storage URL), planned first, as an `op.toml` opens.
+    fn open_target(&self, target: String) {
+        self.form.operator.set(target);
+        self.dialog.set(Some(Dialog::NewRun));
+        self.plan_run();
+    }
+
     /// Open a file (`.oprobe` run/trace, `.prove.json` prove result, or `op.toml` operator).
     pub fn open_file(&self, path: &str) {
         let p = std::path::Path::new(path);
@@ -1047,7 +1054,7 @@ impl Store {
     /// Put `text` on the clipboard; "Copied" once the system says it took it, a warning when
     /// it refused (a platform that does not say leaves the notice as it is).
     pub fn copy(&self, text: String) {
-        let answer = set_clipboard(text);
+        let answer = set_clipboard_text(text);
         let s = *self;
         self.root.run(|| {
             spawn(async move {
@@ -1365,8 +1372,18 @@ impl Store {
 
     /// Open files dropped on the window (`file:` URLs): multiple `.oprobe` files open in
     /// Compare; an `op.toml` opens New Run; a `.prove.json` opens its prove verdict.
-    pub fn open_dropped(&self, uris: &[String]) {
+    /// Open what was dropped on the window: files, or else the first web link that names a
+    /// bucket (nsh 0.9 hands a drop's `http(s)` links over beside its files), on which New
+    /// Run opens as on a pasted address. A link that names no storage opens nothing.
+    pub fn open_dropped(&self, uris: &[String], links: &[String]) {
         self.drag_over.set(false);
+        if uris.is_empty() {
+            let app = self.app();
+            if let Some(target) = links.iter().find_map(|l| app.storage_target_of_link(l)) {
+                self.open_target(target);
+            }
+            return;
+        }
         let paths: Vec<std::path::PathBuf> = uris
             .iter()
             .filter_map(|u| {

@@ -502,6 +502,7 @@ pub(crate) fn storage_url(raw: &str) -> Result<&'static str, OprobeError> {
 ///   (`https://s3[.REGION].amazonaws.com/BUCKET/KEY`) → `s3://BUCKET/KEY[?region=REGION]`;
 /// - GCS (`https://storage.googleapis.com/BUCKET/KEY`, `https://BUCKET.storage.googleapis.com/KEY`)
 ///   → `gs://BUCKET/KEY`;
+/// - a bucket's page in the S3 or GCS console → its `s3://` or `gs://` URL;
 /// - Azure Blob (`https://ACCOUNT.blob.core.windows.net/CONTAINER/KEY`) →
 ///   `azblob://CONTAINER/KEY?endpoint=https://ACCOUNT.blob.core.windows.net`.
 ///
@@ -525,6 +526,44 @@ pub(crate) fn cloud_url(raw: &str) -> Option<String> {
         }
         Some(out)
     };
+    // The S3 console (`https://[REGION.]console.aws.amazon.com/s3/buckets/BUCKET?prefix=P`,
+    // `…/s3/object/BUCKET?prefix=KEY`): the bucket in the path, the prefix and region in the
+    // query (the region of the host when the query has none).
+    if let Some(sub) = host.strip_suffix("console.aws.amazon.com")
+        && (sub.is_empty() || sub.ends_with('.'))
+    {
+        let ["s3", "buckets" | "object", bucket] = segments[..] else {
+            return None;
+        };
+        let query = |k: &str| u.query_pairs().find(|(n, _)| n == k).map(|(_, v)| v);
+        let prefix = query("prefix").unwrap_or_default();
+        let rest: Vec<&str> = prefix.split('/').filter(|p| !p.is_empty()).collect();
+        let mut out = join("s3", bucket, &rest)?;
+        let region = query("region")
+            .map(|r| r.into_owned())
+            .or_else(|| sub.strip_suffix('.').map(str::to_owned))
+            .filter(|r| aws_region(r));
+        if let Some(r) = region {
+            out += &format!("?region={r}");
+        }
+        return Some(out);
+    }
+    // The GCS console (`https://console.cloud.google.com/storage/browser/BUCKET/PREFIX`,
+    // `…/storage/browser/_details/BUCKET/KEY`); `;tab=objects` and the like are the page's.
+    if host == "console.cloud.google.com" {
+        let segments: Vec<&str> = segments
+            .iter()
+            .map(|p| p.split(';').next().unwrap_or_default())
+            .filter(|p| !p.is_empty())
+            .collect();
+        let rest = match segments[..] {
+            ["storage", "browser", "_details", ref rest @ ..] => rest,
+            ["storage", "browser", ref rest @ ..] => rest,
+            _ => return None,
+        };
+        let (bucket, rest) = rest.split_first()?;
+        return join("gs", bucket, rest);
+    }
     if let Some(stem) = host
         .strip_suffix(".amazonaws.com")
         .or_else(|| host.strip_suffix(".amazonaws.com.cn"))
@@ -1030,6 +1069,49 @@ mod tests {
         assert_eq!(suggest("s4", ["cos", "gcs", "s3"]), Some("s3"));
         assert_eq!(suggest("gsc", ["cos", "gcs", "s3"]), None);
         assert_eq!(suggest("azbob", ["azblob", "s3"]), Some("azblob"));
+    }
+
+    /// A link copied from the S3 or GCS console names the bucket (and the prefix or object) it
+    /// shows; 10.1's first cut read only the storage endpoints, so a console link dropped on
+    /// the app opened nothing.
+    #[test]
+    fn console_links_map_to_their_bucket() {
+        let cases = [
+            (
+                "https://s3.console.aws.amazon.com/s3/buckets/my-bkt?region=eu-west-1&prefix=logs/2026/&showversions=false",
+                Some("s3://my-bkt/logs/2026?region=eu-west-1"),
+            ),
+            (
+                "https://eu-west-1.console.aws.amazon.com/s3/buckets/my-bkt",
+                Some("s3://my-bkt?region=eu-west-1"),
+            ),
+            (
+                "https://us-east-1.console.aws.amazon.com/s3/object/my-bkt?region=us-east-1&bucketType=general&prefix=data/part-0.parquet",
+                Some("s3://my-bkt/data/part-0.parquet?region=us-east-1"),
+            ),
+            (
+                "https://console.cloud.google.com/storage/browser/my-bkt/tables/t1;tab=objects?project=p1",
+                Some("gs://my-bkt/tables/t1"),
+            ),
+            (
+                "https://console.cloud.google.com/storage/browser/_details/my-bkt/tables/t1/f.parquet?project=p1",
+                Some("gs://my-bkt/tables/t1/f.parquet"),
+            ),
+            // Console pages that name no bucket.
+            (
+                "https://s3.console.aws.amazon.com/s3/buckets?region=eu-west-1",
+                None,
+            ),
+            ("https://us-east-1.console.aws.amazon.com/ec2/home", None),
+            (
+                "https://console.cloud.google.com/storage/browser?project=p1",
+                None,
+            ),
+            ("https://console.cloud.google.com/compute/instances", None),
+        ];
+        for (link, want) in cases {
+            assert_eq!(cloud_url(link).as_deref(), want, "{link}");
+        }
     }
 
     #[test]

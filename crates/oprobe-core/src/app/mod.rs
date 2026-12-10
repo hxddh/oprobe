@@ -793,6 +793,14 @@ impl App {
         Ok(self.config()?.operators.keys().cloned().collect())
     }
 
+    /// The storage URL a web link names (`https://BUCKET.s3.amazonaws.com/KEY` →
+    /// `s3://BUCKET/KEY`, the console and endpoint forms of S3, GCS and Azure Blob), as a
+    /// pasted address is read; `None` for a link that names no bucket. The app opens New Run
+    /// on a link dropped on its window.
+    pub fn storage_target_of_link(&self, link: &str) -> Option<String> {
+        crate::input::cloud_url(link)
+    }
+
     /// The run ids `r` names (to report what [`App::rm`] removes).
     #[cfg(test)]
     pub(crate) fn run_ids(&self, r: &[RunRef]) -> Result<Vec<String>> {
