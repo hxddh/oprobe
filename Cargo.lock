@@ -4260,7 +4260,7 @@ dependencies = [
 
 [[package]]
 name = "oprobe"
-version = "10.0.0"
+version = "10.1.0"
 dependencies = [
  "anyhow",
  "await-tree",
@@ -4297,7 +4297,7 @@ dependencies = [
 
 [[package]]
 name = "oprobe-core"
-version = "10.0.0"
+version = "10.1.0"
 dependencies = [
  "anyhow",
  "await-tree",
@@ -4340,7 +4340,7 @@ dependencies = [
 
 [[package]]
 name = "oprobe-trace"
-version = "10.0.0"
+version = "10.1.0"
 dependencies = [
  "anyhow",
  "await-tree",

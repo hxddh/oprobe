@@ -20,7 +20,7 @@ With `opendal-core` alone (no `opendal` facade), install an executor before buil
 
 ```toml
 [dependencies]
-oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v10.0.0" }
+oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v10.1.0" }
 ```
 
 `oprobe-trace` is not on crates.io yet: the git dependency above is the one that resolves today
@@ -328,7 +328,7 @@ oprobe binary and has no semver promise; do not enable it.
 `oprobe.trace/10` is one JSON document, readable without oprobe:
 
 ```text
-{ "format": "oprobe.trace/10", "oprobe_trace_version": "10.0.0", "created_at": "…",
+{ "format": "oprobe.trace/10", "oprobe_trace_version": "10.1.0", "created_at": "…",
   "service": { "scheme": "s3", "name": "my-bucket", "root": "/data/", "http_version": "auto", "keep_alive": true },
   "snapshot": { … }, "rows": { "ops": [ … ], "reqs": [ … ], "info": { … }, "sampling": { … } } }
 ```
