@@ -2330,7 +2330,7 @@ pub(crate) fn proof_candidates(findings: &[Finding]) -> Vec<&Finding> {
         })
         .collect();
     // Stable: rank order within one confidence.
-    v.sort_by(|a, b| b.confidence.cmp(&a.confidence));
+    v.sort_by_key(|f| std::cmp::Reverse(f.confidence));
     v
 }
 
