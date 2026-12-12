@@ -286,7 +286,7 @@ fn several_operators_run_one_after_another_on_the_same_workload() {
     let op = env.path("cap.toml");
     std::fs::write(
         &op,
-        "url = \"memory://\"\n[layers]\nconcurrent_limit = { http = 2 }\n",
+        "url = \"memory://\"\n[layers]\nconcurrent_limit = { operations = 2 }\n",
     )
     .unwrap();
     let o = env.run(&run_args(
@@ -310,7 +310,7 @@ fn operators_come_from_urls_files_and_the_config() {
     let op = env.path("op.toml");
     std::fs::write(
         &op,
-        "url = \"memory://\"\n[layers]\nconcurrent_limit = { http = 4 }\ntail_cut = true\n[read]\nconcurrent = 2\n",
+        "url = \"memory://\"\n[layers]\nconcurrent_limit = { operations = 4 }\ntail_cut = true\n[read]\nconcurrent = 2\n",
     )
     .unwrap();
     let o = env.run(&run_args(
@@ -326,7 +326,7 @@ fn operators_come_from_urls_files_and_the_config() {
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     let spec = &json(&o)["runs"][0]["report"]["spec"]["profile"]["operator"];
     validate("operator", spec);
-    assert_eq!(spec["layers"]["concurrent_limit"]["http"], 4);
+    assert_eq!(spec["layers"]["concurrent_limit"]["operations"], 4);
     assert_eq!(spec["layers"]["retry"]["max_times"], 5);
     assert_eq!(spec["read"]["concurrent"], 2);
     std::fs::write(
@@ -775,31 +775,37 @@ fn run_prove_profiles_then_proves_the_remedy() {
     let run_id = v["runs"][0]["run_id"].as_str().unwrap();
     let p = &v["prove"];
     assert_eq!(p["run_id"], run_id, "{p:#}");
-    // The run's first finding whose `next` is a prove (on a slow runner the throttling lab
-    // can read as `rate_limit`: macOS CI).
+    // The run's first finding whose `next` is a prove, a low-confidence lead last (W1, 11.0;
+    // on a slow runner the throttling lab can read as `rate_limit`: macOS CI).
     let first = v["runs"][0]["brief"]["findings"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|f| {
-            f["next"]["argv"][1] == "prove"
-                && f["next"]["cli"]
-                    .as_str()
-                    .is_some_and(|n| n.starts_with("oprobe prove"))
+        .filter(|f| {
+            f["next"]["cli"]
+                .as_str()
+                .is_some_and(|n| n.starts_with("oprobe prove"))
         })
+        .min_by_key(|f| f["confidence"] == "low")
         .unwrap_or_else(|| panic!("{v:#}"));
     assert_eq!(p["finding"], first["code"], "{p:#}");
     assert!(p["verdict"].is_string(), "{p:#}");
     // For agents (10.0 P2.5): the lead sentence, the change typed as {path, value} (the value
     // is a number, not a string inside Rust or TOML), and each next step as argv.
     assert!(p["lead"].as_str().unwrap().len() > 10, "{p:#}");
+    // The settings carry the proved finding's own remedy path, typed (under load the first
+    // provable finding can be `cold_connections` rather than `throttling`).
+    let path = first["remedy"]["path"].as_str().unwrap();
     let set = p["settings"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|s| s["path"] == "layers.concurrent_limit.http")
-        .unwrap_or_else(|| panic!("{p:#}"));
-    assert!(set["value"].is_u64(), "{set}");
+        .find(|s| s["path"] == path)
+        .unwrap_or_else(|| panic!("{path}: {p:#}"));
+    assert!(
+        !set["value"].is_string() && !set["value"].is_null(),
+        "{set}"
+    );
     for n in v["next"].as_array().unwrap() {
         let argv: Vec<&str> = n["argv"]
             .as_array()
@@ -1131,12 +1137,13 @@ fn with_and_set_pairs_apply_in_any_order() {
     let o = env.run(&run_args(&["memory://"], &["-q", "-o", "json"]));
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     for with in [
+        // `memory` has no HTTP client: its limit is on operations (W10).
         [
             "layers.concurrent_limit=on",
-            "layers.concurrent_limit.http=24",
+            "layers.concurrent_limit.operations=24",
         ],
         [
-            "layers.concurrent_limit.http=24",
+            "layers.concurrent_limit.operations=24",
             "layers.concurrent_limit=on",
         ],
     ] {

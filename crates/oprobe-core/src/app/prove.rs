@@ -447,7 +447,7 @@ pub struct ProveOutput {
     #[serde(skip)]
     #[schemars(skip)]
     pub detail: bool,
-    /// The run's other provable findings, most confident first, as their prove commands: what
+    /// The run's other provable findings, in rank order, as their prove commands: what
     /// to prove after an inconclusive or worse result (not serialized).
     #[serde(skip)]
     #[schemars(skip)]
@@ -1780,8 +1780,8 @@ fn choose_change(run: &Run, req: &ProveRequest) -> Result<Change> {
                 })
             })?
         }
-        // The most confident provable finding; asked explicitly, a low-confidence one when
-        // there is nothing else.
+        // The first provable finding, a low-confidence lead only when there is nothing else;
+        // asked explicitly, any provable one.
         None => crate::analysis::findings::proof_candidates(findings)
             .first()
             .copied()

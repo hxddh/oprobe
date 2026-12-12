@@ -25,7 +25,7 @@ pub(crate) fn list_runs() -> NextStep {
     NextStep::new("list stored runs", "oprobe show --list")
 }
 
-/// The steps after a finished run: the most confident provable finding's next command (`oprobe prove RUN CODE`),
+/// The steps after a finished run: the first provable finding's next command (a lead last) (`oprobe prove RUN CODE`),
 /// the profile by stage, the details.
 pub(crate) fn after_run(report: &crate::model::Report) -> Vec<NextStep> {
     let id = report.show_ref();

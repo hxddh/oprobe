@@ -244,8 +244,9 @@ pub struct RunSet {
 }
 
 impl RunSet {
-    /// What `run --prove` proves: the run's id and its most confident finding whose remedy a
-    /// prove can A/B test, never a low-confidence one (the one the run's `next` names). `None` for several runs, a run a
+    /// What `run --prove` proves: the run's id and its first finding whose remedy a prove can
+    /// A/B test, a low-confidence lead only when there is nothing else (the one the run's `next`
+    /// names). `None` for several runs, a run a
     /// budget cut short, or a run with no such finding.
     pub fn provable(&self) -> Option<(String, String)> {
         let [one] = self.runs.as_slice() else {

@@ -2313,25 +2313,27 @@ pub(crate) fn proof_objective(code: &str) -> Option<&'static str> {
     matches!(code, "throttling" | "rate_limit").then_some("p99")
 }
 
-/// The finding to prove first (W1, 11.0): of those whose next command proves a remedy, the
-/// most confident, in rank order within one confidence. A low-confidence finding is a lead,
-/// not something to spend a proof on: 10.1's `run --prove` took the first provable finding
-/// whatever its confidence, and on `lab://noisy` spent 12 pairs (71 s) proving a
-/// low-confidence `throttling` before the high-confidence `errors`.
+/// The findings worth a proof (W1, 11.0): those whose next command proves a remedy, in rank
+/// order, the low-confidence ones after the rest. A low-confidence finding is a lead, proved
+/// only when nothing better is offered: 10.1's `run --prove` took the first provable finding whatever its
+/// confidence, and on `lab://noisy` spent 12 pairs (71 s) proving a low-confidence
+/// `throttling` before the high-confidence `errors`. The rank (severity, then cost) decides
+/// among the rest: a short throttled run's high-confidence `cold_connections` does not go
+/// before its `throttling`. A short throttled run whose one finding is a low-confidence
+/// `throttling` still proves it: its own next step says so.
 pub(crate) fn proof_candidates(findings: &[Finding]) -> Vec<&Finding> {
-    let mut v: Vec<&Finding> = findings
+    let mut c: Vec<&Finding> = findings
         .iter()
         .filter(|f| {
-            f.confidence > Confidence::Low
-                && f.remedy
-                    .next
-                    .as_deref()
-                    .is_some_and(|n| n.starts_with("oprobe prove"))
+            f.remedy
+                .next
+                .as_deref()
+                .is_some_and(|n| n.starts_with("oprobe prove"))
         })
         .collect();
-    // Stable: rank order within one confidence.
-    v.sort_by_key(|f| std::cmp::Reverse(f.confidence));
-    v
+    // Stable: the rank order holds within the leads and within the rest.
+    c.sort_by_key(|f| f.confidence == Confidence::Low);
+    c
 }
 
 /// The next command of a finding: `oprobe prove RUN CODE` (with the objective it is proved
@@ -3008,9 +3010,10 @@ pub(crate) mod tests {
         }
     }
 
-    /// W1 (11.0): the proof goes to the most confident provable finding, never a low one.
+    /// W1 (11.0): the proof goes to the first provable finding in rank order that is not a
+    /// low-confidence lead.
     #[test]
-    fn the_finding_to_prove_is_the_most_confident_provable_one() {
+    fn the_finding_to_prove_is_the_first_provable_one_leads_last() {
         let f = |code: &str, c: Confidence, prove: bool| {
             let mut f = Finding {
                 code: code.into(),
@@ -3034,8 +3037,9 @@ pub(crate) mod tests {
             .iter()
             .map(|f| f.code.as_str())
             .collect();
-        assert_eq!(c, ["errors", "small_ranges"]);
-        assert!(proof_candidates(&fs[..1]).is_empty());
+        assert_eq!(c, ["small_ranges", "errors", "throttling"]);
+        // A lead alone is still proved: its next step says so.
+        assert_eq!(proof_candidates(&fs[..2])[0].code, "throttling");
     }
 
     /// W4 (11.0): a lagging scheduler with an idle CPU is not "the client process set the
