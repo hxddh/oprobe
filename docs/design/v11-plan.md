@@ -1,0 +1,331 @@
+# oprobe 11 — review of 10.1, and evaluation of the next major
+
+Status: proposed 2026-12-12. Nothing here is decided until the owner answers §9.
+
+## 1. How this was evaluated
+
+**Five read-only reviews of main at `ef58664` (10.1.0)**, each checked against the code at the
+lines given. Their evidence (scripts, captures, timings) is in the session's scratch directory, not
+in the repo.
+
+| Review | Scope |
+|---|---|
+| Core | Correctness of analysis, prove, store, guard, errors; debt only a major can pay |
+| Dependencies | Every direct dependency against crates.io; OpenDAL and nsh upstream; the storage services; CI images and actions |
+| Charts | Every chart in the app and the CLI; data that is not charted; the toolkit |
+| App | Native conventions (macOS, Windows 11, GNOME); polish; speed, measured |
+| Product | The loop walked with a release binary against the lab; CLI, schemas, docs; CI, flakes, release |
+
+**What was checked by hand afterwards** (each reproduced or read at the line):
+`errors.rs:446`, `prove.rs:2356`, `verdict.rs:28-31`, `selfobs.rs:166`, `tlsinfo.rs:76`,
+`store.rs:1842-1860`, `kit.rs:88-108`, `runs.rs:931`, `sidebar.rs:254-284`, `schema.rs:13`,
+`events.rs:19`, `lab/mod.rs:372`, `embedding.md:318-321`, `llms.txt:5`.
+
+**One claim was rejected:** "`ReaderOptions::prefetch` was never done". 9.12 measured it and did
+not take it (581 MiB/s either way, CHANGELOG 9.12 "Evaluated and not taken").
+
+**The rule for a major (v6.md §1, §6) is unchanged:** only a major may break the contract; it must
+remove as much as it adds; it needs evidence.
+
+## 2. Wrong results today (fix in 10.2, before any major)
+
+These give a user a wrong number, a wrong finding or a wrong code. None needs a break.
+
+| Id | What | Where | Evidence | Fix |
+|---|---|---|---|---|
+| **W1** | `run --prove` and the brief's `next` prove the first provable finding, whatever its confidence | `app/run.rs` ranking | `lab://noisy`: low-confidence `throttling` proved before high-confidence `errors`, 12 pairs, 71 s, inconclusive. `lab://uplink`: `small_ranges` before `slow_multipart`, 103 s, inconclusive | Rank by confidence, then cost; never auto-prove a low-confidence finding; after an inconclusive proof, `next` offers the next finding. One test per lab: `run lab://X --prove` with no FINDING |
+| **W2** | The trade-off gate tests the secondary metric at every pair with a fixed-sample interval | `app/prove.rs:2743,2762,2959,3518-3530` | Simulated as coded, goodput truly unchanged: 6.3 % false `trade_off` at 10 % noise (design: 2.5 %) | Gate the secondary with `AbTest`'s sequential boundary, or only at the last look; Monte-Carlo test beside the verdict tests |
+| **W3** | rustls 0.23.49 (2026-12-11) makes every TLS 1.3 handshake count as a HelloRetryRequest | `oprobe-trace/src/net/tlsinfo.rs:76` (`kx_starts >= 2`) | 0.23.49 sends two key shares (`X25519MLKEM768`, `secp384r1`); `tests/depth.rs:89` fails with `hrr: true`. Locked 0.23.48 is safe, but an embedder resolving fresh is not | Count the initial shares through a `KeyShareSelector` (`fidelity.rs:572`), `hrr = kx_starts > initial`; then take 0.23.49. Ship as 10.1.1 |
+| **W4** | `client_bound` blames the client at 8 % CPU | `engine/selfobs.rs:166` (lag p99 > 5 ms alone saturates); `findings.rs:2143` cause text | `lab://throttle`: "client was saturated (CPU 8 %)", scheduling lag p99 5.8 ms | Say which bound fired ("the client's scheduler lagged 5.8 ms", not "the client process set the pace"); require lag to be sustained, not one p99 |
+| **W5** | A local filesystem error is reported as `auth.denied` with the credentials hint | `errors.rs:446` | `OPROBE_DATA_DIR=/sys/kernel/oprobe oprobe run memory://` → `auth.denied` | Classify store and config I/O where it happens (hint names `OPROBE_DATA_DIR`); PermissionDenied → `auth.denied` only under an `opendal::Error` |
+| **W6** | `knee()` panics on a NaN objective | `app/prove.rs:2343-2357` (`expect("the best is within itself")`) | Read; a zero-length window gives NaN goodput | Filter `is_finite()`, compare with `total_cmp` |
+| **W7** | A NaN anywhere makes a stored run unreadable ("damaged") | `store/runs.rs:350`; serde_json writes NaN as `null` | Read | Sanitize on write; property test |
+| **W8** | Welch's t drops to 1.96 above 30 degrees of freedom | `analysis/verdict.rs:28-31` | Up to 4 % too narrow for df 31–120 | Table to 120, then the asymptotic series |
+| **W9** | Percentiles may come from rows missing up to 1 % of operations | `model/build.rs:56-63` | If the missing 1 % are the slowest, p99 reads near p98 | Tolerance below 1 − q, else keep the histogram |
+| **W10** | A no-op change can be "proven"; HTTP-only paths are accepted where they do nothing | `prove` plan | `memory://` + `layers.concurrent_limit.http=4` → `improved +12.8 %` once (then twice inconclusive); `http.version=h1` on `memory://` planned silently | Refuse `http.*` and `concurrent_limit.http` on non-HTTP services; warn on proving a client-bound run |
+| **W11** | S3 Express session requests count as GetObject | `oprobe-trace/src/record.rs:446-459` | reqsign sends `GET /?session` through the transport | Classify as `Control` |
+| **W12** | The prove ETA is 2–3× pessimistic | prove plan | 5 of 11 lab proves finished before the ETA's lower bound (throttle: 38 s against "1m25s – 6m2s") | Seed from the measured trial overhead (window + ~0.5 s) |
+| **W13** | The terminal heatmap hides the straggler band, the `tail_stragglers` evidence itself | `ui/heatmap.rs` `paint_heat` | `lab://demo`: ~24 ops/s at 200–500 ms each second, drawn only in the first column | Half-cell minimum fill in the terminal; a lightness ramp, not alpha |
+
+**And the lab flakes, at their root (P1-2 of the core review):**
+- `capacity.rs:200` and its copy `limits.rs:87` end a request at send + TTFB; the lab holds its
+  slot until the body is sent (`lab/mod.rs:1175-1180`). The client both trails (body) and leads
+  (its start stamp precedes the send).
+- `BURST_GAP_US = 250`, `BURST_SPAN_US = 1000` are fixed; a loaded runner spreads a wave over
+  milliseconds.
+- `tests/capacity.rs:93-97` states the false invariant "the client's level never trails".
+- **Fix:** one interval and one level kernel for capacity and limits, ending at the body; burst
+  windows scaled by the run's measured scheduler lag; the lab echoes its true in-flight level in a
+  header so tests assert against the server, not against a guess.
+- In the last 30 CI runs, 6 failed in 7 lab tests unrelated to the change, one on the commit that
+  released 10.1.0. The release published anyway (§7).
+
+## 3. Dependencies and services
+
+### Take now (10.1.1 / 10.2; lockfile or CI only)
+
+| Item | Decision |
+|---|---|
+| tokio 1.54.1 → 1.54.2 | **Take.** Runtime panic-safety fixes |
+| rustls 0.23.48 → 0.23.49 | **Take after W3.** Its new `kx_selector` is the post-quantum default reqwest users will send, so oprobe should measure it, not pin around it |
+| `deny.toml` | Remove the five stale `ignore` entries (cargo-deny: advisory-not-detected), including RUSTSEC-2023-0071 now that rsa 0.10 is locked |
+| fake-gcs-server, Azurite | **Pin** by digest (`ci.yml:233,235` run `latest`; Azurite 3.38 changed its default API version, list tokens and If-Match on a missing blob) |
+| taiki-e/install-action 2.91.0, action-gh-release 3.0.5 | Take |
+| A note in the safety docs | GCS soft delete (7 days by default) and S3 versioning keep the deleted run prefix billable |
+
+### On release
+
+- **OpenDAL 0.60.1** (rc.1 tagged 2026-12-11): RetryLayer keeps permanent statuses (#9695),
+  ConcurrentLimitLayer skips the HTTP wrapper when unset (#9686), TailCutLayer rewritten (#9687),
+  GCS listing speed-ups. Take, then re-run the convergence suite (the tail-cut messages that
+  `engine/ops.rs:640` matches are unchanged, but the layer is new).
+- **nsh:** main is 456 commits past 0.9.0, with terminal fixes, but no tag. Hold.
+
+### For 11.0
+
+- **MSRV 1.97 → 1.99.** Cargo 1.99's per-member `default-features` override ends oprobe-trace's
+  private copies of the hyper-util and tokio specs. Latest stable is 1.100.1.
+- **Write checksums as workload realism.** AWS SDKs send CRC32 by default since 2025; OpenDAL can
+  send CRC64NVME (`WriteChecksum`). A profile of OpenDAL that never checksums understates what a
+  checksumming client pays. The lab supports crc32c only (`lab/mod.rs:877-905`). This is a
+  workload knob, not a remedy; owner's call (§9).
+- **A maintained S3-compatible server in CI.** MinIO's repository says it is no longer maintained.
+  Candidates OpenDAL already has schemes for: RustFS, Garage, SeaweedFS.
+
+### No
+
+- `services-gcs-grpc`: bypasses `HttpTransport`, so oprobe-trace would see no stages.
+- reqwest `http3`: needs an unstable cfg; S3 serves HTTP/1.1 anyway.
+- `ReaderOptions::prefetch`: measured in 9.12, no gain.
+
+## 4. Charts
+
+oprobe draws with its own kit (`ui/chart.rs`) on the nsh canvas, in the window and the terminal
+alike. Keep it: `nsh_base::plot` 0.9 has no log scale, no brushing or linked cursor, no legend and
+no terminal-aware labels. Two pieces are worth borrowing: `Bar` (stacked, horizontal) and
+`DivergingScale`.
+
+**What is strong:** the linked timeline (cursor, range selection that recomputes the page, keyboard
+steps), the heatmap linked to it, the log–log tail plot, the prove convergence plot.
+
+**What is missing or misleading:**
+- Only 7 of 14 finding codes have an evidence chart. None for `cold_connections`,
+  `slow_multipart`, `metadata_cost`, `client_bound`, nor for queueing-only `throttling`
+  (`view.rs:2662` returns `None` with nothing throttled).
+- A prove's secondary metrics have no interval: one text line.
+- At ~950 ops/s, p99 and p99.9 over time are "too few" in every interval and draw as dots.
+- The throttle and error shading becomes a grid in the terminal and says nothing when every
+  interval throttles.
+- Concurrency dots at levels with five requests weigh as much as levels with thousands.
+- Colour-blind (deuteranopia, light theme): `stage-download`/`stage-client` ΔE≈2,
+  `series-a`/`chart-2` ΔE≈2 (Compare's runs 1 and 4), `warn`/`crit` ≈5. `stage-queue` #c99400 is
+  2.7:1 on white (WCAG graphics: 3:1).
+- Accessibility summaries name the axes but not the fact (the limit, the p99, the interval).
+- Data never charted: DNS/TCP/proxy/TLS per request (merged into "connect"), per-API stage
+  quantiles, Retry-After asked against backoff taken, the competing limit models and their BIC,
+  change points and segment rates, the queueing fit, what prove expected against what a verifying
+  run observed.
+
+**The plan, ranked (every chart answers a question about one remedy, within one run):**
+
+| # | Chart | Question | Cost |
+|---|---|---|---|
+| C0 | Fix what misleads: heatmap fill (W13), merge intervals until a quantile has enough operations ("p99 per 2 s"), a hatched strip for throttles instead of full-height bands, palette by lightness and ≥ 3:1, dash patterns for Compare's runs, accessibility summaries that state the fact | — | S |
+| C1 | **Prove as a forest plot**: one row per metric, the change with its 95 % interval, the noise floor, zero. The CLI gets `├──●──┤`. Needs `SecondaryMetric.interval` (W2 computes it) | Did it help, by how much, at what cost? | M |
+| C2 | **Every finding gets its evidence**: queueing TTFB per in-flight level with the fitted curve; `rate_limit` per segment with change points; `bandwidth_cap` by direction; `cold_connections` (new connections/s with connect p99); dots weighted by sample count | Why this finding? | M |
+| C3 | **The request waterfall on a time axis**, DNS/TCP/proxy/TLS split, marks for upload-acked, Server-Timing and Retry-After; "stage p99 by API" as stacked bars | Where did this request's time go? | M |
+| C4 | Throughput against concurrency with the fitted limit, weighted by time at each level; the sizing sweep shares its x axis | Where is the ceiling? | M |
+| C5 | Timeline: change points and segment rates on the requests and throttle charts | When did the limit move? | S |
+| C6 | Compare: per-stage change as diverging bars; the prove's expected interval against the observed change | Did production get what prove promised? | S–M |
+| C7 | Tail plot overlaid by API or verb; a shaded "at least" region for arrivals that never started | Whose tail is it? | S |
+
+**Not proposed:** live dashboards, trends or history, cost charts, flame graphs, RTT against TTFB,
+HTTP/2 streams. v6 §1: oprobe is not a monitoring system.
+
+## 5. The app: native, polished, fast
+
+### Speed, measured
+
+Release build, opt 3 without LTO, 4 vCPU under load; CPU times are the reliable figures.
+
+| What | Today | Target |
+|---|---|---|
+| Open a run of 513,599 operations (33.7 MB) | **1.86 s**, of which 1.65–1.75 s decode (`app/runs.rs:931` decodes every row first) | First paint ≤ 100 ms from the report; rows fill in behind |
+| Select a time range on that run | **263–287 ms on the UI thread** (`profile.rs:63-69` scans every row) | ≤ 16 ms on the UI thread; off-thread recompute |
+| Move down one run (60–90k operations) | 400–570 ms CPU, a "Loading…" page between | ≤ 50 ms with a cache hit |
+| Shift+↓ into Compare | 600 ms CPU; every run reloaded serially (`store.rs:1500-1535`) | Parallel, cached, reduced models |
+| Memory, big run open | 602 MiB (~1.1 KiB per operation) | ≤ 250 MiB |
+| Sidebar with 600 runs | 23.6k mount items, rebuilt on every refresh (`sidebar.rs:254-284`) | Virtualized, keyed |
+| Start until the sidebar shows (600 runs) | 60–90 ms CPU, list read on the UI thread | Unchanged or better, off-thread |
+| Windows first render | `cmd /C ver` spawned synchronously (`kit.rs:88-108`) | `RtlGetVersion` |
+| Profile ⇄ Operator | 10–15 ms | Keep |
+
+**The work, by value:**
+1. **Open from the report, rows later.** The report and sidecar draw the lead, findings and
+   timeline; the row-based sections (waterfall, drill-down, heatmap cells) fill in when the rows
+   arrive. Decode the file's blocks in parallel.
+2. **A model cache** keyed by run id and mtime (LRU, a few runs), shared by Profile and Compare.
+   Cancel stale loads, not just drop their results (`load_seq`); wait ~100 ms after a cursor move.
+3. **Ranges off the UI thread** (`jobs::off_thread` with a sequence number), over a per-verb
+   time-bucket index so a range is a slice, not a scan.
+4. **Rows in columns.** 1.1 KiB per operation is the row structs; a columnar layout (struct of
+   arrays) is both the memory and the range fix. A run-file change, so it belongs to the major (§6).
+5. **The sidebar on nsh's `list()`** (`nsh-core-0.9.0 virtual_list.rs:242`) or keyed `each()`;
+   stop rebuilding per stored prove trial.
+6. **The store off the UI thread**: one index file instead of reading every sidecar and parsing
+   every prove (`store/runs.rs:542`, O(runs × proves) matching at `app/runs.rs:195-230`); watch
+   with file notifications or the directory's mtime instead of a stat per file per second.
+7. Small: `i18n::find` is a linear scan of 624 entries per lookup (`i18n.rs:130-136`).
+
+**A speed budget in CI:** the headless UI test asserts mount and layout counts (nsh `WorkCounts`)
+for "open the big run" and "select a range", so the gains cannot rot.
+
+### Native conventions, ranked
+
+1. **macOS notifications never ask for permission** (`store.rs:1842-1860`; nobody calls
+   `request_notification_permission`), so they likely never show. Clicking one should open the run
+   (`next_notification_press`); the Dock badge (`set_badge`) can count finished jobs.
+2. **Screen readers.** The sidebar listbox lacks `accessibility_active_descendant`, so ↑/↓ are
+   silent. No element uses Header, Toolbar, Table, Row, Cell or ProgressBar; section headings
+   should be headers with a level, meters and job status progress bars.
+3. **Keyboard.** Shift+F10 and the Menu key open no context menu on the list; F10 opens the primary
+   menu only in the terminal (GNOME expects it in the window); no F1. Focus does not come back after
+   a context menu, alert or dialog closes. Type-to-jump covers only a–z and 0–9. Take the two nsh
+   0.9 items evaluated earlier: `on_key_char` and `focus_past`/`input_modality`.
+4. **Window title** is always "oprobe" (`shell.rs:375`): name the run and operator.
+5. **Undo a delete** with ⌘Z/Ctrl+Z (today Edit ▸ Undo is text-only, `menus.rs:250`); after a
+   delete select the neighbouring row, not the newest; Delete items `MenuItem::destructive`.
+6. **Window state.** Restore size and maximized on Linux; restore the last selected run everywhere.
+7. **macOS menus.** The system's Enter/Exit Full Screen toggle; Bring All to Front; Help search.
+   No hover highlight on sidebar rows or fading buttons on macOS.
+8. **Dialog dimming** lightens the window in dark mode (foreground at 18 %, `dialogs.rs:69-73`):
+   black at ~30 %, none on macOS.
+9. **Accent and contrast.** The accent is fixed `#0a6ccf`; the system accent and High/Increase
+   Contrast are ignored. nsh 0.9 exposes neither: **an upstream request.** Secondary text on the
+   macOS selection is 3.3:1; raise to 4.5:1.
+10. Drag and drop: promised files are ignored; Windows UNC `file://server/share` comes out
+    relative.
+11. zh-Hant, zh-TW, zh-HK get Simplified Chinese. Either a zh-Hant catalog or fall back to English
+    for them; owner's call.
+
+### Polish
+
+- **Loading:** keep the old page dimmed and show progress only after ~150 ms, on every page alike
+  (today Profile and Compare blank the page, Operator shows the old run with no sign).
+- **Copy:** "Open a run from Runs" names a page that no longer exists (`i18n.rs:535`, zh 1442);
+  name only this platform's modifier key; "running 0:05" capitalized; 复制, not 拷贝, off macOS;
+  one spelling of Operator in zh; a space before % only where the locale wants it.
+- **Spacing on the 4 pt grid** (3, 5, 6, 10, 14 today); the content inset and control heights as
+  `app-native.md:139` says (24 vs 20; 30/32 vs 32/34).
+- **New Run:** labels wrap instead of truncating at large text; Concurrency gets its own row;
+  workloads by name, not id.
+- **Icons:** one style (Play is filled, the others outlined); a real chevron; symbols in context
+  menus.
+
+## 6. Debt only a major can pay
+
+| Id | What | Where |
+|---|---|---|
+| D1 | **Dead contract fields** in `oprobe.report/10`: `Capacity.source`'s `Tune` and `History` are never built; `calibration_bias_ratio` is never set and documents functions that do not exist; `rate_ceiling()` is always overwritten by `reconcile` (~25 lines); `hypothesis::from_capacity` and `Capacity::finished` are 4.x fallbacks the /10 reader cannot reach (~70 lines) | `analysis/capacity.rs:157-167,660-680`, `hypothesis.rs` |
+| D2 | **`schemas/events.json` describes a stream no command emits** (`EVENTS_SCHEMA` is `#[cfg(test)]`, `events.rs:19`) | Remove the schema and the format |
+| D3 | **Schema ids**: `ID_BASE` is `…/schemas/9/` for `/10` formats (`cli/schema.rs:13`); report.json says "Report v7"; the `$id`s do not resolve | One base, `/11`, served from the repo |
+| D4 | **Duplicate workload flags**: `-c -d --objects --object-size --rate --seed --preset --existing` and `--set concurrency/duration/…` | Keep one spelling (§9) |
+| D5 | **Two in-flight level kernels and two request intervals** feed one finding, so the chart's ceiling and the hypothesis's disagree and `reconcile` widens both (`capacity.rs:331-470` vs `limits.rs:104-170`). Three quantile copies (`snapshot.rs:509`, `recorder.rs:33`, `view.rs:2405` reads off subsampled points) | One kernel each (also §2's flake fix) |
+| D6 | **oprobe-trace's public API before its first publish**: `EffectiveKnobs` (v10 said it would leave), ~30 snapshot types (`lib.rs:120-133`); oprobe-core depends on `__internal` (recorder, rows, transport, the lab's TLS acceptor) | Keep `layer`, `Config`, `Handle`, `Exporter`, a `#[non_exhaustive]` `Snapshot`; rows and formats behind a versioned module; the lab's TLS out of the crate |
+| D7 | **The trace compatibility promise contradicts itself**: `embedding.md:318-321` says "within 9.x … reading other versions' files is not promised"; v10-plan §6.2 says N reads N−1 | 11.0 reads `oprobe.trace/10`, tested with a checked-in 10.x trace |
+| D8 | **Size**: 66.5k code lines at 10.1 against 64.6k at 9.12 (+2.9 %), where v10 planned −19 %. Largest: `app/prove.rs` 3,992 (`prove_run` ~420 lines; the v10 split never happened), `report/view.rs` 3,419, `lab/mod.rs` 2,472 (`handle_s3_request` ~700 lines) | Split prove into plan/size/ab/save; the lab's faults as a table; remove D1, D2, D4, the dead `cleanup::sweep` (~45 lines, and hazardous: it deletes any `oprobe-run-*` whose age does not parse, `cleanup.rs:120-160`) |
+| D9 | **Run file rows in columns** (§5 item 4) | `oprobe.run/11` |
+
+Also, without a break: `delete_prefix` accepts any prefix, the empty one included
+(`cleanup.rs:69-104`) — assert the run or dataset prefix; `update_case` is read-modify-write with no
+lock (`store/runs.rs:261`); the limits fit scans all observations once per level
+(`limits.rs:779-786`, O((c+64)·n)).
+
+## 7. The project
+
+- **CI time:** nextest 898–1249 s against v10's ≤ 10 min; the serialized lab group is 783 s of
+  898 (convergence 617 s). AGENTS.md says convergence takes "~2 min".
+- **Release:** the `meta` job re-runs every test for 25.5–27.5 min before any build, then builds
+  take 12–47 min per target (fat LTO, `codegen-units = 1`). A release takes 67–101 min, and it
+  published 10.1.0 while CI was red on the same SHA.
+- **Proposals:**
+  - Release gates on the green CI run of its SHA instead of testing again (−26 min, and no release
+    from a red SHA).
+  - The lab group shards with `--partition` on Linux per PR; macOS and Windows run it nightly.
+    Flakes are fixed at the root (§2), never retried into green.
+  - Measure thin LTO against fat for size and speed; take thin if the binary is within 5 %.
+- **Coverage:** four remedy paths have no convergence test: `layers.throttle.bandwidth`,
+  `http.version`, `layers.timeout.op`, `read.chunk`.
+- **The lab:** 12 of 18 scenarios are hidden (`lab/mod.rs:372`), every lab for a 10.0 finding among
+  them, and none is in the docs. `lab://listing`, `lossy` and `dial` find nothing with their
+  default workload.
+- **oprobe-trace is still unpublished**, and the crates.io job shows green without a token. It
+  should fail visibly.
+- **Docs drift:** `run --prove`, 10.0's headline, is absent from both READMEs, getting-started,
+  concepts and app.md. README.zh-CN's finding table lags (no `metadata_cost`, old prove output).
+  `llms.txt:5` says "oprobe never prompts", but a terminal run asks "prove it now? [Y/n]".
+  `reading-the-profile.md:179-182` still says 9.x. SKILL.md: `run` prints `runs[].brief`, not
+  `findings[]`; `trade_off` also prints the diff. A test that requires every catalog code in both
+  READMEs.
+
+## 8. Recommendation
+
+### 10.1.1 (now)
+
+W3 (rustls HRR) with rustls 0.23.49 and tokio 1.54.2; W5, W6, W11. These are wrong data or a crash,
+each with a failing test first.
+
+### 10.2 (no break)
+
+1. **Right results:** W1, W2, W4, W7–W10, W12, and the flake root cause (one interval and level
+   kernel ending at the body, scaled burst windows, the lab's in-flight header).
+2. **Charts C0** (nothing misleads) and **C1** (the forest plot; `SecondaryMetric.interval` is
+   additive).
+3. **App speed 1–3, 5–7** (open from the report, the cache, ranges off-thread, the virtual sidebar,
+   the store off-thread) with the CI speed budget.
+4. **Native 1–6** and the polish list.
+5. **Process:** release gated on CI's green run; the lab group sharded; deps and CI pins of §3.
+6. **Docs drift** fixed, with the README parity test.
+
+### 11.0 (the major: "fast and exact")
+
+Breaks arrive together, once:
+
+- **Theme A — One kernel, one contract.** D1–D5 removed or merged; formats `/11`; schema ids that
+  resolve; one spelling per workload knob.
+- **Theme B — Columns.** `oprobe.run/11` stores rows by column; open ≤ 100 ms to first paint,
+  ranges ≤ 16 ms, ≤ 250 MiB for 500k operations. 11.0 reads `oprobe.trace/10` (production traces
+  cannot be taken again); stored 10.x runs are viewed with 10.x, as before.
+- **Theme C — oprobe-trace 1.0 for real.** Its own version line, the pruned API (D6), the lab's TLS
+  out, published, and N−1 trace reading tested (D7).
+- **Theme D — Every finding explains itself.** Charts C2–C7: each of the 14 codes has its evidence
+  chart; the waterfall on a time axis; prove's expectation against what production observed.
+- **Theme E — Smaller.** D8: prove split, the lab's faults as a table, dead code out. Target:
+  code lines below 10.1's 66.5k, measured the same way, and every remedy path with a convergence
+  test.
+- **Toolchain:** MSRV 1.99; OpenDAL 0.60.x or 0.61 if released; nsh 0.10 if released.
+
+**Targets that make "极速" measurable:**
+
+| Measure | 10.1 | 11.0 |
+|---|---|---|
+| Open a 500k-operation run, first paint | 1.86 s | ≤ 100 ms |
+| Range selection, UI thread | 270 ms | ≤ 16 ms |
+| Memory, 500k operations | 602 MiB | ≤ 250 MiB |
+| Run-to-run switch, cached | 400–570 ms | ≤ 50 ms |
+| CI tests (Linux, per PR) | 15–21 min | ≤ 10 min |
+| Release, end to end | 67–101 min | ≤ 50 min |
+
+## 9. Open decisions for the owner
+
+1. **The real-cloud calibration corpus** (v6 §5 promised checked-in profiles from S3, R2, GCS,
+   Azure; none exists). It needs owner-held accounts and a budget. Every result so far comes from
+   loopback labs and emulators, which misled twice in this review (the uplink read finding; the
+   hotkey cache's 45 → 81,719 ops/s).
+2. **The crates.io token**, so oprobe-trace is published (Theme C cannot finish without it).
+3. **Write checksums** as a workload knob (§3).
+4. **Workload flags:** keep `-c -d …` and drop `--set concurrency/…`, or the reverse.
+5. **zh-Hant:** a catalog, or English.
+6. **Upstream nsh requests:** the system accent and high-contrast settings, and macOS menu roles
+   (Services, Bring All to Front, Open Recent).
+7. **The nsh updater:** still only 0.7.x upstream; defer.
