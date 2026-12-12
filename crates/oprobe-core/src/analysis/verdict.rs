@@ -27,7 +27,16 @@ pub(crate) fn t975(df: f64) -> f64 {
         return T[0];
     }
     let i = df.floor() as usize;
-    if i > 30 { 1.96 } else { T[i - 1] }
+    if i <= 30 {
+        return T[i - 1];
+    }
+    // Above 30 degrees of freedom, the Cornish–Fisher expansion of the t quantile around the
+    // normal one (|error| < 1e-4 from 31 on): 10.1 jumped to 1.96, up to 4 % narrow.
+    let z: f64 = 1.959_963_985;
+    let v = df.floor();
+    z + (z.powi(3) + z) / (4.0 * v)
+        + (5.0 * z.powi(5) + 16.0 * z.powi(3) + 3.0 * z) / (96.0 * v * v)
+        + (3.0 * z.powi(7) + 19.0 * z.powi(5) + 17.0 * z.powi(3) - 15.0 * z) / (384.0 * v.powi(3))
 }
 
 fn mean_var(v: &[f64]) -> (f64, f64) {
@@ -642,6 +651,22 @@ impl AbTest {
 
 #[cfg(test)]
 mod tests {
+    /// W8 (11.0): the t quantile above 30 degrees of freedom, against tables.
+    #[test]
+    fn the_t_quantile_follows_its_table_past_thirty_degrees_of_freedom() {
+        for (df, t) in [
+            (31.0, 2.0395),
+            (40.0, 2.0211),
+            (60.0, 2.0003),
+            (120.0, 1.9799),
+            (1e6, 1.96),
+        ] {
+            assert!((t975(df) - t).abs() < 5e-4, "df {df}: {} vs {t}", t975(df));
+        }
+        // Monotone across the table's end.
+        assert!(t975(30.0) > t975(31.0) && t975(31.0) > t975(32.0));
+    }
+
     use rand::rngs::SmallRng;
     use rand::{RngExt, SeedableRng};
 

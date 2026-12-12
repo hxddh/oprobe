@@ -343,7 +343,9 @@ pub fn classify(err: &anyhow::Error, scheme: &str) -> ErrorBody {
     }
     let code = typed_code(err).unwrap_or(ErrorCode::Internal);
     let mut body = ErrorBody::new(code, chain_message(err)).lead_with_provider();
-    body.hint = hint_text();
+    body.hint = hint_text().or_else(|| (code == ErrorCode::ConfigInvalid && local_io(err)).then(|| {
+        "point OPROBE_DATA_DIR (runs) or OPROBE_CONFIG (the config file) at a place you can write".to_owned()
+    }));
     body
 }
 
@@ -410,6 +412,23 @@ pub(crate) fn opendal_code(oe: &opendal::Error) -> Option<ErrorCode> {
     })
 }
 
+/// A local file system error (permission, read-only, full) in the chain, outside OpenDAL.
+fn local_io(err: &anyhow::Error) -> bool {
+    err.chain().any(|c| {
+        c.downcast_ref::<std::io::Error>().is_some_and(|io| {
+            matches!(
+                io.kind(),
+                std::io::ErrorKind::PermissionDenied
+                    | std::io::ErrorKind::ReadOnlyFilesystem
+                    | std::io::ErrorKind::StorageFull
+                    | std::io::ErrorKind::QuotaExceeded
+            )
+        })
+    }) && !err
+        .chain()
+        .any(|c| c.downcast_ref::<opendal::Error>().is_some())
+}
+
 /// Typed sources in the chain: OpenDAL kinds, dial stages, reqwest timeouts/connect errors, I/O
 /// kinds, TOML parse errors. An OpenDAL error that says only "unexpected" lets a more specific
 /// cause further down the chain decide.
@@ -443,7 +462,12 @@ fn typed_code(err: &anyhow::Error) -> Option<ErrorCode> {
                 | std::io::ErrorKind::ConnectionAborted
                 | std::io::ErrorKind::HostUnreachable
                 | std::io::ErrorKind::NetworkUnreachable => return Some(ErrorCode::NetUnreachable),
-                std::io::ErrorKind::PermissionDenied => return Some(ErrorCode::AuthDenied),
+                // Not under an OpenDAL error, so one of oprobe's own files (the data
+                // directory, the config): a local problem, never the storage's permission.
+                std::io::ErrorKind::PermissionDenied
+                | std::io::ErrorKind::ReadOnlyFilesystem
+                | std::io::ErrorKind::StorageFull
+                | std::io::ErrorKind::QuotaExceeded => return Some(ErrorCode::ConfigInvalid),
                 _ => {}
             }
         }
@@ -476,6 +500,27 @@ mod tests {
         assert!(b.retryable);
         assert_eq!(b.docs, Some(ErrorCode::RunInterrupted.docs()));
         assert_ne!(ErrorCode::Internal.docs(), ErrorCode::RunInterrupted.docs());
+    }
+
+    /// W5 (11.0): oprobe's own files are not the storage. A data directory it may not write
+    /// was `auth.denied` with the credentials hint (10.1: `OPROBE_DATA_DIR=/sys/kernel/oprobe`).
+    #[test]
+    fn a_local_file_oprobe_may_not_write_is_not_a_storage_permission() {
+        let io = std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Operation not permitted",
+        );
+        let e = anyhow::Error::new(io).context("cannot create directory `/sys/kernel/oprobe/runs`");
+        let b = classify(&e, "memory");
+        assert_eq!(b.code, ErrorCode::ConfigInvalid, "{b:?}");
+        let hint = b.hint.unwrap_or_default();
+        assert!(hint.contains("OPROBE_DATA_DIR"), "{hint}");
+        // The storage's own refusal stays `auth.denied`.
+        let oe = opendal::Error::new(opendal::ErrorKind::PermissionDenied, "access denied");
+        assert_eq!(
+            classify(&anyhow::Error::new(oe), "s3").code,
+            ErrorCode::AuthDenied
+        );
     }
 
     #[test]

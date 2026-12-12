@@ -2344,6 +2344,8 @@ fn knee(evals: &BTreeMap<u64, ProveTrial>, obj: ProveObjective) -> (u64, bool) {
         .iter()
         .filter(|(_, t)| t.feasible)
         .map(|(v, t)| (*v, obj.value(t)))
+        // A trial with no measurable objective (no window) is no candidate.
+        .filter(|(_, o)| o.is_finite())
         .collect();
     if let Some(best) = feasible
         .iter()
@@ -5012,6 +5014,20 @@ mod tests {
             None,
         );
         assert_eq!(free.unbudgeted_trials_max_count, None);
+    }
+
+    /// W6 (11.0): a trial with no measurable objective (NaN goodput, no window) is not a
+    /// candidate; 10.1 panicked ("the best is within itself").
+    #[test]
+    fn the_knee_ignores_a_trial_without_a_measurable_objective() {
+        let mut e = BTreeMap::new();
+        e.insert(4, trial(400.0, 10.0, true));
+        e.insert(8, trial(f64::NAN, f64::NAN, true));
+        assert_eq!(knee(&e, ProveObjective::Goodput), (4, true));
+        assert_eq!(knee(&e, ProveObjective::P99), (4, true));
+        let mut e = BTreeMap::new();
+        e.insert(8, trial(f64::NAN, f64::NAN, true));
+        assert!(!knee(&e, ProveObjective::Goodput).1);
     }
 
     #[test]
