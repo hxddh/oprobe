@@ -1162,6 +1162,24 @@ fn parse_http_range_header(hdr: &str, total_len: usize) -> Option<(usize, usize)
     }
 }
 
+/// The request id the lab answers with: its sequence number, and the requests the lab had in
+/// flight when this one arrived, itself included (`oprobe-s3-req-000123-at-17`). The trace
+/// keeps the id, so a test reads the server's own level next to the client's.
+fn lab_request_id(seq: u64, inflight: usize) -> String {
+    format!("oprobe-s3-req-{seq:06}-at-{inflight}")
+}
+
+/// The server's in-flight level at a request's arrival, from a lab request id
+/// ([`lab_request_id`]); `None` for any other id.
+pub fn lab_inflight_at(request_id: &str) -> Option<usize> {
+    request_id
+        .strip_prefix("oprobe-s3-req-")?
+        .split_once("-at-")?
+        .1
+        .parse()
+        .ok()
+}
+
 struct ServerInflightGuard {
     store: Arc<S3Store>,
 }
@@ -1322,9 +1340,9 @@ async fn serve_s3_request(
     let upload_guard = match caps::admit(&store, req.method(), req.headers()) {
         Ok(guard) => guard,
         Err((status, code, msg)) => {
-            let req_id = format!(
-                "oprobe-s3-req-{:06}",
-                store.req_seq.fetch_add(1, Ordering::Relaxed) + 1
+            let req_id = lab_request_id(
+                store.req_seq.fetch_add(1, Ordering::Relaxed) + 1,
+                cur_inflight,
             );
             let mut resp = s3_error(status, code, &msg, &req_id);
             // The body is not read: ask an HTTP/1.x client to close the connection (RFC 9113 §8.2.2
@@ -1354,7 +1372,7 @@ async fn handle_s3_request<'a>(
     straggle: &mut Duration,
 ) -> std::result::Result<Response<BoxBody>, std::io::Error> {
     let seq = store.req_seq.fetch_add(1, Ordering::Relaxed) + 1;
-    let req_id = format!("oprobe-s3-req-{seq:06}");
+    let req_id = lab_request_id(seq, cur_inflight);
     let faults = store.faults.read().expect("faults lock").clone();
 
     let req_version = req.version();
@@ -2473,6 +2491,16 @@ impl LabServer {
 #[cfg(test)]
 mod cert_tests {
     use super::*;
+
+    /// The lab's request id carries its own in-flight level at the request's arrival.
+    #[test]
+    fn a_lab_request_id_says_what_the_lab_had_in_flight() {
+        let id = lab_request_id(123, 17);
+        assert_eq!(id, "oprobe-s3-req-000123-at-17");
+        assert_eq!(lab_inflight_at(&id), Some(17));
+        assert_eq!(lab_inflight_at("oprobe-s3-req-000123"), None);
+        assert_eq!(lab_inflight_at("4442587FB7D0A2F9"), None);
+    }
 
     #[test]
     fn parses_the_lab_certificate_chain() {

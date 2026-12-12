@@ -41,6 +41,9 @@ pub(crate) struct FitInputs {
     /// The client's scheduler lagged (`report.self.client_saturated`, T7): its timing, not
     /// the service, set the pace.
     pub client_saturated: bool,
+    /// The client's scheduler lag, p99 (µs): how far one wave of requests spreads
+    /// ([`Burst::for_lag`]).
+    pub sched_lag_p99_us: Option<f64>,
 }
 
 /// BIC gap to the runner-up for high confidence.
@@ -83,15 +86,126 @@ struct Obs {
     svc_us: i64,
 }
 
-/// `[start, end)` as the server sees a request (as in `capacity`).
-fn server_interval(q: &ReqRow) -> (i64, i64) {
+/// `[start, end)` of a request in flight, the one interval of the in-flight models (capacity
+/// and limits): from the end of the client's queue and connection setup until its response
+/// body has arrived. A server holds a request's slot until it has sent the body (the lab
+/// does, `lab/mod.rs` `InflightBody`); 10.1 ended it at the first byte, so the client's
+/// level trailed the server's by the bodies still streaming. Starting at the send and
+/// ending at the last byte, it contains the server's interval: the client's level leads.
+/// Rows without a time to first byte end with the request.
+pub(crate) fn server_interval(q: &ReqRow) -> (i64, i64) {
     let start = q.t_us + (q.queue_us + q.connect_us()) as i64;
     let end = if q.ttfb_us > 0 {
-        start + (q.send_us + q.ttfb_us) as i64
+        start + (q.send_us + q.ttfb_us + q.body_us) as i64
     } else {
         q.t_us + q.total_us as i64
     };
     (start, end.max(start + 1))
+}
+
+/// When starts are one burst ([`arrival_levels`]): chained within `gap_us` of each other,
+/// over at most `span_us`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Burst {
+    pub gap_us: i64,
+    pub span_us: i64,
+}
+
+impl Burst {
+    /// The requests of a wave (a window's first, retries after one backoff) start within
+    /// tens of microseconds of each other on an idle client: 250 µs chains them, and no
+    /// burst spans more than 1 ms, so a steady stream never chains into one. A client whose
+    /// scheduler lags (p99 `sched_lag_p99_us`) spreads one wave over that lag: the windows
+    /// grow with it (10.1 kept them fixed, and a loaded CI runner read one wave as several).
+    pub(crate) fn for_lag(sched_lag_p99_us: Option<f64>) -> Self {
+        let lag = sched_lag_p99_us
+            .filter(|l| l.is_finite() && *l > 0.0)
+            .map_or(0, |l| l.round() as i64);
+        Self {
+            gap_us: 250.max(lag),
+            span_us: 1_000.max(4 * lag),
+        }
+    }
+}
+
+/// Requests in flight when each request of `reqs` arrived, itself included: the one level
+/// kernel of capacity and limits. `iv` are their [`server_interval`]s; `carried` the
+/// intervals of requests issued before them that still ran (in flight, not arrivals: 9.7 A1).
+///
+/// A burst reaches the server in an order its stamps do not show, and an in-flight limit
+/// throttles whichever arrive last: its requests arrive together, the clean ones before the
+/// throttled. Read in the client's order, a throttle stamped early in a burst sat far below
+/// the limit (the 10.0 release: 9 and 12–15 on a lab limited at 24). So each start moves
+/// back to its burst's first, which only counts more in flight. A burst holds only requests
+/// in flight together: a clean request that ended since the burst's first start closes it
+/// (fast sequential requests are no burst), and so does any ended request before a throttled
+/// one (a refused request ending first is what a burst against a limit looks like).
+pub(crate) fn arrival_levels(
+    reqs: &[&ReqRow],
+    iv: &[(i64, i64)],
+    carried: &[(i64, i64)],
+    burst: Burst,
+) -> Vec<u32> {
+    let mut order: Vec<usize> = (0..iv.len()).collect();
+    order.sort_unstable_by_key(|&i| iv[i].0);
+    let mut key = vec![0i64; iv.len()];
+    let mut ends_all: Vec<i64> = iv.iter().map(|x| x.1).collect();
+    let mut ends_clean: Vec<i64> = iv
+        .iter()
+        .zip(reqs)
+        .filter(|(_, q)| !q.is_throttle())
+        .map(|(x, _)| x.1)
+        .collect();
+    ends_all.sort_unstable();
+    ends_clean.sort_unstable();
+    let ended_within = |ends: &[i64], from: i64, to: i64| {
+        let i = ends.partition_point(|e| *e <= from);
+        ends.get(i).is_some_and(|e| *e <= to)
+    };
+    let (mut first, mut prev) = (i64::MIN, i64::MIN);
+    for i in order {
+        let s = iv[i].0;
+        if prev == i64::MIN
+            || s - prev > burst.gap_us
+            || s - first > burst.span_us
+            || ended_within(&ends_clean, first, s)
+            || (reqs[i].is_throttle() && ended_within(&ends_all, first, s))
+        {
+            first = s;
+        }
+        key[i] = first;
+        prev = s;
+    }
+    let from = iv.iter().map(|x| x.0).min().unwrap_or(0);
+    let mut ev: Vec<(i64, i32, usize)> = Vec::with_capacity(iv.len() * 2 + carried.len() * 2);
+    for (i, (_, e)) in iv.iter().enumerate() {
+        ev.push((key[i], 1, i));
+        ev.push((*e, -1, i));
+    }
+    for (s, e) in carried {
+        ev.push(((*s).max(from), 1, usize::MAX));
+        ev.push((*e, -1, usize::MAX));
+    }
+    // At one instant: ends first, then what was carried, then the own arrivals, the clean
+    // before the throttled, each in the order of its own start.
+    ev.sort_unstable_by_key(|e| {
+        let own = e.2 != usize::MAX;
+        let (throttled, at) = if own {
+            (reqs[e.2].is_throttle(), iv[e.2].0)
+        } else {
+            (false, e.0)
+        };
+        (e.0, e.1, own, throttled, at)
+    });
+    let mut level = vec![1u32; iv.len()];
+    let mut cur = 0i64;
+    for (_, d, i) in ev {
+        cur += i64::from(d);
+        if d > 0 && i != usize::MAX {
+            level[i] = cur.max(1) as u32;
+        }
+    }
+    level
 }
 
 fn prefix_of(key: &str) -> &str {
@@ -105,6 +219,7 @@ fn observations(
     reqs: &[&ReqRow],
     ops: &[&OpRow],
     carried: &[(i64, i64)],
+    burst: Burst,
 ) -> (Vec<Obs>, Vec<String>, Vec<String>) {
     let key_of: HashMap<u64, &str> = ops.iter().map(|o| (o.op_id, o.key.as_str())).collect();
     let mut keys: Vec<String> = Vec::new();
@@ -113,25 +228,7 @@ fn observations(
     let mut pidx: HashMap<&str, u32> = HashMap::new();
     let mut aidx: HashMap<&str, u32> = HashMap::new();
     let iv: Vec<(i64, i64)> = reqs.iter().map(|q| server_interval(q)).collect();
-    let mut ev: Vec<(i64, i32, usize)> = Vec::with_capacity(iv.len() * 2);
-    for (i, (s, e)) in iv.iter().enumerate() {
-        ev.push((*s, 1, i));
-        ev.push((*e, -1, i));
-    }
-    for (s, e) in carried {
-        ev.push((*s, 1, usize::MAX));
-        ev.push((*e, -1, usize::MAX));
-    }
-    // At one instant: ends first, then what was carried, then the rows' own arrivals.
-    ev.sort_unstable_by_key(|e| (e.0, e.1, e.2 != usize::MAX));
-    let mut level = vec![1u32; reqs.len()];
-    let mut cur = 0i64;
-    for (_, d, i) in &ev {
-        cur += i64::from(*d);
-        if *d > 0 && *i != usize::MAX {
-            level[*i] = cur.max(1) as u32;
-        }
-    }
+    let level = arrival_levels(reqs, &iv, carried, burst);
     let mut out: Vec<Obs> = reqs
         .iter()
         .enumerate()
@@ -165,7 +262,12 @@ fn observations(
                 bytes_down: q.bytes_down,
                 upload: (send_start, send_start + q.send_us as i64),
                 bytes_up: q.bytes_up,
-                svc_us: iv[i].1 - iv[i].0,
+                // Service time ends at the first byte: the body is the transfer's.
+                svc_us: if q.ttfb_us > 0 {
+                    (q.send_us + q.ttfb_us).max(1) as i64
+                } else {
+                    iv[i].1 - iv[i].0
+                },
             }
         })
         .collect();
@@ -1213,7 +1315,7 @@ pub(crate) fn queue_wait(reqs: &[ReqRow], window: (i64, i64), servers: u64) -> O
         .iter()
         .filter(|q| q.t_us >= window.0 && q.t_us < window.1)
         .collect();
-    let (obs, _, _) = observations(&rows, &[], &[]);
+    let (obs, _, _) = observations(&rows, &[], &[], Burst::for_lag(None));
     let answered = || obs.iter().filter(|o| o.ok && !o.thr && o.ttfb_us > 0);
     let wait = |o: &Obs| o.ttfb_us as f64 * (1.0 - 1.0 / queue_factor(o.level, servers));
     let mut per_level: HashMap<u32, (f64, f64)> = HashMap::new();
@@ -1271,7 +1373,7 @@ pub(crate) fn ttfb_growth(reqs: &[ReqRow], window: (i64, i64)) -> Option<TtfbGro
         .iter()
         .filter(|q| q.t_us >= window.0 && q.t_us < window.1)
         .collect();
-    let (obs, _, _) = observations(&rows, &[], &[]);
+    let (obs, _, _) = observations(&rows, &[], &[], Burst::for_lag(None));
     // (API, level, ln level, ln ttfb ms)
     let pts: Vec<(u32, u32, f64, f64)> = obs
         .iter()
@@ -1569,7 +1671,8 @@ fn fit_rows(
             Confidence::Low,
         )];
     }
-    let (obs, keys, prefixes) = observations(reqs, ops, carried);
+    let (obs, keys, prefixes) =
+        observations(reqs, ops, carried, Burst::for_lag(inputs.sched_lag_p99_us));
     let n = obs.len() as f64;
     let thr = obs.iter().filter(|o| o.thr).count() as u64;
     let thr_ratio = thr as f64 / n;
@@ -1743,8 +1846,67 @@ pub(crate) mod tests {
         let carried = carried_intervals(&all, &window, inw);
         let ops: Vec<OpRow> = (1..=3).map(|i| op(i, "k", 0.0)).collect();
         let ops: Vec<&OpRow> = ops.iter().collect();
-        let (obs, ..) = observations(&window, &ops, &carried);
+        let (obs, ..) = observations(&window, &ops, &carried, Burst::for_lag(None));
         assert_eq!(obs.iter().map(|o| o.level).collect::<Vec<_>>(), [1, 3]);
+    }
+
+    /// The flake root cause (11.0 M1): a request is in flight until its body has arrived, as
+    /// the server holds it; 10.1 ended it at the first byte, so a large GET streaming its body
+    /// was gone from the client's level while the server still counted it.
+    #[test]
+    fn a_request_is_in_flight_until_its_body_has_arrived() {
+        let mut big = req(0.0, 5.0, 200, 1);
+        big.body_us = 40_000;
+        let next = req(20.0, 5.0, 200, 2);
+        let (s, e) = server_interval(&big);
+        assert_eq!(e - s, (big.send_us + big.ttfb_us + 40_000) as i64);
+        let rows = [&big, &next];
+        let iv: Vec<_> = rows.iter().map(|q| server_interval(q)).collect();
+        assert_eq!(
+            arrival_levels(&rows, &iv, &[], Burst::for_lag(None)),
+            [1, 2],
+            "the second arrives while the first's body streams"
+        );
+        // Its service time still ends at the first byte.
+        let ops: Vec<OpRow> = (1..=2).map(|i| op(i, "k", 0.0)).collect();
+        let ops: Vec<&OpRow> = ops.iter().collect();
+        let (obs, ..) = observations(&rows, &ops, &[], Burst::for_lag(None));
+        assert_eq!(obs[0].svc_us, (big.send_us + big.ttfb_us) as i64);
+    }
+
+    /// A loaded client spreads one wave of requests over its scheduler lag: the burst windows
+    /// grow with it, never below the idle client's.
+    #[test]
+    fn the_burst_windows_grow_with_the_scheduler_lag() {
+        assert_eq!(
+            Burst::for_lag(None),
+            Burst {
+                gap_us: 250,
+                span_us: 1_000
+            }
+        );
+        assert_eq!(Burst::for_lag(Some(100.0)), Burst::for_lag(None));
+        assert_eq!(
+            Burst::for_lag(Some(3_000.0)),
+            Burst {
+                gap_us: 3_000,
+                span_us: 12_000
+            }
+        );
+        assert_eq!(Burst::for_lag(Some(f64::NAN)), Burst::for_lag(None));
+        // A wave spread 600 µs apart by a lagging scheduler, its throttled request stamped
+        // first: one burst only when the lag says so, and then the throttle is its last
+        // arrival, at the level the limit refused.
+        let mut rows: Vec<ReqRow> = (0..4)
+            .map(|i| req(i as f64 * 0.6, 50.0, 200, i + 1))
+            .collect();
+        rows[0].status = 503;
+        let refs: Vec<&ReqRow> = rows.iter().collect();
+        let iv: Vec<_> = refs.iter().map(|q| server_interval(q)).collect();
+        let idle = arrival_levels(&refs, &iv, &[], Burst::for_lag(None));
+        let lagged = arrival_levels(&refs, &iv, &[], Burst::for_lag(Some(1_000.0)));
+        assert_eq!(idle, [1, 2, 3, 4]);
+        assert_eq!(lagged, [4, 1, 2, 3]);
     }
 
     fn op(id: u64, key: &str, t_ms: f64) -> OpRow {
@@ -2193,7 +2355,7 @@ pub(crate) mod tests {
     fn a_bucket_slower_than_an_unsaturated_cap_restates_it() {
         let (reqs, ops) = closed_loop(48, 10.0, 1.0, 1000.0, 2300.0, |_, n| n < 24);
         let (r, o): (Vec<&ReqRow>, Vec<&OpRow>) = (reqs.iter().collect(), ops.iter().collect());
-        let (obs, _, _) = observations(&r, &o, &[]);
+        let (obs, _, _) = observations(&r, &o, &[], Burst::for_lag(None));
         let bucket = |segs: Vec<f64>, burst: u64| Fit {
             kind: HypothesisKind::TimeVarying,
             params: HypothesisParams {
@@ -2337,7 +2499,7 @@ pub(crate) mod tests {
         let peak = |reqs: &[ReqRow], ops: &[OpRow], c: f64| {
             let r: Vec<&ReqRow> = reqs.iter().collect();
             let o: Vec<&OpRow> = ops.iter().collect();
-            let (obs, _, _) = observations(&r, &o, &[]);
+            let (obs, _, _) = observations(&r, &o, &[], Burst::for_lag(None));
             peak_served_ratio(&obs, c, served_service_s(&obs)).0
         };
         for (c, late) in [(24usize, 3.0), (24, 0.3), (8, 1.0), (2, 0.3)] {
@@ -2784,6 +2946,7 @@ pub(crate) mod tests {
             &FitInputs {
                 client_cpu_busy_ratio: Some(0.97),
                 client_saturated: false,
+                sched_lag_p99_us: None,
             },
         );
         assert_eq!(selected(&hs).kind, HypothesisKind::ClientBound);

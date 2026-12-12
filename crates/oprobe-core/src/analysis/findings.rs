@@ -499,6 +499,7 @@ fn halves_agree(c: &Ctx, kind: HypothesisKind) -> bool {
     let inputs = capacity::FitInputs {
         client_cpu_busy_ratio: Some(client_busy_ratio(c.r)),
         client_saturated: c.r.self_stats.client_saturated,
+        sched_lag_p99_us: c.r.self_stats.sched_lag_p99_ms.map(|ms| ms * 1e3),
     };
     [(0, half), (half, end)].iter().all(|(a, b)| {
         let hs = capacity::fit(

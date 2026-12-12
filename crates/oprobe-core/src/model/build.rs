@@ -516,6 +516,11 @@ pub fn build_run(i: ReportInput<'_>) -> Run {
                 .self_obs
                 .as_ref()
                 .is_some_and(|o| o.client_saturated),
+            sched_lag_p99_us: snapshot
+                .self_obs
+                .as_ref()
+                .and_then(|o| o.sched_lag_p99_ms)
+                .map(|ms| ms * 1e3),
         },
     )
     .finished();

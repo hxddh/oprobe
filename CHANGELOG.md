@@ -6,6 +6,42 @@ All notable changes to this project are documented here. The format follows
 
 ## Unreleased
 
+### Fixed
+
+- **The proof a run offers is its first finding worth one.** `run --prove` and the run's
+  `next` keep the finding rank and put low-confidence leads last (10.1 proved a
+  low-confidence `throttling` on `lab://noisy` before its high-confidence `errors`). An
+  inconclusive proof offers the next finding to prove.
+- **The trade-off gate holds its error rate.** A secondary metric's interval widens with the
+  pairs, as the objective's does (10.1's gate read a trade-off in 7 % of proofs of no change).
+  The t quantile past 30 degrees of freedom follows its table.
+- **No hello-retry where there was none.** rustls 0.23.49 offers two key shares; the TLS
+  stage reads a retry only when the server asked for a group not offered.
+- **A local file oprobe may not write is a config error**, with a hint naming
+  `OPROBE_DATA_DIR` and `OPROBE_CONFIG`, not a denied storage credential.
+- **A report with a value that is not a number reads back** (`null` was written for NaN).
+- **A lagging scheduler with CPU to spare says so** (10.1 printed "the client set the pace"
+  next to CPU 8 %).
+- **Exact percentiles** come from the rows only when at most 0.05 % of the operations lack
+  one; otherwise the histogram.
+- **`memory` and `fs` refuse `http.*` and `layers.concurrent_limit.http`**: they have no HTTP
+  client, so the setting changed nothing. The hint names `layers.concurrent_limit.operations`.
+- **S3 Express `CreateSession`** is a control request, not a GET of data.
+- **`small_ranges` ignores reads at link speed** (1 GiB/s and more per stream: loopback).
+- **The prove ETA** charges a trial that reads the shared dataset its warm-up, window and half
+  a second (`lab://throttle`: "1m 25s – 6m 2s" for a proof of 17 s; now "17s – 1m 30s").
+- **The heatmap's straggler band shows on a terminal**: cells are opaque, their count a
+  lightness, and at least half a text cell.
+- **One in-flight kernel.** Capacity and the limit fit share one request interval, ending
+  when the response body has arrived (the server holds the request until then), and one
+  level kernel whose burst windows grow with the client's measured scheduler lag. The lab
+  puts its own in-flight level in each request id (`oprobe-s3-req-000123-at-17`), and the
+  tests judge the ceiling against it.
+- **Cleanup deletes only a run's prefix**, never the root or another name; the unused
+  `cleanup::sweep` (which deleted any `oprobe-run-*` whose age did not parse) is gone.
+- **Case records** are updated under a file lock: the CLI and the app updating one case at
+  once lost a change.
+
 ### Docs
 
 - `docs/design/v11-plan.md`: the plan of 11.0, one release (wrong results to
