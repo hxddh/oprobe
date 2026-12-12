@@ -1,6 +1,7 @@
 # oprobe 11 — review of 10.1, and evaluation of the next major
 
-Status: proposed 2026-12-12. Nothing here is decided until the owner answers §9.
+Status: decided 2026-12-12: everything ships in one release, 11.0 (§8). The defaults of §9
+stand unless the owner overturns them.
 
 ## 1. How this was evaluated
 
@@ -27,7 +28,7 @@ not take it (581 MiB/s either way, CHANGELOG 9.12 "Evaluated and not taken").
 **The rule for a major (v6.md §1, §6) is unchanged:** only a major may break the contract; it must
 remove as much as it adds; it needs evidence.
 
-## 2. Wrong results today (fix in 10.2, before any major)
+## 2. Wrong results today (fixed first: M1)
 
 These give a user a wrong number, a wrong finding or a wrong code. None needs a break.
 
@@ -35,7 +36,7 @@ These give a user a wrong number, a wrong finding or a wrong code. None needs a 
 |---|---|---|---|---|
 | **W1** | `run --prove` and the brief's `next` prove the first provable finding, whatever its confidence | `app/run.rs` ranking | `lab://noisy`: low-confidence `throttling` proved before high-confidence `errors`, 12 pairs, 71 s, inconclusive. `lab://uplink`: `small_ranges` before `slow_multipart`, 103 s, inconclusive | Rank by confidence, then cost; never auto-prove a low-confidence finding; after an inconclusive proof, `next` offers the next finding. One test per lab: `run lab://X --prove` with no FINDING |
 | **W2** | The trade-off gate tests the secondary metric at every pair with a fixed-sample interval | `app/prove.rs:2743,2762,2959,3518-3530` | Simulated as coded, goodput truly unchanged: 6.3 % false `trade_off` at 10 % noise (design: 2.5 %) | Gate the secondary with `AbTest`'s sequential boundary, or only at the last look; Monte-Carlo test beside the verdict tests |
-| **W3** | rustls 0.23.49 (2026-12-11) makes every TLS 1.3 handshake count as a HelloRetryRequest | `oprobe-trace/src/net/tlsinfo.rs:76` (`kx_starts >= 2`) | 0.23.49 sends two key shares (`X25519MLKEM768`, `secp384r1`); `tests/depth.rs:89` fails with `hrr: true`. Locked 0.23.48 is safe, but an embedder resolving fresh is not | Count the initial shares through a `KeyShareSelector` (`fidelity.rs:572`), `hrr = kx_starts > initial`; then take 0.23.49. Ship as 10.1.1 |
+| **W3** | rustls 0.23.49 (2026-12-11) makes every TLS 1.3 handshake count as a HelloRetryRequest | `oprobe-trace/src/net/tlsinfo.rs:76` (`kx_starts >= 2`) | 0.23.49 sends two key shares (`X25519MLKEM768`, `secp384r1`); `tests/depth.rs:89` fails with `hrr: true`. Locked 0.23.48 is safe, but an embedder resolving fresh is not | Count the initial shares through a `KeyShareSelector` (`fidelity.rs:572`), `hrr = kx_starts > initial`; then take 0.23.49 |
 | **W4** | `client_bound` blames the client at 8 % CPU | `engine/selfobs.rs:166` (lag p99 > 5 ms alone saturates); `findings.rs:2143` cause text | `lab://throttle`: "client was saturated (CPU 8 %)", scheduling lag p99 5.8 ms | Say which bound fired ("the client's scheduler lagged 5.8 ms", not "the client process set the pace"); require lag to be sustained, not one p99 |
 | **W5** | A local filesystem error is reported as `auth.denied` with the credentials hint | `errors.rs:446` | `OPROBE_DATA_DIR=/sys/kernel/oprobe oprobe run memory://` → `auth.denied` | Classify store and config I/O where it happens (hint names `OPROBE_DATA_DIR`); PermissionDenied → `auth.denied` only under an `opendal::Error` |
 | **W6** | `knee()` panics on a NaN objective | `app/prove.rs:2343-2357` (`expect("the best is within itself")`) | Read; a zero-length window gives NaN goodput | Filter `is_finite()`, compare with `total_cmp` |
@@ -62,7 +63,7 @@ These give a user a wrong number, a wrong finding or a wrong code. None needs a 
 
 ## 3. Dependencies and services
 
-### Take now (10.1.1 / 10.2; lockfile or CI only)
+### Take (M2; lockfile or CI)
 
 | Item | Decision |
 |---|---|
@@ -81,7 +82,7 @@ These give a user a wrong number, a wrong finding or a wrong code. None needs a 
   `engine/ops.rs:640` matches are unchanged, but the layer is new).
 - **nsh:** main is 456 commits past 0.9.0, with terminal fixes, but no tag. Hold.
 
-### For 11.0
+### With the major
 
 - **MSRV 1.97 → 1.99.** Cargo 1.99's per-member `default-features` override ends oprobe-trace's
   private copies of the hyper-util and tokio specs. Latest stable is 1.100.1.
@@ -268,42 +269,22 @@ lock (`store/runs.rs:261`); the limits fit scans all observations once per level
   `findings[]`; `trade_off` also prints the diff. A test that requires every catalog code in both
   READMEs.
 
-## 8. Recommendation
+## 8. Plan: everything in 11.0
 
-### 10.1.1 (now)
+**Decided 2026-12-12 by the owner: no 10.1.1, no 10.2. All of §2–§7 ships in one release, 11.0.**
+The breaks (formats `/11`, the columnar run file, the pruned oprobe-trace API, MSRV, one spelling
+per knob) arrive with the fixes, once. Work lands in order, each milestone green before the next:
 
-W3 (rustls HRR) with rustls 0.23.49 and tokio 1.54.2; W5, W6, W11. These are wrong data or a crash,
-each with a failing test first.
-
-### 10.2 (no break)
-
-1. **Right results:** W1, W2, W4, W7–W10, W12, and the flake root cause (one interval and level
-   kernel ending at the body, scaled burst windows, the lab's in-flight header).
-2. **Charts C0** (nothing misleads) and **C1** (the forest plot; `SecondaryMetric.interval` is
-   additive).
-3. **App speed 1–3, 5–7** (open from the report, the cache, ranges off-thread, the virtual sidebar,
-   the store off-thread) with the CI speed budget.
-4. **Native 1–6** and the polish list.
-5. **Process:** release gated on CI's green run; the lab group sharded; deps and CI pins of §3.
-6. **Docs drift** fixed, with the README parity test.
-
-### 11.0 (the major: "fast and exact")
-
-Breaks arrive together, once:
-
-- **Theme A — One kernel, one contract.** D1–D5 removed or merged; formats `/11`; schema ids that
-  resolve; one spelling per workload knob.
-- **Theme B — Columns.** `oprobe.run/11` stores rows by column; open ≤ 100 ms to first paint,
-  ranges ≤ 16 ms, ≤ 250 MiB for 500k operations. 11.0 reads `oprobe.trace/10` (production traces
-  cannot be taken again); stored 10.x runs are viewed with 10.x, as before.
-- **Theme C — oprobe-trace 1.0 for real.** Its own version line, the pruned API (D6), the lab's TLS
-  out, published, and N−1 trace reading tested (D7).
-- **Theme D — Every finding explains itself.** Charts C2–C7: each of the 14 codes has its evidence
-  chart; the waterfall on a time axis; prove's expectation against what production observed.
-- **Theme E — Smaller.** D8: prove split, the lab's faults as a table, dead code out. Target:
-  code lines below 10.1's 66.5k, measured the same way, and every remedy path with a convergence
-  test.
-- **Toolchain:** MSRV 1.99; OpenDAL 0.60.x or 0.61 if released; nsh 0.10 if released.
+| Milestone | Content |
+|---|---|
+| **M1 Right results** | W1–W13, each with a failing test first; the flake root cause (one request interval and one level kernel ending at the body, burst windows scaled by measured scheduler lag, the lab's in-flight header, `tests/capacity.rs:93-97` corrected); the cleanup hazards (`sweep` removed, `delete_prefix` asserts its prefix, `update_case` locked) |
+| **M2 Dependencies and CI** | tokio 1.54.2, rustls 0.23.49 (after W3), `deny.toml`, emulator pins, action bumps, MSRV 1.99 with the per-member `default-features`; release gated on CI's green run of its SHA; the lab group sharded on Linux, macOS and Windows nightly; thin against fat LTO measured; the crates.io job fails visibly without a token |
+| **M3 One kernel, one contract** | D1–D5; formats `/11`; schema ids that resolve; workload knobs have one spelling (§9.4) |
+| **M4 Columns and speed** | `oprobe.run/11` by column (D9); open from the report with rows behind; the model cache with cancelled stale loads; ranges off the UI thread over a time-bucket index; Compare parallel and cached; the virtual sidebar; the store index and off-thread listing; `RtlGetVersion`; i18n lookup; the CI speed budget (`WorkCounts`) |
+| **M5 Charts** | C0–C7, with `SecondaryMetric.interval` |
+| **M6 Native and polish** | §5 native 1–10 and the polish list, both languages |
+| **M7 oprobe-trace 1.0 and smaller** | D6–D8: the pruned API, its own version line, reading `oprobe.trace/10` tested, the lab's TLS out of the crate; prove split, the lab's faults as a table; the four missing convergence tests; hidden labs documented and each default workload showing its fault |
+| **M8 Docs and release** | §7 docs drift with the README parity test; CHANGELOG with a rename map; version 11.0.0 |
 
 **Targets that make "极速" measurable:**
 
@@ -316,16 +297,20 @@ Breaks arrive together, once:
 | CI tests (Linux, per PR) | 15–21 min | ≤ 10 min |
 | Release, end to end | 67–101 min | ≤ 50 min |
 
-## 9. Open decisions for the owner
+## 9. Decisions
 
-1. **The real-cloud calibration corpus** (v6 §5 promised checked-in profiles from S3, R2, GCS,
-   Azure; none exists). It needs owner-held accounts and a budget. Every result so far comes from
-   loopback labs and emulators, which misled twice in this review (the uplink read finding; the
-   hotkey cache's 45 → 81,719 ops/s).
-2. **The crates.io token**, so oprobe-trace is published (Theme C cannot finish without it).
-3. **Write checksums** as a workload knob (§3).
-4. **Workload flags:** keep `-c -d …` and drop `--set concurrency/…`, or the reverse.
-5. **zh-Hant:** a catalog, or English.
-6. **Upstream nsh requests:** the system accent and high-contrast settings, and macOS menu roles
-   (Services, Bring All to Front, Open Recent).
-7. **The nsh updater:** still only 0.7.x upstream; defer.
+Taken as defaults so the work does not wait; the owner can overturn any of them.
+
+1. **The real-cloud calibration corpus:** out of 11.0. It needs owner-held accounts and a budget;
+   the docs say plainly that the evidence is from the lab and emulators.
+2. **The crates.io token:** an owner action. 11.0 makes the publish job fail visibly without it
+   instead of passing green.
+3. **Write checksums:** no knob (v6 §1, keep it small). The lab learns CRC64NVME so a user's own
+   checksumming operator is measured, not refused.
+4. **Workload knobs:** the flags (`-c -d --objects --object-size --rate --seed --preset
+   --existing`) stay; `--set` keeps only the keys without a flag, and refuses the others with a
+   hint naming the flag.
+5. **zh-Hant:** stays on the Simplified catalog (readable, and complete); no third catalog.
+6. **Upstream nsh:** the system accent, high contrast and the missing macOS menu roles are
+   requests to nsh, not oprobe work; 11.0 uses what 0.9 has.
+7. **The nsh updater:** deferred (only 0.7.x upstream).

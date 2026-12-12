@@ -8,7 +8,7 @@ All notable changes to this project are documented here. The format follows
 
 ### Docs
 
-- `docs/design/v11-plan.md`: a review of 10.1 and the evaluation of oprobe 11 (wrong results to
+- `docs/design/v11-plan.md`: the plan of 11.0, one release (wrong results to
   fix first, dependencies, charts, the app's speed and native conventions, the major's debt).
 
 ## v10.1.0 — 2026-12-10
