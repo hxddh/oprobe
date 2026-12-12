@@ -58,6 +58,12 @@ These give a user a wrong number, a wrong finding or a wrong code. None needs a 
 - **Fix:** one interval and one level kernel for capacity and limits, ending at the body; burst
   windows scaled by the run's measured scheduler lag; the lab echoes its true in-flight level in a
   header so tests assert against the server, not against a guess.
+- Found while fixing it (M1): a PUT's send ends once its body is in the socket buffer, so the
+  bandwidth fit read buffered uploads as a shared cap on a loaded runner (`lab://uplink`:
+  `bandwidth_cap`); an upload now lasts until the first response byte. Still open: with every
+  core busy, `lab://uplink`'s loopback reads once fell below the link-speed guard and
+  `small_ranges` ranked first (1 run in 9); the large-read branch should require per-stream
+  rates that do not fall as streams are added.
 - In the last 30 CI runs, 6 failed in 7 lab tests unrelated to the change, one on the commit that
   released 10.1.0. The release published anyway (§7).
 

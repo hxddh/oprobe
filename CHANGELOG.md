@@ -37,6 +37,9 @@ All notable changes to this project are documented here. The format follows
   level kernel whose burst windows grow with the client's measured scheduler lag. The lab
   puts its own in-flight level in each request id (`oprobe-s3-req-000123-at-17`), and the
   tests judge the ceiling against it.
+- **A buffered upload is no shared cap.** An upload lasts until the first response byte, when
+  the server has read its body; the send alone ends once the body is in the socket buffer,
+  and a loaded client read `lab://uplink`'s per-stream limit as `bandwidth_cap`.
 - **Cleanup deletes only a run's prefix**, never the root or another name; the unused
   `cleanup::sweep` (which deleted any `oprobe-run-*` whose age did not parse) is gone.
 - **Case records** are updated under a file lock: the CLI and the app updating one case at

@@ -79,7 +79,7 @@ struct Obs {
     api: u32,
     body: (i64, i64),
     bytes_down: u64,
-    /// When the request body was sent (µs), and its bytes.
+    /// From the start of the send until the first response byte (µs), and its bytes.
     upload: (i64, i64),
     bytes_up: u64,
     /// Service time as the server sees it: send + time to first byte (µs).
@@ -260,7 +260,11 @@ fn observations(
                 prefix: p,
                 body: (body_start, body_start + q.body_us as i64),
                 bytes_down: q.bytes_down,
-                upload: (send_start, send_start + q.send_us as i64),
+                // Until the first response byte: a send ends once the body is in the
+                // socket buffer, and the server reads the rest during what the client
+                // times as the first byte (`lab://uplink`: sends at 73–155 MiB/s, send and
+                // first byte at its 32 MiB/s).
+                upload: (send_start, body_start),
                 bytes_up: q.bytes_up,
                 // Service time ends at the first byte: the body is the transfer's.
                 svc_us: if q.ttfb_us > 0 {
@@ -2806,6 +2810,30 @@ pub(crate) mod tests {
             t0 += move_us as i64 + 50_000;
         }
         (reqs, ops)
+    }
+
+    /// 11.0 (`lab://uplink` on a loaded CI runner read `bandwidth_cap`): a PUT's send ends
+    /// once its body is in the socket buffer, and the server reads the rest during what the
+    /// client times as the first byte. Each stream here moves 1 MiB at its own 8 MiB/s, but
+    /// the share that is buffered grows as fewer streams run, so the send alone reads as a
+    /// shared cap. An upload lasts until the first response byte: a per-stream rate.
+    #[test]
+    fn a_buffered_upload_is_read_until_its_first_response_byte() {
+        let (mut reqs, ops) = capped_link(true);
+        let per_stream_us = 125_000u64;
+        let mut i = 0;
+        for burst in 0..60 {
+            let streams = 1 + burst % 8;
+            for _ in 0..streams {
+                let q = &mut reqs[i];
+                q.send_us = per_stream_us * streams as u64 / 8;
+                q.ttfb_us = per_stream_us - q.send_us + 2_000;
+                q.total_us = q.send_us + q.ttfb_us;
+                i += 1;
+            }
+        }
+        let hs = fit(&reqs, &ops, (i64::MIN, i64::MAX), &FitInputs::default());
+        assert_ne!(selected(&hs).kind, HypothesisKind::BandwidthCap, "{hs:#?}");
     }
 
     /// 9.1 fitted the cap on response bodies only: a saturated uplink had no limit model.

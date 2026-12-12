@@ -67,8 +67,10 @@ async fn round_trip(op: &Operator) {
 #[test]
 fn every_generated_operator_compiles() {
     assert_eq!(builders(), 27);
-    // The reader of the operator that sets an HTTP client too (not built: it needs S3).
+    // The operators that set an HTTP client or limit its requests (not built: they need S3,
+    // and `memory` has no HTTP client).
     let _ = http_every_option::reader;
+    let _ = concurrent_limit_http::build_operator;
 }
 
 #[tokio::test]
@@ -79,7 +81,6 @@ async fn the_generated_layers_build_and_serve() {
         tail_cut::build_operator(),
         tail_cut_under_timeout::build_operator(),
         tail_cut_opendal_defaults::build_operator(),
-        concurrent_limit_http::build_operator(),
         concurrent_limit_operations::build_operator(),
         throttle::build_operator(),
         retry::build_operator(),
