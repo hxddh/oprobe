@@ -447,6 +447,11 @@ pub struct ProveOutput {
     #[serde(skip)]
     #[schemars(skip)]
     pub detail: bool,
+    /// The run's other provable findings, most confident first, as their prove commands: what
+    /// to prove after an inconclusive or worse result (not serialized).
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub others: Vec<(String, String)>,
 }
 
 impl ProveOutput {
@@ -767,7 +772,17 @@ impl CommandOutput for ProveOutput {
         // A change that was not proven better has no operator worth a profile (9.7: after
         // `worse`, `next` said to profile the worse operator): its trials are what is left.
         if !self.verdict.proven() {
-            return vec![NextStep::new("its trials", "oprobe show --list --all")];
+            // W1 (11.0): the next finding is worth a proof (10.1 offered only the trials).
+            let mut v: Vec<NextStep> = self
+                .others
+                .iter()
+                .take(1)
+                .map(|(code, cli)| {
+                    NextStep::new(format!("prove the {code} remedy instead"), cli.clone())
+                })
+                .collect();
+            v.push(NextStep::new("its trials", "oprobe show --list --all"));
+            return v;
         }
         // The run's own workload (preset, `-c`, `-d`, `--existing`, …) on the proven operator;
         // a result stored without it falls back to the operator and the change alone.
@@ -1765,9 +1780,12 @@ fn choose_change(run: &Run, req: &ProveRequest) -> Result<Change> {
                 })
             })?
         }
-        None => findings
-            .iter()
-            .find(|f| f.remedy.provable())
+        // The most confident provable finding; asked explicitly, a low-confidence one when
+        // there is nothing else.
+        None => crate::analysis::findings::proof_candidates(findings)
+            .first()
+            .copied()
+            .or_else(|| findings.iter().find(|f| f.remedy.provable()))
             .ok_or_else(|| {
                 OprobeError::new(
                     ErrorCode::UsageInvalidArgument,
@@ -3901,6 +3919,11 @@ async fn prove_run(
         notes: Vec::new(),
         lead: String::new(),
         settings: Vec::new(),
+        others: crate::analysis::findings::proof_candidates(&run.report.findings)
+            .into_iter()
+            .filter(|f| Some(&f.code) != change.finding.as_ref())
+            .filter_map(|f| Some((f.code.to_string(), f.remedy.next.clone()?)))
+            .collect(),
     };
     for note in notes {
         out.add_note(note);
@@ -4503,6 +4526,7 @@ mod tests {
         b.set("layers.concurrent_limit.http", "24").unwrap();
         ProveOutput {
             detail: false,
+            others: Vec::new(),
             schema: PROVE_SCHEMA.to_owned(),
             prove_id: "p".into(),
             run_id: "r".into(),
@@ -5572,6 +5596,17 @@ mod tests {
         let done = output(4, ProveVerdict::Improved).next();
         assert_eq!(done.len(), 2);
         assert!(done[0].cli.starts_with("oprobe run "), "{}", done[0].cli);
+    }
+
+    /// W1 (11.0): after an inconclusive proof, the run's next provable finding (10.1 offered
+    /// only the trials).
+    #[test]
+    fn an_inconclusive_proof_offers_the_next_finding() {
+        let mut out = output(12, ProveVerdict::Inconclusive);
+        out.others = vec![("errors".into(), "oprobe prove r errors".into())];
+        let next = out.next();
+        assert_eq!(next[0].cli, "oprobe prove r errors");
+        assert_eq!(next[1].cli, "oprobe show --list --all");
     }
 
     /// A run whose secret was given by value (`--set options.secret_access_key=…`) cannot be

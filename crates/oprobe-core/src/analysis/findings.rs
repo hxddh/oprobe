@@ -1533,6 +1533,10 @@ fn hung_requests(c: &Ctx, capped: Option<Direction>) -> Option<Finding> {
     })
 }
 
+/// The per-stream rate past which one stream is at link speed (1 GiB/s, a 10 Gb/s link):
+/// splitting a read that already streams this fast frees nothing.
+const LINK_STREAM_BYTES_PER_S: f64 = 1024.0 * 1024.0 * 1024.0;
+
 fn small_ranges(c: &Ctx, have_cap: bool) -> Option<Finding> {
     if !c.reads() {
         return None;
@@ -1666,6 +1670,12 @@ fn small_ranges(c: &Ctx, have_cap: bool) -> Option<Finding> {
             .collect();
         rates.sort_by(f64::total_cmp);
         let per_stream = super::stats::median(&rates);
+        // A stream already at link speed has nothing to gain from splitting (W1, 11.0):
+        // `lab://uplink`'s loopback reads ran at ~2 GB/s per stream, and 10.1 proposed
+        // splitting them ahead of the lab's real fault, its uploads.
+        if per_stream >= LINK_STREAM_BYTES_PER_S {
+            return None;
+        }
         return Some(Finding {
             code: "small_ranges".into(),
             severity: Severity::Warning,
@@ -2301,6 +2311,27 @@ pub(crate) fn derive(run: &Run) -> Vec<Finding> {
 /// workers already keep the service at its limit.
 pub(crate) fn proof_objective(code: &str) -> Option<&'static str> {
     matches!(code, "throttling" | "rate_limit").then_some("p99")
+}
+
+/// The finding to prove first (W1, 11.0): of those whose next command proves a remedy, the
+/// most confident, in rank order within one confidence. A low-confidence finding is a lead,
+/// not something to spend a proof on: 10.1's `run --prove` took the first provable finding
+/// whatever its confidence, and on `lab://noisy` spent 12 pairs (71 s) proving a
+/// low-confidence `throttling` before the high-confidence `errors`.
+pub(crate) fn proof_candidates(findings: &[Finding]) -> Vec<&Finding> {
+    let mut v: Vec<&Finding> = findings
+        .iter()
+        .filter(|f| {
+            f.confidence > Confidence::Low
+                && f.remedy
+                    .next
+                    .as_deref()
+                    .is_some_and(|n| n.starts_with("oprobe prove"))
+        })
+        .collect();
+    // Stable: rank order within one confidence.
+    v.sort_by(|a, b| b.confidence.cmp(&a.confidence));
+    v
 }
 
 /// The next command of a finding: `oprobe prove RUN CODE` (with the objective it is proved
@@ -2975,6 +3006,36 @@ pub(crate) mod tests {
             assert!(!codes.contains(&"invalid_run"), "{codes:?}");
             assert_eq!(codes.contains(&"client_bound"), saturated, "{codes:?}");
         }
+    }
+
+    /// W1 (11.0): the proof goes to the most confident provable finding, never a low one.
+    #[test]
+    fn the_finding_to_prove_is_the_most_confident_provable_one() {
+        let f = |code: &str, c: Confidence, prove: bool| {
+            let mut f = Finding {
+                code: code.into(),
+                confidence: c,
+                ..Default::default()
+            };
+            f.remedy.next = Some(if prove {
+                format!("oprobe prove r {code}")
+            } else {
+                "oprobe show r --detail".into()
+            });
+            f
+        };
+        let fs = vec![
+            f("throttling", Confidence::Low, true),
+            f("key_limit", Confidence::High, false),
+            f("small_ranges", Confidence::Medium, true),
+            f("errors", Confidence::High, true),
+        ];
+        let c: Vec<&str> = proof_candidates(&fs)
+            .iter()
+            .map(|f| f.code.as_str())
+            .collect();
+        assert_eq!(c, ["errors", "small_ranges"]);
+        assert!(proof_candidates(&fs[..1]).is_empty());
     }
 
     /// W4 (11.0): a lagging scheduler with an idle CPU is not "the client process set the

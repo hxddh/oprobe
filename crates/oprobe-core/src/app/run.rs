@@ -244,8 +244,8 @@ pub struct RunSet {
 }
 
 impl RunSet {
-    /// What `run --prove` proves: the run's id and its first finding whose remedy a prove
-    /// can A/B test (the one the run's `next` names). `None` for several runs, a run a
+    /// What `run --prove` proves: the run's id and its most confident finding whose remedy a
+    /// prove can A/B test, never a low-confidence one (the one the run's `next` names). `None` for several runs, a run a
     /// budget cut short, or a run with no such finding.
     pub fn provable(&self) -> Option<(String, String)> {
         let [one] = self.runs.as_slice() else {
@@ -254,15 +254,8 @@ impl RunSet {
         if self.error.is_some() || one.breach.is_some() {
             return None;
         }
-        one.report
-            .findings
-            .iter()
-            .find(|f| {
-                f.remedy
-                    .next
-                    .as_deref()
-                    .is_some_and(|n| n.starts_with("oprobe prove"))
-            })
+        crate::analysis::findings::proof_candidates(&one.report.findings)
+            .first()
             .map(|f| (one.run_id.clone(), f.code.to_string()))
     }
 
