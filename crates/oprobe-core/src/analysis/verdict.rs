@@ -98,6 +98,27 @@ pub(crate) fn log_ratio(a: &[f64], b: &[f64], paired: bool, floor_sd: f64) -> In
 }
 
 /// The relative change of a log ratio `d` with half-width `h`.
+/// `i` (a fixed-sample interval of `pairs` paired differences, [`log_ratio`]) widened to the
+/// sequential boundary of a proof planned for `max_pairs` (W2, 11.0): a metric watched at
+/// every pair, and acted on when its interval excludes no change, needs the boundary the
+/// objective uses, or "sample until significant" multiplies its error rate.
+pub(crate) fn sequential(i: Interval, pairs: usize, max_pairs: usize) -> Interval {
+    if pairs < 2 {
+        return i;
+    }
+    let factor = (critical(max_pairs, pairs) / t975((pairs - 1) as f64)).max(1.0);
+    let d = (1.0 + i.estimate).ln();
+    let (lo, hi) = ((1.0 + i.low).ln(), (1.0 + i.high).ln());
+    if !(d.is_finite() && lo.is_finite() && hi.is_finite()) {
+        return i;
+    }
+    Interval {
+        estimate: i.estimate,
+        low: (d - (d - lo) * factor).exp() - 1.0,
+        high: (d + (hi - d) * factor).exp() - 1.0,
+    }
+}
+
 fn interval(d: f64, h: f64) -> Interval {
     Interval {
         estimate: d.exp() - 1.0,

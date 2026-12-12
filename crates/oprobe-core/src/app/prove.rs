@@ -2981,6 +2981,7 @@ fn secondary(
     a: &[&ProveTrial],
     b: &[&ProveTrial],
     candidate_first: &[bool],
+    max_pairs: usize,
 ) -> Vec<SecondaryMetric> {
     let mut v = Vec::new();
     let positive = |metric: &str, f: fn(&ProveTrial) -> f64, resolution: f64| {
@@ -2990,11 +2991,16 @@ fn secondary(
             metric: metric.to_owned(),
             baseline: mean(a, f),
             candidate: mean(b, f),
-            change: log_ratio(
-                &va,
-                &vb,
-                true,
-                noise_floor_of_pairs(&va, &vb, candidate_first, resolution),
+            // Sequential, like the objective's: the proof watches it at every pair (W2).
+            change: crate::analysis::verdict::sequential(
+                log_ratio(
+                    &va,
+                    &vb,
+                    true,
+                    noise_floor_of_pairs(&va, &vb, candidate_first, resolution),
+                ),
+                va.len(),
+                max_pairs,
             ),
         }
     };
@@ -3410,7 +3416,13 @@ fn decide(
     notes.extend(throttle_note);
     let (verdict, error_note) = error_gate(verdict, &a_ran, &b_ran, max_error);
     notes.extend(error_note);
-    let secondary = secondary(obj, &a_trials, &b_trials, &pair_orders(trials, pairs));
+    let secondary = secondary(
+        obj,
+        &a_trials,
+        &b_trials,
+        &pair_orders(trials, pairs),
+        max_pairs,
+    );
     let (verdict, trade_off_note) = trade_off_gate(verdict, obj, &secondary);
     notes.extend(trade_off_note);
     if ab.ran_on {
@@ -3541,7 +3553,13 @@ async fn ab_step(
                 paired(&t.out, TrialKind::Baseline, n),
                 paired(&t.out, TrialKind::Candidate, n),
             );
-            let so_far = secondary(obj, &a_so_far, &b_so_far, &pair_orders(&t.out, n));
+            let so_far = secondary(
+                obj,
+                &a_so_far,
+                &b_so_far,
+                &pair_orders(&t.out, n),
+                max_pairs,
+            );
             if counterpart_open(obj, &so_far) {
                 decision = AbDecision::Continue;
                 ran_on = true;
@@ -4113,6 +4131,60 @@ mod tests {
         assert_eq!(v, ProveVerdict::Inconclusive);
     }
 
+    /// W2 (11.0): the trade-off gate keeps its error rate while the proof runs on for it. With
+    /// goodput truly unchanged and 10 % noise per pair, the rule "run on while goodput leans
+    /// worse undecided, then gate" relabelled an improvement `trade_off` in ~6 % of proofs
+    /// with 10.1's fixed-sample interval (the design rate is 2.5 %, one-sided). The secondary
+    /// interval is now sequential, like the objective's.
+    #[test]
+    fn the_trade_off_gate_keeps_its_error_rate_when_the_proof_runs_on() {
+        // A small deterministic generator (normal by Box–Muller).
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut uniform = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut normal = move || {
+            let (u, v) = (uniform().max(1e-12), uniform());
+            (-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos()
+        };
+        let (max_pairs, sims, noise) = (12usize, 4000, 0.10);
+        let mut false_trade_offs = 0;
+        for _ in 0..sims {
+            let mut a = Vec::new();
+            let mut b = Vec::new();
+            for pair in 0..max_pairs as u64 {
+                let mk = |kind, g: f64| ProveTrial {
+                    kind,
+                    pair: Some(pair),
+                    ops_count: 100_000,
+                    ..trial(g, 10.0, true)
+                };
+                a.push(mk(TrialKind::Baseline, 100.0));
+                b.push(mk(TrialKind::Candidate, 100.0 * (noise * normal()).exp()));
+            }
+            let orders = vec![false; max_pairs];
+            // The objective decided at the third pair; the proof runs on while goodput leans
+            // worse undecided.
+            let mut k = 3;
+            let sec = loop {
+                let (ra, rb): (Vec<&ProveTrial>, Vec<&ProveTrial>) =
+                    (a[..k].iter().collect(), b[..k].iter().collect());
+                let sec = secondary(ProveObjective::P99, &ra, &rb, &orders[..k], max_pairs);
+                if k == max_pairs || !counterpart_open(ProveObjective::P99, &sec) {
+                    break sec;
+                }
+                k += 1;
+            };
+            let (v, _) = trade_off_gate(ProveVerdict::Improved, ProveObjective::P99, &sec);
+            false_trade_offs += usize::from(v == ProveVerdict::TradeOff);
+        }
+        let rate = false_trade_offs as f64 / sims as f64;
+        assert!(rate <= 0.03, "false trade-off rate {rate}");
+    }
+
     fn trial(v: f64, p99: f64, feasible: bool) -> ProveTrial {
         ProveTrial {
             kind: TrialKind::Sizing,
@@ -4375,14 +4447,14 @@ mod tests {
         let a = [mk(Baseline, 0, 100, 1000), mk(Baseline, 1, 102, 1010)];
         let b = [mk(Candidate, 0, 200, 3000), mk(Candidate, 1, 204, 3030)];
         let (a, b): (Vec<&ProveTrial>, Vec<&ProveTrial>) = (a.iter().collect(), b.iter().collect());
-        let sec = secondary(ProveObjective::P99, &a, &b, &[false, true]);
+        let sec = secondary(ProveObjective::P99, &a, &b, &[false, true], 2);
         let get = |m: &str| sec.iter().find(|x| x.metric == m).unwrap().change.estimate;
         assert!((get("requests_per_op") - 1.0).abs() < 1e-9);
         assert!((get("backend_bytes_per_logical_byte") - 2.0).abs() < 1e-9);
         // Results of 9.3 carry no bytes: no bytes row, rather than a made-up one.
         let old = [trial(300.0, 50.0, true)];
         let old: Vec<&ProveTrial> = old.iter().collect();
-        let sec = secondary(ProveObjective::P99, &old, &old, &[false]);
+        let sec = secondary(ProveObjective::P99, &old, &old, &[false], 1);
         assert!(
             sec.iter()
                 .all(|x| x.metric != "backend_bytes_per_logical_byte")
@@ -5145,7 +5217,7 @@ mod tests {
         let a = paired(&trials, TrialKind::Baseline, 2);
         let b = paired(&trials, TrialKind::Candidate, 2);
         assert_eq!((a.len(), b.len()), (2, 2));
-        let sec = secondary(ProveObjective::Goodput, &a, &b, &pair_orders(&trials, 2));
+        let sec = secondary(ProveObjective::Goodput, &a, &b, &pair_orders(&trials, 2), 2);
         let thr = sec
             .iter()
             .find(|m| m.metric == "throttled_request_ratio")
@@ -5478,13 +5550,15 @@ mod tests {
         let p99 = |ts: &[&ProveTrial]| ts.iter().map(|t| t.p99_ms).collect::<Vec<_>>();
         let orders = [false, true, true, false];
         assert!(noise_floor_of_pairs(&p99(&a), &p99(&b), &orders, 0.0) > 0.05);
-        let sec = secondary(ProveObjective::P99, &a, &b, &orders);
+        let sec = secondary(ProveObjective::P99, &a, &b, &orders, orders.len());
         let goodput = sec
             .iter()
             .find(|m| m.metric == "goodput_ops_per_s")
             .unwrap();
+        // Its own spread, at the sequential boundary of four pairs (W2: ±6.6 %), far from the
+        // objective's floor that printed [−17 %, +20 %].
         assert!(
-            goodput.change.low > -0.05 && goodput.change.high < 0.05,
+            goodput.change.low > -0.08 && goodput.change.high < 0.08,
             "{goodput:?}"
         );
         assert!(goodput.change.low < 0.0 && goodput.change.high > 0.0);
@@ -5492,7 +5566,7 @@ mod tests {
         // pairs' ratios are steady (every candidate ≈ 96 % faster) although each arm swings
         // by half: paired, the interval is narrow, and still wider than the goodput's (on the
         // log ratio: near −96 % the relative scale compresses every width).
-        let sec = secondary(ProveObjective::Goodput, &a, &b, &orders);
+        let sec = secondary(ProveObjective::Goodput, &a, &b, &orders, orders.len());
         let p99 = sec.iter().find(|m| m.metric == "p99_ms").unwrap();
         let width = |i: &Interval| i.high.ln_1p() - i.low.ln_1p();
         assert!(
