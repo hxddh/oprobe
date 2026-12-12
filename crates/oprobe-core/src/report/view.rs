@@ -3551,7 +3551,9 @@ mod tests {
 
     #[test]
     fn a_comparison_says_whether_the_service_or_the_layers_differ() {
-        let a = crate::report::fixture::report();
+        let mut a = crate::report::fixture::report();
+        // An HTTP service: `memory` has no HTTP limit to set (W10).
+        a.spec.profile.operator.url = "s3://bucket/p".into();
         let mut b = a.clone();
         b.spec.profile.operator.url = "r2://other/prefix".into();
         let mut c = a.clone();

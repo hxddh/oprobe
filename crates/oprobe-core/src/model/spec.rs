@@ -913,7 +913,10 @@ mod tests {
         assert_eq!(o.operator["http.version"], "h2");
         assert_eq!(o.operator["layers.concurrent_limit.http"], "4");
         assert_eq!(o.operator["read.concurrent"], "3");
-        let s = RunSpec::default().with(&o);
+        // An HTTP service (`memory`, the default, has no HTTP client: W10).
+        let mut http = RunSpec::default();
+        http.profile.operator.url = "s3://bucket".into();
+        let s = http.with(&o);
         let op = &s.profile.operator;
         assert_eq!(op.layers.cache.as_ref().unwrap().memory, ByteSize::mib(128));
         assert_eq!(op.http_limit(), Some(4));

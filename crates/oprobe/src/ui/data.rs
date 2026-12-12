@@ -895,7 +895,7 @@ mod tests {
 
     #[test]
     fn every_field_reads_and_writes_back() {
-        let base = OperatorSpec::from_url("memory://");
+        let base = OperatorSpec::from_url("s3://bucket");
         for (_, fields) in sections() {
             for fd in fields {
                 let v = value_of(&base, fd.path);

@@ -59,11 +59,30 @@ fn y_scale(h: &Heat) -> Scale {
     Scale::log(lo, hi.max(lo * 10.0))
 }
 
-/// A cell's opacity for `n` operations when the fullest cell holds `max` (log scale, so one
-/// operation still shows).
-pub fn cell_alpha(n: u64, max: u64) -> f32 {
+/// How far a cell of `n` operations goes from the ground to the series colour when the fullest
+/// cell holds `max` (log scale, from 0.3 so that one operation still shows).
+pub fn cell_ramp(n: u64, max: u64) -> f32 {
     let lmax = (max.max(1) as f32).ln_1p();
-    0.15 + 0.85 * ((n as f32).ln_1p() / lmax).min(1.0)
+    0.3 + 0.7 * ((n as f32).ln_1p() / lmax).min(1.0)
+}
+
+/// The colour of a cell of `n` operations: opaque, its count a lightness (and saturation)
+/// between the `ground` and the series colour `base` (W13, 11.0). A translucent cell is a
+/// sparse wash of dots on a terminal, which a thin row misses.
+pub fn cell_fill(n: u64, max: u64, base: Hsla, ground: Hsla) -> Hsla {
+    let k = cell_ramp(n, max);
+    Hsla {
+        h: base.h,
+        s: ground.s + (base.s - ground.s) * k,
+        l: ground.l + (base.l - ground.l) * k,
+        a: 1.0,
+    }
+}
+
+/// The least a cell is drawn (width, height): half a cell of text on a terminal (a cell is 8
+/// by 16 points there), so a thin row is a half block, not a dot that comes and goes.
+pub fn min_cell(terminal: bool) -> (f32, f32) {
+    if terminal { (4.0, 8.0) } else { (1.0, 1.0) }
 }
 
 fn area(h: &Heat, w: f32, hh: f32) -> (f32, f32, f32, f32) {
@@ -77,6 +96,8 @@ fn paint_heat(h: &Heat, w: f32, hh: f32) -> Painter {
     let f = frame_for(&y, Unit::Ms.f(), hh);
     let (x0, x1, y0, y1) = (f.left, f.x1(w), f.y0(hh), f.top);
     let base = paint("series-a");
+    let ground = color(theme().background);
+    let (min_w, min_h) = min_cell(kit::in_terminal());
     let cw = (x1 - x0) * (h.bucket_s / x.max) as f32;
     let mut p = Painter::new();
     for (c, col) in h.counts.iter().enumerate() {
@@ -88,27 +109,17 @@ fn paint_heat(h: &Heat, w: f32, hh: f32) -> Painter {
             let hi = h.bounds_ms.get(r + 1).copied().unwrap_or(y.max);
             let py_lo = y0 - (y.norm(lo) as f32) * (y0 - y1);
             let py_hi = y0 - (y.norm(hi) as f32) * (y0 - y1);
-            p = p
-                .global_alpha(cell_alpha(*n, h.max))
-                .fill_color(base)
-                .fill_rect(
-                    x0 + c as f32 * cw,
-                    py_hi,
-                    cw.max(1.0),
-                    (py_lo - py_hi).max(1.0),
-                );
+            let height = (py_lo - py_hi).max(min_h);
+            p = p.fill_color(cell_fill(*n, h.max, base, ground)).fill_rect(
+                x0 + c as f32 * cw,
+                // A row raised to the least height grows about its middle.
+                (py_hi + py_lo - height) / 2.0,
+                cw.max(min_w),
+                height,
+            );
         }
     }
-    axes(
-        p.global_alpha(1.0),
-        f,
-        w,
-        hh,
-        &x,
-        &y,
-        Unit::Clock.f(),
-        Unit::Ms.f(),
-    )
+    axes(p, f, w, hh, &x, &y, Unit::Clock.f(), Unit::Ms.f())
 }
 
 /// The cell under canvas point `at`.
@@ -198,16 +209,20 @@ fn legend(h: &Heat) -> View {
         .child(
             canvas(move || {
                 let _ = theme();
-                let mut p = Painter::new().fill_color(paint("series-a"));
+                let (base, ground) = (paint("series-a"), color(theme().background));
+                let mut p = Painter::new();
                 for i in 0..12 {
                     let n = (lo as f64
                         * ((hi.max(1) as f64 / lo.max(1) as f64).powf(i as f64 / 11.0)))
                     .round() as u64;
-                    p = p
-                        .global_alpha(cell_alpha(n, hi))
-                        .fill_rect(i as f32 * 5.0, 1.0, 5.0, 8.0);
+                    p = p.fill_color(cell_fill(n, hi, base, ground)).fill_rect(
+                        i as f32 * 5.0,
+                        1.0,
+                        5.0,
+                        8.0,
+                    );
                 }
-                p.global_alpha(1.0)
+                p
             })
             .w(px(60.0))
             .h(px(10.0)),
@@ -406,6 +421,44 @@ pub fn heatmap(
 mod tests {
     use super::*;
 
+    /// W13 (11.0): a cell is opaque, its count a lightness between the ground and the series
+    /// colour. 10.1 drew it translucent, which a terminal draws as a sparse wash of dots that a
+    /// thin row misses: `lab://demo`'s straggler band, the `tail_stragglers` evidence, showed
+    /// in one column only.
+    #[test]
+    fn a_cell_is_opaque_and_its_count_is_a_lightness() {
+        let ground = Hsla {
+            h: 0.0,
+            s: 0.0,
+            l: 1.0,
+            a: 1.0,
+        };
+        let base = Hsla {
+            h: 0.6,
+            s: 0.7,
+            l: 0.45,
+            a: 1.0,
+        };
+        let (one, half, most) = (
+            cell_fill(1, 1000, base, ground),
+            cell_fill(30, 1000, base, ground),
+            cell_fill(1000, 1000, base, ground),
+        );
+        for c in [one, half, most] {
+            assert_eq!(c.a, 1.0, "{c:?}");
+        }
+        assert!(
+            one.l > half.l && half.l > most.l,
+            "{one:?} {half:?} {most:?}"
+        );
+        assert!((most.l - base.l).abs() < 1e-6);
+        // The fewest still stand off the ground.
+        assert!(ground.l - one.l >= 0.15, "{one:?}");
+        // On a terminal a cell is at least half a cell of text, so a thin row is a half block.
+        assert_eq!(min_cell(true), (4.0, 8.0));
+        assert_eq!(min_cell(false), (1.0, 1.0));
+    }
+
     #[test]
     fn a_cell_reads_its_bucket_and_row() {
         let h = Heat {
@@ -416,8 +469,8 @@ mod tests {
             span_s: 2.0,
             fine: false,
         };
-        assert!(cell_alpha(1, 5) < cell_alpha(5, 5));
-        assert!((cell_alpha(5, 5) - 1.0).abs() < 1e-6);
+        assert!(cell_ramp(1, 5) < cell_ramp(5, 5));
+        assert!((cell_ramp(5, 5) - 1.0).abs() < 1e-6);
         let area = (50.0, 390.0, 130.0, 6.0);
         let (x0, x1, y0, y1) = area;
         let y = y_scale(&h);

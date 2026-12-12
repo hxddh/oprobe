@@ -194,7 +194,7 @@ mod tests {
     #[test]
     fn every_field_is_settable_and_reads_back() {
         for f in FIELDS {
-            let mut s = OperatorSpec::from_url("memory://");
+            let mut s = OperatorSpec::from_url("s3://bucket");
             let v = match f.kind {
                 Layer | Switch => "on",
                 Count if f.path == "layers.tail_cut.percentile" => "95",

@@ -31,8 +31,11 @@ use crate::rows::TlsRow;
 pub enum TlsEvent {
     /// Traffic keys of this suite were installed.
     Cipher(CipherSuite),
-    /// A key share of this group was generated (a second one in TLS 1.3 = HelloRetryRequest).
+    /// A key share of this group was generated.
     KxStart(NamedGroup),
+    /// The ClientHello offers a key share of this group (one event per group, before the
+    /// shares start). A share started for a group not offered answers a HelloRetryRequest.
+    KxOffered(NamedGroup),
     /// The server certificate was verified (full handshake; resumption skips it).
     CertVerified,
 }
@@ -45,6 +48,11 @@ pub struct HandshakeMarks {
     pub cipher: Option<CipherSuite>,
     pub kx_starts: u8,
     pub last_group: Option<NamedGroup>,
+    /// The groups the ClientHello offered shares of (rustls ≥ 0.23.49 offers a post-quantum
+    /// and a classical one), at most four.
+    pub offered: [Option<NamedGroup>; 4],
+    /// A share was started for a group the ClientHello did not offer.
+    pub unoffered_start: bool,
     /// Group TLS 1.3 remembered for the server at the end of the handshake (`set_kx_hint`).
     pub final_group: Option<NamedGroup>,
     pub cert_verified: bool,
@@ -59,6 +67,14 @@ impl HandshakeMarks {
             TlsEvent::KxStart(g) => {
                 self.kx_starts = self.kx_starts.saturating_add(1);
                 self.last_group = Some(g);
+                if self.offered[0].is_some() && !self.offered.contains(&Some(g)) {
+                    self.unoffered_start = true;
+                }
+            }
+            TlsEvent::KxOffered(g) => {
+                if let Some(slot) = self.offered.iter_mut().find(|s| s.is_none()) {
+                    *slot = Some(g);
+                }
             }
             TlsEvent::CertVerified => self.cert_verified = true,
         }
@@ -71,9 +87,16 @@ impl HandshakeMarks {
             resumed: !self.cert_verified,
             version: version.to_owned(),
             cipher: self.cipher.map(suite_name),
-            // TLS 1.3 starts one key share for the ClientHello; a second one answers a
-            // HelloRetryRequest. (TLS 1.2's ECDHE share comes on top of the unused 1.3 one.)
-            hrr: tls13 && self.kx_starts >= 2,
+            // A HelloRetryRequest names a group the ClientHello sent no share of, so the
+            // client starts one more, of a group it did not offer. rustls 0.23.49 offers two
+            // shares (post-quantum and classical): 10.1's "a second start" read every
+            // handshake as a retry. Without the offer (a config not built here), the old rule.
+            hrr: tls13
+                && if self.offered[0].is_some() {
+                    self.unoffered_start
+                } else {
+                    self.kx_starts >= 2
+                },
             group: self.final_group.or(self.last_group).map(group_name),
         }
     }
@@ -258,6 +281,46 @@ pub fn observed_provider(base: &CryptoProvider, hook: TlsHook) -> Arc<CryptoProv
     let p = Arc::new(p);
     c.push((hook as usize, p.clone()));
     p
+}
+
+/// rustls' default key-share choice, reporting the groups it offers to `hook`. Built once per
+/// hook (`'static`, like rustls' own selector).
+pub fn observed_selector(hook: TlsHook) -> &'static dyn rustls::client::KeyShareSelector {
+    type Built = std::sync::Mutex<Vec<(usize, &'static ObservedSelector)>>;
+    static CACHE: OnceLock<Built> = OnceLock::new();
+    let mut c = CACHE
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some((_, s)) = c.iter().find(|(h, _)| *h == hook as usize) {
+        return *s;
+    }
+    let s: &'static ObservedSelector = Box::leak(Box::new(ObservedSelector { hook }));
+    c.push((hook as usize, s));
+    s
+}
+
+/// See [`observed_selector`].
+#[derive(Debug)]
+pub struct ObservedSelector {
+    hook: TlsHook,
+}
+
+impl rustls::client::KeyShareSelector for ObservedSelector {
+    fn select_key_shares(
+        &self,
+        hint: Option<usize>,
+        supported: &[&'static dyn SupportedKxGroup],
+    ) -> rustls::client::KeyShareSelection {
+        let sel = rustls::client::PostQuantumAndClassical.select_key_shares(hint, supported);
+        for (i, g) in supported.iter().enumerate() {
+            // `with` adds nothing to a selection that holds `i` already.
+            if sel.with(i) == sel {
+                (self.hook)(TlsEvent::KxOffered(g.name()));
+            }
+        }
+        sel
+    }
 }
 
 /// A certificate verifier that reports full handshakes to `hook`.
@@ -470,6 +533,30 @@ fn parse_cert(der: &[u8]) -> CertInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// W3 (11.0): rustls 0.23.49 offers a post-quantum and a classical share; both start, and
+    /// that is no HelloRetryRequest. A share of a group not offered is one.
+    #[test]
+    fn two_offered_shares_are_no_hello_retry_but_an_unoffered_one_is() {
+        let mut m = HandshakeMarks::default();
+        for e in [
+            TlsEvent::KxOffered(NamedGroup::X25519MLKEM768),
+            TlsEvent::KxOffered(NamedGroup::secp384r1),
+            TlsEvent::KxStart(NamedGroup::X25519MLKEM768),
+            TlsEvent::KxStart(NamedGroup::secp384r1),
+        ] {
+            m.apply(e);
+        }
+        assert!(!m.row("TLS1.3").hrr);
+        m.apply(TlsEvent::KxStart(NamedGroup::secp256r1));
+        assert!(m.row("TLS1.3").hrr);
+        // Without the offer: the old rule.
+        let mut m = HandshakeMarks::default();
+        m.apply(TlsEvent::KxStart(NamedGroup::X25519));
+        assert!(!m.row("TLS1.3").hrr);
+        m.apply(TlsEvent::KxStart(NamedGroup::secp256r1));
+        assert!(m.row("TLS1.3").hrr);
+    }
 
     #[test]
     fn civil_dates() {

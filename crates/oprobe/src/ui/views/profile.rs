@@ -183,15 +183,17 @@ fn trust_notice(m: &ProfileModel) -> Option<View> {
     }
     let mut lines = Vec::new();
     if t.client_saturated {
-        lines.push(fill(
-            "trust.saturated",
-            &[
-                &t.cpu_ratio.map(fmt::ratio).unwrap_or_else(|| "—".into()),
-                &t.sched_lag_p99_ms
-                    .map(fmt::dur_ms)
-                    .unwrap_or_else(|| "—".into()),
-            ],
-        ));
+        let cpu = t.cpu_ratio.map(fmt::ratio).unwrap_or_else(|| "—".into());
+        let lag = t
+            .sched_lag_p99_ms
+            .map(fmt::dur_ms)
+            .unwrap_or_else(|| "—".into());
+        // W4 (11.0): a lagging scheduler with CPU to spare is not saturation.
+        if t.cpu_ratio.is_some_and(|c| c < 0.85) {
+            lines.push(fill("trust.lagged", &[&lag, &cpu]));
+        } else {
+            lines.push(fill("trust.saturated", &[&cpu, &lag]));
+        }
     }
     if let Some(p) = &t.partial {
         lines.push(fill("trust.partial", &[p]));

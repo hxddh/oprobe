@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Docs
+
+- `docs/design/v11-plan.md`: the plan of 11.0, one release (wrong results to
+  fix first, dependencies, charts, the app's speed and native conventions, the major's debt).
+
 ## v10.1.0 — 2026-12-10
 
 ### Added

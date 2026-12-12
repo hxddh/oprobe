@@ -1118,7 +1118,7 @@ impl RunFileWriter {
     /// (`report.timeline`): an interval that would take the room the report needs is left
     /// out, never the report.
     pub(crate) fn write_interval(&mut self, i: &IntervalBlock) -> Result<()> {
-        let payload = serde_json::to_vec(i)?;
+        let payload = super::finite_json(i)?;
         if 5 + payload.len() as u64 > self.room() {
             return Ok(());
         }
@@ -1133,7 +1133,7 @@ impl RunFileWriter {
 
     /// Write the report, close the stream and move the file into place.
     pub(crate) fn finish(mut self, report: &Report) -> Result<PathBuf> {
-        self.frame(KIND_REPORT, &serde_json::to_vec(report)?)?;
+        self.frame(KIND_REPORT, &report_json(report)?)?;
         let enc = self.enc.take().context("run file already finished")?;
         let mut w = enc.finish()?;
         w.flush()?;
@@ -1788,6 +1788,11 @@ fn read_run_within(r: impl Read, limits: Limits) -> Result<Run> {
     })
 }
 
+/// The report block's JSON: every value reads back ([`super::finite_json`]).
+pub(crate) fn report_json(report: &Report) -> Result<Vec<u8>> {
+    super::finite_json(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2409,6 +2414,25 @@ mod tests {
         let b = refused(&bytes);
         assert!(b.message.contains("entries in one column"), "{}", b.message);
         assert!(b.hint.unwrap().contains("damaged or truncated"));
+    }
+
+    /// W7 (11.0): a value no arithmetic could give (NaN, infinity) never makes a stored run
+    /// unreadable. JSON has no NaN: serde_json writes `null`, which no `f64` reads back, and
+    /// 10.1 listed such a run as damaged.
+    #[test]
+    fn a_report_with_a_value_that_is_not_a_number_reads_back() {
+        let mut run = crate::report::fixture::run();
+        run.report.workload.duration_s = f64::NAN;
+        run.report.workload.warmup_s = f64::INFINITY;
+        let header = header_json();
+        let body = report_json(&run.report).unwrap();
+        let bytes = stream(&[
+            (KIND_HEADER, header.len() as u32, &header[..]),
+            (KIND_REPORT, body.len() as u32, &body[..]),
+        ]);
+        let back = read_run(&bytes[..]).unwrap().report;
+        assert_eq!(back.workload.duration_s, 0.0);
+        assert_eq!(back.workload.warmup_s, 0.0);
     }
 
     /// The report block is parsed into its type; one of another report version says so.

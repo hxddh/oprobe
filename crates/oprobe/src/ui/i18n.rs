@@ -245,6 +245,10 @@ static EN: &[(&str, &str)] = &[
         "trust.saturated",
         "The client was saturated (CPU {} · scheduling lag p99 {}): server time may include the client's own delay.",
     ),
+    (
+        "trust.lagged",
+        "The client's scheduler lagged (p99 {}) while its CPU had room ({}): something held its threads, and the latencies include that wait.",
+    ),
     ("trust.partial", "The run is partial: {}."),
     ("trust.missed", "{} of the open-loop arrivals started late."),
     (
@@ -1172,6 +1176,10 @@ static ZH: &[(&str, &str)] = &[
     (
         "trust.saturated",
         "客户端已饱和（CPU {} · 调度延迟 p99 {}）：服务端耗时里可能混入了客户端自身的延迟。",
+    ),
+    (
+        "trust.lagged",
+        "客户端调度滞后（p99 {}），而 CPU 尚有余量（{}）：有东西占住了它的线程，延迟里包含这段等待。",
     ),
     ("trust.partial", "这是一次不完整的运行：{}。"),
     ("trust.missed", "开环负载中有 {} 的请求未能按时发起。"),

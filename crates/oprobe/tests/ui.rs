@@ -1505,16 +1505,31 @@ fn particular(operator: &str) -> RunRequest {
             warmup: Some("0s".into()),
             ..Default::default()
         },
-        set: [
+        set: particular_sets(operator)
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect(),
+        ..Default::default()
+    }
+}
+
+/// The operator values of [`particular`]: `memory://` has no HTTP client, so no `http.*` and
+/// an operations limit (W10, 11.0: it refuses the HTTP paths).
+fn particular_sets(operator: &str) -> &'static [&'static str] {
+    if operator.starts_with("memory:") {
+        &[
+            "layers.retry.max_times=5",
+            "layers.concurrent_limit.operations=12",
+            "read.gap=64KiB",
+        ]
+    } else {
+        &[
             "http.version=h1",
             "http.keep_alive=false",
             "layers.retry.max_times=5",
             "layers.concurrent_limit.http=12",
             "read.gap=64KiB",
         ]
-        .map(str::to_owned)
-        .to_vec(),
-        ..Default::default()
     }
 }
 
@@ -1607,13 +1622,7 @@ fn run_again_on_a_real_target_keeps_what_the_form_has_no_field_for() {
         .find(|t| t.starts_with("oprobe run memory://"))
         .unwrap()
         .to_owned();
-    for kept in [
-        "http.version=h1",
-        "http.keep_alive=false",
-        "layers.retry.max_times=5",
-        "layers.concurrent_limit.http=12",
-        "read.gap=64KiB",
-    ] {
+    for kept in particular_sets("memory://") {
         assert!(command.contains(&format!("--set {kept}")), "{command}");
     }
     for gone in [

@@ -447,6 +447,11 @@ pub struct ProveOutput {
     #[serde(skip)]
     #[schemars(skip)]
     pub detail: bool,
+    /// The run's other provable findings, in rank order, as their prove commands: what
+    /// to prove after an inconclusive or worse result (not serialized).
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub others: Vec<(String, String)>,
 }
 
 impl ProveOutput {
@@ -767,7 +772,17 @@ impl CommandOutput for ProveOutput {
         // A change that was not proven better has no operator worth a profile (9.7: after
         // `worse`, `next` said to profile the worse operator): its trials are what is left.
         if !self.verdict.proven() {
-            return vec![NextStep::new("its trials", "oprobe show --list --all")];
+            // W1 (11.0): the next finding is worth a proof (10.1 offered only the trials).
+            let mut v: Vec<NextStep> = self
+                .others
+                .iter()
+                .take(1)
+                .map(|(code, cli)| {
+                    NextStep::new(format!("prove the {code} remedy instead"), cli.clone())
+                })
+                .collect();
+            v.push(NextStep::new("its trials", "oprobe show --list --all"));
+            return v;
         }
         // The run's own workload (preset, `-c`, `-d`, `--existing`, …) on the proven operator;
         // a result stored without it falls back to the operator and the change alone.
@@ -933,10 +948,19 @@ impl BaseTiming {
         )
     }
 
-    /// The wall time of a trial of `warmup_s` and `window_s`; `model_overhead_s` is the plan's
-    /// own guess of the time around them, used when the run does not say.
-    fn trial_s(&self, warmup_s: f64, window_s: f64, model_overhead_s: f64) -> f64 {
-        warmup_s + window_s + self.tail_s + self.overhead_s.unwrap_or(model_overhead_s)
+    /// The wall time of a trial of `warmup_s` and `window_s`. A trial stops at its window
+    /// (its operations still in flight are censored), so the run's retry tail is not its own.
+    /// One that reads the prove's `shared` dataset adds only opening its session and saving
+    /// ([`TRIAL_OVERHEAD_S`], W12: 10.1 charged it the run's dataset, analysis and saving,
+    /// 2–3× too long); one with its own dataset adds what the run spent around its window,
+    /// or `model_overhead_s`, the plan's guess, when the run does not say.
+    fn trial_s(&self, warmup_s: f64, window_s: f64, model_overhead_s: f64, shared: bool) -> f64 {
+        let around = if shared {
+            TRIAL_OVERHEAD_S
+        } else {
+            self.overhead_s.unwrap_or(model_overhead_s)
+        };
+        warmup_s + window_s + around
     }
 }
 
@@ -1765,9 +1789,12 @@ fn choose_change(run: &Run, req: &ProveRequest) -> Result<Change> {
                 })
             })?
         }
-        None => findings
-            .iter()
-            .find(|f| f.remedy.provable())
+        // The first provable finding, a low-confidence lead only when there is nothing else;
+        // asked explicitly, any provable one.
+        None => crate::analysis::findings::proof_candidates(findings)
+            .first()
+            .copied()
+            .or_else(|| findings.iter().find(|f| f.remedy.provable()))
             .ok_or_else(|| {
                 OprobeError::new(
                     ErrorCode::UsageInvalidArgument,
@@ -2121,7 +2148,10 @@ impl Trials<'_> {
         p.name = Some(format!("prove {} {}", self.prove_id, kind_label(kind)));
         p.validate()?;
         let rails = super::run::rails(self.ctx, &p, &self.safety)?;
+        let fresh = self.shared.fresh();
         let dataset_root = self.shared.root_for(self.ctx, &p, rails.read_only);
+        // The trial that generates the shared dataset is no measure of the others.
+        let generates = fresh && dataset_root.is_some();
         let output = OutputOptions::default();
         let started = Instant::now();
         let m = super::measure::measure(
@@ -2145,10 +2175,12 @@ impl Trials<'_> {
             return Err(OprobeError::new(ErrorCode::RunInterrupted, "prove interrupted").into());
         }
         let elapsed = started.elapsed();
-        if cold_tail_cut {
-            self.per_cold_tail_cut.observe(elapsed);
-        } else {
-            self.per_trial[arm(kind)].observe(elapsed);
+        if !generates {
+            if cold_tail_cut {
+                self.per_cold_tail_cut.observe(elapsed);
+            } else {
+                self.per_trial[arm(kind)].observe(elapsed);
+            }
         }
         if m.run.report.summary.ops > 0
             && let Some((spec_key, layer)) = shared_tail_cut
@@ -2257,12 +2289,26 @@ impl SharedDataset {
         format!("{}{}/", crate::engine::cleanup::RUN_PREFIX, self.prove_id)
     }
 
+    /// Whether the trials of `p` share one dataset: not when it exists already or is kept, nor
+    /// on a read-only run.
+    fn shares(p: &Profile, read_only: bool) -> bool {
+        let ds = p.workload.effective_dataset();
+        !(read_only || !p.workload.cleanup || ds.existing_prefix.is_some() || ds.persist)
+    }
+
+    /// No trial has asked for the dataset yet: the next one that shares it generates it.
+    fn fresh(&self) -> bool {
+        self.held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none()
+    }
+
     /// The root a trial of `p` keeps its dataset under, or `None` when it keeps its own: an
     /// existing or persisted dataset, a read-only run, or no marker could be written (then a
     /// killed prove could not be swept).
     fn root_for(&self, ctx: &Ctx, p: &Profile, read_only: bool) -> Option<String> {
-        let ds = p.workload.effective_dataset();
-        if read_only || !p.workload.cleanup || ds.existing_prefix.is_some() || ds.persist {
+        if !Self::shares(p, read_only) {
             return None;
         }
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
@@ -2344,6 +2390,8 @@ fn knee(evals: &BTreeMap<u64, ProveTrial>, obj: ProveObjective) -> (u64, bool) {
         .iter()
         .filter(|(_, t)| t.feasible)
         .map(|(v, t)| (*v, obj.value(t)))
+        // A trial with no measurable objective (no window) is no candidate.
+        .filter(|(_, o)| o.is_finite())
         .collect();
     if let Some(best) = feasible
         .iter()
@@ -2961,6 +3009,7 @@ fn secondary(
     a: &[&ProveTrial],
     b: &[&ProveTrial],
     candidate_first: &[bool],
+    max_pairs: usize,
 ) -> Vec<SecondaryMetric> {
     let mut v = Vec::new();
     let positive = |metric: &str, f: fn(&ProveTrial) -> f64, resolution: f64| {
@@ -2970,11 +3019,16 @@ fn secondary(
             metric: metric.to_owned(),
             baseline: mean(a, f),
             candidate: mean(b, f),
-            change: log_ratio(
-                &va,
-                &vb,
-                true,
-                noise_floor_of_pairs(&va, &vb, candidate_first, resolution),
+            // Sequential, like the objective's: the proof watches it at every pair (W2).
+            change: crate::analysis::verdict::sequential(
+                log_ratio(
+                    &va,
+                    &vb,
+                    true,
+                    noise_floor_of_pairs(&va, &vb, candidate_first, resolution),
+                ),
+                va.len(),
+                max_pairs,
             ),
         }
     };
@@ -3390,7 +3444,13 @@ fn decide(
     notes.extend(throttle_note);
     let (verdict, error_note) = error_gate(verdict, &a_ran, &b_ran, max_error);
     notes.extend(error_note);
-    let secondary = secondary(obj, &a_trials, &b_trials, &pair_orders(trials, pairs));
+    let secondary = secondary(
+        obj,
+        &a_trials,
+        &b_trials,
+        &pair_orders(trials, pairs),
+        max_pairs,
+    );
     let (verdict, trade_off_note) = trade_off_gate(verdict, obj, &secondary);
     notes.extend(trade_off_note);
     if ab.ran_on {
@@ -3521,7 +3581,13 @@ async fn ab_step(
                 paired(&t.out, TrialKind::Baseline, n),
                 paired(&t.out, TrialKind::Candidate, n),
             );
-            let so_far = secondary(obj, &a_so_far, &b_so_far, &pair_orders(&t.out, n));
+            let so_far = secondary(
+                obj,
+                &a_so_far,
+                &b_so_far,
+                &pair_orders(&t.out, n),
+                max_pairs,
+            );
             if counterpart_open(obj, &so_far) {
                 decision = AbDecision::Continue;
                 ran_on = true;
@@ -3653,8 +3719,14 @@ async fn prove_run(
         // does not say.
         let timing = BaseTiming::of(run, short_warmup);
         let model_overhead_s = plan.eta_s - plan.warmup_s - plan.duration_s + TRIAL_OVERHEAD_S;
+        let shared = SharedDataset::shares(&base, rails.read_only);
         let trial_s = |warmup: Duration| {
-            timing.trial_s(warmup.as_secs_f64(), plan.duration_s, model_overhead_s)
+            timing.trial_s(
+                warmup.as_secs_f64(),
+                plan.duration_s,
+                model_overhead_s,
+                shared,
+            )
         };
         // A candidate that needs a long warmup takes longer on its first trial, then reuses
         // its warmed TailCutLayer across the remaining pairs.
@@ -3899,6 +3971,11 @@ async fn prove_run(
         notes: Vec::new(),
         lead: String::new(),
         settings: Vec::new(),
+        others: crate::analysis::findings::proof_candidates(&run.report.findings)
+            .into_iter()
+            .filter(|f| Some(&f.code) != change.finding.as_ref())
+            .filter_map(|f| Some((f.code.to_string(), f.remedy.next.clone()?)))
+            .collect(),
     };
     for note in notes {
         out.add_note(note);
@@ -4086,6 +4163,60 @@ mod tests {
         // Only an improvement becomes a trade-off.
         let (v, _) = trade_off_gate(ProveVerdict::Inconclusive, ProveObjective::P99, &lost);
         assert_eq!(v, ProveVerdict::Inconclusive);
+    }
+
+    /// W2 (11.0): the trade-off gate keeps its error rate while the proof runs on for it. With
+    /// goodput truly unchanged and 10 % noise per pair, the rule "run on while goodput leans
+    /// worse undecided, then gate" relabelled an improvement `trade_off` in ~6 % of proofs
+    /// with 10.1's fixed-sample interval (the design rate is 2.5 %, one-sided). The secondary
+    /// interval is now sequential, like the objective's.
+    #[test]
+    fn the_trade_off_gate_keeps_its_error_rate_when_the_proof_runs_on() {
+        // A small deterministic generator (normal by Box–Muller).
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut uniform = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut normal = move || {
+            let (u, v) = (uniform().max(1e-12), uniform());
+            (-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos()
+        };
+        let (max_pairs, sims, noise) = (12usize, 4000, 0.10);
+        let mut false_trade_offs = 0;
+        for _ in 0..sims {
+            let mut a = Vec::new();
+            let mut b = Vec::new();
+            for pair in 0..max_pairs as u64 {
+                let mk = |kind, g: f64| ProveTrial {
+                    kind,
+                    pair: Some(pair),
+                    ops_count: 100_000,
+                    ..trial(g, 10.0, true)
+                };
+                a.push(mk(TrialKind::Baseline, 100.0));
+                b.push(mk(TrialKind::Candidate, 100.0 * (noise * normal()).exp()));
+            }
+            let orders = vec![false; max_pairs];
+            // The objective decided at the third pair; the proof runs on while goodput leans
+            // worse undecided.
+            let mut k = 3;
+            let sec = loop {
+                let (ra, rb): (Vec<&ProveTrial>, Vec<&ProveTrial>) =
+                    (a[..k].iter().collect(), b[..k].iter().collect());
+                let sec = secondary(ProveObjective::P99, &ra, &rb, &orders[..k], max_pairs);
+                if k == max_pairs || !counterpart_open(ProveObjective::P99, &sec) {
+                    break sec;
+                }
+                k += 1;
+            };
+            let (v, _) = trade_off_gate(ProveVerdict::Improved, ProveObjective::P99, &sec);
+            false_trade_offs += usize::from(v == ProveVerdict::TradeOff);
+        }
+        let rate = false_trade_offs as f64 / sims as f64;
+        assert!(rate <= 0.03, "false trade-off rate {rate}");
     }
 
     fn trial(v: f64, p99: f64, feasible: bool) -> ProveTrial {
@@ -4350,14 +4481,14 @@ mod tests {
         let a = [mk(Baseline, 0, 100, 1000), mk(Baseline, 1, 102, 1010)];
         let b = [mk(Candidate, 0, 200, 3000), mk(Candidate, 1, 204, 3030)];
         let (a, b): (Vec<&ProveTrial>, Vec<&ProveTrial>) = (a.iter().collect(), b.iter().collect());
-        let sec = secondary(ProveObjective::P99, &a, &b, &[false, true]);
+        let sec = secondary(ProveObjective::P99, &a, &b, &[false, true], 2);
         let get = |m: &str| sec.iter().find(|x| x.metric == m).unwrap().change.estimate;
         assert!((get("requests_per_op") - 1.0).abs() < 1e-9);
         assert!((get("backend_bytes_per_logical_byte") - 2.0).abs() < 1e-9);
         // Results of 9.3 carry no bytes: no bytes row, rather than a made-up one.
         let old = [trial(300.0, 50.0, true)];
         let old: Vec<&ProveTrial> = old.iter().collect();
-        let sec = secondary(ProveObjective::P99, &old, &old, &[false]);
+        let sec = secondary(ProveObjective::P99, &old, &old, &[false], 1);
         assert!(
             sec.iter()
                 .all(|x| x.metric != "backend_bytes_per_logical_byte")
@@ -4501,6 +4632,7 @@ mod tests {
         b.set("layers.concurrent_limit.http", "24").unwrap();
         ProveOutput {
             detail: false,
+            others: Vec::new(),
             schema: PROVE_SCHEMA.to_owned(),
             prove_id: "p".into(),
             run_id: "r".into(),
@@ -5014,6 +5146,20 @@ mod tests {
         assert_eq!(free.unbudgeted_trials_max_count, None);
     }
 
+    /// W6 (11.0): a trial with no measurable objective (NaN goodput, no window) is not a
+    /// candidate; 10.1 panicked ("the best is within itself").
+    #[test]
+    fn the_knee_ignores_a_trial_without_a_measurable_objective() {
+        let mut e = BTreeMap::new();
+        e.insert(4, trial(400.0, 10.0, true));
+        e.insert(8, trial(f64::NAN, f64::NAN, true));
+        assert_eq!(knee(&e, ProveObjective::Goodput), (4, true));
+        assert_eq!(knee(&e, ProveObjective::P99), (4, true));
+        let mut e = BTreeMap::new();
+        e.insert(8, trial(f64::NAN, f64::NAN, true));
+        assert!(!knee(&e, ProveObjective::Goodput).1);
+    }
+
     #[test]
     fn the_knee_is_the_smallest_value_near_the_best() {
         let mut e = BTreeMap::new();
@@ -5105,7 +5251,7 @@ mod tests {
         let a = paired(&trials, TrialKind::Baseline, 2);
         let b = paired(&trials, TrialKind::Candidate, 2);
         assert_eq!((a.len(), b.len()), (2, 2));
-        let sec = secondary(ProveObjective::Goodput, &a, &b, &pair_orders(&trials, 2));
+        let sec = secondary(ProveObjective::Goodput, &a, &b, &pair_orders(&trials, 2), 2);
         let thr = sec
             .iter()
             .find(|m| m.metric == "throttled_request_ratio")
@@ -5204,10 +5350,10 @@ mod tests {
     }
 
     /// K3-2, the review's first case (`lab://hotkey`: "23–45 s" for a proof of 54 s): the
-    /// base run's operations kept retrying 2 s past its window and it was throttled, so every
-    /// trial drains as long and is followed by a cool-down. 9.2's model knew neither.
+    /// base run was throttled, so every trial is followed by a cool-down. 9.2's model did not
+    /// know. (Its retry tail is no trial's since trials stop at their window: W12.)
     #[test]
-    fn the_estimate_learns_the_retry_tail_and_the_cool_downs_from_the_base_run() {
+    fn the_estimate_learns_the_cool_downs_from_the_base_run() {
         let ms = Duration::from_millis;
         // A 10 s window after 1 s of warm-up; the last operation ended 12 s in; the run took
         // 15 s in all by its stamps (whole seconds: at least 14); throttled, no Retry-After.
@@ -5220,9 +5366,9 @@ mod tests {
                 cool_s: 0.6
             }
         );
-        // A trial: 0.3 s warm-up, 2 s window, the 2 s tail, 1 s around them.
-        let trial_s = base.trial_s(0.3, 2.0, 0.9);
-        assert!((trial_s - 5.3).abs() < 1e-9, "{trial_s}");
+        // A trial with its own dataset: 0.3 s warm-up, 2 s window, 1 s around them.
+        let trial_s = base.trial_s(0.3, 2.0, 0.9, false);
+        assert!((trial_s - 3.3).abs() < 1e-9, "{trial_s}");
         let times = TrialTimes {
             cool_s: base.cool_s,
             ..TrialTimes::even(trial_s)
@@ -5241,20 +5387,57 @@ mod tests {
         // Now: the least is three pairs with a cool-down after each baseline, the most six
         // pairs with one after every trial.
         assert!(
-            (e.eta_min_s - 3.0 * (2.0 * 5.3 + 0.6)).abs() < 1e-9,
+            (e.eta_min_s - 3.0 * (2.0 * 3.3 + 0.6)).abs() < 1e-9,
             "{e:?}"
         );
         assert!(
-            (e.eta_max_s - 6.0 * (2.0 * 5.3 + 1.2)).abs() < 1e-9,
+            (e.eta_max_s - 6.0 * (2.0 * 3.3 + 1.2)).abs() < 1e-9,
             "{e:?}"
         );
-        assert!(e.eta_min_s > old.eta_min_s * 1.5 && e.eta_max_s > old.eta_max_s * 1.5);
+        assert!(e.eta_min_s > old.eta_min_s && e.eta_max_s > old.eta_max_s);
         // A run that was not throttled owes no cool-down, and one with no tail has none.
         let calm = BaseTiming::learn(Some(11.0), 1.0, 10.0, 9.99, cool_down(0, 0, ms(300)));
         assert_eq!(
             (calm.tail_s, calm.cool_s, calm.overhead_s),
             (0.0, 0.0, Some(0.0))
         );
+    }
+
+    /// W12 (11.0): `lab://throttle`'s base run drained 4 s of retries past its window and
+    /// spent 5 s around it (saving, analysis); its trials stop at their window (censored) and
+    /// read one shared dataset, so each took ~1.5 s. 10.1 charged every trial both (10.3 s):
+    /// "ETA 1m 25s – 6m 2s" for a proof that took 17 s.
+    #[test]
+    fn a_trial_that_shares_the_dataset_is_its_warmup_window_and_half_a_second() {
+        let base = BaseTiming::learn(
+            Some(22.0),
+            2.0,
+            10.0,
+            14.04,
+            cool_down(400, 0, Duration::from_millis(300)),
+        );
+        let shared = base.trial_s(0.3, 1.0, 3.7, true);
+        assert!((shared - 1.8).abs() < 1e-9, "{shared}");
+        // A trial with its own dataset (persisted, kept) pays the run's overhead, not its tail.
+        let own = base.trial_s(0.3, 1.0, 3.7, false);
+        assert!(
+            (own - (1.3 + base.overhead_s.unwrap())).abs() < 1e-9,
+            "{own}"
+        );
+        let times = TrialTimes {
+            cool_s: base.cool_s,
+            ..TrialTimes::even(shared)
+        };
+        let e = ProofEstimate::new(
+            "oprobe prove r".into(),
+            vec![],
+            (8, 2),
+            (3, 12),
+            times,
+            None,
+        );
+        // The 17 s it took is within the estimate.
+        assert!(e.eta_min_s <= 17.0 && 17.0 <= e.eta_max_s, "{e:?}");
     }
 
     /// K3-2, the second case (a fast lab): 9.2's model charged every trial a dataset upload
@@ -5265,7 +5448,7 @@ mod tests {
         let budget = Some(Duration::from_secs(16));
         // The plan's model: 1.6 s around a 2.3 s trial.
         let model_overhead_s = 1.6;
-        let unlearned = BaseTiming::default().trial_s(0.3, 2.0, model_overhead_s);
+        let unlearned = BaseTiming::default().trial_s(0.3, 2.0, model_overhead_s, false);
         assert!((unlearned - 3.9).abs() < 1e-9);
         let old = ProofEstimate::new(
             "oprobe prove r".into(),
@@ -5278,7 +5461,7 @@ mod tests {
         assert_eq!(old.pairs_max_count, 2, "{old:?}");
         // The base run: 8.3 s of warm-up and window, 9 s between its stamps, nothing draining.
         let base = BaseTiming::learn(Some(9.0), 0.3, 8.0, 7.9, Duration::ZERO);
-        let trial_s = base.trial_s(0.3, 2.0, model_overhead_s);
+        let trial_s = base.trial_s(0.3, 2.0, model_overhead_s, false);
         assert!((trial_s - 2.3).abs() < 1e-9, "{trial_s}");
         let e = ProofEstimate::new(
             "oprobe prove r".into(),
@@ -5293,10 +5476,10 @@ mod tests {
         // A run that began and ended within one second (stamps 0 s apart) is still read.
         let short = BaseTiming::learn(Some(0.0), 0.0, 0.3, 0.3005, Duration::ZERO);
         assert_eq!(short.overhead_s, Some(0.0));
-        assert!((short.trial_s(0.1, 0.3, model_overhead_s) - 0.4005).abs() < 1e-9);
+        assert!((short.trial_s(0.1, 0.3, model_overhead_s, false) - 0.4).abs() < 1e-9);
         // Stamps that do not parse: the model stands in.
         let blind = BaseTiming::learn(None, 0.3, 8.0, 7.9, Duration::ZERO);
-        assert_eq!(blind.trial_s(0.3, 2.0, model_overhead_s), unlearned);
+        assert_eq!(blind.trial_s(0.3, 2.0, model_overhead_s, false), unlearned);
     }
 
     /// K3-2: the first trial of each kind replaces the estimate, in either direction; later
@@ -5438,13 +5621,15 @@ mod tests {
         let p99 = |ts: &[&ProveTrial]| ts.iter().map(|t| t.p99_ms).collect::<Vec<_>>();
         let orders = [false, true, true, false];
         assert!(noise_floor_of_pairs(&p99(&a), &p99(&b), &orders, 0.0) > 0.05);
-        let sec = secondary(ProveObjective::P99, &a, &b, &orders);
+        let sec = secondary(ProveObjective::P99, &a, &b, &orders, orders.len());
         let goodput = sec
             .iter()
             .find(|m| m.metric == "goodput_ops_per_s")
             .unwrap();
+        // Its own spread, at the sequential boundary of four pairs (W2: ±6.6 %), far from the
+        // objective's floor that printed [−17 %, +20 %].
         assert!(
-            goodput.change.low > -0.05 && goodput.change.high < 0.05,
+            goodput.change.low > -0.08 && goodput.change.high < 0.08,
             "{goodput:?}"
         );
         assert!(goodput.change.low < 0.0 && goodput.change.high > 0.0);
@@ -5452,7 +5637,7 @@ mod tests {
         // pairs' ratios are steady (every candidate ≈ 96 % faster) although each arm swings
         // by half: paired, the interval is narrow, and still wider than the goodput's (on the
         // log ratio: near −96 % the relative scale compresses every width).
-        let sec = secondary(ProveObjective::Goodput, &a, &b, &orders);
+        let sec = secondary(ProveObjective::Goodput, &a, &b, &orders, orders.len());
         let p99 = sec.iter().find(|m| m.metric == "p99_ms").unwrap();
         let width = |i: &Interval| i.high.ln_1p() - i.low.ln_1p();
         assert!(
@@ -5556,6 +5741,17 @@ mod tests {
         let done = output(4, ProveVerdict::Improved).next();
         assert_eq!(done.len(), 2);
         assert!(done[0].cli.starts_with("oprobe run "), "{}", done[0].cli);
+    }
+
+    /// W1 (11.0): after an inconclusive proof, the run's next provable finding (10.1 offered
+    /// only the trials).
+    #[test]
+    fn an_inconclusive_proof_offers_the_next_finding() {
+        let mut out = output(12, ProveVerdict::Inconclusive);
+        out.others = vec![("errors".into(), "oprobe prove r errors".into())];
+        let next = out.next();
+        assert_eq!(next[0].cli, "oprobe prove r errors");
+        assert_eq!(next[1].cli, "oprobe show --list --all");
     }
 
     /// A run whose secret was given by value (`--set options.secret_access_key=…`) cannot be

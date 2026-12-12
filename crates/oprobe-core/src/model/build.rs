@@ -35,7 +35,7 @@ pub struct ReportInput<'a> {
 /// Replace the recorder's histogram percentiles (summary and per verb) with exact ones from
 /// the operation rows, so the report and its findings read the same estimator (design v4
 /// §4). Only when the rows are complete: not sampled, the rows of the window are the
-/// operations the recorder counted (within 1 %, for operations straddling the end), and no
+/// operations the recorder counted (within 0.05 %, for operations straddling the end), and no
 /// latency was censored: a missed open-loop arrival and an operation cut at the end of a prove
 /// trial have no row, and their lower bounds must stay in the percentiles (T3: no coordinated
 /// omission), so the recorder's histogram is kept.
@@ -54,7 +54,9 @@ fn exact_latency(snapshot: &mut Snapshot, ops: &[super::OpRow], sampled: bool) {
         .filter(|o| o.t_us >= 0 && o.t_us < window_us.max(1))
         .collect();
     let counted = snapshot.summary.ops;
-    let close = |n: u64, m: u64| n.abs_diff(m) as f64 <= (m as f64 * 0.01).max(1.0);
+    // At most 0.05 % of the operations without a row (W9, 11.0: 10.1 allowed 1 %, a whole
+    // p99's worth): the slowest could be the ones missing, and p99.9 moves by at most as much.
+    let close = |n: u64, m: u64| n.abs_diff(m) as f64 <= (m as f64 * 0.0005).max(1.0);
     if !close(rows.len() as u64, counted) {
         return;
     }
@@ -635,6 +637,35 @@ mod tests {
             snap.summary.latency.p99, 2_000.0,
             "a censored lower bound is kept"
         );
+    }
+
+    /// W9 (11.0): rows missing more operations than the tail can spare keep the histogram.
+    /// 10.1 replaced it when the rows were within 1 % of the count: if the missing 1 % are the
+    /// slowest, p99 reads near p98 and p99.9 means nothing.
+    #[test]
+    fn rows_missing_a_tails_worth_of_operations_keep_the_histogram() {
+        let template = crate::report::fixture::run().ops[0].clone();
+        let ops: Vec<super::super::OpRow> = (0..2000u64)
+            .map(|i| super::super::OpRow {
+                t_us: i as i64,
+                latency_us: 1_000 + i,
+                ..template.clone()
+            })
+            .collect();
+        let mut snap = Snapshot {
+            elapsed_s: 10.0,
+            ..Default::default()
+        };
+        snap.summary.latency.p99 = 9_999.0;
+        // 0.5 % of the operations have no row: within 10.1's 1 %, past the tail's.
+        snap.summary.ops = 2010;
+        let mut s = snap.clone();
+        exact_latency(&mut s, &ops, false);
+        assert_eq!(s.summary.latency.p99, 9_999.0);
+        // One straddler in 2 000 is fine.
+        snap.summary.ops = 2001;
+        exact_latency(&mut snap, &ops, false);
+        assert_ne!(snap.summary.latency.p99, 9_999.0);
     }
 
     fn report() -> Report {

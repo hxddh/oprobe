@@ -1070,3 +1070,24 @@ fn the_demo_proves_its_top_finding() {
         p["pairs_count"]
     );
 }
+
+/// W1 (11.0): `run --prove` and the run's `next` prove the lab's own fault. 10.1 took the
+/// first provable finding: a low-confidence `throttling` on `lab://noisy` (its fault is
+/// errors), and splitting loopback reads at ~2 GB/s per stream on `lab://uplink` (its fault is
+/// the uploads). Each run's `next` is what `run --prove` proves.
+#[test]
+fn the_proof_a_run_offers_is_its_labs_fault() {
+    let env = Env::new();
+    for (lab, want) in [("noisy", "errors"), ("uplink", "slow_multipart")] {
+        let out = env.json(&["run", &format!("lab://{lab}")]);
+        let next = out["next"][0]["cli"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        assert!(
+            next.starts_with("oprobe prove") && next.split_whitespace().nth(3) == Some(want),
+            "lab://{lab}: next is `{next}`, want a proof of {want}; findings {:#}",
+            out["runs"][0]["report"]["findings"]
+        );
+    }
+}
