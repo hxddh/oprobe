@@ -43,7 +43,9 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use super::tcpinfo::{self, ConnAddr, SockFinder, TcpProbe};
 use super::tls::{InsecureCertVerifier, crypto_provider};
-use super::tlsinfo::{HandshakeMarks, ObservedVerifier, TlsEvent, observed_provider};
+use super::tlsinfo::{
+    HandshakeMarks, ObservedVerifier, TlsEvent, observed_provider, observed_selector,
+};
 use super::{HttpVersion, TransportConfig};
 use crate::record::{Protocol, RequestRecord, RequestTiming, ServiceLabels};
 use crate::recorder::DialRecord;
@@ -612,6 +614,7 @@ fn rustls_config(cfg: &TransportConfig, alpn: Vec<Vec<u8>>) -> anyhow::Result<Cl
             .with_no_client_auth()
     };
     tls.alpn_protocols = alpn;
+    tls.kx_selector = observed_selector(tls_hook);
     tls.key_log = Arc::new(VersionProbe);
     tls.resumption = Resumption::store(Arc::new(HelloClock(Arc::new(
         ClientSessionMemoryCache::new(256),
