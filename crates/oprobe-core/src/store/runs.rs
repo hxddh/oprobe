@@ -257,9 +257,19 @@ impl RunStore {
             .unwrap_or_default()
     }
 
-    /// Change the case record of stored run `id`.
+    /// Change the case record of stored run `id`, under an exclusive lock on its
+    /// `<id>.case.lock`: the CLI and the app may update one case at once, and a read-modify-
+    /// write without it lost one of the changes (10.1). The lock is released when its file
+    /// handle closes, a crashed process's included.
     pub(crate) fn update_case(&self, id: &str, f: impl FnOnce(&mut CaseRecord)) -> Result<()> {
         anyhow::ensure!(RunId::parse(id).is_some(), "invalid run id `{id}`");
+        std::fs::create_dir_all(&self.dir)?;
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.dir.join(format!("{id}.case.lock")))?;
+        lock.lock()?;
         let mut c = self.case(id);
         f(&mut c);
         super::atomic_write(
@@ -501,6 +511,7 @@ impl RunStore {
         })?;
         let _ = std::fs::remove_file(self.sidecar_path(id));
         let _ = std::fs::remove_file(self.case_path(id));
+        let _ = std::fs::remove_file(self.dir.join(format!("{id}.case.lock")));
         Ok(())
     }
 
@@ -693,6 +704,10 @@ impl RunStore {
         if case.is_file() {
             push(case);
         }
+        let lock = self.dir.join(format!("{id}.case.lock"));
+        if lock.is_file() {
+            push(lock);
+        }
         Ok(v)
     }
 
@@ -850,6 +865,36 @@ pub(crate) fn load_path(path: &Path) -> Result<Run> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// 11.0: `update_case` is a read-modify-write; two processes (the CLI and the app) that
+    /// update one case at once lost one of the changes in 10.1.
+    #[test]
+    fn concurrent_case_updates_lose_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(RunStore::new(d.path().join("runs")));
+        std::fs::create_dir_all(d.path().join("runs")).unwrap();
+        let id = RunId::new().to_string();
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                let (store, id) = (store.clone(), id.clone());
+                s.spawn(move || {
+                    for _ in 0..50 {
+                        store
+                            .update_case(&id, |c| {
+                                let o = c.observed.get_or_insert(CaseObserved {
+                                    file: String::new(),
+                                    objective: crate::app::ProveObjective::P99,
+                                    observed_ratio: 0.0,
+                                });
+                                o.observed_ratio += 1.0;
+                            })
+                            .unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(store.case(&id).observed.unwrap().observed_ratio, 200.0);
+    }
 
     #[test]
     fn the_format_is_read_from_the_start_of_a_document() {
