@@ -948,10 +948,19 @@ impl BaseTiming {
         )
     }
 
-    /// The wall time of a trial of `warmup_s` and `window_s`; `model_overhead_s` is the plan's
-    /// own guess of the time around them, used when the run does not say.
-    fn trial_s(&self, warmup_s: f64, window_s: f64, model_overhead_s: f64) -> f64 {
-        warmup_s + window_s + self.tail_s + self.overhead_s.unwrap_or(model_overhead_s)
+    /// The wall time of a trial of `warmup_s` and `window_s`. A trial stops at its window
+    /// (its operations still in flight are censored), so the run's retry tail is not its own.
+    /// One that reads the prove's `shared` dataset adds only opening its session and saving
+    /// ([`TRIAL_OVERHEAD_S`], W12: 10.1 charged it the run's dataset, analysis and saving,
+    /// 2–3× too long); one with its own dataset adds what the run spent around its window,
+    /// or `model_overhead_s`, the plan's guess, when the run does not say.
+    fn trial_s(&self, warmup_s: f64, window_s: f64, model_overhead_s: f64, shared: bool) -> f64 {
+        let around = if shared {
+            TRIAL_OVERHEAD_S
+        } else {
+            self.overhead_s.unwrap_or(model_overhead_s)
+        };
+        warmup_s + window_s + around
     }
 }
 
@@ -2139,7 +2148,10 @@ impl Trials<'_> {
         p.name = Some(format!("prove {} {}", self.prove_id, kind_label(kind)));
         p.validate()?;
         let rails = super::run::rails(self.ctx, &p, &self.safety)?;
+        let fresh = self.shared.fresh();
         let dataset_root = self.shared.root_for(self.ctx, &p, rails.read_only);
+        // The trial that generates the shared dataset is no measure of the others.
+        let generates = fresh && dataset_root.is_some();
         let output = OutputOptions::default();
         let started = Instant::now();
         let m = super::measure::measure(
@@ -2163,10 +2175,12 @@ impl Trials<'_> {
             return Err(OprobeError::new(ErrorCode::RunInterrupted, "prove interrupted").into());
         }
         let elapsed = started.elapsed();
-        if cold_tail_cut {
-            self.per_cold_tail_cut.observe(elapsed);
-        } else {
-            self.per_trial[arm(kind)].observe(elapsed);
+        if !generates {
+            if cold_tail_cut {
+                self.per_cold_tail_cut.observe(elapsed);
+            } else {
+                self.per_trial[arm(kind)].observe(elapsed);
+            }
         }
         if m.run.report.summary.ops > 0
             && let Some((spec_key, layer)) = shared_tail_cut
@@ -2275,12 +2289,26 @@ impl SharedDataset {
         format!("{}{}/", crate::engine::cleanup::RUN_PREFIX, self.prove_id)
     }
 
+    /// Whether the trials of `p` share one dataset: not when it exists already or is kept, nor
+    /// on a read-only run.
+    fn shares(p: &Profile, read_only: bool) -> bool {
+        let ds = p.workload.effective_dataset();
+        !(read_only || !p.workload.cleanup || ds.existing_prefix.is_some() || ds.persist)
+    }
+
+    /// No trial has asked for the dataset yet: the next one that shares it generates it.
+    fn fresh(&self) -> bool {
+        self.held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none()
+    }
+
     /// The root a trial of `p` keeps its dataset under, or `None` when it keeps its own: an
     /// existing or persisted dataset, a read-only run, or no marker could be written (then a
     /// killed prove could not be swept).
     fn root_for(&self, ctx: &Ctx, p: &Profile, read_only: bool) -> Option<String> {
-        let ds = p.workload.effective_dataset();
-        if read_only || !p.workload.cleanup || ds.existing_prefix.is_some() || ds.persist {
+        if !Self::shares(p, read_only) {
             return None;
         }
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
@@ -3691,8 +3719,14 @@ async fn prove_run(
         // does not say.
         let timing = BaseTiming::of(run, short_warmup);
         let model_overhead_s = plan.eta_s - plan.warmup_s - plan.duration_s + TRIAL_OVERHEAD_S;
+        let shared = SharedDataset::shares(&base, rails.read_only);
         let trial_s = |warmup: Duration| {
-            timing.trial_s(warmup.as_secs_f64(), plan.duration_s, model_overhead_s)
+            timing.trial_s(
+                warmup.as_secs_f64(),
+                plan.duration_s,
+                model_overhead_s,
+                shared,
+            )
         };
         // A candidate that needs a long warmup takes longer on its first trial, then reuses
         // its warmed TailCutLayer across the remaining pairs.
@@ -5316,10 +5350,10 @@ mod tests {
     }
 
     /// K3-2, the review's first case (`lab://hotkey`: "23–45 s" for a proof of 54 s): the
-    /// base run's operations kept retrying 2 s past its window and it was throttled, so every
-    /// trial drains as long and is followed by a cool-down. 9.2's model knew neither.
+    /// base run was throttled, so every trial is followed by a cool-down. 9.2's model did not
+    /// know. (Its retry tail is no trial's since trials stop at their window: W12.)
     #[test]
-    fn the_estimate_learns_the_retry_tail_and_the_cool_downs_from_the_base_run() {
+    fn the_estimate_learns_the_cool_downs_from_the_base_run() {
         let ms = Duration::from_millis;
         // A 10 s window after 1 s of warm-up; the last operation ended 12 s in; the run took
         // 15 s in all by its stamps (whole seconds: at least 14); throttled, no Retry-After.
@@ -5332,9 +5366,9 @@ mod tests {
                 cool_s: 0.6
             }
         );
-        // A trial: 0.3 s warm-up, 2 s window, the 2 s tail, 1 s around them.
-        let trial_s = base.trial_s(0.3, 2.0, 0.9);
-        assert!((trial_s - 5.3).abs() < 1e-9, "{trial_s}");
+        // A trial with its own dataset: 0.3 s warm-up, 2 s window, 1 s around them.
+        let trial_s = base.trial_s(0.3, 2.0, 0.9, false);
+        assert!((trial_s - 3.3).abs() < 1e-9, "{trial_s}");
         let times = TrialTimes {
             cool_s: base.cool_s,
             ..TrialTimes::even(trial_s)
@@ -5353,20 +5387,57 @@ mod tests {
         // Now: the least is three pairs with a cool-down after each baseline, the most six
         // pairs with one after every trial.
         assert!(
-            (e.eta_min_s - 3.0 * (2.0 * 5.3 + 0.6)).abs() < 1e-9,
+            (e.eta_min_s - 3.0 * (2.0 * 3.3 + 0.6)).abs() < 1e-9,
             "{e:?}"
         );
         assert!(
-            (e.eta_max_s - 6.0 * (2.0 * 5.3 + 1.2)).abs() < 1e-9,
+            (e.eta_max_s - 6.0 * (2.0 * 3.3 + 1.2)).abs() < 1e-9,
             "{e:?}"
         );
-        assert!(e.eta_min_s > old.eta_min_s * 1.5 && e.eta_max_s > old.eta_max_s * 1.5);
+        assert!(e.eta_min_s > old.eta_min_s && e.eta_max_s > old.eta_max_s);
         // A run that was not throttled owes no cool-down, and one with no tail has none.
         let calm = BaseTiming::learn(Some(11.0), 1.0, 10.0, 9.99, cool_down(0, 0, ms(300)));
         assert_eq!(
             (calm.tail_s, calm.cool_s, calm.overhead_s),
             (0.0, 0.0, Some(0.0))
         );
+    }
+
+    /// W12 (11.0): `lab://throttle`'s base run drained 4 s of retries past its window and
+    /// spent 5 s around it (saving, analysis); its trials stop at their window (censored) and
+    /// read one shared dataset, so each took ~1.5 s. 10.1 charged every trial both (10.3 s):
+    /// "ETA 1m 25s – 6m 2s" for a proof that took 17 s.
+    #[test]
+    fn a_trial_that_shares_the_dataset_is_its_warmup_window_and_half_a_second() {
+        let base = BaseTiming::learn(
+            Some(22.0),
+            2.0,
+            10.0,
+            14.04,
+            cool_down(400, 0, Duration::from_millis(300)),
+        );
+        let shared = base.trial_s(0.3, 1.0, 3.7, true);
+        assert!((shared - 1.8).abs() < 1e-9, "{shared}");
+        // A trial with its own dataset (persisted, kept) pays the run's overhead, not its tail.
+        let own = base.trial_s(0.3, 1.0, 3.7, false);
+        assert!(
+            (own - (1.3 + base.overhead_s.unwrap())).abs() < 1e-9,
+            "{own}"
+        );
+        let times = TrialTimes {
+            cool_s: base.cool_s,
+            ..TrialTimes::even(shared)
+        };
+        let e = ProofEstimate::new(
+            "oprobe prove r".into(),
+            vec![],
+            (8, 2),
+            (3, 12),
+            times,
+            None,
+        );
+        // The 17 s it took is within the estimate.
+        assert!(e.eta_min_s <= 17.0 && 17.0 <= e.eta_max_s, "{e:?}");
     }
 
     /// K3-2, the second case (a fast lab): 9.2's model charged every trial a dataset upload
@@ -5377,7 +5448,7 @@ mod tests {
         let budget = Some(Duration::from_secs(16));
         // The plan's model: 1.6 s around a 2.3 s trial.
         let model_overhead_s = 1.6;
-        let unlearned = BaseTiming::default().trial_s(0.3, 2.0, model_overhead_s);
+        let unlearned = BaseTiming::default().trial_s(0.3, 2.0, model_overhead_s, false);
         assert!((unlearned - 3.9).abs() < 1e-9);
         let old = ProofEstimate::new(
             "oprobe prove r".into(),
@@ -5390,7 +5461,7 @@ mod tests {
         assert_eq!(old.pairs_max_count, 2, "{old:?}");
         // The base run: 8.3 s of warm-up and window, 9 s between its stamps, nothing draining.
         let base = BaseTiming::learn(Some(9.0), 0.3, 8.0, 7.9, Duration::ZERO);
-        let trial_s = base.trial_s(0.3, 2.0, model_overhead_s);
+        let trial_s = base.trial_s(0.3, 2.0, model_overhead_s, false);
         assert!((trial_s - 2.3).abs() < 1e-9, "{trial_s}");
         let e = ProofEstimate::new(
             "oprobe prove r".into(),
@@ -5405,10 +5476,10 @@ mod tests {
         // A run that began and ended within one second (stamps 0 s apart) is still read.
         let short = BaseTiming::learn(Some(0.0), 0.0, 0.3, 0.3005, Duration::ZERO);
         assert_eq!(short.overhead_s, Some(0.0));
-        assert!((short.trial_s(0.1, 0.3, model_overhead_s) - 0.4005).abs() < 1e-9);
+        assert!((short.trial_s(0.1, 0.3, model_overhead_s, false) - 0.4).abs() < 1e-9);
         // Stamps that do not parse: the model stands in.
         let blind = BaseTiming::learn(None, 0.3, 8.0, 7.9, Duration::ZERO);
-        assert_eq!(blind.trial_s(0.3, 2.0, model_overhead_s), unlearned);
+        assert_eq!(blind.trial_s(0.3, 2.0, model_overhead_s, false), unlearned);
     }
 
     /// K3-2: the first trial of each kind replaces the estimate, in either direction; later
