@@ -2140,6 +2140,17 @@ fn client_bound(c: &Ctx, growth: Option<&TtfbGrowth>) -> Option<Finding> {
             ),
             Some("undecided"),
         ),
+        // W4 (11.0): the scheduler lagged while the CPU had room. 10.1 said "the client
+        // process set the pace" next to "CPU 8 %": something on the client held its threads
+        // (another process, a blocking call), and its timestamps include that wait.
+        (None, _) if cpu < super::limits::CLIENT_BOUND_RATIO => (
+            format!(
+                "The client's runtime fell behind its own clock (scheduling lag p99 {}) while its CPU had room ({:.0} %): something on the client held its threads, so the latencies include the client's own wait.",
+                fmt_ms(lag),
+                cpu * 100.0
+            ),
+            None,
+        ),
         (None, _) => (
             "The client process, not the service, set the pace: its numbers understate the service."
                 .to_owned(),
@@ -2964,6 +2975,23 @@ pub(crate) mod tests {
             assert!(!codes.contains(&"invalid_run"), "{codes:?}");
             assert_eq!(codes.contains(&"client_bound"), saturated, "{codes:?}");
         }
+    }
+
+    /// W4 (11.0): a lagging scheduler with an idle CPU is not "the client process set the
+    /// pace" (10.1 printed that next to "CPU 8 %").
+    #[test]
+    fn a_lagging_scheduler_with_cpu_to_spare_says_so() {
+        let mut run = base();
+        run.report.self_stats.client_saturated = true;
+        run.report.self_stats.sched_lag_p99_ms = Some(5.8);
+        run.report.self_stats.cpu_ratio = Some(0.08);
+        let f = derive(&run);
+        let c = f
+            .iter()
+            .find(|x| x.code == "client_bound")
+            .expect("client_bound");
+        assert!(!c.cause.contains("set the pace"), "{}", c.cause);
+        assert!(c.cause.contains("scheduling lag p99"), "{}", c.cause);
     }
 
     /// K2-1: `layers.throttle.burst` below the write size makes OpenDAL's ThrottleLayer
