@@ -1367,12 +1367,13 @@ fn five_x_vestiges_are_gone() {
     let o = env.run(&["lab", "bogus"]);
     assert_eq!(code(&o), 2);
     assert!(
-        stderr(&o).contains("demo, throttle, stragglers, bandwidth, flaky, ratelimit"),
+        stderr(&o).contains("demo, throttle, stragglers, lossy, flaky, parquet, ratelimit"),
         "{}",
         stderr(&o)
     );
+    // Every scenario is listed (11.0; 10.x hid twelve of them).
     let h = stdout(&env.run(&["lab", "--help"]));
-    assert!(!h.contains("hotkey") && h.contains("ratelimit"), "{h}");
+    assert!(h.contains("hotkey") && h.contains("listing"), "{h}");
 }
 
 /// `lab --max-store-size` is hidden from the help (design 9.1 §3), and still taken.
@@ -1745,6 +1746,11 @@ fn show_compares_multiple_runs_and_prove_saves_when_improved() {
     let o_lim = env.run(&[
         "run",
         "lab://lossy",
+        // Small objects: the lab's default workload reads 4 MiB ones at 4 MiB/s.
+        "--objects",
+        "64",
+        "--object-size",
+        "16KiB",
         "-c",
         "16",
         "-d",
@@ -1857,6 +1863,11 @@ fn show_compares_multiple_runs_and_prove_saves_when_improved() {
     let o_free = env.run(&[
         "run",
         "lab://lossy",
+        // Small objects: the lab's default workload reads 4 MiB ones at 4 MiB/s.
+        "--objects",
+        "64",
+        "--object-size",
+        "16KiB",
         "-c",
         "16",
         "-d",

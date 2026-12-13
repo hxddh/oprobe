@@ -8,6 +8,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- **Every lab is documented, and each finds its fault.** `docs/cli.md` and `oprobe lab --help`
+  list all 18 scenarios with their faults, default workload and finding (12 were hidden), and an
+  unknown scenario's hint names them all. `lab://lossy` now reads 8 × 4 MiB objects whole and
+  finds `small_ranges`; `lab://dial` runs with `http.keep_alive = false` and finds
+  `cold_connections`; `lab://listing` lists with `list.limit = 16` and finds `metadata_cost`
+  (each found nothing before). These operator values apply to the bare `lab://` URL only.
 - **The trace compatibility promise says one thing.** oprobe reads the trace files of its own
   major and of the one before: 11.0 opens `oprobe.trace/10` files, tested against a checked-in
   trace written by oprobe-trace 10.1 (`docs/embedding.md` said a file was read only by the

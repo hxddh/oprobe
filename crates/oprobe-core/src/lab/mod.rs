@@ -364,17 +364,6 @@ impl Scenario {
         Scenario::Listing,
     ];
 
-    /// The scenarios `oprobe lab` and the app offer; the others stay runnable by name (the
-    /// tests use them) but are not listed.
-    pub(crate) const LISTED: [Scenario; 6] = [
-        Scenario::Demo,
-        Scenario::Throttle,
-        Scenario::Stragglers,
-        Scenario::Bandwidth,
-        Scenario::Flaky,
-        Scenario::RateLimit,
-    ];
-
     pub(crate) fn name(self) -> &'static str {
         match self {
             Scenario::Clean => "clean",
@@ -409,7 +398,10 @@ impl Scenario {
                 "5 ms latency, 503 SlowDown above 8 concurrent requests; default workload: small-files, 64 workers"
             }
             Scenario::Stragglers => "5 ms latency, 3% of requests wait 400 ms",
-            Scenario::Lossy => "20 ms latency, responses capped at 4 MiB/s per stream",
+            Scenario::Lossy => {
+                "20 ms latency, responses capped at 4 MiB/s per stream; \
+                 default workload: whole reads of 8 × 4 MiB, 4 workers, 2 s"
+            }
             Scenario::Flaky => "5 ms latency, 4% 500 InternalError, 2% connection resets",
             Scenario::Parquet => {
                 "8 ms latency, 503 SlowDown above 24 concurrent requests, no stragglers; \
@@ -449,7 +441,7 @@ impl Scenario {
             }
             Scenario::Dial => {
                 "5 ms latency, every new connection waits 20 ms before its handshake; \
-                 default workload: reads of 64 × 16 KiB, 4 workers"
+                 default workload: reads of 64 × 16 KiB, 4 workers, http.keep_alive = false"
             }
             Scenario::Churn => {
                 "5 ms latency, every new connection waits 20 ms before its handshake, and every \
@@ -458,7 +450,7 @@ impl Scenario {
             }
             Scenario::Listing => {
                 "5 ms latency, every list page 25 ms more; \
-                 default workload: listings of 4 partitions of 128 keys, 4 workers"
+                 default workload: listings of 4 partitions of 128 keys, 4 workers, list.limit = 16"
             }
         }
     }
@@ -675,6 +667,10 @@ pub(crate) struct ScenarioDefaults {
     pub access: Option<crate::config::Access>,
     /// Operation mix (`None`: the preset's).
     pub mix: Option<Vec<crate::config::OpSpec>>,
+    /// Operator values the case starts from (`PATH`, `VALUE`), when the lab's fault shows only
+    /// on a client set up that way: a pool without keep-alive (`dial`), small list pages
+    /// (`listing`). Applied to the bare `lab://NAME` operator only; `--set` overrides them.
+    pub operator: &'static [(&'static str, &'static str)],
 }
 
 impl Scenario {
@@ -714,8 +710,20 @@ impl Scenario {
             Scenario::Noisy => reads(64, crate::util::ByteSize::kib(16), 8, None),
             Scenario::Hang => reads(64, crate::util::ByteSize::kib(64), 16, None),
             Scenario::Bandwidth => reads(32, crate::util::ByteSize::kib(512), 8, None),
-            Scenario::Dial | Scenario::Churn => reads(64, crate::util::ByteSize::kib(16), 4, None),
+            // Large objects read whole, each through one 4 MiB/s stream.
+            Scenario::Lossy => ScenarioDefaults {
+                duration: Some(Duration::from_secs(2)),
+                ..reads(8, crate::util::ByteSize::mib(4), 4, None)
+            },
+            // A pool that keeps no connection: every request pays the handshake.
+            Scenario::Dial => ScenarioDefaults {
+                operator: &[("http.keep_alive", "false")],
+                ..reads(64, crate::util::ByteSize::kib(16), 4, None)
+            },
+            Scenario::Churn => reads(64, crate::util::ByteSize::kib(16), 4, None),
+            // Listings of 128 keys a partition, 16 keys a page: eight pages a listing.
             Scenario::Listing => ScenarioDefaults {
+                operator: &[("list.limit", "16")],
                 dataset: Some(DatasetSpec {
                     objects: 512,
                     object_size: crate::util::ByteSize::kib(1),
@@ -766,6 +774,15 @@ impl Scenario {
         if let Some(c) = d.concurrency {
             p.workload.concurrency = c;
         }
+        // The case's client, on the operator the URL alone names (an operator file says its
+        // own).
+        if p.operator == crate::operator::OperatorSpec::from_url(p.operator.url.clone()) {
+            for (path, value) in d.operator {
+                p.operator
+                    .set(path, value)
+                    .expect("a lab's operator default is a valid edit");
+            }
+        }
     }
 
     /// The scenario a `lab://NAME[/root]` URL names (`None`: not a lab URL, or unknown).
@@ -799,6 +816,7 @@ fn reads(
             weight: 1,
             op: crate::config::OpKind::Read { size: None },
         }]),
+        operator: &[],
     }
 }
 

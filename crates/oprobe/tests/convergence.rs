@@ -763,27 +763,23 @@ fn retried_transient_failures_prove_a_shorter_backoff() {
 }
 
 /// 4 MiB/s per response stream: large reads streamed through one request each are split
-/// into concurrent chunked requests.
+/// into concurrent chunked requests. The lab's default workload is that case (8 × 4 MiB read
+/// whole, 4 workers). `read.chunk` follows the sized `read.concurrent`: the 4 MiB read split
+/// in `n`, at least 256 KiB, a power of two.
 #[test]
 fn serial_reads_on_a_lossy_link_are_split() {
     let env = Env::new();
-    let r = env.run_finding(
-        &[
-            "lab://lossy",
-            "--preset",
-            "small-files",
-            "--objects",
-            "8",
-            "--object-size",
-            "4MiB",
-            "-c",
-            "4",
-            "-d",
-            "2s",
-        ],
-        "small_ranges",
-    );
+    let r = env.run_finding(&["lab://lossy"], "small_ranges");
     check_finding(&r, "small_ranges", Some("read.concurrent"));
+    assert_eq!(
+        r["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["code"] == "small_ranges")
+            .unwrap()["remedy"]["with"],
+        serde_json::json!(["read.chunk"])
+    );
     // 2 s trials (9.12): on macOS CI one 1 s candidate trial lost 0.6 s to a stall of the
     // runner (42 operations against 156–162 in its other trials), and that one trial spread
     // the pairs' noise to ±95 %, too wide to decide in 6 pairs.
@@ -794,12 +790,21 @@ fn serial_reads_on_a_lossy_link_are_split() {
     );
     let n: u64 = sized(&p).parse().unwrap();
     assert!(n >= 2, "sized {n}");
+    let chunk = ((4u64 << 20) / n).max(256 << 10).next_power_of_two();
+    let chunk = if chunk >= 1 << 20 {
+        format!("{}MiB", chunk >> 20)
+    } else {
+        format!("{}KiB", chunk >> 10)
+    };
+    let change: Vec<&str> = p["change"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c.as_str().unwrap())
+        .collect();
     assert!(
-        p["change"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|c| c.as_str().unwrap().starts_with("read.chunk=")),
+        change.contains(&format!("read.concurrent={n}").as_str())
+            && change.contains(&format!("read.chunk={chunk}").as_str()),
         "{p:#}"
     );
     improved(&p);
@@ -889,6 +894,36 @@ fn a_clean_lab_gets_no_invented_limit() {
         if h["selected"] == true && h["kind"] != "none" && h["kind"] != "client_bound" {
             assert_ne!(h["confidence"], "high", "{h}");
         }
+    }
+}
+
+/// Every lab but `clean` and `queueing` shows its fault on its default workload: `oprobe run
+/// lab://NAME` with no flag names the finding the lab is for (docs/cli.md lists them). 10.1's
+/// `lossy`, `dial` and `listing` found nothing until a flag set up the case. `queueing` shows
+/// its fault only when the load varies (`a_service_that_queues_is_found_when_the_load_varies`);
+/// `uplink`'s `slow_multipart` needs a 4 s window to outweigh `client_bound` on a loaded runner
+/// (the `slow_multipart` tests run it so); `clean` has none.
+#[test]
+fn every_labs_default_workload_shows_its_fault() {
+    let env = Env::new();
+    for (lab, code) in [
+        ("demo", "tail_stragglers"),
+        ("throttle", "throttling"),
+        ("stragglers", "tail_stragglers"),
+        ("lossy", "small_ranges"),
+        ("flaky", "errors"),
+        ("parquet", "small_ranges"),
+        ("ratelimit", "rate_limit"),
+        ("hotkey", "key_limit"),
+        ("bandwidth", "bandwidth_cap"),
+        ("timevarying", "rate_limit"),
+        ("noisy", "errors"),
+        ("hang", "hung_requests"),
+        ("dial", "cold_connections"),
+        ("churn", "cold_connections"),
+        ("listing", "metadata_cost"),
+    ] {
+        env.run_finding(&[&format!("lab://{lab}")], code);
     }
 }
 
