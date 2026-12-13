@@ -26,6 +26,8 @@ and proves that change with an interleaved A/B test on the objective you care ab
    (A B A B …), sizes the remedy where it has a size, and decides on the finding's objective (p99
    for throttling, goodput otherwise; or yours). When the change is better, the result is a
    **proven layer diff** you can copy; otherwise it says the change is not proven.
+   `oprobe run … --prove` does all three in one command, and in a terminal a run with a provable
+   finding asks "prove it now? [Y/n]".
 
 ## Start in 60 seconds
 
@@ -35,6 +37,7 @@ curl -fsSL https://github.com/hxddh/oprobe/releases/latest/download/install.sh |
 
 oprobe demo                      # profile a misbehaving S3 lab on your laptop: no account needed
 oprobe prove last                # A/B-test the remedy of the top finding (about a minute)
+oprobe run lab://throttle --prove   # or profile and prove in one command
 oprobe                           # the app: runs, profile, operator, compare
 ```
 
@@ -130,6 +133,7 @@ operators renders as Rust and as TOML. [The reference →](docs/operator.md)
 | `errors` | requests cut by the operator's own timeout | `layers.timeout.io` (or `layers.timeout.op`) |
 | `errors` | transient failures no retry recovered | `layers.retry`, or `layers.retry.max_times` |
 | `errors` | other failures that reached the application | none: fix their cause (`show RUN --by api`) |
+| `invalid_run` | nothing completed, most operations failed, or the window was shorter than the warmup | none: fix the run (credentials, endpoint, a longer `-d`); performance findings are withheld |
 
 `run` names the remedy; only `prove` puts a number on it.
 

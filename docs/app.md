@@ -244,7 +244,7 @@ Each finding carries the evidence it rests on:
 | `errors` | failed operations per second |
 
 **Operator.** The run's layer stack beside each finding's remedy. A finding's **Prove** (and
-**Prove this remedy** in Profile) proves that finding as its `next` command (`oprobe prove RUN CODE`, with its objective) does: prove
+**Prove this remedy** in Profile; the CLI's `oprobe run … --prove` does the same right after a run) proves that finding as its `next` command (`oprobe prove RUN CODE`, with its objective) does: prove
 sizes the remedy from the run (a limit from the fitted throttling limit, say) and then proves
 it. Toggle a layer or change a value (a limit, a chunk size) yourself and **Prove** proves your
 change with the values you set. The trials stream in live and their A/B pairs are drawn as they

@@ -483,3 +483,28 @@ fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {
         }
     }
 }
+
+/// Both READMEs list every finding of the catalog in their table, and both mention `run --prove`
+/// (design v11 §7: README.zh-CN's table lagged a release behind, and 10.0's headline was in
+/// neither).
+#[test]
+fn both_readmes_list_every_finding_and_run_prove() {
+    let catalog =
+        std::fs::read_to_string(root().join("crates/oprobe-core/src/analysis/catalog.rs"))
+            .unwrap();
+    let codes: Vec<&str> = catalog
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("code: \""))
+        .filter_map(|rest| rest.split('"').next())
+        .collect();
+    assert!(codes.len() >= 14, "{codes:?}");
+    for readme in ["README.md", "README.zh-CN.md"] {
+        let text = std::fs::read_to_string(root().join(readme)).unwrap();
+        let missing: Vec<&&str> = codes
+            .iter()
+            .filter(|c| !text.contains(&format!("| `{c}` |")))
+            .collect();
+        assert!(missing.is_empty(), "{readme} has no row for {missing:?}");
+        assert!(text.contains("--prove"), "{readme} does not mention `run --prove`");
+    }
+}

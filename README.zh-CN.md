@@ -16,7 +16,7 @@
 
 1. **Profile（剖析）。** 让一个工作负载流经某个 operator（`oprobe run s3://bucket/prefix`），或者打开 [`oprobe-trace`](docs/embedding.md) 在生产环境写下的 `.oprobe` 文件。
 2. **Explain（解释）。** 每条发现都给出原因、作为证据的请求本身，以及**唯一一个** OpenDAL 补救措施。它不给数字：单次运行没有改变负载，无法为改动定量。
-3. **Prove（证明）。** `oprobe prove` 交错运行当前 operator 与加上补救措施后的 operator（A B A B …），在补救措施有大小时扫描这一个维度，并按该发现的目标（限流类用 p99，其余用 goodput；也可自行指定）做出判断。改动更好时，结果是一份可以直接复制的**已证明的 layer diff**；否则会说明改动未被证明。
+3. **Prove（证明）。** `oprobe prove` 交错运行当前 operator 与加上补救措施后的 operator（A B A B …），在补救措施有大小时扫描这一个维度，并按该发现的目标（限流类用 p99，其余用 goodput；也可自行指定）做出判断。改动更好时，结果是一份可以直接复制的**已证明的 layer diff**；否则会说明改动未被证明。`oprobe run … --prove` 一条命令完成这三步；在终端里，有可证明发现的运行会询问 "prove it now? [Y/n]"。
 
 ## 60 秒上手
 
@@ -26,6 +26,7 @@ curl -fsSL https://github.com/hxddh/oprobe/releases/latest/download/install.sh |
 
 oprobe demo                      # 剖析本机上一个“行为不良”的 S3 实验室，无需任何账号
 oprobe prove last                # 对首要发现的补救措施做 A/B 测试（约一分钟）
+oprobe run lab://throttle --prove   # 或者一条命令完成剖析与证明
 oprobe                           # 应用：运行记录、Profile、Operator、对比
 ```
 
@@ -104,15 +105,19 @@ version = "auto"                # auto | h1 | h2
 | `key_limit` | 热点前缀或热点 key | key 的布局（建议，而非 layer） |
 | `bandwidth_cap` | 带宽上限 | 上行受限（写入）：`layers.throttle.bandwidth`；下行受限：不是 layer |
 | `tail_stragglers` | 少量极慢的服务端响应 | `layers.tail_cut` |
-| `hung_requests` | 永不结束的请求 | `layers.timeout.io` |
+| `hung_requests` | 永不结束的请求 | `layers.timeout.io`，加较短的 `layers.retry.min_delay` |
 | `small_ranges` | 大量小范围读取 | `read.gap` / `read.concurrent` |
-| `slow_multipart` | 分段上传很慢 | `write.chunk` / `write.concurrent` |
+| `slow_multipart` | 分段上传很慢，或一次 PUT 写入大对象 | `write.concurrent`；一次 PUT 时用 `write.chunk` 加 `write.concurrent` |
 | `repeated_reads` | 同样的字节被反复读取 | `layers.cache`（`CacheLayer`） |
-| `cold_connections` | 握手落在关键路径上、HTTP 版本 | `http.keep_alive` / `http.version` |
+| `metadata_cost` | 小分页的 list、每次读取前的 stat | `list.limit`；省掉 stat 是应用自己的事（不是 layer） |
+| `cold_connections` | 握手落在关键路径上、HTTP 版本 | `http.keep_alive` / `http.version`（服务端主动断开连接：不是 layer） |
 | `client_bound` | 瓶颈在你的进程 | 存储侧无补救，如实报告 |
 | `errors` | 重试后恢复的 5xx 或断开的连接 | `layers.retry.min_delay`，加 `layers.retry.jitter` |
 | `errors` | 超过 `layers.throttle.burst` 的写入被 `ThrottleLayer` 拒绝 | 调大 `layers.throttle.burst` |
-| `errors` | 应用侧看到的失败 | 无：修复其原因（`show RUN --by api`） |
+| `errors` | 被 operator 自己的超时切断的请求 | `layers.timeout.io`（或 `layers.timeout.op`） |
+| `errors` | 重试也没能恢复的瞬时失败 | `layers.retry`，或 `layers.retry.max_times` |
+| `errors` | 应用侧看到的其他失败 | 无：修复其原因（`show RUN --by api`） |
+| `invalid_run` | 没有操作完成、大多数操作失败，或窗口短于预热 | 无：先修好这次运行（凭证、endpoint、更长的 `-d`）；性能类发现不会给出 |
 
 `run` 只给出补救措施；只有 `prove` 会给出数字。
 

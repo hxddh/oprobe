@@ -58,6 +58,9 @@ groups the requests by stage, and `oprobe show --list` lists the history.
 oprobe prove last
 ```
 
+(`oprobe run lab://demo --prove` does steps 1 and 3 in one command; in a terminal, a run with a
+provable finding also asks "prove it now? [Y/n]".)
+
 `prove` takes the run's operator (A) and the same operator with the top finding's remedy (B);
 `oprobe prove last FINDING` proves another finding's. For a remedy with a size, such as a
 concurrency limit, it first runs short sizing trials over that one value and picks the knee of

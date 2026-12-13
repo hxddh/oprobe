@@ -162,7 +162,8 @@ large a limit should be or how much it would help; claiming so would be a guess.
 
 ## Prove
 
-`oprobe prove RUN [FINDING]` is the only source of numbers:
+`oprobe prove RUN [FINDING]` is the only source of numbers (`oprobe run … --prove` runs it right
+after the run, on its first provable finding):
 
 1. **Choose the change**: the finding's remedy (the top finding by default), or `--with PATH=VALUE`.
 2. **Size it**: when the remedy has a size (a limit, a chunk), short trials over that one value
