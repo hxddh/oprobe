@@ -285,6 +285,28 @@ fn the_release_smoke_test_looks_for_the_current_report_format() {
     }
 }
 
+/// 10.1.0 published while CI failed on its commit: the release ran its own Linux tests and
+/// nothing else. It now waits for CI's run on the same commit, and the crates.io job fails,
+/// rather than shows green, when nothing was published.
+#[test]
+fn the_release_waits_for_ci_and_fails_without_a_crates_token() {
+    let yml = std::fs::read_to_string(root().join(".github/workflows/release.yml")).unwrap();
+    let meta = yml
+        .split("\n  meta:\n")
+        .nth(1)
+        .and_then(|s| s.split("\n  build:\n").next())
+        .expect("the meta job");
+    assert!(meta.contains(".github/scripts/ci-gate.sh"), "{meta}");
+    assert!(meta.contains("actions: read"), "{meta}");
+    assert!(root().join(".github/scripts/ci-gate.sh").is_file());
+    let no_token = yml
+        .split("- name: crates.io token not configured")
+        .nth(1)
+        .and_then(|s| s.split("- uses:").next())
+        .expect("the no-token step");
+    assert!(no_token.contains("exit 1"), "{no_token}");
+}
+
 #[test]
 fn the_release_is_tagged_only_after_it_was_built() {
     let yml = std::fs::read_to_string(root().join(".github/workflows/release.yml")).unwrap();

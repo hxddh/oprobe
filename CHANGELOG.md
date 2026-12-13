@@ -48,6 +48,19 @@ All notable changes to this project are documented here. The format follows
 - **Case records** are updated under a file lock: the CLI and the app updating one case at
   once lost a change.
 
+### Release and CI
+
+- **A release waits for CI on its commit.** The release workflow's `meta` job waits for CI's run
+  on the same commit and stops unless every job passed (`.github/scripts/ci-gate.sh`; CI's own
+  release builds excepted). It no longer runs its own Linux-only tests: 10.1.0 published while
+  CI failed on its commit.
+- **The crates.io job fails without `CARGO_REGISTRY_TOKEN`**, after the GitHub release is out,
+  instead of showing green with nothing published.
+- fake-gcs-server and Azurite are pinned by digest; `deny.toml` ignores no advisory (all five
+  entries were no longer encountered); taiki-e/install-action 2.91.0, action-gh-release 3.0.5.
+- tokio and hyper-util pin only a version in the workspace, and each member names its features:
+  oprobe-trace inherits them instead of keeping private copies. The MSRV stays 1.97.
+
 ### Docs
 
 - `docs/design/v11-plan.md`: the plan of 11.0, one release (wrong results to
