@@ -4,6 +4,15 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Changed
+
+- **The trace compatibility promise says one thing.** oprobe reads the trace files of its own
+  major and of the one before: 11.0 opens `oprobe.trace/10` files, tested against a checked-in
+  trace written by oprobe-trace 10.1 (`docs/embedding.md` said a file was read only by the
+  version that wrote it).
+
 ## v10.1.0 — 2026-12-10
 
 ### Added

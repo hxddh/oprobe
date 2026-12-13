@@ -74,8 +74,9 @@
 //!
 //! # Stability
 //!
-//! The items documented here are stable across 9.x: changes are additive, and public structs
-//! and enums are `#[non_exhaustive]`. A trace file is read by the version that wrote it. The
+//! The items documented here are stable within a major version: changes are additive, and
+//! public structs and enums are `#[non_exhaustive]`. A trace file is read by the oprobe of the
+//! major that wrote it and of the next one (oprobe 11 reads `oprobe.trace/10`). The
 //! `__internal` feature exists for the oprobe binary only and carries no semver promise.
 
 // Half of the recorder (operation scopes, the whole-operation sampler, key dimensions, the

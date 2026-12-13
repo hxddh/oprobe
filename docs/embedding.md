@@ -317,9 +317,10 @@ is lost in the noise.
 
 ## Stability
 
-Within 9.x the API documented on docs.rs is stable: changes are additive. A trace file is read
-by the oprobe of the version that wrote it; reading the files of another version is not
-promised. Public structs and enums are `#[non_exhaustive]`,
+Within a major version the API documented on docs.rs is stable: changes are additive. A trace
+file is read by the oprobe of the major that wrote it and of the next one: oprobe 11 opens the
+`oprobe.trace/10` files of oprobe-trace 10.x (a checked-in 10.1 trace is tested), and refuses
+older formats with a hint. Public structs and enums are `#[non_exhaustive]`,
 so read fields freely but build `Config` with its methods. The `__internal` feature exists for the
 oprobe binary and has no semver promise; do not enable it.
 
