@@ -404,8 +404,8 @@ fn ensure_slowest(snapshot: &Snapshot, trace: &mut TraceRows) {
                 .push(crate::trace::log::req_row(r, s.op_id, t_us, n));
         }
     }
-    trace.ops.sort_by_key(|o| (o.t_us, o.op_id));
-    trace.reqs.sort_by_key(|r| (r.t_us, r.op_id));
+    crate::store::runfile::sort_rows(&mut trace.ops, |o| (o.t_us, o.op_id));
+    crate::store::runfile::sort_rows(&mut trace.reqs, |r| (r.t_us, r.op_id));
 }
 
 /// Build the report and keep the trace rows next to it.

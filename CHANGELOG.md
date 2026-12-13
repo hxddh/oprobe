@@ -18,6 +18,11 @@ All notable changes to this project are documented here. The format follows
   `cache`, `endpoint`, …), each with a hint naming the flag or the path. A trace's reproduction
   command passes `--objects` as a flag.
 
+- **Opening a run is about three times faster.** Segments are parsed and their rows built on
+  several threads while the file decompresses, and rows are put in time order by sorting their
+  keys and moving each row once. A 1.27 M-row run file reads in 0.53 s instead of 1.51 s
+  (4 cores).
+
 ### Removed
 
 - **Dead report fields:** `capacity.source` (only ever `this_run`; `tune` and `history` were

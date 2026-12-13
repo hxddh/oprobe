@@ -114,7 +114,7 @@ pub(super) const TOO_LARGE: &str = "run file too large to read";
 /// The memory the rows of one run file may still take ([`MAX_ROW_BYTES`] at first).
 #[derive(Debug)]
 pub(crate) struct RowBudget {
-    left: u64,
+    left: std::sync::atomic::AtomicU64,
 }
 
 impl Default for RowBudget {
@@ -125,18 +125,25 @@ impl Default for RowBudget {
 
 impl RowBudget {
     fn new(bytes: u64) -> Self {
-        Self { left: bytes }
+        Self { left: bytes.into() }
     }
 
-    /// Take `bytes` of it, before they are allocated.
-    fn take(&mut self, bytes: usize) -> Result<()> {
-        match self.left.checked_sub(bytes as u64) {
-            Some(left) => {
-                self.left = left;
-                Ok(())
-            }
-            None => bail!("{TOO_LARGE}: its rows take more memory than this oprobe reads"),
-        }
+    /// What is left of it.
+    #[cfg(test)]
+    fn left(&self) -> u64 {
+        self.left.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Take `bytes` of it, before they are allocated (segments decode on several threads,
+    /// each paying from the one budget).
+    fn take(&self, bytes: usize) -> Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.left
+            .fetch_update(Relaxed, Relaxed, |left| left.checked_sub(bytes as u64))
+            .map(drop)
+            .map_err(|_| {
+                anyhow::anyhow!("{TOO_LARGE}: its rows take more memory than this oprobe reads")
+            })
     }
 }
 
@@ -711,7 +718,7 @@ impl Segment {
 
     /// Operation and request rows of this segment, within `budget`: every row is paid for
     /// before it is built, with the strings it copies out of the segment's table.
-    pub(crate) fn decode(&self, budget: &mut RowBudget) -> Result<(Vec<OpRow>, Vec<ReqRow>)> {
+    pub(crate) fn decode(&self, budget: &RowBudget) -> Result<(Vec<OpRow>, Vec<ReqRow>)> {
         let st = |i: u32| -> Result<&str> {
             self.strings
                 .get(i as usize)
@@ -991,12 +998,15 @@ mod mem {
 #[derive(Clone, Debug)]
 pub(crate) enum Block {
     Header(Box<RunHeader>),
+    // [`read_run`] sends segments to its decoders unparsed; only the tests read this.
+    #[cfg_attr(not(test), allow(dead_code))]
     Segment(Box<Segment>),
     // Parsed to validate the block; only the tests read it.
     #[cfg_attr(not(test), allow(dead_code))]
     Interval(IntervalBlock),
     Report(Box<Report>),
     /// A kind this version does not know (skipped by [`read_run`]).
+    #[cfg_attr(not(test), allow(dead_code))]
     Unknown,
 }
 
@@ -1205,7 +1215,18 @@ impl<R: Read> RunFileReader<R> {
     }
 
     /// The next block (`None` at the end of the stream).
+    #[cfg(test)]
     pub(crate) fn next_block(&mut self) -> Result<Option<Block>> {
+        match self.next_frame()? {
+            None => Ok(None),
+            Some(None) => Ok(Some(Block::Unknown)),
+            Some(Some(kind)) => self.parse(kind).map(Some),
+        }
+    }
+
+    /// The next block's kind, its payload read into `self.payload` (`None` at the end of the
+    /// stream; `Some(None)` for a kind this version does not know, skipped unread).
+    fn next_frame(&mut self) -> Result<Option<Option<u8>>> {
         let mut head = [0u8; 5];
         if !read_exact_or_eof(&mut self.dec, &mut head)? {
             return Ok(None);
@@ -1233,7 +1254,7 @@ impl<R: Read> RunFileReader<R> {
             if skipped < u64::from(len) {
                 return Err(truncated());
             }
-            return Ok(Some(Block::Unknown));
+            return Ok(Some(None));
         }
         // The length is only what the file says: the buffer grows as the bytes arrive.
         self.payload.clear();
@@ -1244,17 +1265,20 @@ impl<R: Read> RunFileReader<R> {
         if self.payload.len() < len as usize {
             return Err(truncated());
         }
+        Ok(Some(Some(kind)))
+    }
+
+    /// The block of a known `kind` whose payload [`Self::next_frame`] read.
+    fn parse(&self, kind: u8) -> Result<Block> {
         let payload = &self.payload[..];
         let bad = |what: &str, e: serde_json::Error| {
             anyhow::anyhow!("corrupt run file: bad {what} block: {e}")
         };
-        Ok(Some(match kind {
+        Ok(match kind {
             KIND_HEADER => Block::Header(Box::new(
                 serde_json::from_slice(payload).map_err(|e| bad("header", e))?,
             )),
-            KIND_SEGMENT => Block::Segment(Box::new(
-                serde_json::from_slice(payload).map_err(|e| bad("segment", e))?,
-            )),
+            KIND_SEGMENT => Block::Segment(Box::new(parse_segment(payload)?)),
             KIND_INTERVAL => {
                 Block::Interval(serde_json::from_slice(payload).map_err(|e| bad("interval", e))?)
             }
@@ -1281,8 +1305,14 @@ impl<R: Read> RunFileReader<R> {
                 }
                 Block::Report(Box::new(report))
             }
-        }))
+        })
     }
+}
+
+/// A segment block's payload.
+fn parse_segment(payload: &[u8]) -> Result<Segment> {
+    serde_json::from_slice(payload)
+        .map_err(|e| anyhow::anyhow!("corrupt run file: bad segment block: {e}"))
 }
 
 /// The most JSON values a report block may hold ([`json_values`]). A report counts some
@@ -1723,21 +1753,103 @@ pub(crate) fn read_run(r: impl Read) -> Result<Run> {
 }
 
 fn read_run_within(r: impl Read, limits: Limits) -> Result<Run> {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    type Rows = (usize, Vec<OpRow>, Vec<ReqRow>);
+
     let mut rd = RunFileReader::with_limits(r, limits)?;
-    let mut budget = RowBudget::new(limits.row_bytes);
-    let mut header = None;
+    let budget = RowBudget::new(limits.row_bytes);
+    // Decompressing is one stream; parsing segments and building their rows is most of the
+    // work and runs on other threads while this one reads on.
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().clamp(1, 8));
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Vec<u8>)>(workers * 2);
+    let rx = std::sync::Mutex::new(rx);
+    let failed = AtomicBool::new(false);
+    let decode = || -> (Vec<Rows>, Option<(usize, anyhow::Error)>) {
+        let (mut out, mut err) = (Vec::new(), None);
+        loop {
+            let next = rx
+                .lock()
+                .map_err(|_| ())
+                .and_then(|rx| rx.recv().map_err(drop));
+            let Ok((seq, payload)) = next else { break };
+            // After a failure the rest is drained unread, so the reader never waits on it.
+            if err.is_some() {
+                continue;
+            }
+            match parse_segment(&payload).and_then(|s| s.decode(&budget)) {
+                Ok((o, q)) => out.push((seq, o, q)),
+                Err(e) => {
+                    failed.store(true, Relaxed);
+                    err = Some((seq, e));
+                }
+            }
+        }
+        (out, err)
+    };
+    let (read, decoded) = std::thread::scope(|scope| {
+        let pool: Vec<_> = (0..workers).map(|_| scope.spawn(decode)).collect();
+        let read = read_blocks(&mut rd, &tx, &failed);
+        drop(tx);
+        let decoded: Vec<_> = pool
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+            .collect();
+        (read, decoded)
+    });
+    // The first failure in the file is the one reported: a segment's comes before any the
+    // reader met after sending it.
+    let mut parts = Vec::new();
+    let mut first: Option<(usize, anyhow::Error)> = None;
+    for (rows, err) in decoded {
+        parts.extend(rows);
+        if let Some((seq, e)) = err
+            && first.as_ref().is_none_or(|(s, _)| seq < *s)
+        {
+            first = Some((seq, e));
+        }
+    }
+    if let Some((_, e)) = first {
+        return Err(e);
+    }
+    let report = read?;
+    parts.sort_unstable_by_key(|p| p.0);
+    let mut ops = Vec::with_capacity(parts.iter().map(|p| p.1.len()).sum());
+    let mut reqs = Vec::with_capacity(parts.iter().map(|p| p.2.len()).sum());
+    for (_, o, q) in parts {
+        ops.extend(o);
+        reqs.extend(q);
+    }
+    sort_rows(&mut ops, |o| (o.t_us, o.op_id));
+    sort_rows(&mut reqs, |r| (r.t_us, r.op_id));
+    Ok(Run {
+        report: *report,
+        ops,
+        reqs,
+    })
+}
+
+/// Reads a run file's blocks in order, sending each segment's payload, numbered, to `tx`, and
+/// returns its report. It stops early when a segment `failed`.
+fn read_blocks<R: Read>(
+    rd: &mut RunFileReader<R>,
+    tx: &std::sync::mpsc::SyncSender<(usize, Vec<u8>)>,
+    failed: &std::sync::atomic::AtomicBool,
+) -> Result<Box<Report>> {
+    let mut header = false;
     let mut report = None;
-    let mut ops = Vec::new();
-    let mut reqs = Vec::new();
+    let mut seq = 0;
     loop {
-        let b = match rd.next_block() {
-            Ok(Some(b)) => b,
+        if failed.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        let kind = match rd.next_frame() {
+            Ok(Some(k)) => k,
             Ok(None) => break,
             // Nothing readable before the header: not a run file (another zstd file, random
             // bytes), unless the system failed the read or the file ends early (a truncated
             // run file is damaged).
             Err(e)
-                if header.is_none()
+                if !header
                     && !e
                         .chain()
                         .filter_map(|c| c.downcast_ref::<std::io::Error>())
@@ -1750,42 +1862,62 @@ fn read_run_within(r: impl Read, limits: Limits) -> Result<Run> {
             }
             Err(e) => return Err(e),
         };
-        match b {
-            // A run file starts with its header.
-            Block::Segment(_) | Block::Interval(_) | Block::Report(_) | Block::Unknown
-                if header.is_none() =>
-            {
-                bail!("not an oprobe run file (no header)")
-            }
-            Block::Header(h) => {
-                if h.format != RUN_FORMAT {
-                    bail!(
-                        "run file format `{}` is not supported; this oprobe reads `{RUN_FORMAT}`",
-                        h.format
-                    );
+        // A run file starts with its header.
+        if !header && kind != Some(KIND_HEADER) {
+            bail!("not an oprobe run file (no header)")
+        }
+        match kind {
+            Some(KIND_SEGMENT) => {
+                // A closed channel means every decoder is gone: the failure is theirs.
+                if tx.send((seq, std::mem::take(&mut rd.payload))).is_err() {
+                    break;
                 }
-                header = Some(h);
+                seq += 1;
             }
-            Block::Segment(s) => {
-                let (o, q) = s.decode(&mut budget)?;
-                ops.extend(o);
-                reqs.extend(q);
-            }
-            Block::Report(r) => report = Some(r),
-            Block::Interval(_) | Block::Unknown => {}
+            Some(kind) => match rd.parse(kind)? {
+                Block::Header(h) => {
+                    if h.format != RUN_FORMAT {
+                        bail!(
+                            "run file format `{}` is not supported; this oprobe reads `{RUN_FORMAT}`",
+                            h.format
+                        );
+                    }
+                    header = true;
+                }
+                Block::Report(r) => report = Some(r),
+                Block::Segment(_) | Block::Interval(_) | Block::Unknown => {}
+            },
+            None => {}
         }
     }
-    if header.is_none() {
+    if !header {
         bail!("not an oprobe run file (no header)");
     }
-    let report = report.context("the run file has no report (the run did not finish)")?;
-    ops.sort_by_key(|o| (o.t_us, o.op_id));
-    reqs.sort_by_key(|r| (r.t_us, r.op_id));
-    Ok(Run {
-        report: *report,
-        ops,
-        reqs,
-    })
+    report.context("the run file has no report (the run did not finish)")
+}
+
+/// Sorts rows by `(t_us, op_id)`, stably, the way `sort_by_key` would, but without moving
+/// rows around: rows are hundreds of bytes and a merge sort moves each many times, so the
+/// keys are sorted with their index and each row then moves to its place once.
+pub(crate) fn sort_rows<T>(rows: &mut [T], key: impl Fn(&T) -> (i64, u64)) {
+    if rows.is_sorted_by_key(&key) {
+        return;
+    }
+    let mut order: Vec<((i64, u64), usize)> =
+        rows.iter().enumerate().map(|(i, r)| (key(r), i)).collect();
+    order.sort_unstable();
+    // `order[i].1` is the row that belongs at `i`: follow each cycle once.
+    let mut from: Vec<usize> = order.into_iter().map(|(_, i)| i).collect();
+    for start in 0..from.len() {
+        let mut at = start;
+        while from[at] != start {
+            let next = from[at];
+            rows.swap(at, next);
+            from[at] = at;
+            at = next;
+        }
+        from[at] = at;
+    }
 }
 
 /// The report block's JSON: every value reads back ([`super::finite_json`]).
@@ -1796,6 +1928,78 @@ pub(crate) fn report_json(report: &Report) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rows_sort_by_time_then_op_stably() {
+        // Ties on the whole key keep their order, as `sort_by_key` keeps it.
+        let mut state = 7u64;
+        let mut rows: Vec<(i64, u64, usize)> = (0..5000)
+            .map(|n| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((state >> 40) as i64 % 300, (state >> 20) % 4, n)
+            })
+            .collect();
+        let mut want = rows.clone();
+        want.sort_by_key(|r| (r.0, r.1));
+        sort_rows(&mut rows, |r| (r.0, r.1));
+        assert_eq!(rows, want);
+        let mut sorted = want.clone();
+        sort_rows(&mut sorted, |r| (r.0, r.1));
+        assert_eq!(sorted, want);
+    }
+
+    /// Where decoding a run file spends its time: `OPROBE_DECODE_BENCH=FILE cargo test
+    /// --release -p oprobe-core --lib decode_phases -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement, run by hand"]
+    fn decode_phases() {
+        let Ok(path) = std::env::var("OPROBE_DECODE_BENCH") else {
+            return;
+        };
+        let t = std::time::Instant::now();
+        let mut raw = Vec::new();
+        zstd::stream::Decoder::new(std::fs::File::open(&path).unwrap())
+            .unwrap()
+            .read_to_end(&mut raw)
+            .unwrap();
+        let unzstd = t.elapsed();
+        let (mut parse, mut build, mut rows) =
+            (std::time::Duration::ZERO, std::time::Duration::ZERO, 0);
+        let budget = RowBudget::new(MAX_ROW_BYTES);
+        let mut at = 0;
+        let (mut ops, mut reqs) = (Vec::new(), Vec::new());
+        while at + 5 <= raw.len() {
+            let kind = raw[at];
+            let len = u32::from_le_bytes(raw[at + 1..at + 5].try_into().unwrap()) as usize;
+            let payload = &raw[at + 5..at + 5 + len];
+            at += 5 + len;
+            if kind == KIND_SEGMENT {
+                let t = std::time::Instant::now();
+                let seg: Segment = serde_json::from_slice(payload).unwrap();
+                parse += t.elapsed();
+                let t = std::time::Instant::now();
+                let (o, q) = seg.decode(&budget).unwrap();
+                build += t.elapsed();
+                rows += o.len() + q.len();
+                ops.extend(o);
+                reqs.extend(q);
+            }
+        }
+        let t = std::time::Instant::now();
+        sort_rows(&mut ops, |o| (o.t_us, o.op_id));
+        sort_rows(&mut reqs, |r| (r.t_us, r.op_id));
+        let sort = t.elapsed();
+        let t = std::time::Instant::now();
+        let run = read_run(std::fs::File::open(&path).unwrap()).unwrap();
+        let whole = t.elapsed();
+        eprintln!(
+            "{} decoded bytes, {rows} rows: unzstd {unzstd:?}, parse {parse:?}, build {build:?}, sort {sort:?}; read_run {whole:?} ({} ops)",
+            raw.len(),
+            run.ops.len()
+        );
+    }
 
     fn rows() -> Run {
         let mut run = crate::report::fixture::run();
@@ -1825,7 +2029,7 @@ mod tests {
     fn segments_round_trip_every_field() {
         let run = crate::report::fixture::run();
         let s = Segment::encode(&run.ops, &run.reqs);
-        let (ops, reqs) = s.decode(&mut RowBudget::default()).unwrap();
+        let (ops, reqs) = s.decode(&RowBudget::default()).unwrap();
         assert_eq!(ops, run.ops);
         assert_eq!(reqs, run.reqs);
     }
@@ -2106,10 +2310,10 @@ mod tests {
         let key = seg.ops.key[0] as usize;
         seg.strings[key] = "k".repeat(1 << 20);
         // 60 000 rows of a 1 MiB key: 60 GiB of rows from a segment of a few MiB.
-        let mut budget = RowBudget::default();
-        let e = seg.decode(&mut budget).unwrap_err();
+        let budget = RowBudget::default();
+        let e = seg.decode(&budget).unwrap_err();
         assert!(format!("{e:#}").contains(TOO_LARGE), "{e:#}");
-        assert!(budget.left < 1 << 20, "{}", budget.left);
+        assert!(budget.left() < 1 << 20, "{}", budget.left());
         // As a file: refused, classified, with what to do.
         let header = header_json();
         let body = serde_json::to_vec(&seg).unwrap();
@@ -2126,9 +2330,9 @@ mod tests {
         assert!(!hint.contains("max_requests"), "{hint}");
         // A budget that holds the rows as they really are decodes them.
         seg.strings[key] = "k".into();
-        let mut budget = RowBudget::new(n * (std::mem::size_of::<OpRow>() as u64 + 1));
-        assert_eq!(seg.decode(&mut budget).unwrap().0.len() as u64, n);
-        assert_eq!(budget.left, 0);
+        let budget = RowBudget::new(n * (std::mem::size_of::<OpRow>() as u64 + 1));
+        assert_eq!(seg.decode(&budget).unwrap().0.len() as u64, n);
+        assert_eq!(budget.left(), 0);
     }
 
     /// 9.1.0 leaked every distinct verb, method and service operation name of a file for the
@@ -2155,8 +2359,8 @@ mod tests {
             })
             .collect();
         let seg = Segment::encode(&ops, &reqs);
-        let mut budget = RowBudget::default();
-        let (o, r) = seg.decode(&mut budget).unwrap();
+        let budget = RowBudget::default();
+        let (o, r) = seg.decode(&budget).unwrap();
         assert_eq!((o.len(), r.len()), (n, n));
         assert!(o.iter().all(|o| matches!(o.verb, Cow::Owned(_))));
         assert!(r.iter().all(|r| matches!(r.method, Cow::Owned(_))));
@@ -2168,7 +2372,7 @@ mod tests {
         // What oprobe itself records is borrowed: no allocation per row for it.
         let run = crate::report::fixture::run();
         let (o, r) = Segment::encode(&run.ops, &run.reqs)
-            .decode(&mut RowBudget::default())
+            .decode(&RowBudget::default())
             .unwrap();
         assert!(o.iter().all(|o| matches!(o.verb, Cow::Borrowed(_))));
         assert!(r.iter().all(|r| matches!(r.method, Cow::Borrowed(_))));
@@ -2183,6 +2387,43 @@ mod tests {
         }
     }
 
+    /// Segments decode on several threads: one that fails stops the read with its error, while
+    /// many more are still to be sent, and the rows of a whole read come back in file order.
+    #[test]
+    fn a_failing_segment_ends_a_parallel_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("r.oprobe");
+        let run = rows();
+        // A segment a row.
+        let header = RunHeader::new("x", run.report.spec.clone());
+        let mut w = RunFileWriter::create(&path, &header).unwrap();
+        for o in &run.ops {
+            w.write_rows(std::slice::from_ref(o), &[]).unwrap();
+        }
+        for r in &run.reqs {
+            w.write_rows(&[], std::slice::from_ref(r)).unwrap();
+        }
+        w.finish(&run.report).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let segments = {
+            let mut rd = RunFileReader::new(&bytes[..]).unwrap();
+            std::iter::from_fn(|| rd.next_block().unwrap())
+                .filter(|b| matches!(b, Block::Segment(_)))
+                .count()
+        };
+        assert!(segments > 20, "{segments} segments");
+        let e = read_run_within(
+            &bytes[..],
+            Limits {
+                row_bytes: 1,
+                ..Limits::default()
+            },
+        )
+        .unwrap_err();
+        assert!(format!("{e:#}").contains(TOO_LARGE), "{e:#}");
+        assert_eq!(read_run(&bytes[..]).unwrap(), run);
+    }
+
     /// A run file exactly at every limit reads back whole; one byte less of any of them
     /// refuses it.
     #[test]
@@ -2194,7 +2435,7 @@ mod tests {
         let bytes = std::fs::read(&path).unwrap();
         // What this file takes of each limit.
         let mut rd = RunFileReader::new(&bytes[..]).unwrap();
-        let mut budget = RowBudget::default();
+        let budget = RowBudget::default();
         let (mut segment, mut block, mut before) = (0u64, 0u64, 0u64);
         while let Some(b) = rd.next_block().unwrap() {
             let len = rd.decoded - before - 5;
@@ -2202,7 +2443,7 @@ mod tests {
             match b {
                 Block::Segment(s) => {
                     segment = segment.max(len);
-                    s.decode(&mut budget).unwrap();
+                    s.decode(&budget).unwrap();
                 }
                 _ => block = block.max(len),
             }
@@ -2211,7 +2452,7 @@ mod tests {
             segment_bytes: segment as u32,
             block_bytes: block as u32,
             decoded_bytes: rd.decoded,
-            row_bytes: MAX_ROW_BYTES - budget.left,
+            row_bytes: MAX_ROW_BYTES - budget.left(),
         };
         assert!(exact.segment_bytes > 0 && exact.block_bytes > 0 && exact.row_bytes > 0);
         assert_eq!(read_run_within(&bytes[..], exact).unwrap(), run);
@@ -2266,9 +2507,9 @@ mod tests {
         let rows_count = (run.ops.len() + run.reqs.len()) as u64;
         let seg = Segment::encode(&run.ops, &run.reqs);
         let json = serde_json::to_vec(&seg).unwrap().len() as u64;
-        let mut budget = RowBudget::default();
-        seg.decode(&mut budget).unwrap();
-        let memory = MAX_ROW_BYTES - budget.left;
+        let budget = RowBudget::default();
+        seg.decode(&budget).unwrap();
+        let memory = MAX_ROW_BYTES - budget.left();
         let default_cap = crate::trace::DEFAULT_MAX_REQUESTS as u64;
         assert!(
             MAX_DECODED_BYTES / (json / rows_count) >= 10 * default_cap,
@@ -2468,7 +2709,7 @@ mod tests {
         let run = crate::report::fixture::run();
         let mut seg = Segment::encode(&run.ops, &run.reqs);
         seg.base_us = i64::MAX - 1;
-        let e = seg.decode(&mut RowBudget::default()).unwrap_err();
+        let e = seg.decode(&RowBudget::default()).unwrap_err();
         assert!(format!("{e:#}").contains("corrupt run file"), "{e:#}");
         let header = header_json();
         let body = serde_json::to_vec(&seg).unwrap();
@@ -2641,9 +2882,9 @@ mod tests {
             assert!(real <= bound, "{real} bytes of JSON, bound {bound}");
             // A row with every string new is bounded by itself.
             assert!(bound <= json::empty() + row_bounds);
-            let mut budget = RowBudget::default();
-            let (o, r) = seg.decode(&mut budget).unwrap();
-            let paid = MAX_ROW_BYTES - budget.left;
+            let budget = RowBudget::default();
+            let (o, r) = seg.decode(&budget).unwrap();
+            let paid = MAX_ROW_BYTES - budget.left();
             let counted: usize =
                 o.iter().map(mem::op).sum::<usize>() + r.iter().map(mem::req).sum::<usize>();
             assert_eq!(paid, counted as u64);
@@ -2942,19 +3183,19 @@ mod tests {
             // The reader's own accounting: its row budget paid what the stream counted, and
             // the file decoded to no more than it may.
             let mut rd = RunFileReader::with_limits(&bytes[..], limits).unwrap();
-            let mut budget = RowBudget::new(limits.row_bytes);
+            let budget = RowBudget::new(limits.row_bytes);
             let mut intervals = 0;
             while let Some(b) = rd.next_block().unwrap() {
                 match b {
                     Block::Segment(s) => {
                         assert!(s.ops_count() + s.requests_count() <= SEGMENT_ROWS);
-                        s.decode(&mut budget).unwrap();
+                        s.decode(&budget).unwrap();
                     }
                     Block::Interval(_) => intervals += 1,
                     _ => {}
                 }
             }
-            assert_eq!(limits.row_bytes - budget.left, counted, "{name}");
+            assert_eq!(limits.row_bytes - budget.left(), counted, "{name}");
             assert!(counted <= limits.row_bytes && rd.decoded <= limits.decoded_bytes);
             assert_eq!(intervals, report.timeline.len(), "{name}");
             if name == "rows" {
