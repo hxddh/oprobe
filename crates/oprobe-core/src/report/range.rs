@@ -586,11 +586,11 @@ mod tests {
         let w = run.report.run.window_s;
         let t = std::time::Instant::now();
         let weights = run.op_weights();
-        eprintln!("op_weights {:?} ({} weighted)", t.elapsed(), weights.len());
+        println!("op_weights {:?} ({} weighted)", t.elapsed(), weights.len());
         let t = std::time::Instant::now();
         let ops: Vec<&OpRow> = run.ops.iter().collect();
         crate::analysis::findings::tail_split_of(&run, ops);
-        eprintln!("tail_split_of all {:?}", t.elapsed());
+        println!("tail_split_of all {:?}", t.elapsed());
         {
             let (lo, hi) = (0.0, w);
             let weight = |id: u64| weights.get(&id).copied().unwrap_or(1.0);
@@ -599,7 +599,7 @@ mod tests {
             let step = |what: &str, f: &mut dyn FnMut()| {
                 let t = std::time::Instant::now();
                 f();
-                eprintln!("  {what} {:?}", t.elapsed());
+                println!("  {what} {:?}", t.elapsed());
             };
             step("missed", &mut || drop(missed_arrivals(&run, lo, hi)));
             step("weighted+cdf", &mut || {
@@ -622,7 +622,7 @@ mod tests {
         for (a, b) in [(0.0, w), (w * 0.4, w * 0.5)] {
             let t = std::time::Instant::now();
             let v = RangeView::of(&run, a, b);
-            eprintln!(
+            println!(
                 "range {a:.0}..{b:.0}: {:?} ({} rows)",
                 t.elapsed(),
                 v.rows_count

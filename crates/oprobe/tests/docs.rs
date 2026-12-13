@@ -290,7 +290,10 @@ fn the_release_smoke_test_looks_for_the_current_report_format() {
 /// rather than shows green, when nothing was published.
 #[test]
 fn the_release_waits_for_ci_and_fails_without_a_crates_token() {
-    let yml = std::fs::read_to_string(root().join(".github/workflows/release.yml")).unwrap();
+    // A Windows checkout ends its lines with CRLF.
+    let yml = std::fs::read_to_string(root().join(".github/workflows/release.yml"))
+        .unwrap()
+        .replace("\r\n", "\n");
     let meta = yml
         .split("\n  meta:\n")
         .nth(1)

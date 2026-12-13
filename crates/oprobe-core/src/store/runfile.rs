@@ -2075,14 +2075,14 @@ mod tests {
         let whole = t.elapsed();
         let t = std::time::Instant::now();
         read_report_file(std::path::Path::new(&path)).unwrap();
-        eprintln!("report alone {:?}", t.elapsed());
+        println!("report alone {:?}", t.elapsed());
         let dir = tempfile::tempdir().unwrap();
         let new = dir.path().join("new.oprobe");
         write_run(&new, &run).unwrap();
         let t = std::time::Instant::now();
         read_report_file(&new).unwrap();
-        eprintln!("report alone, indexed {:?}", t.elapsed());
-        eprintln!(
+        println!("report alone, indexed {:?}", t.elapsed());
+        println!(
             "{} decoded bytes, {rows} rows: unzstd {unzstd:?}, parse {parse:?}, build {build:?}, sort {sort:?}; read_run {whole:?} ({} ops)",
             raw.len(),
             run.ops.len()
