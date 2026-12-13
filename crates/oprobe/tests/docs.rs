@@ -490,8 +490,7 @@ fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {
 #[test]
 fn both_readmes_list_every_finding_and_run_prove() {
     let catalog =
-        std::fs::read_to_string(root().join("crates/oprobe-core/src/analysis/catalog.rs"))
-            .unwrap();
+        std::fs::read_to_string(root().join("crates/oprobe-core/src/analysis/catalog.rs")).unwrap();
     let codes: Vec<&str> = catalog
         .lines()
         .filter_map(|l| l.trim().strip_prefix("code: \""))
@@ -505,6 +504,9 @@ fn both_readmes_list_every_finding_and_run_prove() {
             .filter(|c| !text.contains(&format!("| `{c}` |")))
             .collect();
         assert!(missing.is_empty(), "{readme} has no row for {missing:?}");
-        assert!(text.contains("--prove"), "{readme} does not mention `run --prove`");
+        assert!(
+            text.contains("--prove"),
+            "{readme} does not mention `run --prove`"
+        );
     }
 }

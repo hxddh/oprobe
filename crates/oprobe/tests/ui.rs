@@ -1813,6 +1813,66 @@ fn an_unchanged_store_rebuilds_nothing() {
     );
 }
 
+/// 11.0 speed budget: what opening a run and selecting a range cost the window, in nsh's work
+/// counts, so the gains of 11.0 (one model per run, charts made once, the range recomputed off
+/// the UI thread) cannot rot unnoticed.
+#[test]
+fn opening_a_run_and_selecting_a_range_stay_in_budget() {
+    let cx = Ctx::new();
+    let id = seed_long(&cx, "lab://throttle");
+    // A newer run is the one shown first.
+    let first = cx.seed("memory://");
+    let mut app = cx.start();
+    choose(&mut app, "English");
+    wait_long(&mut app, &format!("id:run-{first}"));
+    wait_long(&mut app, &format!("id:run-{id}"));
+    wait_long(&mut app, "id:profile");
+    app.idle(Duration::from_millis(500)).unwrap();
+    let at_rest = app.work_counts().unwrap();
+    app.press(&format!("id:run-{id}")).unwrap();
+    wait_long(&mut app, "id:chart-goodput");
+    while has(&app, "id:rows-pending") {
+        app.idle(Duration::from_millis(100)).unwrap();
+    }
+    app.idle(Duration::from_millis(500)).unwrap();
+    let opened = app.work_counts().unwrap();
+    app.drag("id:chart-goodput", right(160.0), DragOptions::default())
+        .unwrap();
+    wait_long(
+        &mut app,
+        "text:/operations · .* requests in the .* selected/",
+    );
+    app.idle(Duration::from_millis(500)).unwrap();
+    let ranged = app.work_counts().unwrap();
+    let cost = |a: &nsh_core::WorkCounts, b: &nsh_core::WorkCounts| {
+        (
+            b.commits - a.commits,
+            b.mount_items - a.mount_items,
+            b.layouts - a.layouts,
+            b.text_measures - a.text_measures,
+        )
+    };
+    // Measured at 11.0 on a three-second lab run (commits, mount items, layouts, text
+    // measures): opening ~(7, 7.7k, 4.2k, 230), a range ~(19, 1.4k, 650, 180). The budgets
+    // leave room for the run's own variety, not for a page made twice.
+    let within = |what: &str, got: (u64, u64, u64, u64), max: (u64, u64, u64, u64)| {
+        assert!(
+            got.0 <= max.0 && got.1 <= max.1 && got.2 <= max.2 && got.3 <= max.3,
+            "{what} cost {got:?}, over its budget {max:?}"
+        );
+    };
+    within(
+        "opening the run",
+        cost(&at_rest, &opened),
+        (15, 11_000, 6_000, 400),
+    );
+    within(
+        "selecting a range",
+        cost(&opened, &ranged),
+        (30, 2_500, 1_100, 300),
+    );
+}
+
 /// 11.0 speed budget: a long history makes only the rows near the viewport (the sidebar made
 /// every run's row), and the keyboard still reaches a run far out of view.
 #[test]

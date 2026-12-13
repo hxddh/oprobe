@@ -1118,7 +1118,7 @@ pub(crate) fn lab_request_id(seq: u64, inflight: usize) -> String {
 }
 
 /// The server's in-flight level at a request's arrival, from a lab request id
-/// ([`lab_request_id`]); `None` for any other id.
+/// (`lab_request_id`); `None` for any other id.
 pub fn lab_inflight_at(request_id: &str) -> Option<usize> {
     request_id
         .strip_prefix("oprobe-s3-req-")?
