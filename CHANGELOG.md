@@ -63,6 +63,11 @@ All notable changes to this project are documented here. The format follows
 - **Case records** are updated under a file lock: the CLI and the app updating one case at
   once lost a change.
 
+- **The app's p50, p99 and p99.9 marks are the table's.** A distribution thinned to 240 points
+  read them up to a step above the nearest rank; every thinned distribution (rows, weighted
+  ranges, the histogram) now keeps the point that first reaches each reported quantile, through
+  one thinning kernel.
+
 ### Release and CI
 
 - **A release waits for CI on its commit.** The release workflow's `meta` job waits for CI's run

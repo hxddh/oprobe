@@ -303,37 +303,22 @@ fn estimate_ceiling(all: &[ReqRow], ops: &[OpRow], window: Window, inputs: &FitI
     // Counted from the window's first arrival (9.8 A3: issued before the window, reaching the
     // server after it opened, a request was dropped).
     let carried = super::limits::carried_intervals(all, &reqs, |t| window.contains(t));
-    // The events of a sweep, each own start at `start(i)`. At the same instant, ends (-1) come
-    // before starts (+1), what was carried before the window's own arrivals, and then the
-    // clean before the throttled.
-    let events = |start: &dyn Fn(usize) -> i64| {
-        let mut ev: Vec<(i64, i32, usize)> = Vec::with_capacity(iv.len() * 2 + carried.len() * 2);
-        for (i, (_, e)) in iv.iter().enumerate() {
-            ev.push((start(i), 1, i));
-            ev.push((*e, -1, i));
-        }
-        for (s, e) in &carried {
-            ev.push(((*s).max(from), 1, usize::MAX));
-            ev.push((*e, -1, usize::MAX));
-        }
-        ev.sort_unstable_by_key(|e| {
-            let own = e.2 != usize::MAX;
-            let (throttled, at) = if own {
-                (reqs[e.2].is_throttle(), iv[e.2].0)
-            } else {
-                (false, e.0)
-            };
-            (e.0, e.1, own, throttled, at)
-        });
-        ev
-    };
-    // The in-flight count over time (peak, mean): every request from its own start.
-    let ev = events(&|i| iv[i].0);
+    // The in-flight count over time (peak, mean), carried requests included from the
+    // window's first arrival; at one instant ends come before starts. The arrival levels are
+    // `limits::arrival_levels`'s (below).
+    let mut ev: Vec<(i64, i32)> = Vec::with_capacity(iv.len() * 2 + carried.len() * 2);
+    for (s, e) in &iv {
+        ev.extend([(*s, 1), (*e, -1)]);
+    }
+    for (s, e) in &carried {
+        ev.extend([((*s).max(from), 1), (*e, -1)]);
+    }
+    ev.sort_unstable();
     let (mut cur, mut peak) = (0i64, 0i64);
     let (mut area, mut last) = (0f64, ev[0].0);
     let first = ev[0].0;
     let mut end_t = first;
-    for (t, d, _) in &ev {
+    for (t, d) in &ev {
         area += cur as f64 * (t - last) as f64;
         last = *t;
         end_t = *t;

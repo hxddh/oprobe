@@ -163,22 +163,10 @@ impl Weighted {
 
     /// The weighted distribution, at most [`LatencyCdf::MAX_POINTS`] points.
     pub(crate) fn cdf(&self, exact: bool) -> LatencyCdf {
-        let total: f64 = self.sorted.iter().map(|x| x.1).sum();
-        if self.sorted.is_empty() || total <= 0.0 {
+        let items = self.sorted.iter().map(|(us, w)| (*us as f64 / 1000.0, *w));
+        let pts = LatencyCdf::thin(items, self.total);
+        if pts.is_empty() {
             return LatencyCdf::default();
-        }
-        let n = self.sorted.len();
-        let step = n.div_ceil(LatencyCdf::MAX_POINTS).max(1);
-        let mut acc = 0.0;
-        let mut pts = Vec::new();
-        for (i, (us, w)) in self.sorted.iter().enumerate() {
-            acc += w;
-            if (i + 1) % step == 0 || i + 1 == n {
-                pts.push((*us as f64 / 1000.0, (acc / total).min(1.0)));
-            }
-        }
-        if let Some(last) = pts.last_mut() {
-            last.1 = 1.0;
         }
         LatencyCdf { pts, exact }
     }
@@ -586,6 +574,26 @@ mod tests {
     use crate::report::fixture;
     use std::borrow::Cow;
 
+    /// 11.0: the distribution keeps one point in every `n / 240`, so the app's p50, p99 and
+    /// p99.9 marks (read off it) landed up to a step above the table's nearest rank. The
+    /// points of the quantiles it reports are kept exactly.
+    #[test]
+    fn a_thinned_distribution_keeps_the_quantiles_it_reports() {
+        let w = Weighted::new((1..=10_007u64).map(|us| (us, 1.0)).collect());
+        let cdf = w.cdf(true);
+        assert!(cdf.pts.len() <= LatencyCdf::MAX_POINTS + LatencyCdf::KEPT_QUANTILES.len());
+        for q in LatencyCdf::KEPT_QUANTILES {
+            assert_eq!(cdf.quantile(q), Some(w.quantile_ms(q)), "q={q}");
+        }
+        // Still a distribution: ascending in both coordinates, ending at 1.
+        assert!(
+            cdf.pts
+                .windows(2)
+                .all(|p| p[0].0 < p[1].0 && p[0].1 <= p[1].1)
+        );
+        assert_eq!(cdf.pts.last().unwrap().1, 1.0);
+    }
+
     /// Ten operations a second for 10 s: op `i` starts at `i × 100 ms` and takes
     /// `(i % 10 + 1) ms`, the ones in second 6 take 100 ms more and the second request of
     /// every fifth was throttled first.
@@ -955,10 +963,14 @@ mod tests {
         }
         let v = RangeView::of(&run, 0.0, 100.0);
         // The distribution: from the fastest to the slowest, the share reaching 1.
+        // Thinned to 239 points, and the four the table reports kept: the marks read off it
+        // are the table's.
         let n = v.cdf.pts.len();
-        assert_eq!(n, 239);
-        assert_eq!((v.cdf.pts[0].0, v.cdf.pts[n / 2].0), (0.75, 51.25));
+        assert_eq!(n, 239 + LatencyCdf::KEPT_QUANTILES.len());
+        assert_eq!(v.cdf.pts[0].0, 0.75);
         assert_eq!(v.cdf.pts[n - 1], (100.25, 1.0));
+        let marks = LatencyCdf::KEPT_QUANTILES.map(|q| v.cdf.quantile(q).unwrap());
+        assert_eq!(marks, [v.p50_ms, v.p90_ms, v.p99_ms, v.p999_ms]);
         // The slowest first, the earlier of equals first.
         assert_eq!(v.slowest_op_ids, [220, 1057, 1082, 1104, 1658]);
         let verbs: Vec<(&str, f64, f64)> = v

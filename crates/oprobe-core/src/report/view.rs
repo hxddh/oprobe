@@ -2283,6 +2283,41 @@ pub struct LatencyCdf {
 
 impl LatencyCdf {
     pub(crate) const MAX_POINTS: usize = 240;
+    /// The quantiles the views read off a distribution (p50, p90, p99, p99.9): a thinned
+    /// distribution keeps the point that first reaches each, so [`Self::quantile`] returns
+    /// the nearest rank, as the tables do (11.0: one point in every `n / 240` put the app's
+    /// marks up to a step above them).
+    pub(crate) const KEPT_QUANTILES: [f64; 4] = [0.5, 0.9, 0.99, 0.999];
+
+    /// The cumulative distribution of `items` (`(ms, weight)`, ascending by ms; a negative
+    /// weight counts for nothing; `total` their weight), thinned to every `n / MAX_POINTS`-th
+    /// point, the last, and the first to reach each of [`Self::KEPT_QUANTILES`]: the nearest
+    /// rank as [`crate::analysis::stats::weighted_value`] defines it.
+    pub(crate) fn thin(
+        items: impl ExactSizeIterator<Item = (f64, f64)>,
+        total: f64,
+    ) -> Vec<(f64, f64)> {
+        let n = items.len();
+        if n == 0 || total <= 0.0 {
+            return Vec::new();
+        }
+        let step = n.div_ceil(Self::MAX_POINTS).max(1);
+        let tol = 1e-9 * total;
+        let mut acc = 0.0;
+        let mut pts = Vec::with_capacity(n.min(Self::MAX_POINTS + Self::KEPT_QUANTILES.len()));
+        for (i, (ms, w)) in items.enumerate() {
+            let prev = acc;
+            acc += w.max(0.0);
+            let reaches = |q: &f64| acc > 0.0 && prev + tol < total * q && acc + tol >= total * q;
+            if (i + 1) % step == 0 || i + 1 == n || Self::KEPT_QUANTILES.iter().any(reaches) {
+                pts.push((ms, (acc / total).min(1.0)));
+            }
+        }
+        if let Some(last) = pts.last_mut() {
+            last.1 = 1.0;
+        }
+        pts
+    }
 
     pub fn of(r: &Report, run: Option<&Run>) -> Self {
         // Sampled rows are not a fair sample of the latencies.
@@ -2305,44 +2340,20 @@ impl LatencyCdf {
         }
         if !lat.is_empty() {
             lat.sort_unstable();
-            let n = lat.len();
-            let step = n.div_ceil(Self::MAX_POINTS).max(1);
-            let mut pts: Vec<(f64, f64)> = (step - 1..n)
-                .step_by(step)
-                .map(|i| (lat[i] as f64 / 1000.0, (i + 1) as f64 / n as f64))
-                .collect();
-            if pts.last().map(|p| p.1) != Some(1.0) {
-                pts.push((lat[n - 1] as f64 / 1000.0, 1.0));
-            }
+            let n = lat.len() as f64;
+            let pts = Self::thin(lat.iter().map(|us| (*us as f64 / 1000.0, 1.0)), n);
             return Self { pts, exact: true };
         }
         if !hist.is_empty() {
             let total = hist.total() as f64;
-            let mut acc = 0u64;
-            let mut pts: Vec<(f64, f64)> = hist
-                .upper_ms
-                .iter()
-                .zip(&hist.counts)
-                .map(|(upper, c)| {
-                    acc += c;
-                    (*upper, acc as f64 / total)
-                })
-                .collect();
+            let bins = hist.upper_ms.iter().zip(&hist.counts);
+            let mut pts = Self::thin(bins.map(|(upper, c)| (*upper, *c as f64)), total);
             // The last bin ends at the slowest operation.
             if let Some(last) = pts.last_mut() {
                 last.0 = last
                     .0
                     .min(hist.max_ms.max(0.0))
                     .max(hist.lower_ms.last().copied().unwrap_or(0.0));
-                last.1 = 1.0;
-            }
-            if pts.len() > Self::MAX_POINTS {
-                let step = pts.len().div_ceil(Self::MAX_POINTS);
-                let last = *pts.last().expect("non-empty");
-                pts = pts.into_iter().skip(step - 1).step_by(step).collect();
-                if pts.last() != Some(&last) {
-                    pts.push(last);
-                }
             }
             return Self { pts, exact: false };
         }
@@ -2403,7 +2414,7 @@ impl LatencyCdf {
 
     /// The latency at quantile `q` (0–1): the first point whose share reaches it.
     pub fn quantile(&self, q: f64) -> Option<f64> {
-        self.pts.iter().find(|p| p.1 >= q).map(|p| p.0)
+        self.pts.iter().find(|p| p.1 + 1e-9 >= q).map(|p| p.0)
     }
 
     /// The distribution of one verb's operations that started in `[t0, t1)` seconds, from
