@@ -337,6 +337,12 @@ pub struct SecondaryMetric {
     /// Relative change (log ratio) for positive metrics, absolute difference (Newcombe) for
     /// shares; always within range.
     pub change: Interval,
+    /// The change with the interval of the objective's own test: for a positive metric, the
+    /// sequential, order-adjusted 95 % interval of a prove of at most `pairs_max_count` pairs
+    /// (as `objective_delta`, valid whenever the prove stopped); for a share, Newcombe's 95 %
+    /// interval of the pooled counts (as `change`). Absent in proves before 11.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval: Option<Interval>,
 }
 
 /// One operator path and its value (`--with`/`--set PATH=VALUE`, typed).
@@ -669,32 +675,14 @@ impl ProveOutput {
                 }
             );
         }
-        let sec: Vec<String> = self
-            .secondary
-            .iter()
-            .map(|s| {
-                let label = Self::metric_label(&s.metric);
-                if s.metric.ends_with("_ratio") {
-                    format!(
-                        "{label} {:.2} % → {:.2} %",
-                        s.baseline * 100.0,
-                        s.candidate * 100.0
-                    )
-                } else {
-                    format!(
-                        "{label} {} % [{}, {}]",
-                        pct(s.change.estimate),
-                        pct(s.change.low),
-                        pct(s.change.high)
-                    )
-                }
-            })
-            .collect();
-        if !sec.is_empty() {
-            o += &dim(&format!(
-                "secondary (not decisive; 95 % intervals): {}\n",
-                sec.join(" · ")
-            ));
+        // C1: the forest, one row per metric (the objective decisive, the others not).
+        if let Some(f) = crate::report::charts::Forest::of(self).filter(|f| f.rows.len() > 1) {
+            o += &dim(
+                "change by metric (95 % intervals; ┊ no change, ░ noise; only the objective decides):\n",
+            );
+            for row in f.text_rows(|m| Self::metric_label(m).to_owned(), 32) {
+                o += &dim(&format!("  {row}\n"));
+            }
         }
         for n in &self.notes {
             o += &dim(&format!("note: {n}\n"));
@@ -2976,6 +2964,7 @@ fn secondary(
                 true,
                 noise_floor_of_pairs(&va, &vb, candidate_first, resolution),
             ),
+            interval: None,
         }
     };
     match obj {
@@ -3033,6 +3022,7 @@ fn secondary(
         baseline: ka / na.max(1.0),
         candidate: kb / nb.max(1.0),
         change: ratio_difference(ka, na, kb, nb),
+        interval: None,
     });
     let err = |ts: &[&ProveTrial]| {
         ts.iter()
@@ -3046,8 +3036,66 @@ fn secondary(
         baseline: ea / oa.max(1.0),
         candidate: eb / ob.max(1.0),
         change: ratio_difference(ea.round(), oa, eb.round(), ob),
+        interval: None,
     });
     v
+}
+
+/// Sets each secondary metric's [`SecondaryMetric::interval`] for a prove of at most
+/// `max_pairs` pairs.
+fn with_sequential_intervals(
+    secondary: &mut [SecondaryMetric],
+    a: &[&ProveTrial],
+    b: &[&ProveTrial],
+    candidate_first: &[bool],
+    max_pairs: usize,
+) {
+    for m in secondary.iter_mut() {
+        // A share's interval is Newcombe's of its counts: its change already.
+        let f: fn(&ProveTrial) -> f64 = match m.metric.as_str() {
+            "p99_ms" => |t| t.p99_ms,
+            "goodput_ops_per_s" => |t| t.goodput_ops_per_s,
+            "requests_per_op" => |t| {
+                if t.ops_count == 0 {
+                    0.0
+                } else {
+                    t.requests_count as f64 / t.ops_count as f64
+                }
+            },
+            "backend_bytes_per_logical_byte" => |t| {
+                if t.logical_bytes == 0 {
+                    0.0
+                } else {
+                    t.backend_bytes as f64 / t.logical_bytes as f64
+                }
+            },
+            _ => {
+                m.interval = Some(m.change);
+                continue;
+            }
+        };
+        // The objective's own sequential test on this metric's pairs: the same boundary,
+        // the same order adjustment, so a forest row reads like the objective's.
+        let mut test = AbTest::new(true, MIN_DECISIVE_PAIRS, max_pairs);
+        for ((x, y), first) in a.iter().zip(b).zip(candidate_first) {
+            test.push(AbPair {
+                baseline: f(x),
+                candidate: f(y),
+                ops_count: if m.metric == "goodput_ops_per_s" {
+                    x.ops_count.min(y.ops_count)
+                } else {
+                    0
+                },
+                resolution: if m.metric == "p99_ms" {
+                    (x.p99_spread_ratio.powi(2) + y.p99_spread_ratio.powi(2)).sqrt()
+                } else {
+                    0.0
+                },
+                candidate_first: *first,
+            });
+        }
+        m.interval = Some(test.interval());
+    }
 }
 
 /// Wall time a trial adds to its plan's ETA: opening the session, saving the trial run.
@@ -3390,7 +3438,9 @@ fn decide(
     notes.extend(throttle_note);
     let (verdict, error_note) = error_gate(verdict, &a_ran, &b_ran, max_error);
     notes.extend(error_note);
-    let secondary = secondary(obj, &a_trials, &b_trials, &pair_orders(trials, pairs));
+    let orders = pair_orders(trials, pairs);
+    let mut secondary = secondary(obj, &a_trials, &b_trials, &orders);
+    with_sequential_intervals(&mut secondary, &a_trials, &b_trials, &orders, max_pairs);
     let (verdict, trade_off_note) = trade_off_gate(verdict, obj, &secondary);
     notes.extend(trade_off_note);
     if ab.ran_on {
@@ -4052,6 +4102,7 @@ mod tests {
                 low,
                 high,
             },
+            interval: None,
         };
         let lost = [m("goodput_ops_per_s", -0.217, -0.255, -0.178)];
         let (v, note) = trade_off_gate(ProveVerdict::Improved, ProveObjective::P99, &lost);
@@ -4816,6 +4867,7 @@ mod tests {
                 low: -0.06,
                 high: 0.01,
             },
+            interval: None,
         }];
         o.notes = vec!["a note of the method".into()];
         let text = o.text();
@@ -4833,6 +4885,25 @@ mod tests {
         assert!(detail.starts_with(lead), "{detail}");
         assert!(detail.contains("95 % interval [-81.0, -68.0]"), "{detail}");
         assert!(detail.contains("a note of the method"), "{detail}");
+        // C1: a forest row per metric, the objective first, each `├──●──┤` on one axis.
+        let forest: Vec<&str> = detail
+            .lines()
+            .skip_while(|l| !l.contains("95 % intervals"))
+            .skip(1)
+            .take(2)
+            .collect();
+        assert!(
+            forest[0].contains("p99 (objective)") && forest[0].contains('●'),
+            "{detail}"
+        );
+        assert!(forest[1].contains("goodput") && forest[1].contains("[-6.0 %, +1.0 %]"));
+        // No change is ruled beside an interval that excludes it (on this axis the goodput's
+        // interval is three columns wide: its ends cover zero).
+        assert!(forest[0].contains('┊'), "p99 moved: {detail}");
+        assert!(
+            forest[1].contains('├') && forest[1].contains('┤'),
+            "{detail}"
+        );
 
         // A trade-off names its cost; a worse or inconclusive change keeps the operator.
         o.verdict = ProveVerdict::TradeOff;
@@ -5407,6 +5478,62 @@ mod tests {
             "within one order the ratios do not move (the minimum): {floor}"
         );
         assert!(one_order > 0.2, "{one_order}");
+    }
+
+    /// C1: each secondary metric carries the sequential, order-adjusted 95 % interval the
+    /// objective's verdict uses (the boundary of the prove's plan), so the forest plot draws
+    /// every row on the same footing; a share keeps Newcombe's interval of its counts.
+    #[test]
+    fn secondary_metrics_carry_the_sequential_interval_of_the_plan() {
+        use TrialKind::{Baseline, Candidate};
+        let mk = |kind, pair: u64, goodput: f64, p99: f64| ProveTrial {
+            kind,
+            pair: Some(pair),
+            ops_count: 600,
+            censored_ops_count: 0,
+            ..trial(goodput, p99, true)
+        };
+        let a: Vec<ProveTrial> = (0..6)
+            .map(|i| mk(Baseline, i, 300.0 + i as f64, 100.0 + 3.0 * (i % 3) as f64))
+            .collect();
+        let b: Vec<ProveTrial> = (0..6)
+            .map(|i| mk(Candidate, i, 330.0 - i as f64, 80.0 + 2.0 * (i % 2) as f64))
+            .collect();
+        let (a, b): (Vec<&ProveTrial>, Vec<&ProveTrial>) = (a.iter().collect(), b.iter().collect());
+        let orders = [false, true, true, false, false, true];
+        let mut sec = secondary(ProveObjective::P99, &a, &b, &orders);
+        assert!(sec.iter().all(|m| m.interval.is_none()), "set by the plan");
+        with_sequential_intervals(&mut sec, &a, &b, &orders, 6);
+        let g = sec
+            .iter()
+            .find(|m| m.metric == "goodput_ops_per_s")
+            .unwrap();
+        let i = g.interval.unwrap();
+        // The test the objective runs, on the goodput of the same pairs.
+        let mut test = AbTest::new(true, MIN_DECISIVE_PAIRS, 6);
+        for (k, (x, y)) in a.iter().zip(&b).enumerate() {
+            test.push(AbPair {
+                baseline: x.goodput_ops_per_s,
+                candidate: y.goodput_ops_per_s,
+                ops_count: 600,
+                resolution: 0.0,
+                candidate_first: orders[k],
+            });
+        }
+        assert_eq!(i, test.interval());
+        assert!(i.low < i.estimate && i.estimate < i.high, "{i:?}");
+        // A longer plan, a wider look.
+        let mut longer = secondary(ProveObjective::P99, &a, &b, &orders);
+        with_sequential_intervals(&mut longer, &a, &b, &orders, 12);
+        let wide = longer[0].interval.unwrap();
+        assert!(wide.high - wide.low > i.high - i.low, "{wide:?} {i:?}");
+        // Every metric has one; a share's is Newcombe's of its counts.
+        assert!(sec.iter().all(|m| m.interval.is_some()));
+        let thr = sec
+            .iter()
+            .find(|m| m.metric == "throttled_request_ratio")
+            .unwrap();
+        assert_eq!(thr.interval, Some(thr.change));
     }
 
     /// K3-5: on a p99 proof whose p99 moved a lot between trials, a goodput steady at 300/s

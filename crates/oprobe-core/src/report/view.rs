@@ -451,7 +451,12 @@ pub struct WaterfallRow {
     pub start_us: i64,
     pub queue_us: u64,
     pub connect_us: u64,
+    /// `connect_us` by phase (C3): `(dns|tcp|proxy|tls, µs)`, the phases it had, in order.
+    pub connect_phases: Vec<(&'static str, u64)>,
     pub send_us: u64,
+    /// When the kernel saw the request body acknowledged (an upload's end), µs into `send_us`;
+    /// a mark on the request's bar.
+    pub upload_acked_us: Option<u64>,
     pub ttfb_us: u64,
     /// The response body transfer, without the consumer's stall (`stall_us`).
     pub body_us: u64,
@@ -668,7 +673,19 @@ pub fn waterfall(run: &Run, op_id: u64) -> Option<WaterfallOp> {
                 start_us: q.t_us - o.t_us,
                 queue_us: q.queue_us,
                 connect_us: q.connect_us(),
+                connect_phases: [
+                    ("dns", q.dns_us),
+                    ("tcp", q.tcp_us),
+                    ("proxy", q.proxy_us),
+                    ("tls", q.tls_us),
+                ]
+                .into_iter()
+                .filter(|p| p.1 > 0)
+                .collect(),
                 send_us: q.send_us,
+                upload_acked_us: detail
+                    .and_then(|d| d.upload_acked_us)
+                    .filter(|us| *us > 0 && *us <= q.send_us),
                 ttfb_us: q.ttfb_us,
                 body_us: q.body_us,
                 stall_us: q.stall_us,
@@ -2650,6 +2667,9 @@ pub struct ConcurrencyView {
     /// `(n, per_s)`, over the levels the run spent at least 50 ms at (9.9 O3): flat past the
     /// ceiling, where more in flight only queued or was turned away. Empty without rows.
     pub served_per_s: Vec<(u64, f64)>,
+    /// The seconds the run held each level of `served_per_s` (C4: a level held for a moment
+    /// weighs less than one held for most of the run).
+    pub held_s: Vec<f64>,
     /// `(estimate, lo, hi)` in-flight requests, when a ceiling was fitted.
     pub ceiling: Option<(f64, f64, f64)>,
     pub confidence: Confidence,
@@ -2662,6 +2682,7 @@ impl ConcurrencyView {
         if o.levels.is_empty() || o.throttled_requests_count == 0 {
             return None;
         }
+        let served = run.map(served_by_inflight).unwrap_or_default();
         Some(Self {
             levels: o
                 .levels
@@ -2673,7 +2694,8 @@ impl ConcurrencyView {
                     throttled_ratio: l.throttled_count as f64 / l.requests_count as f64,
                 })
                 .collect(),
-            served_per_s: run.map(served_by_inflight).unwrap_or_default(),
+            served_per_s: served.iter().map(|x| (x.0, x.1)).collect(),
+            held_s: served.iter().map(|x| x.2).collect(),
             ceiling: r
                 .capacity
                 .inflight_ceiling
@@ -2685,8 +2707,9 @@ impl ConcurrencyView {
 
 /// Requests served per second at each number of requests in flight, from the request rows: the
 /// time the run spent at each level, and the requests answered (not throttled, not failed)
-/// while it was there. Levels held under 50 ms are left out.
-fn served_by_inflight(run: &Run) -> Vec<(u64, f64)> {
+/// while it was there: `(level, per second, seconds held)`. Levels held under 50 ms are left
+/// out.
+fn served_by_inflight(run: &Run) -> Vec<(u64, f64, f64)> {
     // (time, +1 start / −1 end, served at the end)
     let mut events: Vec<(i64, i8, bool)> = Vec::with_capacity(run.reqs.len() * 2);
     for q in run.reqs.iter().filter(|q| q.t_us >= 0) {
@@ -2723,7 +2746,7 @@ fn served_by_inflight(run: &Run) -> Vec<(u64, f64)> {
     }
     time.into_iter()
         .filter(|(_, s)| *s >= 0.05)
-        .map(|(n, s)| (n, served.get(&n).copied().unwrap_or(0) as f64 / s))
+        .map(|(n, s)| (n, served.get(&n).copied().unwrap_or(0) as f64 / s, s))
         .collect()
 }
 
@@ -2748,6 +2771,13 @@ pub enum EvidenceChart {
     HotKeys,
     /// Bytes asked for against bytes moved, and requests per operation ([`BytesView`]).
     Amplification,
+    /// Connections dialed per second with the p99 of the dials
+    /// ([`super::charts::ColdConnectionsView`]).
+    ColdConnections,
+    /// The client's CPU in cores over the run.
+    ClientCpu,
+    /// Where each API's slowest requests spent their time ([`super::charts::stages_by_api`]).
+    StagesByApi,
 }
 
 impl EvidenceChart {
@@ -2761,6 +2791,9 @@ impl EvidenceChart {
             "bandwidth_cap" => Self::Bandwidth,
             "tail_stragglers" | "hung_requests" => Self::Latency,
             "errors" => Self::ErrorsOverTime,
+            "cold_connections" => Self::ColdConnections,
+            "client_bound" => Self::ClientCpu,
+            "metadata_cost" | "slow_multipart" => Self::StagesByApi,
             _ => return None,
         })
     }
@@ -3809,11 +3842,20 @@ mod tests {
             "tail_stragglers",
             "hung_requests",
             "errors",
+            // C2: every finding has its evidence.
+            "cold_connections",
+            "client_bound",
+            "metadata_cost",
+            "slow_multipart",
         ] {
             assert!(EvidenceChart::of(code).is_some(), "{code}");
             assert!(crate::analysis::catalog::get(code).is_some(), "{code}");
         }
-        assert_eq!(EvidenceChart::of("cold_connections"), None);
+        assert_eq!(EvidenceChart::of("invalid_run"), None);
+        assert_eq!(
+            EvidenceChart::of("cold_connections"),
+            Some(EvidenceChart::ColdConnections)
+        );
     }
 
     /// 9.9 O5: a prove's trials pooled: equal bins add up, the share reaches 1 at the slowest.
@@ -3861,6 +3903,31 @@ mod tests {
         let one = 1.0 / 0.034_15;
         assert!((at(1) - one).abs() < 0.5, "{v:?}");
         assert!((at(2) - 2.0 * one).abs() < 1.0, "{v:?}");
+        // C4: and the seconds the run held each level, which weigh its dot.
+        let held = |n: u64| v.iter().find(|p| p.0 == n).map(|p| p.2).unwrap();
+        assert!((held(1) - 0.683).abs() < 0.01, "{v:?}");
+        assert!((held(2) - 0.3415).abs() < 0.01, "{v:?}");
+    }
+
+    /// C3: a request's connect stage split into its phases, and where its upload was acked.
+    #[test]
+    fn a_waterfall_row_splits_the_connect_stage_into_its_phases() {
+        let mut run = crate::report::fixture::run();
+        let q = &mut run.reqs[2];
+        (q.dns_us, q.tcp_us, q.proxy_us, q.tls_us) = (1_000, 2_000, 0, 7_000);
+        q.send_us = 5_000;
+        q.detail = Some(Box::new(crate::model::ReqDetail {
+            upload_acked_us: Some(4_200),
+            ..Default::default()
+        }));
+        let w = waterfall(&run, 2).unwrap();
+        let r = &w.rows[1];
+        assert_eq!(
+            r.connect_phases,
+            vec![("dns", 1_000), ("tcp", 2_000), ("tls", 7_000)]
+        );
+        assert_eq!(r.connect_us, 10_000);
+        assert_eq!(r.upload_acked_us, Some(4_200));
     }
 
     #[test]

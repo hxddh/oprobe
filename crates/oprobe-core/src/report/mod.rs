@@ -2,6 +2,7 @@
 //! brief result of `run` (`brief`) and the full profile of `show` (`terminal`).
 
 pub(crate) mod brief;
+pub mod charts;
 pub(crate) mod range;
 
 pub mod style;

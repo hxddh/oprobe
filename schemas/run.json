@@ -1291,6 +1291,17 @@
           "$ref": "#/$defs/Interval",
           "description": "Relative change (log ratio) for positive metrics, absolute difference (Newcombe) for\nshares; always within range."
         },
+        "interval": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Interval"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The change with the interval of the objective's own test: for a positive metric, the\nsequential, order-adjusted 95 % interval of a prove of at most `pairs_max_count` pairs\n(as `objective_delta`, valid whenever the prove stopped); for a share, Newcombe's 95 %\ninterval of the pooled counts (as `change`). Absent in proves before 11.0."
+        },
         "metric": {
           "description": "`p99_ms`, `goodput_ops_per_s`, `throttled_request_ratio`, `error_ratio`.",
           "type": "string"
