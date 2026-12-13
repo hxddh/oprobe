@@ -37,34 +37,42 @@ The window works like other professional tools on your platform (design:
   - Click a run to show it. With ⌘ (macOS) or Ctrl held, a click adds or removes a run; with
     Shift held, it extends the selection.
   - The runs are one list for the keyboard (one Tab stop) and for screen readers (a list of
-    options, the selected ones said so): ↑ / ↓ move the selection, Shift+↑ / ↓ extend it,
-    Home / End go to the ends, typing a run's short id, operator or preset finds it, Return
-    opens it, and Delete (⌘⌫ on macOS) asks to delete the selection.
+    options, the selected ones said so, the row under the cursor read out as it moves): ↑ / ↓
+    move the selection, Shift+↑ / ↓ extend it, Home / End go to the ends, typing a run's short
+    id, operator or preset finds it, Return opens it, Shift+F10 or the Menu key opens its menu,
+    and Delete (⌘⌫ on macOS) asks to delete the selection. After a menu, an alert or a dialog
+    closes, the keyboard is back on the list. The operators' names are headings.
   - The selection looks like the platform's: filled with the accent on macOS (grey while the
     list or the window is not active), a subtle fill with an accent mark on Windows and Linux.
   - Two or more selected runs show **Compare**.
   - Secondary-click a run for its menu: Open, Compare With Selected, Prove…, Copy Run ID,
     Copy Command and Delete…. The row the menu acts on is outlined while it is open.
   - Drag the sidebar's edge to resize it. Its width, whether it shows, the page (Profile or
-    Operator) and, on macOS and Windows, the window's size and position are restored at the
-    next start.
+    Operator), the run selected last and the window are restored at the next start: on macOS
+    and Windows its size and position, on Linux its size and whether it was maximized.
   - On macOS it is drawn on the window's sidebar material, on Windows 11 on Mica; elsewhere it
     has its own colour.
+- **Title**: the window's title names the selected run and its operator (`ID — OPERATOR —
+  oprobe`), or the runs compared.
 - **Toolbar**: it sits in the title bar, at the platform's height. It holds the run's id and
   operator, the **Profile / Operator** switch, **New Run** (＋), and **Run Again** ▶, which
   becomes **Stop** ■ while a job runs. On Windows and Linux it also holds the main menu (⋯ or ☰),
-  which opens under its button: New Run…, Open Run File…, Show/Hide Sidebar, Full Screen,
+  which opens under its button: New Run…, Open Run File…, Show/Hide Sidebar, Enter (Exit) Full Screen,
   Preferences (Settings on Windows), the documentation, About oprobe, and Quit (Exit on
-  Windows).
+  Windows). F10 opens it from the keyboard and F1 opens the documentation.
 - **Menus**: on macOS the menu bar holds oprobe, File, Edit, Run, View, Window and Help. Every
-  item, the system's own (Undo, Quit, …) included, is in the app's language. On Windows and
+  item, the system's own (Undo, Quit, …) included, is in the app's language. Window is the
+  system's (it lists the open windows), File ▸ Close Window (⌘W) closes the window in front and
+  View ▸ Enter Full Screen says Exit Full Screen while the window is full screen. On Windows and
   Linux the same menus' shortcuts work under the hidden title bar. Shortcuts that a text field
   also uses (Delete, ⌘⌫) are left to the field while you type, and the menus' actions wait while
-  a dialog is open.
+  a dialog is open. Context menus show a symbol beside each item.
 - **New Run** (mod+N) is a dialog: the operator (a URL, an `op.toml`, a configured name) with a
   **Choose** pop-up that lists the lab's scenarios, the operators of your config file
   (`[operators.NAME]`), the `op.toml` files you ran before and **Choose op.toml…**; the workload
-  (a pop-up); the duration, concurrency and an optional read-only **Existing prefix**. The operator field has the focus when it opens,
+  (a pop-up of their names: Small files, Large objects, …); the duration, the concurrency (a row
+  of its own) and an optional read-only **Existing prefix**. The labels wrap rather than clip at
+  a large text size. The operator field has the focus when it opens,
   Return anywhere presses the default button and Escape cancels. A `lab://` run starts at once;
   a real target is **planned first**: **Review Plan** shows what the run will write, read and
   delete (and under which prefix), how long it takes and the budgets that stop it, and only then
@@ -89,8 +97,9 @@ The window works like other professional tools on your platform (design:
   applies at once. On macOS it is a window of its own; on Windows and Linux a preferences dialog
   with a close button; in a terminal a dialog.
 - **About oprobe**: the version and links (the system's About panel on macOS).
-- **Delete** asks first with the system's alert (Cancel is the default button). The runs go to
-  oprobe's trash (`<data>/trash/`), not away: **Undo** in the notice bar brings them back. Once
+- **Delete** asks first with the system's alert (Cancel is the default button), then selects the
+  run beside the deleted one. The runs go to oprobe's trash (`<data>/trash/`), not away: **Undo**
+  in the notice bar, or Edit ▸ **Undo Delete** (mod+Z), brings them back. Once
   the notice goes, the folder goes on to the system's trash where there is one; oprobe's trash
   is emptied after a week. `oprobe show --rm` in the CLI still deletes for good.
 - **Quitting** (⌘Q, Ctrl+Q, Exit, or the window's close button) while a run or a prove goes on
@@ -111,18 +120,26 @@ The window works like other professional tools on your platform (design:
   opens nothing.
 - **Run files**: open a `.oprobe`, `.prove.json`, report `.json` or `op.toml` file with File ▸ Open Run File… (the
   system's open dialog, filtered to those types), drop it on the window (the window is outlined
-  while a file is dragged over it), or double-click a `.oprobe` / `.json` file: `oprobe.app` (macOS), the `.msi`
+  while a file is dragged over it; a file that arrives as data, such as a mail attachment, is kept
+  under `<data>/received/` and opened from there, and a Windows share `file://server/share/…`
+  opens as `\\server\share\…`), or double-click a `.oprobe` / `.json` file: `oprobe.app` (macOS), the `.msi`
   (Windows) and the Linux desktop archive's `.desktop` entry and MIME type
   (`application/x-oprobe-run`) register `.oprobe` files, and run `oprobe FILE`, which opens the
   file in the app. The archives and the `.deb` / `.rpm` register nothing. A run file opened from
   outside the store is listed in the sidebar beside the stored runs for the session, so it
   selects and compares like them: ⌘-click a production trace taken before a rollout and one
   taken after, or a trace and the run that reproduced it, for **Compare**.
-- **Progress**: a running job shows its progress on the Dock or taskbar icon. When it ends while
-  the window is in the background, a notification says so and the Dock icon or taskbar button
-  asks for attention.
-- **Accessibility**: messages in the notice bar are read out by screen readers; control heights
-  grow with the system's text size; the dialogs appear without a fade when reduced motion is on.
+- **Progress**: a running job shows its progress on the Dock or taskbar icon. The first run or
+  prove asks the system for leave to notify. When a job ends while the window is in the
+  background, a notification says so, the Dock icon or taskbar button asks for attention, and
+  the app's badge counts the jobs that ended unseen until the window comes back to the front.
+  Click the notification to open its run.
+- **Loading**: a run or a comparison that takes longer than 150 ms to read keeps the page you
+  were on, dimmed, with a progress indicator; a quick one just shows.
+- **Accessibility**: messages in the notice bar are read out by screen readers; sections are
+  headings, the toolbar is a toolbar, the comparison and the per-operation numbers are tables, and
+  meters and the job's status are progress bars; control heights (32 pt on Windows, 34 pt on
+  Linux) grow with the system's text size; the dimming behind a dialog is black (none on macOS); the dialogs appear without a fade when reduced motion is on.
 
 **Profile.** One run, from the verdict down to the raw numbers:
 
@@ -288,7 +305,8 @@ is the baseline the others are measured against.
 ## Language
 
 The app speaks **简体中文** and **English**. It follows the system locale (a `zh` locale selects
-Chinese) and a setting in the app overrides it. In Chinese, the headline names the run's findings
+Simplified Chinese; Traditional Chinese, `zh-Hant`, `zh-TW`, `zh-HK` and `zh-MO`, falls back to the
+next language the system prefers, else English) and a setting in the app overrides it. In Chinese, the headline names the run's findings
 and each finding says what it means in Chinese before core's cause (whose numbers stay as
 measured). The CLI, the JSON output and the run files are English only.
 
@@ -309,11 +327,15 @@ measured). The CLI, the JSON output and the run files are English only.
 | ctrl+⌘+S (macOS), mod+shift+S | Show or hide the sidebar |
 | mod+shift+C | Copy the selected run IDs |
 | ⌘⌫ (macOS), Delete | Delete the selected runs (asks first; Undo brings them back) |
+| mod+Z | Undo the last delete (while its notice shows) |
+| Shift+F10, Menu | The menu of the run under the cursor |
 | ↑ ↓, Shift+↑ ↓, Home, End, letters | Move, extend and find in the sidebar's list |
 | mod+, | Settings |
 | F11 (Windows, Linux), ctrl+⌘+F (macOS) | Full screen |
 | Ctrl+Q (Linux), ⌘Q (macOS) | Quit (asks first while a job runs) |
-| F10 (terminal) | The main menu |
+| ⌘W (macOS) | Close the window in front |
+| F10 (Windows, Linux, terminal) | The main menu |
+| F1 (Windows, Linux) | The documentation |
 | Ctrl+C (terminal) | Quit (stops a job and cleans up first) |
 
 ## Without a display
