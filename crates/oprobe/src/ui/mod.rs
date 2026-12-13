@@ -10,6 +10,7 @@
 mod chart;
 pub mod data;
 mod fmt;
+mod forest;
 mod heatmap;
 pub mod i18n;
 mod icons;

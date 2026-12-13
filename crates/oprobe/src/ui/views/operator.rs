@@ -601,7 +601,11 @@ fn prove_state(s: Store, st: crate::ui::jobs::State, p99: bool, has_file: bool) 
                         )))
                         .child(small(fill("operator.pairs_count", &[&p.pairs]))),
                 )
-                .child(small(crate::ui::jobs::secondary_line(&p.secondary)))
+                // C1: every metric with its interval; the line where there is none.
+                .child(match p.forest.clone().filter(|f| f.rows.len() > 1) {
+                    Some(f) => crate::ui::forest::forest(f),
+                    None => view().child(small(crate::ui::jobs::secondary_line(&p.secondary))),
+                })
                 // 9.9 O5: the whole tail of A and of B, pooled over their trials.
                 .child(
                     p.tails
