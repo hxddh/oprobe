@@ -897,6 +897,51 @@ pub fn plan_view(p: &crate::app::RunPlan) -> PlanView {
 mod tests {
     use super::*;
 
+    /// What the app holds for a big run: `OPROBE_DECODE_BENCH=FILE cargo test --release -p
+    /// oprobe --lib profile_memory -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement, run by hand"]
+    fn profile_memory() {
+        let Ok(path) = std::env::var("OPROBE_DECODE_BENCH") else {
+            return;
+        };
+        let rss = || {
+            let s = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+            let get = |k: &str| {
+                s.lines()
+                    .find(|l| l.starts_with(k))
+                    .and_then(|l| l.split_whitespace().nth(1)?.parse::<f64>().ok())
+                    .unwrap_or(0.0)
+                    / 1024.0
+            };
+            format!(
+                "rss {:.0} MiB, peak {:.0} MiB",
+                get("VmRSS:"),
+                get("VmHWM:")
+            )
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::store::Paths {
+            config_file: dir.path().join("config.toml"),
+            data_dir: dir.path().join("data"),
+        };
+        let id = "20261213-003713-3171";
+        std::fs::create_dir_all(paths.data_dir.join("runs")).unwrap();
+        std::fs::copy(
+            &path,
+            paths.data_dir.join("runs").join(format!("{id}.oprobe")),
+        )
+        .unwrap();
+        let app = App::new(paths);
+        println!("before: {}", rss());
+        let m = profile(&app, id).unwrap();
+        println!("model: {} ({} ops)", rss(), m.ops_count);
+        let r = range_of(&m.rows.0, 0.0, m.window_s / 10.0);
+        println!("range: {} ({} verbs)", rss(), r.verbs.len());
+        drop(m);
+        println!("dropped: {}", rss());
+    }
+
     /// 9.7: the Operator view shows every operator path core accepts, so an op.toml keeps
     /// what it sets there (9.6 had lost `layers.concurrent_limit.operations` and
     /// `layers.retry.factor`). The connection settings are not remedies and stay in the file.
