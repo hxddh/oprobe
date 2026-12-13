@@ -382,33 +382,50 @@ fn apis(reqs: &[&ReqRow], weight: &dyn Fn(u64) -> f64) -> Vec<ApiRow> {
     let mut v: Vec<ApiRow> = by
         .into_iter()
         .map(|(api, qs)| {
-            let w = |q: &ReqRow| weight(q.op_id);
-            let n: f64 = qs.iter().map(|q| w(q)).sum();
+            // One pass: each request's weight is looked up once.
             let mut status: HashMap<u16, f64> = HashMap::new();
+            let (mut ttfb, mut total) =
+                (Vec::with_capacity(qs.len()), Vec::with_capacity(qs.len()));
+            let [
+                mut n,
+                mut errors,
+                mut throttled,
+                mut reused,
+                mut connected,
+                mut up,
+                mut down,
+            ] = [0.0_f64; 7];
             for q in &qs {
-                *status.entry(q.status).or_default() += w(q);
+                let w = weight(q.op_id);
+                let one = |yes: bool| if yes { w } else { 0.0 };
+                n += w;
+                *status.entry(q.status).or_default() += w;
+                ttfb.push((q.ttfb_us, w));
+                total.push((q.total_us, w));
+                errors += one(q.is_error()
+                    && q.status != 404
+                    && !q.detail.as_ref().is_some_and(|d| d.cut));
+                throttled += one(q.is_throttle());
+                reused += one(q.reused);
+                connected += one(q.status != 0 || q.connect_us() > 0);
+                up += q.bytes_up as f64 * w;
+                down += q.bytes_down as f64 * w;
             }
             let mut status: Vec<(u16, u64)> = status
                 .into_iter()
                 .map(|(k, c)| (k, c.round() as u64))
                 .collect();
             status.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-            let ttfb = Weighted::new(qs.iter().map(|q| (q.ttfb_us, w(q))).collect());
-            let total = Weighted::new(qs.iter().map(|q| (q.total_us, w(q))).collect());
-            let sum = |f: &dyn Fn(&ReqRow) -> f64| qs.iter().map(|q| f(q) * w(q)).sum::<f64>();
-            let connected = sum(&|q| f64::from(u8::from(q.status != 0 || q.connect_us() > 0)));
-            let is_err = |q: &ReqRow| {
-                q.is_error() && q.status != 404 && !q.detail.as_ref().is_some_and(|d| d.cut)
-            };
+            let (ttfb, total) = (Weighted::new(ttfb), Weighted::new(total));
             ApiRow {
                 api: api.to_owned(),
                 requests_count: n.round() as u64,
-                errors_count: sum(&|q| f64::from(u8::from(is_err(q)))).round() as u64,
-                throttled_count: sum(&|q| f64::from(u8::from(q.is_throttle()))).round() as u64,
+                errors_count: errors.round() as u64,
+                throttled_count: throttled.round() as u64,
                 status,
-                reused_ratio: ratio(sum(&|q| f64::from(u8::from(q.reused))), connected),
-                up_bytes: sum(&|q| q.bytes_up as f64).round() as u64,
-                down_bytes: sum(&|q| q.bytes_down as f64).round() as u64,
+                reused_ratio: ratio(reused, connected),
+                up_bytes: up.round() as u64,
+                down_bytes: down.round() as u64,
                 ttfb_p50_ms: ttfb.quantile_ms(0.5),
                 ttfb_p99_ms: ttfb.quantile_ms(0.99),
                 total_p50_ms: total.quantile_ms(0.5),
