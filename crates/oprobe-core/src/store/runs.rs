@@ -1011,6 +1011,7 @@ pub(crate) mod tests {
             target_name: Some("local".into()),
             profile: &p,
             knobs: &crate::config::Knobs::of(&p),
+            effective: Default::default(),
             snapshot: snap,
             trace: Default::default(),
             cleanup: Default::default(),

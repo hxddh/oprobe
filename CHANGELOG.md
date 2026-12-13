@@ -121,6 +121,16 @@ All notable changes to this project are documented here. The format follows
 
 - **Traditional Chinese falls back to English.** zh-Hant, zh-TW, zh-HK and zh-MO no longer get the
   Simplified catalog; the app takes the next language the system prefers, else English.
+- **Every lab is documented, and each finds its fault.** `docs/cli.md` and `oprobe lab --help`
+  list all 18 scenarios with their faults, default workload and finding (12 were hidden), and an
+  unknown scenario's hint names them all. `lab://lossy` now reads 8 × 4 MiB objects whole and
+  finds `small_ranges`; `lab://dial` runs with `http.keep_alive = false` and finds
+  `cold_connections`; `lab://listing` lists with `list.limit = 16` and finds `metadata_cost`
+  (each found nothing before). These operator values apply to the bare `lab://` URL only.
+- **The trace compatibility promise says one thing.** oprobe reads the trace files of its own
+  major and of the one before: 11.0 opens `oprobe.trace/10` files, tested against a checked-in
+  trace written by oprobe-trace 10.1 (`docs/embedding.md` said a file was read only by the
+  version that wrote it).
 
 ### Removed
 
@@ -130,6 +140,15 @@ All notable changes to this project are documented here. The format follows
   overwrote, are gone with them.
 - **`schemas/events.json` and the `oprobe.events` format.** No command prints events; they are
   the in-process bus the app draws from, and the schema described a stream that did not exist.
+- **Breaking (oprobe-trace): a smaller public API before its first publish.** The crate root
+  names `layer`, `Config`, `Handle`, `TraceLayer`, `Exporter` and its record types, and
+  `Snapshot`; the ~30 types of a snapshot's parts (`Summary`, `ApiStats`, `VerbStats`,
+  `RetryLinking`, `DimensionStats`, …) are reached through `Snapshot`'s fields and are no
+  longer named or promised. `EffectiveKnobs` and `Snapshot::effective_knobs` left the crate:
+  what OpenDAL did with the run's write chunk is oprobe's own (the report's `effective_write`,
+  unchanged), and trace files no longer carry it. The lab's TLS acceptor moved from
+  oprobe-trace's `__internal` into oprobe's lab, and oprobe-trace no longer depends on
+  `tokio-rustls`.
 
 ### Fixed
 

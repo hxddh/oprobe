@@ -149,6 +149,7 @@ async fn run_mix(
         target_name: None,
         profile: &s.profile,
         knobs: &knobs,
+        effective: Default::default(),
         snapshot: snap,
         trace: t.clone(),
         cleanup: Default::default(),

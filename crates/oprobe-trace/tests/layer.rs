@@ -727,8 +727,8 @@ async fn a_trace_says_whether_its_retries_were_linked() {
     let op = Operator::new(Memory::default()).unwrap().layer(layer);
     op.write("a", "x").await.unwrap();
     assert_eq!(
-        handle.snapshot().resilience.retry_linking,
-        oprobe_trace::RetryLinking::Unlinked
+        serde_json::to_value(handle.snapshot().resilience.retry_linking).unwrap(),
+        "unlinked"
     );
     let path = temp_file("unlinked");
     handle.save(&path).unwrap();
@@ -737,8 +737,8 @@ async fn a_trace_says_whether_its_retries_were_linked() {
 
     let _notify = handle.retry_notify();
     assert_eq!(
-        handle.snapshot().resilience.retry_linking,
-        oprobe_trace::RetryLinking::Linked
+        serde_json::to_value(handle.snapshot().resilience.retry_linking).unwrap(),
+        "linked"
     );
 }
 

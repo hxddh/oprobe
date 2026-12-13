@@ -21,6 +21,8 @@ pub struct ReportInput<'a> {
     pub profile: &'a Profile,
     /// Knobs the window ran with.
     pub knobs: &'a Knobs,
+    /// What OpenDAL did with them on this service (default: not known, as for a trace).
+    pub effective: super::EffectiveKnobs,
     pub snapshot: Snapshot,
     pub trace: TraceRows,
     pub cleanup: CleanupSummary,
@@ -415,6 +417,7 @@ pub fn build_run(i: ReportInput<'_>) -> Run {
         target_name,
         profile,
         knobs,
+        effective,
         mut snapshot,
         mut trace,
         cleanup,
@@ -440,7 +443,6 @@ pub fn build_run(i: ReportInput<'_>) -> Run {
     let mut options = crate::util::redact_options(&t.options);
     options.remove("ca_cert_pem");
     let interrupted = snapshot.interrupted;
-    let effective = snapshot.effective_knobs.clone();
     let workload = workload_info(profile);
     let mut warnings = warnings;
     let chunked_writes = workload
