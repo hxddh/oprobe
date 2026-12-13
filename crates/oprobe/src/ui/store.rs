@@ -236,6 +236,8 @@ pub struct Store {
     stop_grace: Stored<Duration>,
     /// Monotonic generation counter so stale async `load_run` / `compare` completions never overwrite newer selections.
     load_seq: Stored<u64>,
+    /// The latest run-history read ([`Store::refresh`]).
+    refresh_seq: Stored<u64>,
 }
 
 /// The store of the running app.
@@ -336,9 +338,12 @@ impl Store {
             quit_since: stored(None),
             stop_grace: stored(l.stop_grace.unwrap_or(crate::app::STOP_GRACE)),
             load_seq: stored(0),
+            refresh_seq: stored(0),
         };
         s.store_print.replace(Some(s.store_print_now()));
-        s.refresh();
+        // Read at once: the newest run is selected from it next, and the sidebar shows it
+        // on the first frame rather than the empty state.
+        s.show_list(data::list(&s.app()));
         // A run to open, else the newest run is selected.
         match l.open {
             // A run file the app was opened with (`oprobe RUN.oprobe`).
@@ -496,8 +501,26 @@ impl Store {
     }
 
     /// Reload the run history.
+    /// The run history is read off the UI thread (every sidecar and prove of the store); a
+    /// newer refresh drops what an older one read.
     pub fn refresh(&self) {
-        match data::list(&self.app()) {
+        let seq = self.refresh_seq.with(|g| g.wrapping_add(1));
+        self.refresh_seq.replace(seq);
+        let (app, s) = (self.app(), *self);
+        self.root.run(|| {
+            spawn(async move {
+                let res = jobs::off_thread(move || data::list(&app)).await;
+                if s.refresh_seq.with(|g| *g) == seq
+                    && let Some(res) = res
+                {
+                    s.show_list(res);
+                }
+            })
+        });
+    }
+
+    fn show_list(&self, res: anyhow::Result<Vec<RunRow>>) {
+        match res {
             Ok(mut runs) => {
                 runs.extend(self.opened.get_untracked());
                 // No run left: the empty state's "Profile the lab…" opens on the lab again,

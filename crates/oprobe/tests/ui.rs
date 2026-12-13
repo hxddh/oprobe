@@ -1722,3 +1722,35 @@ fn a_trace_reproduces_its_workload_from_operator() {
     wait_long(&mut app, "id:compare-table");
     wait_long(&mut app, "text:2 runs compared");
 }
+
+/// 11.0 speed budget: a store that changed on disk is re-read off the UI thread, and a list
+/// that comes back the same mounts nothing (the sidebar rebuilt a row per run each time).
+#[test]
+fn an_unchanged_store_rebuilds_nothing() {
+    let cx = Ctx::new();
+    let id = cx.seed("memory://");
+    cx.launch(Some(id.clone()));
+    let mut app = cx.start();
+    choose(&mut app, "English");
+    wait_long(&mut app, "id:profile");
+    wait_long(&mut app, &format!("id:run-{id}"));
+    app.idle(Duration::from_millis(500)).unwrap();
+    let before = app.work_counts().unwrap();
+    // The sidecar rewritten as it was: the store's look changes, its runs do not.
+    let side = cx
+        .dir
+        .path()
+        .join("data")
+        .join("runs")
+        .join(format!("{id}.json"));
+    std::thread::sleep(Duration::from_millis(20));
+    std::fs::write(&side, std::fs::read(&side).unwrap()).unwrap();
+    // The store is looked at every second.
+    std::thread::sleep(Duration::from_millis(2500));
+    app.idle(Duration::from_millis(500)).unwrap();
+    let after = app.work_counts().unwrap();
+    assert!(
+        after.mount_items - before.mount_items < 20,
+        "{before:?} → {after:?}"
+    );
+}
