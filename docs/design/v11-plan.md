@@ -265,6 +265,10 @@ lock (`store/runs.rs:261`); the limits fit scans all observations once per level
   - The lab group shards with `--partition` on Linux per PR; macOS and Windows run it nightly.
     Flakes are fixed at the root (§2), never retried into green.
   - Measure thin LTO against fat for size and speed; take thin if the binary is within 5 %.
+    **Measured (11.0, M2), x86_64 Linux, the app build, 4 vCPU:** thin builds in 663 s against
+    fat's 951 s, but its binary is 68.2 MB against 62.2 MB (+9.5 %), it decodes a 637k-operation
+    run in 1.32 s of CPU against 1.24–1.27 s, and `memory://` at `-c 8` ran 128k ops/s against
+    135k. Fat stays.
 - **Coverage:** four remedy paths have no convergence test: `layers.throttle.bandwidth`,
   `http.version`, `layers.timeout.op`, `read.chunk`.
 - **The lab:** 12 of 18 scenarios are hidden (`lab/mod.rs:372`), every lab for a 10.0 finding among

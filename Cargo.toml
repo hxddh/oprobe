@@ -65,6 +65,8 @@ tempfile = "3"
 # not cost usability or function.
 [profile.release]
 opt-level = 3
+# Fat, not thin: thin built 30 % faster but its binary was 9.5 % larger and 5 % slower (11.0,
+# docs/design/v11-plan.md §7).
 lto = "fat"
 codegen-units = 1
 strip = true
