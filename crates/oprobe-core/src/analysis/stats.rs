@@ -5,25 +5,16 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 /// The 0-based nearest-rank index of quantile `q` among `n > 0` sorted samples: the one
-/// rank rule every quantile of oprobe uses (exact samples, weighted samples, histograms).
+/// rank rule every quantile of oprobe uses (exact samples, weighted samples, histograms, the
+/// recorder's), [`crate::trace::quantile::rank`].
 pub(crate) fn rank_index(n: usize, q: f64) -> usize {
-    ((n as f64 * q.clamp(0.0, 1.0)).ceil() as usize).clamp(1, n) - 1
+    crate::trace::quantile::rank(n as u64, q) as usize - 1
 }
 
 /// The index of the bucket of `counts` that holds quantile `q` (the first whose cumulative
 /// count reaches the nearest rank); `None` without counts.
 pub(crate) fn bucket_index(counts: &[u64], q: f64) -> Option<usize> {
-    let total: u64 = counts.iter().sum();
-    if total == 0 {
-        return None;
-    }
-    let rank = ((total as f64 * q.clamp(0.0, 1.0)).ceil() as u64).max(1);
-    let mut acc = 0u64;
-    let i = counts.iter().position(|c| {
-        acc += c;
-        acc >= rank
-    });
-    Some(i.unwrap_or(counts.len() - 1))
+    crate::trace::quantile::bucket(counts, q)
 }
 
 /// The weighted nearest-rank value of `sorted` (ascending `(value, weight)`, `total` its
@@ -33,11 +24,10 @@ pub(crate) fn weighted_value(sorted: &[(u64, f64)], total: f64, q: f64) -> Optio
     if sorted.is_empty() || total <= 0.0 {
         return None;
     }
-    let target = total * q.clamp(0.0, 1.0);
     let mut acc = 0.0;
     for (v, w) in sorted {
         acc += w.max(0.0);
-        if acc + 1e-9 * total >= target && acc > 0.0 {
+        if crate::trace::quantile::reaches(acc, total, q) {
             return Some(*v);
         }
     }
@@ -153,6 +143,56 @@ mod tests {
             );
         }
         assert_eq!(weighted_value(&[], 0.0, 0.5), None);
+    }
+
+    /// 11.0 D5: one rank whatever the path. `0.07 × 100` is `7.000000000000001` in floating
+    /// point: the weighted paths (and the app's distributions) read the 7th of 100 samples,
+    /// the exact samples and the histograms the 8th.
+    #[test]
+    fn every_quantile_path_reads_one_rank() {
+        let us: Vec<u64> = (1..=100).map(|i| i * 1000).collect();
+        let lat_ms = |v: &[u64]| v.iter().map(|x| *x as f64 / 1000.0).collect::<Vec<_>>();
+        let hist = crate::trace::LatencyHistogram::from_counts(us.iter().map(|v| (*v, 1)));
+        for q in [0.07, 0.14, 0.28, 0.5, 0.9, 0.99, 0.999, 1.0] {
+            let exact = quantile_us_ms(&mut us.clone(), q);
+            let mut w: Vec<(u64, f64)> = us.iter().map(|v| (*v, 1.0)).collect();
+            assert_eq!(weighted_quantile_us_ms(&mut w, q), exact, "weighted, q {q}");
+            assert_eq!(
+                crate::report::range::Weighted::new(w).quantile_ms(q),
+                exact,
+                "range, q {q}"
+            );
+            let all = exact_quantiles(&mut us.clone()).unwrap();
+            let n = us.len();
+            assert_eq!(us[rank_index(n, q)] as f64 / 1000.0, exact, "rank, q {q}");
+            let ms = lat_ms(&us);
+            let pts = crate::report::view::LatencyCdf::thin(ms.iter().map(|m| (*m, 1.0)), n as f64);
+            let cdf = crate::report::view::LatencyCdf { pts, exact: true };
+            assert_eq!(cdf.quantile(q), Some(exact), "cdf, q {q}");
+            let unit = vec![1u64; n];
+            assert_eq!(
+                bucket_index(&unit, q).map(|i| ms[i]),
+                Some(exact),
+                "buckets, q {q}"
+            );
+            // The histogram reads its bin: the one holding the same sample.
+            let at = hist.quantile_ms(q).unwrap();
+            let bin = hist.upper_ms.iter().position(|u| *u >= at).unwrap();
+            assert!(
+                hist.lower_ms[bin] <= exact && exact <= hist.upper_ms[bin],
+                "histogram, q {q}: {at} for {exact}"
+            );
+            for (at, table) in [
+                (0.5, all.p50),
+                (0.9, all.p90),
+                (0.99, all.p99),
+                (0.999, all.p999),
+            ] {
+                if at == q {
+                    assert_eq!(table, exact, "table, q {q}");
+                }
+            }
+        }
     }
 
     #[test]

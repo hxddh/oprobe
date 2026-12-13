@@ -2319,13 +2319,15 @@ impl LatencyCdf {
             return Vec::new();
         }
         let step = n.div_ceil(Self::MAX_POINTS).max(1);
-        let tol = 1e-9 * total;
         let mut acc = 0.0;
         let mut pts = Vec::with_capacity(n.min(Self::MAX_POINTS + Self::KEPT_QUANTILES.len()));
         for (i, (ms, w)) in items.enumerate() {
             let prev = acc;
             acc += w.max(0.0);
-            let reaches = |q: &f64| acc > 0.0 && prev + tol < total * q && acc + tol >= total * q;
+            let reaches = |q: &f64| {
+                crate::trace::quantile::reaches(acc, total, *q)
+                    && !crate::trace::quantile::reaches(prev, total, *q)
+            };
             if (i + 1) % step == 0 || i + 1 == n || Self::KEPT_QUANTILES.iter().any(reaches) {
                 pts.push((ms, (acc / total).min(1.0)));
             }
@@ -2372,6 +2374,8 @@ impl LatencyCdf {
                     .min(hist.max_ms.max(0.0))
                     .max(hist.lower_ms.last().copied().unwrap_or(0.0));
             }
+            let lower = |j: usize| hist.lower_ms.get(j).copied();
+            Self::mark_table(&mut pts, &hist.counts, lower, &r.summary.latency);
             return Self { pts, exact: false };
         }
         Self::default()
@@ -2429,9 +2433,13 @@ impl LatencyCdf {
         out
     }
 
-    /// The latency at quantile `q` (0–1): the first point whose share reaches it.
+    /// The latency at quantile `q` (0–1): the first point whose share reaches it, by the one
+    /// rank rule ([`crate::trace::quantile::reaches`]).
     pub fn quantile(&self, q: f64) -> Option<f64> {
-        self.pts.iter().find(|p| p.1 + 1e-9 >= q).map(|p| p.0)
+        self.pts
+            .iter()
+            .find(|p| crate::trace::quantile::reaches(p.1, 1.0, q))
+            .map(|p| p.0)
     }
 
     /// The distribution of one verb's operations that started in `[t0, t1)` seconds, from
@@ -2482,7 +2490,7 @@ impl LatencyCdf {
             return None;
         }
         let mut acc = 0u64;
-        let pts = rows
+        let mut pts: Vec<(f64, f64)> = rows
             .iter()
             .enumerate()
             .filter(|(_, c)| **c > 0)
@@ -2492,7 +2500,54 @@ impl LatencyCdf {
                 (upper, acc as f64 / total as f64)
             })
             .collect();
+        if let Some(v) = r.verbs.iter().find(|v| v.verb == verb) {
+            Self::mark_table(&mut pts, &rows, |j| bounds.get(j).copied(), &v.latency);
+        }
         Some(Self { pts, exact: false })
+    }
+
+    /// Put the table's quantiles on a distribution read from bins (`counts`, the lower bound
+    /// of bin `j` from `lower`; `pts` at the bins' upper bounds): the recorder read the table
+    /// from the same operations at hdrhistogram's resolution, and each value lies in the bin
+    /// that reaches its rank. The bins alone put the app's mark at that bin's upper bound, up
+    /// to a bin above the table (11.0 D5); a point at the table's value with the rank's share
+    /// makes [`Self::quantile`] read the table. A value outside its bin (a table from other
+    /// operations) is left out.
+    fn mark_table(
+        pts: &mut Vec<(f64, f64)>,
+        counts: &[u64],
+        lower: impl Fn(usize) -> Option<f64>,
+        table: &crate::trace::Quantiles,
+    ) {
+        let total: u64 = counts.iter().sum();
+        if table.count == 0 || total == 0 {
+            return;
+        }
+        let marks = [
+            (0.5, table.p50),
+            (0.9, table.p90),
+            (0.99, table.p99),
+            (0.999, table.p999),
+        ];
+        for (q, v) in marks {
+            let (Some(j), Some(i)) = (
+                crate::trace::quantile::bucket(counts, q),
+                pts.iter()
+                    .position(|p| crate::trace::quantile::reaches(p.1, 1.0, q)),
+            ) else {
+                continue;
+            };
+            let prev = if i == 0 {
+                f64::NEG_INFINITY
+            } else {
+                pts[i - 1].0
+            };
+            let inside = lower(j).is_some_and(|lo| lo <= v) && prev < v && v < pts[i].0;
+            if v.is_finite() && inside {
+                let share = crate::trace::quantile::rank(total, q) as f64 / total as f64;
+                pts.insert(i, (v, share.min(pts[i].1)));
+            }
+        }
     }
 }
 
@@ -3679,6 +3734,40 @@ mod tests {
         r.latency_histogram =
             crate::trace::LatencyHistogram::from_counts((0..1000).map(|i| (lat(i), 1)));
         r
+    }
+
+    /// 11.0 D5: on a sampled run the app's p50, p90, p99 and p99.9 marks are the table's.
+    /// The recorder reads the table from its histogram at 0.1 %; the distribution's bins are
+    /// 12 % wide, and the marks sat at their upper bounds, up to a bin above the table.
+    #[test]
+    fn the_histogram_marks_are_the_table() {
+        let mut h = hdrhistogram::Histogram::<u64>::new_with_bounds(1, 3_600_000_000, 3).unwrap();
+        // 10 000 operations from 1 ms to about 1 s, log-spread, none on a bin bound.
+        for i in 0..10_000u64 {
+            let us = (1_000.0 * 10f64.powf(3.0 * i as f64 / 10_000.0)) as u64 + 7;
+            h.record(us).unwrap();
+        }
+        let mut r = crate::report::fixture::run().report;
+        r.summary.latency = crate::trace::recorder::quantiles(&h);
+        r.latency_histogram = crate::trace::LatencyHistogram::from_counts(
+            h.iter_recorded()
+                .map(|v| (v.value_iterated_to(), v.count_at_value())),
+        );
+        r.sampling.kept_ratio = 0.1;
+        r.sampling.seen_ops_count = 10_000;
+        let cdf = LatencyCdf::of(&r, None);
+        assert!(!cdf.exact);
+        let t = &r.summary.latency;
+        for (q, table) in [(0.5, t.p50), (0.9, t.p90), (0.99, t.p99), (0.999, t.p999)] {
+            assert_eq!(cdf.quantile(q), Some(table), "q {q}: {:?}", cdf.pts);
+        }
+        assert!(
+            cdf.pts
+                .windows(2)
+                .all(|w| w[0].0 <= w[1].0 && w[0].1 <= w[1].1),
+            "{:?}",
+            cdf.pts
+        );
     }
 
     #[test]

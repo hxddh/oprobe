@@ -63,8 +63,8 @@ impl Window {
 /// The in-flight level the service accepts before it throttles.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Ceiling {
-    /// In-flight requests the service accepts: the estimate (the likeliest split);
-    /// `lo ≤ inflight_count < hi`.
+    /// In-flight requests the service accepts: the in-flight hypothesis's ceiling (the
+    /// likeliest split, moved past the clean levels just above it); `lo ≤ inflight_count < hi`.
     #[serde(rename = "inflight_count", serialize_with = "ser_whole")]
     #[schemars(with = "u64")]
     pub requests: f64,
@@ -299,40 +299,20 @@ fn estimate_ceiling(all: &[ReqRow], ops: &[OpRow], window: Window, inputs: &FitI
     // a cap's throttles there read as throttles far below it). They are in flight; they are
     // not arrivals of the window.
     let iv: Vec<(i64, i64)> = reqs.iter().map(|q| interval(q)).collect();
-    let from = iv.iter().map(|x| x.0).min().unwrap_or(0);
     // Counted from the window's first arrival (9.8 A3: issued before the window, reaching the
     // server after it opened, a request was dropped).
     let carried = super::limits::carried_intervals(all, &reqs, |t| window.contains(t));
-    // The in-flight count over time (peak, mean), carried requests included from the
-    // window's first arrival; at one instant ends come before starts. The arrival levels are
-    // `limits::arrival_levels`'s (below).
-    let mut ev: Vec<(i64, i32)> = Vec::with_capacity(iv.len() * 2 + carried.len() * 2);
-    for (s, e) in &iv {
-        ev.extend([(*s, 1), (*e, -1)]);
-    }
-    for (s, e) in &carried {
-        ev.extend([((*s).max(from), 1), (*e, -1)]);
-    }
-    ev.sort_unstable();
-    let (mut cur, mut peak) = (0i64, 0i64);
-    let (mut area, mut last) = (0f64, ev[0].0);
-    let first = ev[0].0;
-    let mut end_t = first;
-    for (t, d) in &ev {
-        area += cur as f64 * (t - last) as f64;
-        last = *t;
-        end_t = *t;
-        cur += i64::from(*d);
-        peak = peak.max(cur);
-    }
-    // The arrival levels: the one kernel of capacity and limits (its bursts read in the
-    // server's order), each with whether it was throttled.
-    let level = super::limits::arrival_levels(
+    // The one kernel of capacity and limits (its bursts read in the server's order): each
+    // arrival's level, and the in-flight count over time (peak, mean) from the same sweep,
+    // carried requests included from the window's first arrival.
+    let inflight = super::limits::arrival_levels(
         &reqs,
         &iv,
         &carried,
         super::limits::Burst::for_lag(inputs.sched_lag_p99_us),
     );
+    let (first, end_t) = (inflight.from_us, inflight.to_us);
+    let level = &inflight.levels;
     let mut levels: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
     for (i, l) in level.iter().enumerate() {
         let e = levels.entry(u64::from(*l)).or_default();
@@ -357,8 +337,8 @@ fn estimate_ceiling(all: &[ReqRow], ops: &[OpRow], window: Window, inputs: &FitI
         window_s,
         requests_count: reqs.len() as u64,
         throttled_requests_count: throttled,
-        peak_inflight_count: peak.max(0) as u64,
-        inflight_mean: area / (end_t - first).max(1) as f64,
+        peak_inflight_count: inflight.peak,
+        inflight_mean: inflight.mean(),
         max_clean_inflight_count: levels
             .iter()
             .rev()
@@ -442,60 +422,24 @@ const MAX_SPLIT_COST: f64 = 0.75;
 /// Log-likelihood within which a split is as plausible as the best (≈ a 95 % interval).
 const PLAUSIBLE_SPLIT_LL: f64 = 2.0;
 
-/// The level at or below which throttling is rarest and above which it is most common: the
-/// split of `lv` (`(level, clean, throttled)`, in level order) that maximises the likelihood of
-/// one throttled share below it and another above — `(best, lowest, highest)` of the splits
-/// within [`PLAUSIBLE_SPLIT_LL`] of it.
-fn likelihood_split(lv: &[(u64, u64, u64)]) -> (u64, u64, u64) {
-    let bern = |k: u64, n: u64| {
-        if k == 0 || k == n {
-            return 0.0;
-        }
-        let p = k as f64 / n as f64;
-        k as f64 * p.ln() + (n - k) as f64 * (1.0 - p).ln()
-    };
-    let tot_c: u64 = lv.iter().map(|x| x.1).sum();
-    let tot_t: u64 = lv.iter().map(|x| x.2).sum();
-    let (mut c0, mut t0) = (0u64, 0u64);
-    let lls: Vec<(u64, f64)> = lv
-        .iter()
-        .map(|(l, c, t)| {
-            c0 += c;
-            t0 += t;
-            (
-                *l,
-                bern(t0, c0 + t0) + bern(tot_t - t0, tot_c - c0 + tot_t - t0),
-            )
-        })
+/// The plausible splits of `lv` (`(level, clean, throttled)`, in level order) around the
+/// ceiling kernel's ([`super::limits::inflight_ceiling`]): `(lowest, highest)` of the levels
+/// whose split is within [`PLAUSIBLE_SPLIT_LL`] of the likeliest (`best`) by the same
+/// likelihood.
+fn plausible_splits(lv: &[(u64, u64, u64)], best: u64) -> (u64, u64) {
+    let lls: Vec<(u64, f64)> = super::limits::level_splits(lv)
+        .map(|(l, s)| (l, s.ll()))
         .collect();
-    let mut best = (f64::NEG_INFINITY, 0u64);
-    for (l, ll) in &lls {
-        if *ll > best.0 + 1e-9 {
-            best = (*ll, *l);
-        }
-    }
+    let Some(top) = lls.iter().find(|(l, _)| *l == best).map(|x| x.1) else {
+        return (best, best);
+    };
     let plausible = lls
         .iter()
-        .filter(|(_, ll)| *ll >= best.0 - PLAUSIBLE_SPLIT_LL)
+        .filter(|(_, ll)| *ll >= top - PLAUSIBLE_SPLIT_LL)
         .map(|(l, _)| *l);
-    let low = plausible.clone().min().unwrap_or(best.1);
-    let high = plausible.max().unwrap_or(best.1);
-    (best.1, low, high)
-}
-
-/// Move the split `k` up past the levels right above it that were served (almost) cleanly:
-/// ≥ 3 arrivals, at most 10 % throttled. `lv` is `(level, clean, throttled)` in level order.
-pub(crate) fn nudge_past_clean_levels(lv: &[(u64, u64, u64)], mut k: u64) -> u64 {
-    let start = k;
-    for (l, c, t) in lv.iter().filter(|x| x.0 > start) {
-        let n = c + t;
-        if *l == k + 1 && n >= 3 && (*t as f64) <= 0.1 * n as f64 {
-            k = *l;
-        } else {
-            break;
-        }
-    }
-    k
+    let low = plausible.clone().min().unwrap_or(best);
+    let high = plausible.max().unwrap_or(best);
+    (low, high)
 }
 
 fn find_ceiling(levels: &BTreeMap<u64, (u64, u64)>) -> Option<(Ceiling, u64)> {
@@ -536,7 +480,10 @@ fn find_ceiling(levels: &BTreeMap<u64, (u64, u64)>) -> Option<(Ceiling, u64)> {
     // in-flight count also reads a level or more low now and then — five stray throttles at
     // 18–23 (≈ 0.7 % of those levels, against 25–60 % from 24 on) pulled the split down to
     // 17 on a lab limited at 24.
-    let (k, k_low, k_high) = likelihood_split(&lv);
+    // One kernel with the in-flight hypothesis (11.0 D5): its split `k` and its ceiling, `k`
+    // moved past the clean levels just above it.
+    let (k, ceiling, _) = super::limits::inflight_ceiling(&lv)?;
+    let (k_low, k_high) = plausible_splits(&lv, k);
     // The client's in-flight count is a level or so off the server's now and then (coarse
     // scheduling on Windows and macOS, a loaded machine), both ways: a few throttles land below
     // the limit, a few clean arrivals above it. Near the limit, levels have few arrivals, so
@@ -545,7 +492,7 @@ fn find_ceiling(levels: &BTreeMap<u64, (u64, u64)>) -> Option<(Ceiling, u64)> {
     // within 2: ≈ 95 %): `lo` is the lowest of them, `hi` the first clearly throttled level
     // above the highest — and above the levels just past the best split that still served
     // ≥ 90 % of their (≥ 3) arrivals cleanly.
-    let k_hi = nudge_past_clean_levels(&lv, k).max(k_high);
+    let k_hi = ceiling.max(k_high);
     // A throttled arrival must exist above the split, or throttling does not follow load.
     lv.iter().find(|(l, _, t)| *l > k && *t > 0)?;
     let share = |c: u64, t: u64| t as f64 / (c + t).max(1) as f64;
@@ -579,7 +526,7 @@ fn find_ceiling(levels: &BTreeMap<u64, (u64, u64)>) -> Option<(Ceiling, u64)> {
     // limit the levels hold a handful of arrivals each: whether 24 or 25 was the last clean
     // level is within that error (CI: a clean 23, 24 and 25 on a lab limited at 24, a loaded
     // machine's lone throttles at 21–23). The bracket includes one level of it on each side;
-    // the estimate stays the likeliest split.
+    // the estimate stays the ceiling kernel's.
     // A level with fewer than 3 arrivals is no evidence that it was clean (the same rule as
     // above): the bracket starts from the highest level at or below `k_low` that has 3 (macOS
     // CI: 2 clean arrivals each at 25 and 26 put `lo` at 25 on a lab limited at 24).
@@ -593,7 +540,7 @@ fn find_ceiling(levels: &BTreeMap<u64, (u64, u64)>) -> Option<(Ceiling, u64)> {
     let hi = hi + 1;
     Some((
         Ceiling {
-            requests: (k as f64).clamp(lo as f64, (hi - 1) as f64),
+            requests: (ceiling as f64).clamp(lo as f64, (hi - 1) as f64),
             lo: lo as f64,
             hi: hi as f64,
         },
@@ -620,17 +567,16 @@ impl Capacity {
         match sel.kind {
             HypothesisKind::InflightLimit => {
                 self.rate_ceiling_requests_per_s = None;
-                // One ceiling: the hypothesis's, which moves past the levels above the likeliest
-                // split that were served cleanly. The chart read the split itself, so the
-                // finding (and `prove`'s start) could say k + 1 while the chart said k (9.7 A4);
-                // the confidence is the lower of the two.
+                // One ceiling: the hypothesis's. The chart's is the same number from the same
+                // kernel (`limits::inflight_ceiling`, 11.0 D5), and its bracket holds it, so
+                // nothing is widened (9.7 A4 to 10.1: the chart read the likeliest split, the
+                // hypothesis that split moved past the clean levels above it, and the bracket
+                // was stretched to hold both). The confidence is the lower of the two.
                 if let (Some(ceil), Some(c)) = (
                     self.inflight_ceiling.as_mut(),
                     sel.params.ceiling_inflight_count,
                 ) {
                     ceil.requests = c as f64;
-                    ceil.lo = ceil.lo.min(c as f64);
-                    ceil.hi = ceil.hi.max(c as f64 + 1.0);
                     if sel.confidence < self.confidence {
                         self.confidence = sel.confidence;
                         self.confidence_reason = sel.evidence.join("; ");
@@ -723,6 +669,109 @@ mod tests {
         c.confidence = Confidence::Low;
         c.reconcile();
         assert_eq!(c.selected().unwrap().confidence, Confidence::Low);
+    }
+
+    /// 11.0 D5: the chart's ceiling (the estimate, before `reconcile`) and the hypothesis's
+    /// are one number from one kernel, and the bracket holds it: nothing is left to widen.
+    #[test]
+    fn the_estimate_and_the_fit_read_one_ceiling_by_construction() {
+        // The 9.7 A4 shape: the likeliest split is 20, and level 21 above it was served
+        // cleanly but for one throttle in ten; the hypothesis moves past it to 21, the chart
+        // kept 20 and `reconcile` had to overwrite it.
+        let mut slots = vec![(20, false); 30];
+        slots.extend([(21, false); 3]);
+        slots.extend([(21, true), (22, true), (22, false)]);
+        slots.extend([(23, true); 4]);
+        let reqs = staircases(&slots);
+        let inputs = FitInputs::default();
+        let est = estimate_ceiling(&reqs, &[], Window::all(), &inputs);
+        let hyps = fit(&reqs, &[], Window::all(), &inputs);
+        let c = hyps
+            .iter()
+            .find(|h| h.kind == HypothesisKind::InflightLimit)
+            .and_then(|h| h.params.ceiling_inflight_count)
+            .expect("an in-flight hypothesis");
+        let ce = est.inflight_ceiling.expect("a ceiling");
+        assert_eq!(c, 21, "{:?}", est.observed.levels);
+        assert_eq!(ce.requests, c as f64, "{ce:?} vs {c}");
+        assert!(ce.lo <= ce.requests && ce.requests < ce.hi, "{ce:?}");
+        let mut seen = 0;
+        for (workers, limit, shape) in [
+            (30usize, 24usize, &[1usize][..]),
+            (8, 24, &[1, 1, 4][..]),
+            (40, 24, &[1, 2][..]),
+            (20, 12, &[1][..]),
+            (16, 20, &[2, 1][..]),
+            (60, 32, &[1][..]),
+        ] {
+            for (ms, ops_per_worker) in [(5u64, 60usize), (3, 40), (7, 25)] {
+                let (reqs, ops) = synthetic(workers, limit, shape, ms, ops_per_worker);
+                let inputs = FitInputs::default();
+                let est = estimate_ceiling(&reqs, &ops, Window::all(), &inputs);
+                let hyps = fit(&reqs, &ops, Window::all(), &inputs);
+                let Some(c) = hyps
+                    .iter()
+                    .find(|h| h.kind == HypothesisKind::InflightLimit)
+                    .and_then(|h| h.params.ceiling_inflight_count)
+                else {
+                    continue;
+                };
+                let Some(ce) = est.inflight_ceiling else {
+                    continue;
+                };
+                seen += 1;
+                let case = format!("{workers} workers, limit {limit}, {shape:?}, {ms} ms");
+                assert_eq!(ce.requests, c as f64, "{case}: {ce:?} vs {c}");
+                assert!(
+                    ce.lo <= ce.requests && ce.requests < ce.hi,
+                    "{case}: {ce:?}"
+                );
+            }
+        }
+        assert!(seen >= 6, "{seen}");
+    }
+
+    /// Requests that arrive at known levels: each slot `(top, throttled)` starts `top`
+    /// requests 300 µs apart (each its own burst), the first `top − 1` served for 50 ms, so the
+    /// j-th arrives at level j; the last is throttled (answered in 30 µs) or served.
+    fn staircases(slots: &[(usize, bool)]) -> Vec<ReqRow> {
+        let mut out = Vec::new();
+        for (s, (top, thr)) in slots.iter().enumerate() {
+            let t0 = s as i64 * 100_000;
+            for j in 0..*top {
+                let mut q = test_req(t0 + j as i64 * 300, 50_000 - j as u64 * 300);
+                q.op_id = out.len() as u64 + 1;
+                if *thr && j + 1 == *top {
+                    q.status = 503;
+                    q.ttfb_us = 20;
+                    q.total_us = 30;
+                }
+                out.push(q);
+            }
+        }
+        out
+    }
+
+    /// 11.0 D5: the in-flight count over time and the arrival levels are one sweep: no
+    /// request arrives at a level above the peak. A clean request stamped in the burst of
+    /// a throttled one that has already been answered arrives with it at the server, at
+    /// level 2; a separate sweep over the stamps read a peak of 1.
+    #[test]
+    fn no_arrival_is_above_the_peak() {
+        let mut thr = test_req(1_000, 30);
+        thr.status = 503;
+        thr.ttfb_us = 20;
+        thr.op_id = 1;
+        let mut clean = test_req(1_100, 5_000);
+        clean.op_id = 2;
+        let c = estimate(&[thr, clean], &[], Window::all());
+        let top = c.observed.levels.iter().map(|l| l.inflight_count).max();
+        assert_eq!(top, Some(2), "{:?}", c.observed.levels);
+        assert!(
+            c.observed.peak_inflight_count >= 2,
+            "peak {} below an arrival at 2",
+            c.observed.peak_inflight_count
+        );
     }
 
     /// A closed-loop run against a server that throttles above `limit` in flight: `workers`

@@ -111,7 +111,8 @@ macro_rules! internal_use {
 }
 
 internal_mods!(
-    dims, file, layer, log, net, observe, record, recorder, rows, sample, scope, snapshot, util
+    dims, file, layer, log, net, observe, quantile, record, recorder, rows, sample, scope,
+    snapshot, util
 );
 
 #[cfg(feature = "otel")]

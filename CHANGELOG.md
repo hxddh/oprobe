@@ -230,6 +230,17 @@ and traces of 10.x.
   read them up to a step above the nearest rank; every thinned distribution (rows, weighted
   ranges, the histogram) now keeps the point that first reaches each reported quantile, through
   one thinning kernel.
+- **One in-flight sweep and one ceiling.** The capacity chart's peak and mean come from the
+  sweep that gives each arrival its level (an arrival could sit above the reported peak), and
+  the chart and the in-flight hypothesis read their ceiling from one kernel: the likeliest
+  split, moved past the clean levels just above it. 10.1 charted the split, the hypothesis
+  moved it, and `reconcile` widened the bracket to hold both; it no longer widens. The level
+  table is built in one pass (the fit scanned every arrival once per level).
+- **One quantile rank.** The recorder's histograms, a snapshot's `LatencyHistogram`, the
+  report's exact and weighted percentiles and the app's distributions use one nearest-rank
+  rule (`q·n` up to float error: 0.07 of 100 is the 7th, which the exact and histogram paths
+  read as the 8th). On a sampled run the app's p50–p99.9 marks are the table's values, not
+  the upper bound of the 12 % bin that holds them.
 
 ### Release and CI
 

@@ -504,22 +504,11 @@ impl LatencyHistogram {
         h
     }
 
-    /// The latency (ms) at quantile `q` (0–1): the upper bound of the bin that reaches it,
-    /// never above the slowest operation. `None` when empty.
+    /// The latency (ms) at quantile `q` (0–1): the upper bound of the bin that reaches its
+    /// nearest rank, never above the slowest operation. `None` when empty.
     pub fn quantile_ms(&self, q: f64) -> Option<f64> {
-        let total = self.total();
-        if total == 0 {
-            return None;
-        }
-        let rank = ((total as f64 * q.clamp(0.0, 1.0)).ceil() as u64).max(1);
-        let mut acc = 0u64;
-        for (i, n) in self.counts.iter().enumerate() {
-            acc += n;
-            if acc >= rank {
-                return Some(self.upper_ms[i].min(self.max_ms).max(self.lower_ms[i]));
-            }
-        }
-        Some(self.max_ms)
+        let i = crate::quantile::bucket(&self.counts, q)?;
+        Some(self.upper_ms[i].min(self.max_ms).max(self.lower_ms[i]))
     }
 }
 
