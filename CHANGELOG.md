@@ -56,6 +56,9 @@ All notable changes to this project are documented here. The format follows
   CI failed on its commit.
 - **The crates.io job fails without `CARGO_REGISTRY_TOKEN`**, after the GitHub release is out,
   instead of showing green with nothing published.
+- **The lab tests run in their own CI job, in three shards**: on Linux for every pull request,
+  and on macOS and Windows for main (which a release waits for) and nightly. Serialized, they
+  were 783 s of the 898 s test job.
 - fake-gcs-server and Azurite are pinned by digest; `deny.toml` ignores no advisory (all five
   entries were no longer encountered); taiki-e/install-action 2.91.0, action-gh-release 3.0.5.
 - tokio and hyper-util pin only a version in the workspace, and each member names its features:

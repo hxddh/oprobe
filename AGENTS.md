@@ -20,7 +20,7 @@ cargo build                                        # default features: app (nsh,
 cargo build --features gui                         # native windows (Linux needs libgtk-4-dev)
 cargo build --no-default-features --features cli   # the CLI-only build
 cargo test --workspace                             # unit + integration tests (or: cargo nextest run --workspace --all-targets)
-cargo test -p oprobe --test convergence            # prove against every lab fault (~2 min)
+cargo test -p oprobe --test convergence            # prove against every lab fault (~10 min)
 OPROBE_BLESS=1 cargo test -p oprobe --test cli     # regenerate schemas/*.json
 OPROBE_BLESS=1 cargo test -p oprobe --test docs    # regenerate llms-full.txt
 cargo bench -p oprobe-trace --bench overhead       # oprobe-trace overhead (budget 2 µs/op)
