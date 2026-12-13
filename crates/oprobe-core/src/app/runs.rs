@@ -946,6 +946,17 @@ pub(crate) fn show(app: &App, r: &RunRef) -> Result<Profile> {
     })
 }
 
+/// The report of the run `r` names, without its rows: a run file's report is read from its
+/// own frame (a fraction of a millisecond where decoding the rows takes most of a second);
+/// any other file is loaded whole.
+pub(crate) fn show_report(app: &App, r: &RunRef) -> Result<crate::model::Report> {
+    let path = app.store().resolve(&r.0)?;
+    match crate::store::runfile::read_report_file(&path) {
+        Ok(report) => Ok(report),
+        Err(_) => Ok(crate::store::runs::load_path(&path)?.report),
+    }
+}
+
 /// Result of `oprobe show --rm`.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct RemovedRuns {

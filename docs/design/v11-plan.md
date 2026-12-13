@@ -171,6 +171,13 @@ Release build, opt 3 without LTO, 4 vCPU under load; CPU times are the reliable 
 | Windows first render | `cmd /C ver` spawned synchronously (`kit.rs:88-108`) | `RtlGetVersion` |
 | Profile ⇄ Operator | 10–15 ms | Keep |
 
+**Measured (11.0, M4)**, 637k operations and 637k requests (114 MB decoded), 4 vCPU, opt 3
+without LTO: the whole read took 1.51 s, of which 0.76 s was the stable sort of row structs and
+0.38 s the segments' JSON; segments now decode on worker threads and rows sort by key (0.46–0.53 s).
+The report alone reads in 0.4 ms from the index at the end of the file (78–99 ms for a 10.x file,
+read through without parsing segments). A range of a tenth of that run took 174 ms on the UI
+thread, now 128 ms off it; the whole run 1.57 s, now 0.97 s (`apis` and `hot_keys` dominate).
+
 **The work, by value:**
 1. **Open from the report, rows later.** The report and sidecar draw the lead, findings and
    timeline; the row-based sections (waterfall, drill-down, heatmap cells) fill in when the rows

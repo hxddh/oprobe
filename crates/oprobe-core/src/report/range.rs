@@ -194,7 +194,7 @@ fn hot_keys(
     reqs: &[&ReqRow],
     weight: &dyn Fn(u64) -> f64,
 ) -> Vec<crate::model::HotKey> {
-    let key_of: HashMap<u64, &str> = ops.iter().map(|o| (o.op_id, o.key.as_str())).collect();
+    let key_of: crate::util::IdMap<&str> = ops.iter().map(|o| (o.op_id, o.key.as_str())).collect();
     let mut by: HashMap<&str, (f64, f64)> = HashMap::new();
     let (mut total, mut throttled) = (0.0f64, 0.0f64);
     for q in reqs {
@@ -573,6 +573,62 @@ mod tests {
     use super::*;
     use crate::report::fixture;
     use std::borrow::Cow;
+
+    /// What a range of a big run costs: `OPROBE_DECODE_BENCH=FILE cargo test --release -p
+    /// oprobe-core --lib range_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement, run by hand"]
+    fn range_cost() {
+        let Ok(path) = std::env::var("OPROBE_DECODE_BENCH") else {
+            return;
+        };
+        let run = crate::store::runfile::read_run(std::fs::File::open(&path).unwrap()).unwrap();
+        let w = run.report.run.window_s;
+        let t = std::time::Instant::now();
+        let weights = run.op_weights();
+        eprintln!("op_weights {:?} ({} weighted)", t.elapsed(), weights.len());
+        let t = std::time::Instant::now();
+        let ops: Vec<&OpRow> = run.ops.iter().collect();
+        crate::analysis::findings::tail_split_of(&run, ops);
+        eprintln!("tail_split_of all {:?}", t.elapsed());
+        {
+            let (lo, hi) = (0.0, w);
+            let weight = |id: u64| weights.get(&id).copied().unwrap_or(1.0);
+            let ops: Vec<&OpRow> = run.ops.iter().collect();
+            let reqs: Vec<&ReqRow> = run.reqs.iter().collect();
+            let step = |what: &str, f: &mut dyn FnMut()| {
+                let t = std::time::Instant::now();
+                f();
+                eprintln!("  {what} {:?}", t.elapsed());
+            };
+            step("missed", &mut || drop(missed_arrivals(&run, lo, hi)));
+            step("weighted+cdf", &mut || {
+                let lat = Weighted::new(
+                    ops.iter()
+                        .map(|o| (o.latency_us, weight(o.op_id)))
+                        .collect(),
+                );
+                lat.quantile_ms(0.99);
+                drop(lat.cdf(false));
+            });
+            step("stages", &mut || drop(stages(&ops, &weight)));
+            step("tail", &mut || {
+                drop(crate::analysis::findings::tail_split_of(&run, ops.clone()))
+            });
+            step("hot_keys", &mut || drop(hot_keys(&ops, &reqs, &weight)));
+            step("apis", &mut || drop(apis(&reqs, &weight)));
+            step("verbs", &mut || drop(verbs(&ops, &weight, w)));
+        }
+        for (a, b) in [(0.0, w), (w * 0.4, w * 0.5)] {
+            let t = std::time::Instant::now();
+            let v = RangeView::of(&run, a, b);
+            eprintln!(
+                "range {a:.0}..{b:.0}: {:?} ({} rows)",
+                t.elapsed(),
+                v.rows_count
+            );
+        }
+    }
 
     /// 11.0: the distribution keeps one point in every `n / 240`, so the app's p50, p99 and
     /// p99.9 marks (read off it) landed up to a step above the table's nearest rank. The

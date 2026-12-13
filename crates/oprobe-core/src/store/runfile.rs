@@ -10,6 +10,11 @@
 //! kind 4  report         the Report, written last
 //! ```
 //!
+//! The report is written in a zstd frame of its own, and the file ends with a zstd skippable
+//! frame (`REPORT_INDEX`) holding the byte offset of that frame: a reader that wants the
+//! report alone ([`read_report_file`]) seeks to it, and a whole-file reader decodes the frames
+//! in order (zstd skips the skippable one). A file without the index (10.x) is read through.
+//!
 //! Segments are columnar: every row field is a column, strings (verbs, APIs, keys, errors,
 //! request ids) are interned in the segment's table, times are `u32` microseconds after the
 //! segment's base (durations are `u32` microseconds, saturating at ~71 minutes). Unknown block
@@ -138,12 +143,21 @@ impl RowBudget {
     /// each paying from the one budget).
     fn take(&self, bytes: usize) -> Result<()> {
         use std::sync::atomic::Ordering::Relaxed;
-        self.left
-            .fetch_update(Relaxed, Relaxed, |left| left.checked_sub(bytes as u64))
-            .map(drop)
-            .map_err(|_| {
-                anyhow::anyhow!("{TOO_LARGE}: its rows take more memory than this oprobe reads")
-            })
+        // A compare-exchange loop: `fetch_update` is deprecated on newer toolchains and its
+        // replacement is newer than the MSRV.
+        let mut left = self.left.load(Relaxed);
+        loop {
+            let Some(rest) = left.checked_sub(bytes as u64) else {
+                bail!("{TOO_LARGE}: its rows take more memory than this oprobe reads");
+            };
+            match self
+                .left
+                .compare_exchange_weak(left, rest, Relaxed, Relaxed)
+            {
+                Ok(_) => return Ok(()),
+                Err(now) => left = now,
+            }
+        }
     }
 }
 
@@ -1143,9 +1157,20 @@ impl RunFileWriter {
 
     /// Write the report, close the stream and move the file into place.
     pub(crate) fn finish(mut self, report: &Report) -> Result<PathBuf> {
-        self.frame(KIND_REPORT, &report_json(report)?)?;
+        use std::io::Seek;
+        let json = report_json(report)?;
+        // The report gets a frame of its own, and the index its offset.
+        let mut w = self
+            .enc
+            .take()
+            .context("run file already finished")?
+            .finish()?;
+        let at = w.stream_position()?;
+        self.enc = Some(zstd::stream::Encoder::new(w, ZSTD_LEVEL)?);
+        self.frame(KIND_REPORT, &json)?;
         let enc = self.enc.take().context("run file already finished")?;
         let mut w = enc.finish()?;
+        w.write_all(&report_index(at))?;
         w.flush()?;
         let file = w.into_inner().map_err(|e| e.into_error())?;
         file.sync_all().ok();
@@ -1747,6 +1772,58 @@ impl crate::trace::RowSink for RunFileStream {
     }
 }
 
+/// The last 20 bytes of a run file: a zstd skippable frame (magic `0x184D2A5E`, 12 bytes of
+/// content) holding `ORPT` and the byte offset of the report's frame (`u64`, LE).
+const REPORT_INDEX_LEN: u64 = 20;
+const REPORT_INDEX_MAGIC: u32 = 0x184D_2A5E;
+const REPORT_INDEX_TAG: &[u8; 4] = b"ORPT";
+
+fn report_index(at: u64) -> [u8; REPORT_INDEX_LEN as usize] {
+    let mut b = [0u8; REPORT_INDEX_LEN as usize];
+    b[..4].copy_from_slice(&REPORT_INDEX_MAGIC.to_le_bytes());
+    b[4..8].copy_from_slice(&12u32.to_le_bytes());
+    b[8..12].copy_from_slice(REPORT_INDEX_TAG);
+    b[12..].copy_from_slice(&at.to_le_bytes());
+    b
+}
+
+/// The offset of the report's frame the index at the end of `f` names, if it has one.
+fn report_offset(f: &mut std::fs::File) -> Result<Option<u64>> {
+    use std::io::{Seek, SeekFrom};
+    let len = f.seek(SeekFrom::End(0))?;
+    if len < REPORT_INDEX_LEN {
+        return Ok(None);
+    }
+    f.seek(SeekFrom::End(-(REPORT_INDEX_LEN as i64)))?;
+    let mut b = [0u8; REPORT_INDEX_LEN as usize];
+    f.read_exact(&mut b)?;
+    let at = u64::from_le_bytes(b[12..].try_into().expect("8 bytes"));
+    Ok((b[..12] == report_index(0)[..12] && at < len - REPORT_INDEX_LEN).then_some(at))
+}
+
+/// The report of a run file, without its rows: read from the report's frame when the file
+/// has an index, else read through with the segments skipped unparsed.
+pub(crate) fn read_report_file(path: &Path) -> Result<Report> {
+    use std::io::{Seek, SeekFrom};
+    let mut f = std::fs::File::open(path)?;
+    if let Some(at) = report_offset(&mut f)? {
+        f.seek(SeekFrom::Start(at))?;
+        let mut rd = RunFileReader::with_limits(BufReader::new(&mut f), Limits::default())?;
+        if let Ok(Some(Block::Report(r))) = rd.next_frame().and_then(|k| match k {
+            Some(Some(KIND_REPORT)) => rd.parse(KIND_REPORT).map(Some),
+            _ => Ok(None),
+        }) {
+            return Ok(*r);
+        }
+        // A damaged index: read the file through.
+        f.seek(SeekFrom::Start(0))?;
+    } else {
+        f.seek(SeekFrom::Start(0))?;
+    }
+    let mut rd = RunFileReader::with_limits(BufReader::new(f), Limits::default())?;
+    read_blocks(&mut rd, None, &std::sync::atomic::AtomicBool::new(false)).map(|r| *r)
+}
+
 /// Read a whole `oprobe.run/10` file into a [`Run`] (rows sorted by start time).
 pub(crate) fn read_run(r: impl Read) -> Result<Run> {
     read_run_within(r, Limits::default())
@@ -1788,7 +1865,7 @@ fn read_run_within(r: impl Read, limits: Limits) -> Result<Run> {
     };
     let (read, decoded) = std::thread::scope(|scope| {
         let pool: Vec<_> = (0..workers).map(|_| scope.spawn(decode)).collect();
-        let read = read_blocks(&mut rd, &tx, &failed);
+        let read = read_blocks(&mut rd, Some(&tx), &failed);
         drop(tx);
         let decoded: Vec<_> = pool
             .into_iter()
@@ -1828,11 +1905,11 @@ fn read_run_within(r: impl Read, limits: Limits) -> Result<Run> {
     })
 }
 
-/// Reads a run file's blocks in order, sending each segment's payload, numbered, to `tx`, and
-/// returns its report. It stops early when a segment `failed`.
+/// Reads a run file's blocks in order, sending each segment's payload, numbered, to `tx` (or
+/// skipping it without one), and returns its report. It stops early when a segment `failed`.
 fn read_blocks<R: Read>(
     rd: &mut RunFileReader<R>,
-    tx: &std::sync::mpsc::SyncSender<(usize, Vec<u8>)>,
+    tx: Option<&std::sync::mpsc::SyncSender<(usize, Vec<u8>)>>,
     failed: &std::sync::atomic::AtomicBool,
 ) -> Result<Box<Report>> {
     let mut header = false;
@@ -1869,7 +1946,9 @@ fn read_blocks<R: Read>(
         match kind {
             Some(KIND_SEGMENT) => {
                 // A closed channel means every decoder is gone: the failure is theirs.
-                if tx.send((seq, std::mem::take(&mut rd.payload))).is_err() {
+                if let Some(tx) = tx
+                    && tx.send((seq, std::mem::take(&mut rd.payload))).is_err()
+                {
                     break;
                 }
                 seq += 1;
@@ -1994,6 +2073,15 @@ mod tests {
         let t = std::time::Instant::now();
         let run = read_run(std::fs::File::open(&path).unwrap()).unwrap();
         let whole = t.elapsed();
+        let t = std::time::Instant::now();
+        read_report_file(std::path::Path::new(&path)).unwrap();
+        eprintln!("report alone {:?}", t.elapsed());
+        let dir = tempfile::tempdir().unwrap();
+        let new = dir.path().join("new.oprobe");
+        write_run(&new, &run).unwrap();
+        let t = std::time::Instant::now();
+        read_report_file(&new).unwrap();
+        eprintln!("report alone, indexed {:?}", t.elapsed());
         eprintln!(
             "{} decoded bytes, {rows} rows: unzstd {unzstd:?}, parse {parse:?}, build {build:?}, sort {sort:?}; read_run {whole:?} ({} ops)",
             raw.len(),
@@ -2385,6 +2473,42 @@ mod tests {
         ] {
             assert!(matches!(static_name(name).0, Cow::Borrowed(_)), "{name}");
         }
+    }
+
+    /// The report reads without the rows: from its own frame through the index at the end of
+    /// the file, or, in a file without the index, by reading the blocks through.
+    #[test]
+    fn the_report_reads_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("r.oprobe");
+        let run = rows();
+        write_run(&path, &run).unwrap();
+        let mut f = std::fs::File::open(&path).unwrap();
+        let at = report_offset(&mut f).unwrap().expect("an index");
+        assert!(at > 0);
+        assert_eq!(read_report_file(&path).unwrap(), run.report);
+        assert_eq!(read_run(std::fs::File::open(&path).unwrap()).unwrap(), run);
+        // 10.x: one frame, no index.
+        let bytes = std::fs::read(&path).unwrap();
+        let mut whole = Vec::new();
+        zstd::stream::Decoder::new(&bytes[..])
+            .unwrap()
+            .read_to_end(&mut whole)
+            .unwrap();
+        let old = dir.path().join("old.oprobe");
+        std::fs::write(&old, zstd::encode_all(&whole[..], 3).unwrap()).unwrap();
+        assert_eq!(
+            report_offset(&mut std::fs::File::open(&old).unwrap()).unwrap(),
+            None
+        );
+        assert_eq!(read_report_file(&old).unwrap(), run.report);
+        // An index that points at the wrong place is read through.
+        let mut bad = bytes.clone();
+        let n = bad.len();
+        bad[n - 8..].copy_from_slice(&1u64.to_le_bytes());
+        let bad_path = dir.path().join("bad.oprobe");
+        std::fs::write(&bad_path, &bad).unwrap();
+        assert_eq!(read_report_file(&bad_path).unwrap(), run.report);
     }
 
     /// Segments decode on several threads: one that fails stops the read with its error, while

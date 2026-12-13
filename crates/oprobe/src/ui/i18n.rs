@@ -128,11 +128,18 @@ pub fn finding_title(code: &str) -> String {
 }
 
 fn find(l: Lang, key: &str) -> Option<&'static str> {
-    let table = match l {
-        Lang::En => EN,
-        Lang::Zh => ZH,
-    };
-    table.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
+    type Index = std::collections::HashMap<&'static str, &'static str>;
+    static INDEX: std::sync::OnceLock<[Index; 2]> = std::sync::OnceLock::new();
+    // A page looks up hundreds of strings, and each lookup scanned the ~600 entries (keys are
+    // unique: a test checks it).
+    let [en, zh] =
+        INDEX.get_or_init(|| [EN.iter().copied().collect(), ZH.iter().copied().collect()]);
+    match l {
+        Lang::En => en,
+        Lang::Zh => zh,
+    }
+    .get(key)
+    .copied()
 }
 
 static EN: &[(&str, &str)] = &[
@@ -549,6 +556,10 @@ static EN: &[(&str, &str)] = &[
     ("profile.try_remedy", "Prove this remedy"),
     ("profile.try_remedy_of", "Prove the remedy of {}"),
     ("profile.slowest", "Slowest operations · request waterfall"),
+    (
+        "profile.rows_pending",
+        "Reading the requests… ranges and the waterfall follow",
+    ),
     ("profile.hover", "Point at a request to see its stages"),
     ("profile.timeline", "Timeline"),
     ("profile.latency", "Latency"),
@@ -1460,6 +1471,10 @@ static ZH: &[(&str, &str)] = &[
     ("profile.try_remedy", "证明这个改法"),
     ("profile.try_remedy_of", "证明 {} 的改法"),
     ("profile.slowest", "最慢的操作 · 请求瀑布图"),
+    (
+        "profile.rows_pending",
+        "正在读取请求明细… 时间范围和瀑布图随后可用",
+    ),
     ("profile.hover", "指向一个请求以查看各阶段"),
     ("profile.timeline", "时间线"),
     ("profile.latency", "延迟"),

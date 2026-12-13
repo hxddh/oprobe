@@ -723,6 +723,12 @@ impl App {
         runs::show(self, &r)
     }
 
+    /// The report of the run `r` names, without decoding its rows: what a viewer paints first
+    /// while [`App::show`] reads the rows.
+    pub fn show_report(&self, r: RunRef) -> Result<crate::model::Report> {
+        runs::show_report(self, &r)
+    }
+
     /// Compare two or more stored runs or `.oprobe` files side by side (`oprobe show A B`).
     pub fn compare(&self, r: &[RunRef], detail: bool) -> Result<Comparison> {
         runs::compare(self, r, detail)

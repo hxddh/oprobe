@@ -248,6 +248,9 @@ pub struct ProfileModel {
     pub warnings: Vec<String>,
     /// The run and its rows: what a range, a filter or a drill-down is recomputed from.
     pub rows: Rows,
+    /// The model is the report's alone, and the rows are still being read
+    /// ([`profile_report`]): the row-based sections fill in when [`profile`] replaces it.
+    pub rows_pending: bool,
 }
 
 impl ProfileModel {
@@ -291,16 +294,7 @@ impl ProfileModel {
 
     /// The time range `[t0, t1)` (seconds into the window), recomputed from the rows.
     pub fn range(&self, t0: f64, t1: f64) -> RangeModel {
-        let v = view::RangeView::of(&self.rows.0, t0, t1);
-        let slowest = view::examples(&self.rows.0, &v.slowest_op_ids, view::SLOWEST_COUNT)
-            .iter()
-            .map(waterfall_of)
-            .collect();
-        RangeModel {
-            verbs: v.verbs.iter().cloned().map(verb_row).collect(),
-            slowest,
-            view: v,
-        }
+        range_of(&self.rows.0, t0, t1)
     }
 
     /// Operations `ids` (a finding's examples) request by request, at most `n`.
@@ -345,6 +339,21 @@ pub struct RangeModel {
     pub slowest: Vec<Waterfall>,
 }
 
+/// The time range `[t0, t1)` of `run` (seconds into the window), recomputed from its rows:
+/// on any thread (the Profile computes it off the UI thread).
+pub fn range_of(run: &Run, t0: f64, t1: f64) -> RangeModel {
+    let v = view::RangeView::of(run, t0, t1);
+    let slowest = view::examples(run, &v.slowest_op_ids, view::SLOWEST_COUNT)
+        .iter()
+        .map(waterfall_of)
+        .collect();
+    RangeModel {
+        verbs: v.verbs.iter().cloned().map(verb_row).collect(),
+        slowest,
+        view: v,
+    }
+}
+
 /// A stored run, ready to show (`App::show`).
 pub fn profile(app: &App, id: &str) -> Result<ProfileModel> {
     let p = app.show(RunRef::from(id))?;
@@ -356,7 +365,25 @@ pub fn profile(app: &App, id: &str) -> Result<ProfileModel> {
             reqs: Vec::new(),
         },
     };
-    let mut m = of_rows(Arc::new(run));
+    let mut m = of_rows(Arc::new(run), true);
+    with_proves_and_case(app, id, &mut m);
+    Ok(m)
+}
+
+/// The model of stored run `id` from its report alone, without decoding its rows: what the app
+/// paints first while [`profile`] reads them.
+pub fn profile_report(app: &App, id: &str) -> Result<ProfileModel> {
+    let run = Run {
+        report: app.show_report(RunRef::from(id))?,
+        ops: Vec::new(),
+        reqs: Vec::new(),
+    };
+    let mut m = of_rows(Arc::new(run), false);
+    with_proves_and_case(app, id, &mut m);
+    Ok(m)
+}
+
+fn with_proves_and_case(app: &App, id: &str, m: &mut ProfileModel) {
     if let Ok(docs) = app.store().proves() {
         m.proves = view::proves_of_run(docs, &m.id)
             .into_iter()
@@ -364,13 +391,12 @@ pub fn profile(app: &App, id: &str) -> Result<ProfileModel> {
             .collect();
     }
     m.case = app.case(&RunRef::from(id)).ok().flatten();
-    Ok(m)
 }
 
 /// A `.prove.json` whose run is not in the local store (a prove shared by a teammate), shown
 /// over the run core makes of it ([`view::prove_run`]).
 pub fn of_standalone_prove(p: &crate::app::ProveOutput) -> ProfileModel {
-    let mut m = of_rows(Arc::new(view::prove_run(p)));
+    let mut m = of_rows(Arc::new(view::prove_run(p)), true);
     m.proves = vec![super::jobs::Proved::from_output(p.clone())];
     m
 }
@@ -399,16 +425,18 @@ fn verb_row(v: view::VerbView) -> VerbRow {
 
 /// The model of a run with its trace rows.
 pub fn of_run(run: &Run) -> ProfileModel {
-    of_rows(Arc::new(run.clone()))
+    of_rows(Arc::new(run.clone()), true)
 }
 
-fn of_rows(rows: Arc<Run>) -> ProfileModel {
+/// The model of a run; without its rows (`loaded` false) every view reads the report alone.
+fn of_rows(rows: Arc<Run>, loaded: bool) -> ProfileModel {
     let run: &Run = &rows;
     let r = &run.report;
+    let full = loaded.then_some(run);
     let n = view::NumbersView::of(r);
-    let time = view::TimeView::of(r, Some(run));
+    let time = view::TimeView::of(r, full);
     let timeline = view::TimelineView::of(r);
-    let heat = heat(r, run, &timeline);
+    let heat = heat_of(view::HeatmapView::of(r, full), &timeline);
     ProfileModel {
         id: r.run.id.clone(),
         operator_ref: r.spec.operator_ref.clone(),
@@ -454,23 +482,24 @@ fn of_rows(rows: Arc<Run>) -> ProfileModel {
         timeline,
         timeline_verbs: view::TimelineView::verbs(r),
         heat,
-        cdf: view::LatencyCdf::of(r, Some(run)),
+        cdf: view::LatencyCdf::of(r, full),
         verbs: view::verbs(r).into_iter().map(verb_row).collect(),
-        concurrency: view::ConcurrencyView::of(r, Some(run)),
+        concurrency: view::ConcurrencyView::of(r, full),
         setup: view::SetupView::of(r),
         trust: view::TrustView::of(r),
         apis: view::apis(r),
         retry: view::RetryView::of(r),
         bytes: view::BytesView::of(r),
         spread: view::SpreadView::of(r),
-        conns: view::ConnectionView::of(r, Some(run)),
-        write_path: view::WritePathView::of_with(r, Some(run)),
+        conns: view::ConnectionView::of(r, full),
+        write_path: view::WritePathView::of_with(r, full),
         cache: view::CacheView::of(r),
-        list_path: view::ListView::of(r, Some(run)),
+        list_path: view::ListView::of(r, full),
         proves: Vec::new(),
         case: None,
         warnings: r.warnings.clone(),
         rows: Rows(rows.clone()),
+        rows_pending: !loaded,
     }
 }
 
@@ -593,10 +622,6 @@ fn waterfall_of(w: &view::WaterfallOp) -> Waterfall {
             .collect(),
         await_tree: w.await_tree.clone(),
     }
-}
-
-fn heat(r: &Report, run: &Run, t: &view::TimelineView) -> Option<Heat> {
-    heat_of(view::HeatmapView::of(r, Some(run)), t)
 }
 
 fn heat_of(h: view::HeatmapView, t: &view::TimelineView) -> Option<Heat> {
@@ -891,6 +916,37 @@ mod tests {
                 ("layers.retry.jitter".to_owned(), String::new())
             ]
         );
+    }
+
+    /// The app paints a run from its report before its rows are read: the same lead, numbers
+    /// and findings, the row-based parts marked pending until the rows replace it.
+    #[test]
+    fn a_run_paints_from_its_report_before_its_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::store::Paths {
+            config_file: dir.path().join("config.toml"),
+            data_dir: dir.path().join("data"),
+        };
+        let run = crate::report::fixture::run();
+        let id = run.report.run.id.clone();
+        crate::store::runs::write_run_file(
+            &paths.data_dir.join("runs").join(format!("{id}.oprobe")),
+            &run,
+        )
+        .unwrap();
+        let app = App::new(paths);
+        let first = profile_report(&app, &id).unwrap();
+        let full = profile(&app, &id).unwrap();
+        assert!(first.rows_pending && !first.has_rows());
+        assert!(!full.rows_pending && full.has_rows());
+        assert_eq!(first.headline, full.headline);
+        assert_eq!(first.ops_count, full.ops_count);
+        assert_eq!(first.p99_ms, full.p99_ms);
+        assert_eq!(
+            first.findings.iter().map(|f| &f.code).collect::<Vec<_>>(),
+            full.findings.iter().map(|f| &f.code).collect::<Vec<_>>()
+        );
+        assert!(first.slowest.is_empty() && !full.slowest.is_empty());
     }
 
     #[test]

@@ -210,7 +210,7 @@ pub(crate) fn mark_partial(run: &mut Run, reason: PartialReason) {
     finish(run);
 }
 
-fn request_p99(reqs: &[ReqRow], weights: &HashMap<u64, f64>) -> RequestStagesP99 {
+fn request_p99(reqs: &[ReqRow], weights: &crate::util::IdMap<f64>) -> RequestStagesP99 {
     let w = |r: &ReqRow| weights.get(&r.op_id).copied().unwrap_or(1.0);
     let col = |f: &dyn Fn(&ReqRow) -> Option<u64>| -> f64 {
         let mut v: Vec<(u64, f64)> = reqs.iter().filter_map(|r| Some((f(r)?, w(r)))).collect();
@@ -227,7 +227,7 @@ fn request_p99(reqs: &[ReqRow], weights: &HashMap<u64, f64>) -> RequestStagesP99
     }
 }
 
-fn remotes(reqs: &[ReqRow], weights: &HashMap<u64, f64>) -> Vec<RemoteStats> {
+fn remotes(reqs: &[ReqRow], weights: &crate::util::IdMap<f64>) -> Vec<RemoteStats> {
     #[derive(Default)]
     struct RemoteAccum {
         requests: f64,
@@ -464,7 +464,7 @@ pub fn build_run(i: ReportInput<'_>) -> Run {
     } else {
         exit::OK
     };
-    let op_weights: HashMap<u64, f64> = trace
+    let op_weights: crate::util::IdMap<f64> = trace
         .ops
         .iter()
         .filter(|o| (o.weight - 1.0).abs() > f64::EPSILON)

@@ -18,6 +18,15 @@ All notable changes to this project are documented here. The format follows
   `cache`, `endpoint`, …), each with a hint naming the flag or the path. A trace's reproduction
   command passes `--objects` as a flag.
 
+- **The app paints a run from its report, and the rows fill in behind.** A run file ends with
+  an index to its report (a zstd skippable frame, so 10.x readers and files are unaffected): the
+  report reads in under a millisecond, and the Profile shows the lead, the numbers, the findings
+  and the timeline at once; ranges, the waterfall and the heatmap's cells follow when the rows
+  are read. A selected range is recomputed off the UI thread (a drag that moves on ends the
+  stale computation), and weights and keys are looked up by operation id without SipHash: a
+  tenth of a 637k-operation run takes 128 ms instead of 174 ms, all of it 0.97 s instead of
+  1.57 s.
+
 - **Opening a run is about three times faster.** Segments are parsed and their rows built on
   several threads while the file decompresses, and rows are put in time order by sorting their
   keys and moving each row once. A 1.27 M-row run file reads in 0.53 s instead of 1.51 s

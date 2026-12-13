@@ -20,7 +20,7 @@ use nsh_core::prelude::*;
 use super::shell::{fill, page};
 use crate::report::view::{OpLine, ReqLine, ThroughputChart};
 use crate::ui::chart::{TimeLink, chart, linked_chart};
-use crate::ui::data::{FindingRow, ProfileModel, RangeModel, VerbRow, Waterfall};
+use crate::ui::data::{self, FindingRow, ProfileModel, RangeModel, VerbRow, Waterfall};
 use crate::ui::fmt;
 use crate::ui::heatmap::{Cell, heatmap};
 use crate::ui::i18n::{finding_title, tr, tr_dyn};
@@ -55,18 +55,30 @@ pub fn verdict_badge(v: crate::model::VerdictLevel) -> View {
 #[derive(Clone, Copy)]
 struct Ctx {
     link: TimeLink,
-    range: Memo<Option<Rc<RangeModel>>>,
+    range: Signal<Option<Rc<RangeModel>>>,
     verb: Signal<usize>,
 }
 
 fn content(s: Store, m: Rc<ProfileModel>) -> View {
     let link = TimeLink::new();
-    let rm = m.clone();
-    let range = computed(move || {
-        link.range
-            .get()
-            .filter(|_| rm.has_rows())
-            .map(|(a, b)| Rc::new(rm.range(a, b)))
+    // A range is recomputed from every row of the run, off the UI thread: the task of a range
+    // the drag has moved past ends with the effect run that started it.
+    let range = signal(None::<Rc<RangeModel>>);
+    let rows = m.has_rows().then(|| m.rows.0.clone());
+    effect(move || {
+        let Some((a, b)) = link.range.get() else {
+            range.set(None);
+            return;
+        };
+        let Some(rows) = rows.clone() else {
+            return;
+        };
+        spawn(async move {
+            if let Some(r) = crate::ui::jobs::off_thread(move || data::range_of(&rows, a, b)).await
+            {
+                range.set(Some(Rc::new(r)));
+            }
+        });
     });
     let cx = Ctx {
         link,
@@ -132,6 +144,9 @@ fn content(s: Store, m: Rc<ProfileModel>) -> View {
 
 /// The selected range: what it is, how far to trust it, and Clear.
 fn range_bar(m: &ProfileModel, cx: Ctx) -> Option<View> {
+    if m.rows_pending {
+        return Some(view().child(small(tr("profile.rows_pending")).test_id("rows-pending")));
+    }
     if !m.has_rows() {
         return None;
     }

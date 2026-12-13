@@ -505,7 +505,10 @@ impl Store {
                 if runs.is_empty() && !self.running() {
                     self.form.operator.set("lab://demo".to_owned());
                 }
-                self.runs.set(runs);
+                // An unchanged list leaves the sidebar as it is: it rebuilds a row per run.
+                if self.runs.with_untracked(|r| *r != runs) {
+                    self.runs.set(runs);
+                }
             }
             Err(e) => self.say(format!("{e:#}"), Tone::Crit),
         }
@@ -981,6 +984,19 @@ impl Store {
         self.loading.set(true);
         self.root.run(|| {
             spawn(async move {
+                // The report first: it paints at once, and the rows fill in behind.
+                let first = jobs::off_thread({
+                    let (app, id) = (app.clone(), id.clone());
+                    move || data::profile_report(&app, &id)
+                })
+                .await;
+                if s.load_seq.with(|g| *g) != seq {
+                    return;
+                }
+                let painted = matches!(first, Some(Ok(_)));
+                if let Some(Ok(m)) = first {
+                    s.show_run(m, preferred_prove.clone());
+                }
                 let res = jobs::off_thread(move || {
                     data::profile(&app, &id).map_err(|e| format!("{e:#}"))
                 })
@@ -990,48 +1006,63 @@ impl Store {
                 }
                 s.loading.set(false);
                 match res {
-                    Some(Ok(mut m)) => batch(|| {
-                        if let Some(ref p) = preferred_prove
+                    // The rows of the run already shown: the same choices, now with its rows.
+                    Some(Ok(mut m)) if painted => {
+                        if let Some(p) = preferred_prove
                             && !m.proves.iter().any(|x| x.prove_id == p.prove_id)
                         {
-                            m.proves.insert(0, p.clone());
-                        }
-                        let active_prove = s
-                            .prove_job
-                            .with(|j| j.clone())
-                            .filter(|_| {
-                                s.prove_run_id
-                                    .with(|rid| rid.as_deref() == Some(m.id.as_str()))
-                            })
-                            .map(|j| j.peek());
-                        let chosen_prove = preferred_prove
-                            .or_else(|| m.proves.first().cloned())
-                            .map(|p| State {
-                                outcome: Some(Outcome::Proved(Box::new(p))),
-                                ..Default::default()
-                            });
-                        // The objective follows the run's top finding, as `show`'s `next` does
-                        // (9.10 B6: it kept the last prove's), unless a prove of it is running.
-                        if !s.prove_run_id.with(|r| r.as_deref() == Some(m.id.as_str())) {
-                            s.objective.set(
-                                m.rows
-                                    .0
-                                    .report
-                                    .findings
-                                    .first()
-                                    .map(|f| ProveObjective::of_finding(&f.code))
-                                    .unwrap_or_default(),
-                            );
+                            m.proves.insert(0, p);
                         }
                         s.current.set(Some(Rc::new(m)));
-                        s.edits.set(BTreeMap::new());
-                        s.prove_finding.set(None);
-                        s.prove_state.set(active_prove.or(chosen_prove));
-                    }),
+                    }
+                    Some(Ok(m)) => s.show_run(m, preferred_prove),
                     Some(Err(e)) => s.say(e, Tone::Crit),
                     None => s.say(i18n::tr("app.failed"), Tone::Crit),
                 }
             })
+        });
+    }
+
+    /// Show the model of a newly selected run, with the prove and objective it starts with.
+    fn show_run(self, mut m: data::ProfileModel, preferred_prove: Option<jobs::Proved>) {
+        let s = self;
+        batch(|| {
+            if let Some(ref p) = preferred_prove
+                && !m.proves.iter().any(|x| x.prove_id == p.prove_id)
+            {
+                m.proves.insert(0, p.clone());
+            }
+            let active_prove = s
+                .prove_job
+                .with(|j| j.clone())
+                .filter(|_| {
+                    s.prove_run_id
+                        .with(|rid| rid.as_deref() == Some(m.id.as_str()))
+                })
+                .map(|j| j.peek());
+            let chosen_prove = preferred_prove
+                .or_else(|| m.proves.first().cloned())
+                .map(|p| State {
+                    outcome: Some(Outcome::Proved(Box::new(p))),
+                    ..Default::default()
+                });
+            // The objective follows the run's top finding, as `show`'s `next` does
+            // (9.10 B6: it kept the last prove's), unless a prove of it is running.
+            if !s.prove_run_id.with(|r| r.as_deref() == Some(m.id.as_str())) {
+                s.objective.set(
+                    m.rows
+                        .0
+                        .report
+                        .findings
+                        .first()
+                        .map(|f| ProveObjective::of_finding(&f.code))
+                        .unwrap_or_default(),
+                );
+            }
+            s.current.set(Some(Rc::new(m)));
+            s.edits.set(BTreeMap::new());
+            s.prove_finding.set(None);
+            s.prove_state.set(active_prove.or(chosen_prove));
         });
     }
 
@@ -1503,11 +1534,19 @@ impl Store {
         self.loading.set(true);
         self.root.run(|| {
             spawn(async move {
+                // Each run reads on a thread of its own (10.x read them one after another).
                 let res = jobs::off_thread(move || {
-                    ids.iter()
-                        .map(|id| data::profile(&app, id))
-                        .collect::<anyhow::Result<Vec<_>>>()
-                        .map_err(|e| format!("{e:#}"))
+                    std::thread::scope(|sc| {
+                        let loads: Vec<_> = ids
+                            .iter()
+                            .map(|id| sc.spawn(|| data::profile(&app, id)))
+                            .collect();
+                        loads
+                            .into_iter()
+                            .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+                            .collect::<anyhow::Result<Vec<_>>>()
+                    })
+                    .map_err(|e| format!("{e:#}"))
                 })
                 .await;
                 if s.load_seq.with(|g| *g) != seq {

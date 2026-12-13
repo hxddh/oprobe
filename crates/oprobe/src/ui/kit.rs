@@ -84,27 +84,23 @@ pub fn in_terminal() -> bool {
 
 /// Whether Windows draws Mica behind the window (Windows 11, build 22000 and later): the OS
 /// version nsh reports is 10.0 on Windows 10 and 11 alike, so the build is read once from
-/// `ver`. Never off Windows.
+/// `RtlGetVersion` (`GetVersionEx` lies to unmanifested programs; 10.x spawned `cmd /C ver`
+/// on the first render). Never off Windows.
 pub fn mica() -> bool {
     #[cfg(windows)]
     {
+        use windows_sys::Wdk::System::SystemServices::RtlGetVersion;
+        use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
         static MICA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *MICA.get_or_init(|| {
-            use std::os::windows::process::CommandExt;
-            // CREATE_NO_WINDOW: no console flashes up.
-            let out = std::process::Command::new("cmd")
-                .args(["/C", "ver"])
-                .creation_flags(0x0800_0000)
-                .output()
-                .ok()
-                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-                .unwrap_or_default();
-            // "Microsoft Windows [Version 10.0.22631.4460]"
-            out.split(|c: char| !(c.is_ascii_digit() || c == '.'))
-                .find(|v| v.starts_with("10.0."))
-                .and_then(|v| v.split('.').nth(2))
-                .and_then(|b| b.parse::<u32>().ok())
-                .is_some_and(|b| b >= 22000)
+            let mut v = OSVERSIONINFOW {
+                dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: `v` is a valid, writable OSVERSIONINFOW with its size set, as the call
+            // requires; it returns STATUS_SUCCESS (0) or leaves `v` as it was.
+            let ok = unsafe { RtlGetVersion(&mut v) } == 0;
+            ok && v.dwMajorVersion == 10 && v.dwBuildNumber >= 22000
         })
     }
     #[cfg(not(windows))]
