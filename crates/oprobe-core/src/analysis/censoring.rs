@@ -37,7 +37,7 @@ impl StalledOpenLoop {
         // A report from before the schedule counted its arrivals cannot say what share.
         let arrivals = o.intended_count;
         // The rank of the p99 with every censored arrival taken as slower than any value.
-        let rank = (arrivals as f64 * 0.99).ceil() as u64;
+        let rank = crate::trace::quantile::rank(arrivals, 0.99);
         (arrivals > 0 && rank.saturating_add(censored) > arrivals).then_some(Self {
             censored_count: censored,
             arrivals_count: arrivals,

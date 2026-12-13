@@ -1021,7 +1021,7 @@ mod tests {
             ]
         );
         let s = OperatorSpec::parse(
-            "url = \"memory://\"\n[layers]\nconcurrent_limit = { http = 4 }\ntail_cut = true\naimd = true\nthrottle = true\ncache = true\n",
+            "url = \"s3://bucket\"\n[layers]\nconcurrent_limit = { http = 4 }\ntail_cut = true\naimd = true\nthrottle = true\ncache = true\n",
         )
         .unwrap();
         let r = to_rust(&s);

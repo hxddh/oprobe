@@ -6,8 +6,8 @@
 //!
 //! ```text
 //! {
-//!   "format": "oprobe.trace/10",
-//!   "oprobe_trace_version": "10.1.0",
+//!   "format": "oprobe.trace/11",
+//!   "oprobe_trace_version": "1.0.0",
 //!   "created_at": "2026-11-25T10:00:00Z",
 //!   "service": { "scheme": "s3", "name": "my-bucket", "root": "/data/",
 //!                "http_version": "auto", "keep_alive": true },              // optional
@@ -34,10 +34,10 @@ use crate::rows::{OpRow, ReqRow, TraceInfo};
 use crate::sample::SamplingStats;
 
 /// The `format` of a file written by `oprobe-trace`.
-pub const TRACE_FORMAT: &str = "oprobe.trace/10";
+pub const TRACE_FORMAT: &str = "oprobe.trace/11";
 
 /// The formats [`TraceFile`] reads.
-pub const TRACE_FORMATS_READ: &[&str] = &[TRACE_FORMAT];
+pub const TRACE_FORMATS_READ: &[&str] = &[TRACE_FORMAT, "oprobe.trace/10"];
 
 /// [`ServiceRecord::http_transport`] of a layer that kept the transport installed on the
 /// operator and observed it from outside (`Config::keep_http_transport`).
@@ -72,7 +72,7 @@ pub struct ServiceRecord {
     /// Whose HTTP client carried the requests: absent for oprobe's instrumented client;
     /// [`HTTP_TRANSPORT_INSTALLED`] for the transport installed on the operator, observed from
     /// outside. Its connections were not observed then (reuse and dials are unknown, not
-    /// zero: [`crate::ConnStats::observed`]), and a request's time to first byte includes its
+    /// zero: `Snapshot::connections.observed`), and a request's time to first byte includes its
     /// dial and the sending of its body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http_transport: Option<String>,
@@ -384,12 +384,16 @@ mod tests {
         assert_eq!(read(&written), kept);
     }
 
+    /// 11.0 writes `oprobe.trace/11` and reads its own major and the one before (design v11
+    /// D7): `/10` opens, `/9` and older do not.
     #[test]
     fn this_major_reads_and_rejects_others() {
-        assert_eq!(TRACE_FORMAT, "oprobe.trace/10");
-        let t = TraceFile::from_slice(&doc("oprobe.trace/10"), "x").unwrap();
-        assert_eq!(t.format, "oprobe.trace/10");
-        assert!(t.has_rows());
+        assert_eq!(TRACE_FORMAT, "oprobe.trace/11");
+        for ours in ["oprobe.trace/11", "oprobe.trace/10"] {
+            let t = TraceFile::from_slice(&doc(ours), "x").unwrap();
+            assert_eq!(t.format, ours);
+            assert!(t.has_rows());
+        }
         for other in ["oprobe.trace/9", "oprobe.trace/8", "oprobe.trace/7", "oprobe.trace/6", "oprobe.run/10"] {
             let e = TraceFile::from_slice(&doc(other), "x").unwrap_err();
             assert!(e.to_string().contains(other), "{e}");

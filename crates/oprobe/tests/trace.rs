@@ -147,7 +147,7 @@ async fn show_opens_a_production_trace_and_prove_refuses_it() {
     // Keys are hashed (docs/privacy.md): the first path segment, never the key.
     assert!(!text.contains("logs/k1"), "a key is in the file");
     let doc: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(doc["format"], "oprobe.trace/10");
+    assert_eq!(doc["format"], "oprobe.trace/11");
     assert_eq!(doc["service"]["scheme"], "s3");
     assert_eq!(doc["service"]["name"], "app-bucket");
     assert_eq!(doc["service"]["http_version"], "auto");
@@ -298,7 +298,7 @@ async fn show_opens_a_production_trace_and_prove_refuses_it() {
 }
 
 /// Older and later major trace formats are refused cleanly with `usage.invalid_argument` and a
-/// hint (10.0 reads `oprobe.trace/10` only).
+/// hint (11.0 reads `oprobe.trace/11` and `/10`).
 #[tokio::test(flavor = "multi_thread")]
 async fn other_trace_majors_are_refused_with_a_hint() {
     let dir = tempfile::tempdir().unwrap();
@@ -316,7 +316,7 @@ async fn other_trace_majors_are_refused_with_a_hint() {
         "oprobe.trace/7",
         "oprobe.trace/8",
         "oprobe.trace/9",
-        "oprobe.trace/11",
+        "oprobe.trace/12",
     ] {
         let mut d = doc.clone();
         d["format"] = fmt.into();
@@ -329,6 +329,60 @@ async fn other_trace_majors_are_refused_with_a_hint() {
         assert_eq!(e["error"]["code"], "usage.invalid_argument", "{fmt}: {e}");
         assert!(e["error"]["hint"].is_string(), "{fmt}: {e}");
     }
+}
+
+/// A trace written by oprobe-trace 10.1 (`tests/fixtures/trace-10.1.oprobe`, checked in: 30
+/// writes, 30 reads, 10 stats and 3 stats of missing keys on a lab with a 2 ms latency and a
+/// 60 ms straggler every 20th request) opens in this version: 11.0 reads `oprobe.trace/10`
+/// (design v11 D7), and a later format change must keep reading it.
+#[test]
+fn a_10_1_trace_file_still_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/trace-10.1.oprobe");
+    let doc: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(doc["format"], "oprobe.trace/10");
+    assert_eq!(doc["oprobe_trace_version"], "10.1.0");
+    let o = oprobe(dir.path(), &["show", file.to_str().unwrap(), "-o", "json"]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let v = json(&o);
+    let r = &v["report"];
+    validate("report", r);
+    assert_eq!(r["run"]["source"], "trace");
+    assert_eq!(r["spec"]["operator_ref"], "s3://app-bucket/prod");
+    assert_eq!(r["summary"]["ops_count"].as_u64().unwrap(), 73);
+    assert_eq!(r["summary"]["failed_ops_count"].as_u64().unwrap(), 3);
+    let verbs: Vec<&str> = r["verbs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["verb"].as_str().unwrap())
+        .collect();
+    for v in ["read.full", "write", "stat"] {
+        assert!(verbs.contains(&v), "{v}: {verbs:?}");
+    }
+    // The rows came along: the slowest operations have their requests.
+    assert!(
+        r["connections"]["requests_count"].as_u64().unwrap() >= 73,
+        "{}",
+        r["connections"]
+    );
+    // The text view opens it too, and names what wrote it: oprobe-trace has its own version
+    // line from 1.0, so "oprobe 1.0.0" would name a version oprobe never had.
+    let o = oprobe(dir.path(), &["show", file.to_str().unwrap()]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let text = String::from_utf8_lossy(&o.stdout);
+    let head = text.lines().next().unwrap();
+    assert!(head.starts_with("oprobe-trace 10.1.0 "), "{head}");
 }
 
 /// One 404 in a production trace (an application checking for a key that is not there) is not

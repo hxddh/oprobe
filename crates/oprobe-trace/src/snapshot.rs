@@ -504,22 +504,11 @@ impl LatencyHistogram {
         h
     }
 
-    /// The latency (ms) at quantile `q` (0–1): the upper bound of the bin that reaches it,
-    /// never above the slowest operation. `None` when empty.
+    /// The latency (ms) at quantile `q` (0–1): the upper bound of the bin that reaches its
+    /// nearest rank, never above the slowest operation. `None` when empty.
     pub fn quantile_ms(&self, q: f64) -> Option<f64> {
-        let total = self.total();
-        if total == 0 {
-            return None;
-        }
-        let rank = ((total as f64 * q.clamp(0.0, 1.0)).ceil() as u64).max(1);
-        let mut acc = 0u64;
-        for (i, n) in self.counts.iter().enumerate() {
-            acc += n;
-            if acc >= rank {
-                return Some(self.upper_ms[i].min(self.max_ms).max(self.lower_ms[i]));
-            }
-        }
-        Some(self.max_ms)
+        let i = crate::quantile::bucket(&self.counts, q)?;
+        Some(self.upper_ms[i].min(self.max_ms).max(self.lower_ms[i]))
     }
 }
 
@@ -689,9 +678,6 @@ pub struct Snapshot {
     /// The run was stopped early (Ctrl-C / Stop): the window is shorter than configured.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub interrupted: bool,
-    /// What OpenDAL actually did with the knobs (after the service's limits were applied).
-    #[serde(default)]
-    pub effective_knobs: EffectiveKnobs,
     pub timeline: Vec<TimelinePoint>,
     pub slow_ops: Vec<SlowOp>,
     /// The client's health during the window (filled by the runner when the run ends).
@@ -704,33 +690,6 @@ pub struct Snapshot {
     /// `summary.latency`) as a fine log-scale histogram.
     #[serde(default, skip_serializing_if = "LatencyHistogram::is_empty")]
     pub latency_histogram: LatencyHistogram,
-}
-
-/// Knob values as OpenDAL applies them, which can differ from what was requested.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
-#[cfg_attr(not(feature = "__internal"), non_exhaustive)]
-pub struct EffectiveKnobs {
-    /// The chunk size the workload asked for (bytes).
-    #[serde(rename = "requested_chunk_bytes")]
-    pub requested_chunk_size: u64,
-    /// Chunk (multipart part size) OpenDAL writes with: the requested chunk clamped to the
-    /// service's `write_multi_min_size ..= write_multi_max_size` (reads use it unchanged).
-    #[serde(rename = "write_chunk_bytes")]
-    pub write_chunk_size: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[serde(rename = "service_min_part_bytes")]
-    pub service_min_part_size: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[serde(rename = "service_max_part_bytes")]
-    pub service_max_part_size: Option<u64>,
-}
-
-impl EffectiveKnobs {
-    /// OpenDAL changed the requested write chunk.
-    pub fn write_chunk_clamped(&self) -> bool {
-        self.requested_chunk_size != 0 && self.write_chunk_size != self.requested_chunk_size
-    }
 }
 
 impl Snapshot {

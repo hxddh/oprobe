@@ -408,6 +408,9 @@ impl ListOptions {
     }
 }
 
+/// Services OpenDAL serves without an HTTP client.
+const NO_HTTP_SCHEMES: [&str; 2] = ["memory", "fs"];
+
 /// The HTTP client (OpenDAL's reqwest `HttpFetch`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, default)]
@@ -596,6 +599,26 @@ impl OperatorSpec {
             return Err(invalid("the operator has no `url`"));
         }
         let l = &self.layers;
+        // W10 (11.0): a service with no HTTP client has nothing these paths change; a proof
+        // of one measures noise.
+        if NO_HTTP_SCHEMES.contains(&self.scheme().as_str()) {
+            let http = &self.http;
+            let set = http.version != HttpVersion::Auto
+                || !http.keep_alive
+                || http.proxy.is_some()
+                || http.ca_cert.is_some()
+                || http.insecure
+                || l.concurrent_limit
+                    .as_ref()
+                    .is_some_and(|c| c.http.is_some());
+            if set {
+                return Err(invalid(format!(
+                    "`{}` has no HTTP client: `http.*` and `layers.concurrent_limit.http` change nothing on it",
+                    self.scheme()
+                ))
+                .with_hint("limit its operations with layers.concurrent_limit.operations"));
+            }
+        }
         if let Some(c) = &l.concurrent_limit {
             if c.http.is_none() && c.operations.is_none() {
                 return Err(invalid(
@@ -736,7 +759,8 @@ impl OperatorSpec {
     /// with others: a layer switched on is not required to be complete yet, since the field it
     /// needs (`layers.concurrent_limit` needs `http`) may come in the same set.
     pub fn check_edit(path: &str, value: &str) -> Result<(), OprobeError> {
-        let mut scratch = Self::from_url("memory://");
+        // An HTTP service: every path is known on it.
+        let mut scratch = Self::from_url("s3://scratch");
         let toggle_on = path
             .trim()
             .strip_prefix("layers.")
@@ -1109,6 +1133,30 @@ pub(crate) fn patch_toml_table(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// W10 (11.0): a service with no HTTP client refuses the HTTP paths: 10.1 planned
+    /// `--with http.version=h1` on `memory://` without complaint and once "proved" a cap of
+    /// `layers.concurrent_limit.http` there (+12.8 %, from noise).
+    #[test]
+    fn a_service_without_http_refuses_the_http_paths() {
+        for url in ["memory://", "fs:///tmp/x"] {
+            let mut op = OperatorSpec::from_url(url);
+            for (k, v) in [
+                ("http.version", "h1"),
+                ("http.keep_alive", "false"),
+                ("layers.concurrent_limit.http", "4"),
+            ] {
+                let e = op.clone().set(k, v).unwrap_err();
+                assert!(e.message.contains("no HTTP"), "{url} {k}: {}", e.message);
+            }
+            // Its operation limit is its own.
+            op.set("layers.concurrent_limit.operations", "4").unwrap();
+        }
+        // The paths themselves are still known (checked against an HTTP service).
+        OperatorSpec::check_edit("http.version", "h1").unwrap();
+        let mut s3 = OperatorSpec::from_url("s3://b/p");
+        s3.set("http.version", "h1").unwrap();
+    }
 
     const FULL: &str = r#"
 url = "s3://bucket/prefix"

@@ -9,8 +9,13 @@ use serde_json::Value;
 
 use crate::errors::ErrorBody;
 
-/// Base of every schema `$id`.
-pub const ID_BASE: &str = "https://github.com/hxddh/oprobe/schemas/9/";
+/// Base of every schema `$id`: the checked-in files at this version's tag, so an id resolves
+/// (10.x used `…/schemas/9/`, which never existed).
+pub const ID_BASE: &str = concat!(
+    "https://raw.githubusercontent.com/hxddh/oprobe/v",
+    env!("CARGO_PKG_VERSION"),
+    "/schemas/"
+);
 
 /// The `{"type":"error","error":{…}}` document printed on failures under `-o json`.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -53,7 +58,7 @@ pub fn entries() -> Vec<Entry> {
     vec![
         Entry {
             name: "report",
-            description: "Report v7 (oprobe.report/10): the profile of one run, as `show -o json` and `run --detail -o json` carry it (the other schemas refer to it)",
+            description: "The report (oprobe.report/11): the profile of one run, as `show -o json` and `run --detail -o json` carry it (the other schemas refer to it)",
             input: false,
             build: gen_for::<crate::model::Report>,
         },
@@ -116,12 +121,6 @@ pub fn entries() -> Vec<Entry> {
             description: "The error document printed under `-o json`",
             input: false,
             build: gen_for::<ErrorEnvelope>,
-        },
-        Entry {
-            name: "events",
-            description: "One event of a running command (oprobe.events/10), as the app receives them",
-            input: false,
-            build: gen_for::<crate::events::Event>,
         },
     ]
 }

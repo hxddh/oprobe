@@ -1,6 +1,6 @@
 [package]
 name = "oprobe-trace"
-version.workspace = true
+version = "1.0.0"
 edition.workspace = true
 # OpenDAL 0.60's own floor (`opendal-core` declares 1.95), not the workspace's: the workbench needs a
 # newer compiler for its UI toolkit, an embedder of this crate does not.
@@ -25,15 +25,15 @@ otel = ["dep:opentelemetry"]
 # `schemars::JsonSchema` for the snapshot types.
 schemars = ["dep:schemars"]
 # For the oprobe binary only (no semver promise): exposes the recorder, rows and transport
-# internals, lifts `#[non_exhaustive]`, and adds the lab's TLS acceptor.
-__internal = ["schemars", "dep:tokio-rustls"]
+# internals and lifts `#[non_exhaustive]`.
+__internal = ["schemars"]
 
 [dependencies]
 opendal-core = { workspace = true }
 # `RetryInterceptor`, for `Handle::retry_notify` (the crate OpenDAL's `RetryLayer` comes from).
 opendal-layer-retry.workspace = true
 await-tree.workspace = true
-hyper-util = { version = "0.1", default-features = false, features = ["client-legacy"] }
+hyper-util = { workspace = true, features = ["client-legacy"] }
 http.workspace = true
 http-body.workspace = true
 httpdate.workspace = true
@@ -47,7 +47,7 @@ tower-service.workspace = true
 url.workspace = true
 bytes.workspace = true
 futures.workspace = true
-tokio = { version = "1.52", features = ["rt", "net", "sync", "time", "macros"] }
+tokio = { workspace = true, features = ["rt", "net", "sync", "time", "macros"] }
 hdrhistogram.workspace = true
 rand.workspace = true
 serde.workspace = true
@@ -55,7 +55,6 @@ serde_json.workspace = true
 anyhow.workspace = true
 libc.workspace = true
 schemars = { workspace = true, optional = true }
-tokio-rustls = { workspace = true, optional = true }
 opentelemetry = { version = "0.33", default-features = false, features = ["metrics"], optional = true }
 
 [target."cfg(windows)".dependencies]
@@ -64,7 +63,7 @@ windows-sys.workspace = true
 [dev-dependencies]
 opendal-core = { workspace = true, features = ["services-memory"] }
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["metrics", "testing"] }
-tokio = { version = "1.52", features = ["rt-multi-thread", "macros", "net", "io-util"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util"] }
 # The overhead bench's HTTP line: OpenDAL's `http` service and its default reqwest client.
 opendal-service-http = "0.60"
 opendal-service-fs = "0.60"
@@ -72,7 +71,7 @@ opendal-http-transport-reqwest = "0.60"
 opendal-executor-tokio = "0.60"
 # The in-process HTTP/1.1 and HTTP/2 server of the transport's tests.
 hyper.workspace = true
-hyper-util.workspace = true
+hyper-util = { workspace = true, features = ["client-legacy", "server", "server-auto", "http1", "http2", "tokio"] }
 http-body-util.workspace = true
 
 [[bench]]

@@ -156,8 +156,49 @@ impl<'de> Deserialize<'de> for HumanDuration {
     }
 }
 
+/// A map keyed by operation id. Ids are dense integers and not chosen by anyone who could
+/// collide them on purpose, so a multiply spreads them well enough: a range of a big run
+/// looks one up per row many times, and SipHash made that most of its cost.
+pub(crate) type IdMap<V> =
+    std::collections::HashMap<u64, V, std::hash::BuildHasherDefault<IdHasher>>;
+
+/// A map keyed by strings of the run (object keys, verbs) that a range aggregates per row:
+/// foldhash, not SipHash, which was most of `hot_keys`'s cost. The keys are the user's own,
+/// so collisions made on purpose are not a concern.
+pub(crate) type StrMap<K, V> = std::collections::HashMap<K, V, foldhash::fast::RandomState>;
+
+#[derive(Default)]
+pub(crate) struct IdHasher(u64);
+
+impl std::hash::Hasher for IdHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.0 = (self.0.rotate_left(8) ^ u64::from(*b)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0 ^ n).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
 /// A page of the documentation as this version shipped it (`docs/concepts.md#glossary` →
 /// `https://github.com/hxddh/oprobe/blob/v6.3.0/docs/concepts.md#glossary`).
+/// Give the pages freed after a large read back to the system. glibc keeps what a run's
+/// decode and its views freed in its per-thread arenas (a 637k-operation run held 787 MiB with
+/// its model open, 462 MiB once trimmed); other allocators return it themselves.
+pub fn release_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: `malloc_trim` takes no pointers and is safe to call from any thread at any time.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 pub fn docs_url(path: &str) -> String {
     format!(
         "https://github.com/hxddh/oprobe/blob/v{}/{path}",

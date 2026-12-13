@@ -1,4 +1,4 @@
-//! A production trace as a [`Run`]: the `oprobe.trace/10` file an application writes with the
+//! A production trace as a [`Run`]: the `oprobe.trace/11` file (or a 10.x `/10` one) an application writes with the
 //! embedded `oprobe-trace` layer (`Handle::save`, `Snapshot::save`), built into a report by the
 //! same builder as a run ([`super::build_run`]), and marked for what it is (design v6 §2: the
 //! workbench opens it like any other profile).
@@ -153,8 +153,8 @@ pub(crate) fn custom_endpoint(r: &Report) -> Option<String> {
 
 /// The run that profiles the service a trace recorded, to prove a remedy on (`oprobe run
 /// s3://bucket/root`, with `--set options.endpoint=…` when the requests went to a custom
-/// endpoint, then [`reproduction`]'s settings: `--preset`, `-c`, `--object-size` and the
-/// other keys as `--set`); `None` when the file does not name the service.
+/// endpoint, then [`reproduction`]'s settings: `--preset`, `-c`, `--object-size`, `--objects`
+/// and the other keys as `--set`); `None` when the file does not name the service.
 pub(crate) fn run_command(r: &Report) -> Option<String> {
     let (url, sets) = reproduction(r)?;
     let mut c = format!("oprobe run {}", super::spec::shell_quote(&url));
@@ -163,6 +163,7 @@ pub(crate) fn run_command(r: &Report) -> Option<String> {
             "preset" => c += &format!(" --preset {value}"),
             "concurrency" => c += &format!(" -c {value}"),
             "object_size" => c += &format!(" --object-size {value}"),
+            "objects" => c += &format!(" --objects {value}"),
             _ => {
                 c += &format!(
                     " --set {}",
@@ -677,6 +678,7 @@ pub(crate) fn trace_run(
         target_name: None,
         profile: &profile,
         knobs: &knobs,
+        effective: Default::default(),
         snapshot,
         trace: rows,
         cleanup: Default::default(),
@@ -974,6 +976,7 @@ mod tests {
                 target_name: None,
                 profile: &p,
                 knobs: &k,
+                effective: Default::default(),
                 snapshot: Default::default(),
                 trace: Default::default(),
                 cleanup: Default::default(),

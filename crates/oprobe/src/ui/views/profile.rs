@@ -17,10 +17,10 @@ use std::rc::Rc;
 use nsh_base::{button, theme};
 use nsh_core::prelude::*;
 
-use super::shell::{fill, page};
+use super::shell::{Pane, fill, idle, page, veiled};
 use crate::report::view::{OpLine, ReqLine, ThroughputChart};
 use crate::ui::chart::{TimeLink, chart, linked_chart};
-use crate::ui::data::{FindingRow, ProfileModel, RangeModel, VerbRow, Waterfall};
+use crate::ui::data::{self, FindingRow, ProfileModel, RangeModel, VerbRow, Waterfall};
 use crate::ui::fmt;
 use crate::ui::heatmap::{Cell, heatmap};
 use crate::ui::i18n::{finding_title, tr, tr_dyn};
@@ -33,12 +33,24 @@ use crate::ui::store::{Store, store};
 
 pub fn profile() -> impl IntoElement {
     let s = store();
+    let pane = computed(move || {
+        Pane::of(
+            s.current.with(|c| c.is_some()),
+            s.loading.get(),
+            s.veil.get(),
+        )
+    });
+    let open = Opened::new();
     dynamic(move || {
-        let (cur, loading) = (s.current.get(), s.loading.get());
+        let (cur, pane) = (s.current.get(), pane.get());
         untracked(|| match cur {
-            _ if loading => empty(tr("app.loading"), "").into_element(),
-            None => empty(tr("profile.none"), tr("profile.none_hint")).into_element(),
-            Some(m) => page(content(s, m)).into_element(),
+            Some(m) => {
+                open.follow(&m.id);
+                veiled(s, page(content(s, m, open))).into_element()
+            }
+            None => {
+                idle(pane, || empty(tr("profile.none"), tr("profile.none_hint"))).into_element()
+            }
         })
     })
 }
@@ -55,18 +67,62 @@ pub fn verdict_badge(v: crate::model::VerdictLevel) -> View {
 #[derive(Clone, Copy)]
 struct Ctx {
     link: TimeLink,
-    range: Memo<Option<Rc<RangeModel>>>,
+    range: Signal<Option<Rc<RangeModel>>>,
     verb: Signal<usize>,
 }
 
-fn content(s: Store, m: Rc<ProfileModel>) -> View {
+/// Which of the page's disclosures are open, kept while the page is rebuilt for the same run
+/// (its rows land after its report painted it) and closed for another run.
+#[derive(Clone, Copy)]
+struct Opened {
+    run: Signal<String>,
+    conns: Signal<bool>,
+    details: Signal<bool>,
+    setup: Signal<bool>,
+}
+
+impl Opened {
+    fn new() -> Self {
+        Opened {
+            run: signal(String::new()),
+            conns: signal(false),
+            details: signal(false),
+            setup: signal(false),
+        }
+    }
+
+    fn follow(self, run: &str) {
+        if self.run.with(|r| r != run) {
+            batch(|| {
+                self.run.set(run.to_owned());
+                self.conns.set(false);
+                self.details.set(false);
+                self.setup.set(false);
+            });
+        }
+    }
+}
+
+fn content(s: Store, m: Rc<ProfileModel>, open: Opened) -> View {
     let link = TimeLink::new();
-    let rm = m.clone();
-    let range = computed(move || {
-        link.range
-            .get()
-            .filter(|_| rm.has_rows())
-            .map(|(a, b)| Rc::new(rm.range(a, b)))
+    // A range is recomputed from every row of the run, off the UI thread: the task of a range
+    // the drag has moved past ends with the effect run that started it.
+    let range = signal(None::<Rc<RangeModel>>);
+    let rows = m.has_rows().then(|| m.rows.0.clone());
+    effect(move || {
+        let Some((a, b)) = link.range.get() else {
+            range.set(None);
+            return;
+        };
+        let Some(rows) = rows.clone() else {
+            return;
+        };
+        spawn(async move {
+            if let Some(r) = crate::ui::jobs::off_thread(move || data::range_of(&rows, a, b)).await
+            {
+                range.set(Some(Rc::new(r)));
+            }
+        });
     });
     let cx = Ctx {
         link,
@@ -109,9 +165,12 @@ fn content(s: Store, m: Rc<ProfileModel>) -> View {
         .child(if quiet_conns(&m) {
             // A clean run with no failed dial: Connections waits behind a disclosure (9.9 O6).
             let m4 = m.clone();
-            kit::disclosure(tr("profile.connections"), "connections-quiet", move || {
-                conns(&m4, cx)
-            })
+            kit::disclosure(
+                tr("profile.connections"),
+                "connections-quiet",
+                open.conns,
+                move || conns(&m4, cx),
+            )
         } else {
             conns(&m, cx)
         })
@@ -119,11 +178,15 @@ fn content(s: Store, m: Rc<ProfileModel>) -> View {
         .child(kit::disclosure(
             tr("profile.details"),
             "details",
+            open.details,
             move || details(&m2, cx),
         ))
-        .child(kit::disclosure(tr("profile.setup"), "setup", move || {
-            setup(&m3)
-        }))
+        .child(kit::disclosure(
+            tr("profile.setup"),
+            "setup",
+            open.setup,
+            move || setup(&m3),
+        ))
         .child((!m.warnings.is_empty()).then(|| {
             section(tr("profile.warnings"))
                 .children(m.warnings.iter().map(|w| small(w.clone()).selectable(true)))
@@ -132,6 +195,9 @@ fn content(s: Store, m: Rc<ProfileModel>) -> View {
 
 /// The selected range: what it is, how far to trust it, and Clear.
 fn range_bar(m: &ProfileModel, cx: Ctx) -> Option<View> {
+    if m.rows_pending {
+        return Some(view().child(small(tr("profile.rows_pending")).test_id("rows-pending")));
+    }
     if !m.has_rows() {
         return None;
     }
@@ -183,15 +249,17 @@ fn trust_notice(m: &ProfileModel) -> Option<View> {
     }
     let mut lines = Vec::new();
     if t.client_saturated {
-        lines.push(fill(
-            "trust.saturated",
-            &[
-                &t.cpu_ratio.map(fmt::ratio).unwrap_or_else(|| "—".into()),
-                &t.sched_lag_p99_ms
-                    .map(fmt::dur_ms)
-                    .unwrap_or_else(|| "—".into()),
-            ],
-        ));
+        let cpu = t.cpu_ratio.map(fmt::ratio).unwrap_or_else(|| "—".into());
+        let lag = t
+            .sched_lag_p99_ms
+            .map(fmt::dur_ms)
+            .unwrap_or_else(|| "—".into());
+        // W4 (11.0): a lagging scheduler with CPU to spare is not saturation.
+        if t.cpu_ratio.is_some_and(|c| c < 0.85) {
+            lines.push(fill("trust.lagged", &[&lag, &cpu]));
+        } else {
+            lines.push(fill("trust.saturated", &[&cpu, &lag]));
+        }
     }
     if let Some(p) = &t.partial {
         lines.push(fill("trust.partial", &[p]));
@@ -266,7 +334,7 @@ fn case_strip(s: Store, m: &ProfileModel) -> Option<View> {
     use crate::app::{CaseState, Held};
     use crate::ui::kit::{Kind, btn};
     let c = m.case.as_ref()?;
-    let pct = |r: f64| format!("{:+.1} %", r * 100.0);
+    let pct = |r: f64| format!("{:+.1}%", r * 100.0);
     let rec = &c.record;
     let line = if let Some(o) = &rec.observed {
         fill(
@@ -301,36 +369,60 @@ fn case_strip(s: Store, m: &ProfileModel) -> Option<View> {
     };
     let can_verify = rec.saved.as_ref().is_some_and(|x| x.operator_ref.is_some());
     let can_observe = matches!(c.state, CaseState::Verified | CaseState::Observed);
-    Some(
-        view()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap_3()
-            .test_id("case")
-            .child(
-                small(fill("case.label", &[&tr(key)]))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .test_id("case-state"),
+    // C6: what the verifying run and production observed against the prove's interval.
+    let proved = rec
+        .verified
+        .as_ref()
+        .map(|v| v.prove_id.as_str())
+        .or(c.prove_id.as_deref());
+    let promise = m
+        .proves
+        .iter()
+        .find(|p| Some(p.prove_id.as_str()) == proved)
+        .and_then(|p| {
+            let (estimate, low, high) = p.delta;
+            crate::report::charts::Promise::of(
+                c,
+                crate::report::charts::Interval {
+                    estimate,
+                    low,
+                    high,
+                },
             )
-            .child(small(line).selectable(true).flex_1().min_w(px(0.0)))
-            .child(can_verify.then(|| {
-                btn(
-                    tr("operator.run_saved"),
-                    || Kind::Plain,
-                    move || s.verify_saved(),
-                )
-                .test_id("case-verify")
-            }))
-            .child(can_observe.then(|| {
-                btn(
-                    tr("case.observe"),
-                    || Kind::Plain,
-                    move || s.pick_trace_to_observe(),
-                )
-                .test_id("case-observe")
-            })),
-    )
+        })
+        .map(crate::ui::forest::promise);
+    let strip = view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap_3()
+        .test_id("case")
+        .child(
+            small(fill("case.label", &[&tr(key)]))
+                .font_weight(FontWeight::SEMIBOLD)
+                .test_id("case-state"),
+        )
+        .child(small(line).selectable(true).flex_1().min_w(px(0.0)))
+        .child(can_verify.then(|| {
+            btn(
+                tr("operator.run_saved"),
+                || Kind::Plain,
+                move || s.verify_saved(),
+            )
+            .test_id("case-verify")
+        }))
+        .child(can_observe.then(|| {
+            btn(
+                tr("case.observe"),
+                || Kind::Plain,
+                move || s.pick_trace_to_observe(),
+            )
+            .test_id("case-observe")
+        }));
+    Some(match promise {
+        Some(p) => view().gap_1().child(strip).child(p),
+        None => strip,
+    })
 }
 
 /// The key numbers: of the whole run, or of the selected range.
@@ -1274,9 +1366,9 @@ fn setup(m: &ProfileModel) -> View {
         .child(prop(
             tr("setup.client"),
             format!(
-                "{} · oprobe {} · CPU {} · lag p99 {}",
+                "{} · {} · CPU {} · lag p99 {}",
                 st.host,
-                st.oprobe_version,
+                st.made_by,
                 t.cpu_ratio.map(fmt::ratio).unwrap_or_else(|| "—".into()),
                 t.sched_lag_p99_ms
                     .map(fmt::dur_ms)
@@ -1522,6 +1614,54 @@ fn evidence(m: &ProfileModel, f: &FindingRow) -> Option<View> {
                                     }))
                             }),
                     ),
+            );
+        }
+        EvidenceChart::StagesByApi if !m.api_stages.is_empty() => {
+            // C3: each API's slowest 1 %, its stages stacked on one scale of time.
+            let total = |a: &crate::report::charts::ApiStages| -> f64 {
+                a.tail_ms.iter().map(|x| x.1).sum()
+            };
+            let max = m.api_stages.iter().map(total).fold(0.0, f64::max).max(1e-9);
+            let label_w = if kit::in_terminal() { 168.0 } else { 190.0 };
+            return Some(
+                view()
+                    .gap_1()
+                    .pt_1()
+                    .test_id(&format!("evidence-{}", f.code))
+                    .role(AccessibilityRole::Image)
+                    .label(plots::stages_by_api_summary(&m.api_stages))
+                    .child(caption(tr("plot.stages_by_api")))
+                    .children(m.api_stages.iter().map(|a| {
+                        let t = total(a);
+                        let stages: Vec<crate::ui::data::StageBar> = a
+                            .tail_ms
+                            .iter()
+                            .map(|(k, v)| crate::ui::data::StageBar {
+                                key: (*k).to_owned(),
+                                ratio: v / t.max(1e-9),
+                            })
+                            .collect();
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(mono(a.api.clone()).w(px(label_w)).number_of_lines(1))
+                            .child(
+                                view().flex_1().min_w(px(0.0)).child(
+                                    view()
+                                        .w(relative((t / max).clamp(0.01, 1.0) as f32))
+                                        .child(stage_bar(&stages)),
+                                ),
+                            )
+                            .child(
+                                small(fill(
+                                    "plot.api_tail",
+                                    &[&fmt::dur_ms(a.p99_ms), &fmt::dur_ms(t)],
+                                ))
+                                .w(px(170.0))
+                                .tabular_nums(),
+                            )
+                    })),
             );
         }
         EvidenceChart::Amplification => {
@@ -1822,6 +1962,10 @@ fn timeline_charts(m: &ProfileModel, i: usize, cx: Ctx) -> View {
     let cap = m.capacity.clone();
     let rate_ceiling = cap.as_ref().and_then(|c| c.rate_ceiling_requests_per_s);
     let inflight_ceiling = cap.as_ref().and_then(|c| c.inflight_ceiling);
+    // C5: a limit that moved during the run rules its change points on the requests and the
+    // problems charts, and draws each segment's rate over the requests.
+    let segments = m.segments.clone();
+    let (seg_requests, seg_problems) = (segments.clone(), segments.clone());
     view()
         .gap_2()
         .child(goodput.map(|p| {
@@ -1833,7 +1977,7 @@ fn timeline_charts(m: &ProfileModel, i: usize, cx: Ctx) -> View {
                 "chart-goodput",
             )
         }))
-        .child(plots::latency(&t).map(|p| {
+        .child(plots::latency(&t, &m.merged_for(&t)).map(|p| {
             linked_chart(
                 latency_heading,
                 110.0,
@@ -1860,8 +2004,12 @@ fn timeline_charts(m: &ProfileModel, i: usize, cx: Ctx) -> View {
         )
         .child(
             plots::requests(all)
-                .filter(|_| layout.requests || rate_ceiling.is_some())
+                .filter(|_| layout.requests || rate_ceiling.is_some() || segments.is_some())
                 .map(|p| {
+                    let p = match &seg_requests {
+                        Some(s) => plots::with_segments(p, s, true),
+                        None => p,
+                    };
                     let p = match rate_ceiling {
                         Some(r) => plots::with_rule(
                             p,
@@ -1881,6 +2029,10 @@ fn timeline_charts(m: &ProfileModel, i: usize, cx: Ctx) -> View {
                 }),
         )
         .child(plots::problems(all).map(|p| {
+            let p = match &seg_problems {
+                Some(s) => plots::with_segments(p, s, false),
+                None => p,
+            };
             linked_chart(
                 every("timeline.problems"),
                 70.0,
@@ -1963,9 +2115,22 @@ fn distribution(m: &Rc<ProfileModel>, cx: Ctx) -> View {
                     },
                 ),
             };
-            let Some(p) = plots::tail(&[(tr("plot.ops").to_owned(), &cdf)], Some(marks)) else {
+            // C7: of the whole run, every verb's tail beside every operation's, and the
+            // arrivals that never started shaded where the tail is a lower bound.
+            let whole = r.is_none() && verb.is_none();
+            let by_verb = if whole {
+                plots::verb_tails(&m)
+            } else {
+                Vec::new()
+            };
+            let mut series = vec![(tr("plot.ops").to_owned(), &cdf)];
+            series.extend(by_verb.iter().map(|(v, c)| (v.clone(), c)));
+            let Some(mut p) = plots::tail(&series, Some(marks)) else {
                 return view().into_element();
             };
+            if let Some(o) = m.setup.open_loop.as_ref().filter(|_| whole) {
+                p = plots::with_never_started(p, o.missed_count, o.intended_count);
+            }
             let mut heading = if cdf.exact {
                 tr("plot.tail").to_owned()
             } else {
@@ -2144,6 +2309,7 @@ fn waterfalls(ws: &[Waterfall], id: &'static str) -> View {
             .number_of_lines(2),
         )
         .children(ws.iter().map(|w| waterfall(w, span, hover)))
+        .child(time_axis(span))
         .child(
             view().flex_row().flex_wrap().gap_3().children(
                 [
@@ -2159,6 +2325,30 @@ fn waterfalls(ws: &[Waterfall], id: &'static str) -> View {
                 }),
             ),
         )
+}
+
+/// The waterfalls' time axis (C3): from the operation's start to the slowest one's end, under
+/// the bars.
+fn time_axis(span_us: f64) -> View {
+    let label_w = if kit::in_terminal() { 168.0 } else { 190.0 };
+    view()
+        .flex_row()
+        .gap_2()
+        .test_id("waterfall-axis")
+        .child(view().w(px(label_w)).flex_shrink_0())
+        .child(
+            view()
+                .flex_row()
+                .flex_1()
+                .min_w(px(0.0))
+                .justify_between()
+                .children([0.0, 0.5, 1.0].map(|k| {
+                    small(fmt::dur_us(span_us * k))
+                        .tabular_nums()
+                        .text_color(move || theme().muted_foreground)
+                })),
+        )
+        .child(view().w(px(64.0)).flex_shrink_0())
 }
 
 /// What the hover readout says of one request.
@@ -2177,11 +2367,18 @@ fn bar_readout(b: &crate::ui::data::Bar) -> String {
         },
         b.segs
             .iter()
-            .map(|s| format!(
-                "{} {}",
-                tr_dyn(&format!("req.{}", s.stage)).unwrap_or(s.stage),
-                fmt::dur_us(s.us as f64)
-            ))
+            .map(|s| match s.phase {
+                Some(p) => format!(
+                    "{} {}",
+                    tr_dyn(&format!("dial.{p}")).unwrap_or(p),
+                    fmt::dur_us(s.us as f64)
+                ),
+                None => format!(
+                    "{} {}",
+                    tr_dyn(&format!("req.{}", s.stage)).unwrap_or(s.stage),
+                    fmt::dur_us(s.us as f64)
+                ),
+            })
             .collect::<Vec<_>>()
             .join(" · ")
     );
@@ -2285,11 +2482,23 @@ fn waterfall(w: &Waterfall, span: f64, hover: Signal<Option<String>>) -> View {
                                 .w(relative((total / span).clamp(0.002, 1.0) as f32))
                                 .rounded(px(2.0))
                                 .overflow_hidden()
-                                .children(b.segs.iter().map(|s| {
+                                .children(b.segs.iter().enumerate().map(|(i, s)| {
+                                    // A phase after the first of its stage is set apart by a
+                                    // hairline of the background (C3: DNS, TCP, TLS).
+                                    let apart = s.phase.is_some()
+                                        && i > 0
+                                        && b.segs[i - 1].phase.is_some()
+                                        && !kit::in_terminal();
                                     view()
                                         .h_full()
                                         .w(relative((s.us as f64 / total) as f32))
                                         .bg(token(stage_token(s.stage)))
+                                        .child(apart.then(|| {
+                                            view()
+                                                .w(px(1.0))
+                                                .h_full()
+                                                .bg(move || theme().background)
+                                        }))
                                 })),
                         ),
                 )

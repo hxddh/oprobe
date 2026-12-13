@@ -10,10 +10,13 @@
 //! directory; tests run one at a time (the launch options are process-wide). Waits are bounded
 //! only to fail instead of hanging; nothing asserts on wall-clock time.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
+use nsh_core::desktop::DesktopCommand;
 use nsh_core::element::DialogButtonStyle;
+use nsh_core::notifications::NotificationCommand;
 use nsh_core::platform::{Idiom, Locale, LocaleSettings, Os};
 use nsh_engine::{EngineConfig, Environment, Points, Root, Size};
 use nsh_testing::{DialogAnswer, DragOptions, Headless};
@@ -50,16 +53,26 @@ impl Ctx {
         oprobe::ui::set_launch(oprobe::ui::Launch {
             paths: Some(self.paths()),
             open,
-            stop_grace: None,
+            ..Default::default()
         });
+    }
+
+    /// Start the app so that reading a run waits while `hold` is true (a slow disk).
+    fn start_holding_reads(&self, hold: &std::sync::Arc<AtomicBool>) -> Headless {
+        oprobe::ui::set_launch(oprobe::ui::Launch {
+            paths: Some(self.paths()),
+            hold_reads: Some(hold.clone()),
+            ..Default::default()
+        });
+        self.start()
     }
 
     /// Start the app so that quitting gives up on the jobs it stops at once.
     fn start_giving_up_at_once(&self) -> Headless {
         oprobe::ui::set_launch(oprobe::ui::Launch {
             paths: Some(self.paths()),
-            open: None,
             stop_grace: Some(Duration::ZERO),
+            ..Default::default()
         });
         self.start()
     }
@@ -103,6 +116,15 @@ impl Ctx {
     /// that rebuild, which lost a shortcut pressed across it).
     fn start_on(&self, os: Os, locale: Locale) -> Headless {
         let mut app = Headless::start(self.config(os, locale)).unwrap();
+        app.wait_for("id:sidebar").unwrap();
+        app
+    }
+
+    /// Start the app on `os` in an environment `env` changes (notifications, dark mode).
+    fn start_with(&self, os: Os, env: impl FnOnce(&mut Environment)) -> Headless {
+        let mut config = self.config(os, Locale::EN_US);
+        env(&mut config.environment);
+        let mut app = Headless::start(config).unwrap();
         app.wait_for("id:sidebar").unwrap();
         app
     }
@@ -184,6 +206,22 @@ fn civil(z: i64) -> (i64, u32, u32) {
 fn wait_long(app: &mut Headless, sel: &str) {
     app.wait_for_within(sel, LONG)
         .unwrap_or_else(|e| panic!("{sel}: {e}\n{:?}", app.screen().texts()));
+}
+
+/// Wait for the first of `sels` to show (an id selector takes no pattern); its index.
+fn wait_any(app: &mut Headless, sels: &[&str]) -> usize {
+    let until = std::time::Instant::now() + LONG;
+    loop {
+        if let Some(i) = sels.iter().position(|s| has(app, s)) {
+            return i;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "none of {sels:?} showed\n{:?}",
+            app.screen().texts()
+        );
+        app.idle(Duration::from_millis(100)).unwrap();
+    }
 }
 
 /// Choose a language in Settings (opened with its shortcut, closed with Done).
@@ -1047,11 +1085,16 @@ fn findings_apis_and_the_verb_filter_drill_down() {
     cx.launch(Some(id.clone()));
     let mut app = cx.start();
     choose(&mut app, "English");
-    wait_long(&mut app, "id:finding-throttling");
+    // The throttling lab is a request-rate limit: `rate_limit` when its ceiling fits with
+    // confidence, `throttling` otherwise (how close the run came to it under load).
+    let code = ["throttling", "rate_limit"][wait_any(
+        &mut app,
+        &["id:finding-throttling", "id:finding-rate_limit"],
+    )];
     // A finding's examples open on demand, request by request.
     assert!(!app.shows("id:examples"));
     wait_long(&mut app, "text:/^Show \\d+ examples$/");
-    app.press("id:examples-throttling").unwrap();
+    app.press(&format!("id:examples-{code}")).unwrap();
     wait_long(&mut app, "id:examples");
     wait_long(&mut app, "text:Hide examples");
     // An API lists its slowest requests; one of them opens its operation's waterfall.
@@ -1383,7 +1426,7 @@ fn the_profile_shows_capacity_the_tail_split_traffic_and_whole_run_labels() {
     wait_long(&mut app, "id:time-tail");
     wait_long(
         &mut app,
-        "id:time-tail >> text:The slowest 1 % of operations",
+        "id:time-tail >> text:The slowest 1% of operations",
     );
     wait_long(&mut app, "id:traffic-line");
     wait_long(&mut app, "id:traffic >> text:/requests per operation$/");
@@ -1405,7 +1448,7 @@ fn the_profile_shows_capacity_the_tail_split_traffic_and_whole_run_labels() {
     // 9.9 O1: the slowest 1 % is the range's own, not the whole run's.
     wait_long(
         &mut app,
-        "id:time-tail >> text:The slowest 1 % of operations",
+        "id:time-tail >> text:The slowest 1% of operations",
     );
     assert!(!has(&app, "id:time-tail >> text:/whole run$/"));
     // The verb filter applies to the heatmap too.
@@ -1505,16 +1548,31 @@ fn particular(operator: &str) -> RunRequest {
             warmup: Some("0s".into()),
             ..Default::default()
         },
-        set: [
+        set: particular_sets(operator)
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect(),
+        ..Default::default()
+    }
+}
+
+/// The operator values of [`particular`]: `memory://` has no HTTP client, so no `http.*` and
+/// an operations limit (W10, 11.0: it refuses the HTTP paths).
+fn particular_sets(operator: &str) -> &'static [&'static str] {
+    if operator.starts_with("memory:") {
+        &[
+            "layers.retry.max_times=5",
+            "layers.concurrent_limit.operations=12",
+            "read.gap=64KiB",
+        ]
+    } else {
+        &[
             "http.version=h1",
             "http.keep_alive=false",
             "layers.retry.max_times=5",
             "layers.concurrent_limit.http=12",
             "read.gap=64KiB",
         ]
-        .map(str::to_owned)
-        .to_vec(),
-        ..Default::default()
     }
 }
 
@@ -1594,8 +1652,8 @@ fn run_again_on_a_real_target_keeps_what_the_form_has_no_field_for() {
     app.press("id:run-again").unwrap();
     wait_long(&mut app, "id:run-again-command");
     app.press("id:run-preset").unwrap();
-    wait_long(&mut app, "text:list-stat");
-    app.press("text:list-stat").unwrap();
+    wait_long(&mut app, "text:Listing and stat");
+    app.press("text:Listing and stat").unwrap();
     wait_long(
         &mut app,
         "text:/^oprobe run memory:\\/\\/ --preset list-stat -c 3 -d 700ms --set /",
@@ -1607,13 +1665,7 @@ fn run_again_on_a_real_target_keeps_what_the_form_has_no_field_for() {
         .find(|t| t.starts_with("oprobe run memory://"))
         .unwrap()
         .to_owned();
-    for kept in [
-        "http.version=h1",
-        "http.keep_alive=false",
-        "layers.retry.max_times=5",
-        "layers.concurrent_limit.http=12",
-        "read.gap=64KiB",
-    ] {
+    for kept in particular_sets("memory://") {
         assert!(command.contains(&format!("--set {kept}")), "{command}");
     }
     for gone in [
@@ -1712,4 +1764,682 @@ fn a_trace_reproduces_its_workload_from_operator() {
     app.choose_menu_item("Compare With Selected").unwrap();
     wait_long(&mut app, "id:compare-table");
     wait_long(&mut app, "text:2 runs compared");
+}
+
+/// 11.0 speed budget: a store that changed on disk is re-read off the UI thread, and a list
+/// that comes back the same costs the window no work (10.x rebuilt a row per run each time).
+#[test]
+fn an_unchanged_store_rebuilds_nothing() {
+    let cx = Ctx::new();
+    let id = cx.seed("memory://");
+    copies(&cx, &id, 19);
+    cx.launch(Some(id.clone()));
+    let mut app = cx.start();
+    choose(&mut app, "English");
+    wait_long(&mut app, "id:profile");
+    wait_long(&mut app, &format!("id:run-{id}"));
+    app.idle(Duration::from_millis(500)).unwrap();
+    let before = app.work_counts().unwrap();
+    // The sidecar rewritten as it was: the store's look changes, its runs do not.
+    let side = cx
+        .dir
+        .path()
+        .join("data")
+        .join("runs")
+        .join(format!("{id}.json"));
+    std::thread::sleep(Duration::from_millis(20));
+    std::fs::write(&side, std::fs::read(&side).unwrap()).unwrap();
+    // The store is looked at every second, and read off the app's thread.
+    let until = std::time::Instant::now() + Duration::from_millis(3000);
+    while std::time::Instant::now() < until {
+        app.idle(Duration::from_millis(200)).unwrap();
+    }
+    let after = app.work_counts().unwrap();
+    // Nothing at all: a changed run costs a commit (its row's text), an unchanged one none.
+    assert_eq!(
+        (
+            after.commits,
+            after.mount_items,
+            after.layouts,
+            after.text_measures
+        ),
+        (
+            before.commits,
+            before.mount_items,
+            before.layouts,
+            before.text_measures
+        ),
+        "{before:?} → {after:?}"
+    );
+}
+
+/// 11.0 speed budget: what opening a run and selecting a range cost the window, in nsh's work
+/// counts, so the gains of 11.0 (one model per run, charts made once, the range recomputed off
+/// the UI thread) cannot rot unnoticed.
+#[test]
+fn opening_a_run_and_selecting_a_range_stay_in_budget() {
+    let cx = Ctx::new();
+    let id = seed_long(&cx, "lab://throttle");
+    // A newer run is the one shown first.
+    let first = cx.seed("memory://");
+    let mut app = cx.start();
+    choose(&mut app, "English");
+    wait_long(&mut app, &format!("id:run-{first}"));
+    wait_long(&mut app, &format!("id:run-{id}"));
+    wait_long(&mut app, "id:profile");
+    app.idle(Duration::from_millis(500)).unwrap();
+    let at_rest = app.work_counts().unwrap();
+    app.press(&format!("id:run-{id}")).unwrap();
+    wait_long(&mut app, "id:chart-goodput");
+    while has(&app, "id:rows-pending") {
+        app.idle(Duration::from_millis(100)).unwrap();
+    }
+    app.idle(Duration::from_millis(500)).unwrap();
+    let opened = app.work_counts().unwrap();
+    app.drag("id:chart-goodput", right(160.0), DragOptions::default())
+        .unwrap();
+    wait_long(
+        &mut app,
+        "text:/operations · .* requests in the .* selected/",
+    );
+    app.idle(Duration::from_millis(500)).unwrap();
+    let ranged = app.work_counts().unwrap();
+    let cost = |a: &nsh_core::WorkCounts, b: &nsh_core::WorkCounts| {
+        (
+            b.commits - a.commits,
+            b.mount_items - a.mount_items,
+            b.layouts - a.layouts,
+            b.text_measures - a.text_measures,
+        )
+    };
+    // Measured at 11.0 on a three-second lab run (commits, mount items, layouts, text
+    // measures): opening ~(7, 7.7k, 4.2k, 230), a range ~(19, 1.4k, 650, 180). The budgets
+    // leave room for the run's own variety, not for a page made twice.
+    let within = |what: &str, got: (u64, u64, u64, u64), max: (u64, u64, u64, u64)| {
+        assert!(
+            got.0 <= max.0 && got.1 <= max.1 && got.2 <= max.2 && got.3 <= max.3,
+            "{what} cost {got:?}, over its budget {max:?}"
+        );
+    };
+    within(
+        "opening the run",
+        cost(&at_rest, &opened),
+        (15, 11_000, 6_000, 400),
+    );
+    within(
+        "selecting a range",
+        cost(&opened, &ranged),
+        (30, 2_500, 1_100, 300),
+    );
+}
+
+/// 11.0 speed budget: a long history makes only the rows near the viewport (the sidebar made
+/// every run's row), and the keyboard still reaches a run far out of view.
+#[test]
+fn a_long_history_makes_only_the_rows_in_view() {
+    let cx = Ctx::new();
+    let id = cx.seed("memory://");
+    let oldest = copies(&cx, &id, 199)[0].clone();
+    cx.launch(Some(id.clone()));
+    let mut app = cx.start();
+    choose(&mut app, "English");
+    wait_long(&mut app, &format!("id:run-{id}"));
+    let made = app.screen().count("role:option").unwrap();
+    assert!(made < 60, "{made} of 200 rows made");
+    assert!(!has(&app, &format!("id:run-{oldest}")));
+    // End goes to the oldest run, which scrolls into view.
+    app.press(&format!("id:run-{id}")).unwrap();
+    app.press_key("end").unwrap();
+    wait_long(&mut app, &format!("id:run-{oldest}"));
+    assert!(
+        app.screen()
+            .accessibility_state(&format!("id:run-{oldest}"))
+            .unwrap()
+            .selected
+    );
+}
+
+/// `n` older copies of stored run `id` (ids `<day>-000000-0000` up), oldest first: the store
+/// lists runs by id, newest first.
+fn copies(cx: &Ctx, id: &str, n: u32) -> Vec<String> {
+    let runs = cx.dir.path().join("data").join("runs");
+    let side = std::fs::read_to_string(runs.join(format!("{id}.json"))).unwrap();
+    let file = std::fs::read(runs.join(format!("{id}.oprobe"))).unwrap();
+    (0..n)
+        .map(|n| {
+            let other = format!("{}-000000-{n:04x}", &id[..8]);
+            std::fs::write(runs.join(format!("{other}.oprobe")), &file).unwrap();
+            std::fs::write(runs.join(format!("{other}.json")), side.replace(id, &other)).unwrap();
+            other
+        })
+        .collect()
+}
+
+/// 11.0 speed budget: a run opened again, unchanged on disk, is not read again (its model and
+/// rows are kept); only its proves and case are.
+#[test]
+fn a_run_opened_again_is_not_read_again() {
+    let cx = Ctx::new();
+    let a = cx.seed("memory://");
+    let b = cx.seed("memory://");
+    let mut app = cx.start();
+    choose(&mut app, "English");
+    let open = |app: &mut Headless, id: &str| {
+        app.press(&format!("id:run-{id}")).unwrap();
+        wait_long(app, "id:profile");
+        app.idle(Duration::from_millis(300)).unwrap();
+        assert!(!has(app, "id:rows-pending"), "{id} has its rows");
+        assert!(!has(app, "id:notice"), "{id} opens");
+    };
+    wait_long(&mut app, &format!("id:run-{a}"));
+    open(&mut app, &a);
+    open(&mut app, &b);
+    // Run a's file, made unreadable with its length and modification time kept: only a read
+    // of it would notice.
+    let path = cx
+        .dir
+        .path()
+        .join("data")
+        .join("runs")
+        .join(format!("{a}.oprobe"));
+    let meta = std::fs::metadata(&path).unwrap();
+    std::fs::write(&path, vec![0u8; meta.len() as usize]).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(meta.modified().unwrap())
+        .unwrap();
+    open(&mut app, &a);
+}
+
+/// A slow read keeps what shows: the run shown before stays until the next has been read,
+/// dimmed with the read's progress once it takes a while (Profile, Operator and Compare alike;
+/// 10.x blanked Profile and Compare with "Loading…", and Operator showed no sign).
+#[test]
+fn a_slow_read_keeps_the_page_and_shows_its_progress() {
+    let cx = Ctx::new();
+    let a = cx.seed("lab://demo");
+    let b = cx.seed("lab://demo");
+    let hold = std::sync::Arc::new(AtomicBool::new(false));
+    let mut app = cx.start_holding_reads(&hold);
+    choose(&mut app, "English");
+    wait_long(&mut app, &format!("id:run-{b}"));
+    wait_long(&mut app, "text:Where the time went");
+    assert!(!has(&app, "id:loading"));
+    hold.store(true, Ordering::Relaxed);
+    app.press(&format!("id:run-{a}")).unwrap();
+    // The page of the run before stays (not blanked), and the read's progress shows.
+    assert!(
+        has(&app, "id:profile"),
+        "the page stays while the next is read"
+    );
+    wait_long(&mut app, "id:loading");
+    assert!(has(&app, "id:profile"), "dimmed, not gone");
+    assert!(has(&app, "role:progressbar[Loading…]"));
+    // Operator too.
+    app.press_key("ctrl+2").unwrap();
+    wait_long(&mut app, "id:operator");
+    assert!(has(&app, "id:loading"));
+    hold.store(false, Ordering::Relaxed);
+    app.wait_for_gone("id:loading", LONG).unwrap();
+    wait_long(&mut app, "id:operator");
+    app.press_key("ctrl+1").unwrap();
+    wait_long(&mut app, "id:profile");
+    // Compare: nothing to keep from one run, so its progress shows alone until it is read.
+    hold.store(true, Ordering::Relaxed);
+    app.hold_keys("ctrl", true).unwrap();
+    app.press(&format!("id:run-{b}")).unwrap();
+    app.hold_keys("ctrl", false).unwrap();
+    wait_long(&mut app, "id:loading");
+    assert!(!has(&app, "id:compare-table"));
+    hold.store(false, Ordering::Relaxed);
+    wait_long(&mut app, "id:compare-table");
+    app.wait_for_gone("id:loading", LONG).unwrap();
+}
+
+/// The commands the app sent so far that `f` picks out.
+fn sent<T>(app: &Headless, f: impl Fn(&nsh_core::Command) -> Option<T>) -> Vec<T> {
+    app.screen()
+        .commands()
+        .iter()
+        .filter_map(|(_, c)| f(c))
+        .collect()
+}
+
+fn notification(c: &nsh_core::Command) -> Option<NotificationCommand> {
+    match c {
+        nsh_core::Command::Notification(n) => Some(n.clone()),
+        _ => None,
+    }
+}
+
+fn desktop(c: &nsh_core::Command) -> Option<DesktopCommand> {
+    match c {
+        nsh_core::Command::Desktop(d) => Some((**d).clone()),
+        _ => None,
+    }
+}
+
+/// The application menu as the app last set it.
+fn menu_bar(app: &Headless) -> Vec<nsh_core::desktop::MenuItem> {
+    sent(app, desktop)
+        .into_iter()
+        .filter_map(|d| match d {
+            DesktopCommand::SetMenu(Some(items)) => Some(items.to_vec()),
+            _ => None,
+        })
+        .next_back()
+        .expect("the app sets its menu bar")
+}
+
+/// The items of submenu `label` of a menu bar.
+fn submenu(bar: &[nsh_core::desktop::MenuItem], label: &str) -> Vec<nsh_core::desktop::MenuItem> {
+    bar.iter()
+        .find_map(|m| match m {
+            nsh_core::desktop::MenuItem::Submenu {
+                label: l, items, ..
+            } if l == label => Some(items.to_vec()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no menu {label}: {bar:?}"))
+}
+
+/// The label of an action item.
+fn action_label(item: &nsh_core::desktop::MenuItem) -> Option<String> {
+    match item {
+        nsh_core::desktop::MenuItem::Action(a) => Some(a.label.clone()),
+        _ => None,
+    }
+}
+
+/// The window's title as the app last set it.
+fn window_title(app: &Headless) -> Option<String> {
+    sent(app, desktop)
+        .into_iter()
+        .filter_map(|d| match d {
+            DesktopCommand::OpenWindow(w) => w.options.attributes.title.clone(),
+            DesktopCommand::SetAttributes(a) => a.title.clone(),
+            _ => None,
+        })
+        .next_back()
+}
+
+/// §5 native 1: a job asks for notifications when it starts (macOS shows none until asked);
+/// one that ends with the window in the background notifies, and the Dock's badge counts the
+/// jobs that ended unseen until the window comes back; pressing the notification opens its
+/// run.
+#[test]
+fn a_job_ending_in_the_background_notifies_badges_and_opens_from_the_notification() {
+    let cx = Ctx::new();
+    let first = cx.seed("memory://");
+    let mut app = cx.start_with(Os::MacOs, |e| e.notifications = true);
+    wait_long(&mut app, &format!("id:run-{first}"));
+    app.press_key("cmd+n").unwrap();
+    wait_long(&mut app, "id:new-run-dialog");
+    app.clear("id:run-operator").unwrap();
+    app.type_text("id:run-operator", "lab://demo").unwrap();
+    app.type_text("id:run-duration", "2s").unwrap();
+    app.press("id:run-start").unwrap();
+    assert!(
+        sent(&app, notification)
+            .iter()
+            .any(|n| matches!(n, NotificationCommand::Permission { ask: true, .. })),
+        "a job asks for notifications as it starts"
+    );
+    // The job's status reads as a progress bar.
+    wait_long(&mut app, "id:job-status");
+    assert!(has(&app, "id:job-status >> role:progressbar"));
+    // The window goes to the background (Settings is a window of its own on macOS).
+    app.press_key("cmd+,").unwrap();
+    wait_long(&mut app, "id:settings-dialog");
+    let until = std::time::Instant::now() + LONG;
+    let shown = loop {
+        let shown: Vec<String> = sent(&app, notification)
+            .into_iter()
+            .filter_map(|n| match n {
+                NotificationCommand::Show { notification, .. } => Some(notification.id),
+                _ => None,
+            })
+            .collect();
+        if !shown.is_empty() {
+            break shown;
+        }
+        assert!(std::time::Instant::now() < until, "no notification");
+        app.idle(Duration::from_millis(100)).unwrap();
+    };
+    let id = App::new(cx.paths()).list().unwrap().runs[0].id.clone();
+    assert_ne!(id, first);
+    assert_eq!(shown, vec![format!("run:{id}")]);
+    assert!(sent(&app, notification).contains(&NotificationCommand::SetBadge(1)));
+    // Back in front: the badge clears.
+    app.press_window_close("settings").unwrap();
+    app.wait_for_gone("id:settings-dialog", LONG).unwrap();
+    app.idle(Duration::from_millis(100)).unwrap();
+    assert_eq!(
+        sent(&app, notification)
+            .into_iter()
+            .rfind(|n| matches!(n, NotificationCommand::SetBadge(_))),
+        Some(NotificationCommand::SetBadge(0))
+    );
+    // Pressing the notification opens its run.
+    app.press(&format!("id:run-{first}")).unwrap();
+    let selected = |app: &Headless, id: &str| {
+        app.screen()
+            .accessibility_state(&format!("id:run-{id}"))
+            .unwrap()
+            .selected
+    };
+    assert!(selected(&app, &first) && !selected(&app, &id));
+    app.engine().control().dispatch_event(
+        nsh_core::ROOT_ID,
+        nsh_core::EventKind::Notification,
+        nsh_core::EventPayload::Map(vec![(
+            nsh_core::notifications::NotificationEvent::PRESSED,
+            nsh_core::PayloadValue::Str(format!("run:{id}")),
+        )]),
+    );
+    let until = std::time::Instant::now() + LONG;
+    while !selected(&app, &id) {
+        assert!(std::time::Instant::now() < until, "the press opens its run");
+        app.idle(Duration::from_millis(50)).unwrap();
+    }
+}
+
+/// §5 native 2: the sidebar's listbox names its cursor row (↑/↓ are heard), its groups are
+/// headers, the toolbar is one, Profile's sections are headers with a level, and Compare's
+/// table is a table of rows and cells.
+#[test]
+fn screen_readers_hear_the_cursor_the_headings_and_the_tables() {
+    let cx = Ctx::new();
+    let a = cx.seed("memory://");
+    let b = cx.seed("memory://");
+    let mut app = cx.start();
+    choose(&mut app, "English");
+    wait_long(&mut app, &format!("id:run-{b}"));
+    wait_long(&mut app, "text:Where the time went");
+    app.press(&format!("id:run-{b}")).unwrap();
+    app.press_key("down").unwrap();
+    let screen = app.screen();
+    assert_eq!(
+        screen.active_descendant("id:sidebar-list").unwrap(),
+        Some(screen.id(&format!("id:run-{a}")).unwrap()),
+        "the cursor row is the listbox's active descendant"
+    );
+    assert!(has(&app, "role:header[memory://]"), "a group is a header");
+    assert!(has(&app, "role:toolbar"));
+    wait_long(&mut app, "role:header[Where the time went]");
+    assert_eq!(
+        app.screen()
+            .accessibility_level("role:header[Where the time went]")
+            .unwrap(),
+        Some(2)
+    );
+    app.press_key("shift+up").unwrap();
+    wait_long(&mut app, "id:compare-table");
+    assert!(has(&app, "id:compare-table >> role:table"));
+    assert!(app.screen().count("id:compare-table >> role:row").unwrap() >= 3);
+    assert!(app.screen().count("id:compare-table >> role:cell").unwrap() >= 4);
+}
+
+/// §5 native 3: Shift+F10 opens the list's context menu for its cursor row, F10 the primary
+/// menu, F1 the documentation; the focus comes back to the list after a context menu, an
+/// alert or a dialog closes; and typing any character finds a run (10.x: a–z and 0–9 only).
+#[test]
+fn the_keyboard_reaches_menus_help_and_comes_back_to_the_list() {
+    let cx = Ctx::new();
+    let a = cx.seed("memory://");
+    let b = cx.seed("lab://demo");
+    let c = cx.seed("memory://");
+    let mut app = cx.start();
+    choose(&mut app, "English");
+    wait_long(&mut app, &format!("id:run-{c}"));
+    let selected = |app: &Headless, id: &str| {
+        app.screen()
+            .accessibility_state(&format!("id:run-{id}"))
+            .unwrap()
+            .selected
+    };
+    // Grouped under their operator, newest group first: c and a (memory://), then b.
+    app.press(&format!("id:run-{c}")).unwrap();
+    // Shift+F10: the context menu of the cursor row; closed, the focus is the list's again.
+    app.press_key("shift+f10").unwrap();
+    let labels: Vec<String> = app
+        .menu()
+        .expect("Shift+F10 opens the context menu")
+        .iter()
+        .map(|e| format!("{e:?}"))
+        .collect();
+    assert!(
+        labels.iter().any(|l| l.contains("Copy Run ID")),
+        "{labels:?}"
+    );
+    app.close_menu().unwrap();
+    app.press_key("down").unwrap();
+    assert!(selected(&app, &a), "the list has the focus after the menu");
+    // An alert (Delete) and a dialog (New Run) give it back too.
+    app.answer_dialogs_myself();
+    app.press_key("Delete").unwrap();
+    app.answer_dialog(DialogAnswer::Press("Cancel".into()))
+        .unwrap();
+    app.press_key("down").unwrap();
+    assert!(selected(&app, &b), "the list has the focus after the alert");
+    app.press_key("ctrl+n").unwrap();
+    wait_long(&mut app, "id:new-run-dialog");
+    app.press_key("Escape").unwrap();
+    app.wait_for_gone("id:dialog", LONG).unwrap();
+    app.press_key("up").unwrap();
+    assert!(
+        selected(&app, &a),
+        "the list has the focus after the dialog"
+    );
+    // Typing a character no key names (upper case, punctuation) finds a run.
+    app.press(&format!("id:run-{c}")).unwrap();
+    app.press_char("L").unwrap();
+    assert!(selected(&app, &b), "L finds lab://demo");
+    // F10 opens the primary menu in the window; F1 the documentation.
+    app.press_key("f10").unwrap();
+    assert!(app.menu().is_some(), "F10 opens the primary menu");
+    app.close_menu().unwrap();
+    app.press_key("f1").unwrap();
+    app.idle(Duration::from_millis(100)).unwrap();
+    assert!(
+        app.screen()
+            .opened_urls()
+            .iter()
+            .any(|u| u.contains("/docs")),
+        "{:?}",
+        app.screen().opened_urls()
+    );
+}
+
+/// §5 native 4 and 6: the window's title names the run and its operator; the run selected
+/// last is selected again at the next start, and Linux remembers the window's size.
+#[test]
+fn the_window_names_its_run_and_comes_back_as_it_was_left() {
+    let cx = Ctx::new();
+    let a = cx.seed("memory://");
+    let b = cx.seed("memory://");
+    let mut app = cx.start();
+    choose(&mut app, "English");
+    wait_long(&mut app, &format!("id:run-{b}"));
+    wait_long(&mut app, "id:profile");
+    app.press(&format!("id:run-{a}")).unwrap();
+    wait_long(&mut app, &format!("text:{a}"));
+    app.idle(Duration::from_millis(200)).unwrap();
+    let title = window_title(&app).unwrap_or_default();
+    assert!(title.contains(&a) && title.contains("memory://"), "{title}");
+    app.set_viewport(Size::new(Points(1100.0), Points(700.0)))
+        .unwrap();
+    app.idle(Duration::from_millis(600)).unwrap();
+    drop(app);
+    let mut app = cx.start();
+    wait_long(&mut app, &format!("id:run-{a}"));
+    wait_long(&mut app, &format!("text:{a}"));
+    assert!(
+        app.screen()
+            .accessibility_state(&format!("id:run-{a}"))
+            .unwrap()
+            .selected,
+        "the run selected last"
+    );
+    let size = sent(&app, desktop).into_iter().find_map(|d| match d {
+        DesktopCommand::OpenWindow(w) if w.options.id == "main" => w.options.default_size,
+        _ => None,
+    });
+    assert_eq!(size, Some(Size::new(Points(1100.0), Points(700.0))));
+}
+
+/// §5 native 5: a deleted run comes back with Ctrl+Z (Edit ▸ Undo Delete), and a delete
+/// selects the neighbouring run rather than the newest.
+#[test]
+fn a_delete_selects_its_neighbour_and_undoes_with_the_keyboard() {
+    let cx = Ctx::new();
+    let a = cx.seed("memory://");
+    let b = cx.seed("memory://");
+    let c = cx.seed("memory://");
+    let mut app = cx.start();
+    choose(&mut app, "English");
+    wait_long(&mut app, &format!("id:run-{c}"));
+    app.press(&format!("id:run-{b}")).unwrap();
+    app.answer_dialogs_myself();
+    app.press_key("Delete").unwrap();
+    app.answer_dialog(DialogAnswer::Press("Delete".into()))
+        .unwrap();
+    app.wait_for_gone(&format!("id:run-{b}"), LONG).unwrap();
+    wait_long(&mut app, &format!("text:{a}"));
+    assert!(
+        app.screen()
+            .accessibility_state(&format!("id:run-{a}"))
+            .unwrap()
+            .selected,
+        "the neighbour, not the newest"
+    );
+    let edit = submenu(&menu_bar(&app), "Edit");
+    assert!(
+        edit.iter()
+            .any(|i| action_label(i).as_deref() == Some("Undo Delete")),
+        "{edit:?}"
+    );
+    app.press_key("ctrl+z").unwrap();
+    wait_long(&mut app, &format!("id:run-{b}"));
+    assert_eq!(App::new(cx.paths()).list().unwrap().runs.len(), 3);
+}
+
+/// §5 native 7: macOS's Window menu is the Window menu (10.x's File ▸ Close made File the
+/// one the system adds its windows to), and full screen reads Enter or Exit Full Screen.
+#[test]
+fn the_macos_menus_have_the_systems_window_menu_and_full_screen() {
+    let cx = Ctx::new();
+    let mut app = cx.start_on(Os::MacOs, Locale::EN_US);
+    wait_long(&mut app, "text:No runs yet");
+    let bar = menu_bar(&app);
+    let window = bar.iter().position(
+        |m| matches!(m, nsh_core::desktop::MenuItem::Submenu { label, .. } if label == "Window"),
+    );
+    assert_eq!(
+        nsh_core::desktop::MenuItem::window_menu(&bar),
+        window,
+        "{bar:?}"
+    );
+    let view = submenu(&bar, "View");
+    assert!(
+        view.iter()
+            .any(|i| action_label(i).as_deref() == Some("Enter Full Screen")),
+        "{view:?}"
+    );
+    // ⌘W still closes the window.
+    let file = submenu(&bar, "File");
+    assert!(
+        file.iter()
+            .any(|i| action_label(i).as_deref() == Some("Close Window")),
+        "{file:?}"
+    );
+}
+
+/// §5 native 8: a dialog dims the window with black (10.x lightened a dark window with its
+/// foreground), and not at all on macOS, whose sheets do not dim.
+#[test]
+fn a_dialog_dims_the_window_with_black_and_not_on_macos() {
+    let cx = Ctx::new();
+    for (os, dims) in [(Os::Linux, true), (Os::Windows, true), (Os::MacOs, false)] {
+        let mut app = cx.start_with(os, |e| {
+            e.color_scheme = nsh_core::platform::ColorScheme::Dark
+        });
+        app.press_key(if os == Os::MacOs { "cmd+n" } else { "ctrl+n" })
+            .unwrap();
+        wait_long(&mut app, "id:dialog-scrim");
+        let bg = app
+            .screen()
+            .view_style("id:dialog-scrim")
+            .unwrap()
+            .and_then(|v| v.background_color)
+            .unwrap_or(0);
+        let (rgb, alpha) = (bg >> 8, bg & 0xff);
+        if dims {
+            assert_eq!(rgb, 0, "{os:?}: black, {bg:08x}");
+            assert!((64..=90).contains(&alpha), "{os:?}: about 30 %, {bg:08x}");
+        } else {
+            assert_eq!(alpha, 0, "{os:?}: no dimming, {bg:08x}");
+        }
+    }
+}
+
+/// Polish: the New Run form names workloads by name, gives Concurrency a row of its own, and
+/// its buttons and the content's inset are the platform's (34 pt on GNOME, 32 on Windows;
+/// a 20 pt inset).
+#[test]
+fn new_run_names_workloads_and_controls_have_the_platforms_size() {
+    let cx = Ctx::new();
+    let id = cx.seed("memory://");
+    for (os, h) in [(Os::Linux, 34.0), (Os::Windows, 32.0)] {
+        let mut app = cx.start_on(os, Locale::EN_US);
+        choose(&mut app, "English");
+        wait_long(&mut app, &format!("id:run-{id}"));
+        wait_long(&mut app, "id:profile");
+        wait_long(&mut app, "id:tiles");
+        let (profile, tiles) = (
+            app.screen().layout("id:profile").unwrap().unwrap(),
+            app.screen().layout("id:tiles").unwrap().unwrap(),
+        );
+        assert_eq!(
+            tiles.bounds.origin.x.0 - profile.bounds.origin.x.0,
+            20.0,
+            "{os:?}: the content's inset"
+        );
+        app.press_key("ctrl+n").unwrap();
+        wait_long(&mut app, "id:new-run-dialog");
+        wait_long(&mut app, "id:run-preset >> text:Small files");
+        assert!(has(&app, "id:row-concurrency >> id:run-concurrency"));
+        let cancel = app.screen().layout("id:dialog-cancel").unwrap().unwrap();
+        assert_eq!(
+            cancel.bounds.size.height.0, h,
+            "{os:?}: a push button's height"
+        );
+        app.press_key("Escape").unwrap();
+        app.wait_for_gone("id:dialog", LONG).unwrap();
+    }
+}
+
+/// Polish: a run's context menu has a symbol beside its items.
+#[test]
+fn context_menus_have_symbols() {
+    let cx = Ctx::new();
+    let id = cx.seed("memory://");
+    let mut app = cx.start_on(Os::Windows, Locale::EN_US);
+    wait_long(&mut app, &format!("id:run-{id}"));
+    app.right_click(&format!("id:run-{id}")).unwrap();
+    let items = sent(&app, desktop)
+        .into_iter()
+        .filter_map(|d| match d {
+            DesktopCommand::PopupMenu { items, .. } => Some(items.to_vec()),
+            _ => None,
+        })
+        .next_back()
+        .expect("a context menu");
+    let with_icon = items
+        .iter()
+        .filter(|i| matches!(i, nsh_core::desktop::MenuItem::Action(a) if a.icon.is_some()))
+        .count();
+    assert!(with_icon >= 4, "{items:?}");
 }

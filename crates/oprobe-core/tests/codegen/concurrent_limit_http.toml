@@ -1,4 +1,4 @@
-url = "memory://"
+url = "s3://bucket/prefix"
 [layers]
 retry = false
 timeout = false

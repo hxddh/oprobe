@@ -62,7 +62,7 @@ race on the same workload. Workload: `--preset small-files|large-objects|range-r
 
 ## Reading results
 
-- `run` / `show` (`oprobe.report/10`): `verdict.level` (`ok`, `review`, `attention`,
+- `run` / `show` (`oprobe.report/11`): `verdict.level` (`ok`, `review`, `attention`,
   `critical`) and `verdict.headline`; `findings[]` with `code`, `severity`, `cause`, `evidence`
   (numbers, operation ids, time windows) and `remedy`: `remedy.path` (the `op.toml` path it
   changes; absent when it is not a layer), `remedy.with` (paths changed with it), `remedy.text`
@@ -79,9 +79,9 @@ race on the same workload. Workload: `--preset small-files|large-objects|range-r
   the bottleneck); also `errors` (→ `layers.retry.min_delay` + `layers.retry.jitter` when retries
   recovered the failures, raise `layers.throttle.burst` when ThrottleLayer refused writes larger
   than it, else none) and `invalid_run`.
-- `prove` (`oprobe.prove/10`): `verdict` (`improved`, `trade_off`, `worse`, `inconclusive`), `objective`,
-  `objective_delta` (estimate with interval), `pairs_count`, `secondary[]` (shown, never
-  decisive), `lead` (the result in one sentence), `settings` (the change typed:
+- `prove` (`oprobe.prove/11`): `verdict` (`improved`, `trade_off`, `worse`, `inconclusive`), `objective`,
+  `objective_delta` (estimate with interval), `pairs_count`, `secondary[]` (each with its
+  `interval`; shown, never decisive), `lead` (the result in one sentence), `settings` (the change typed:
   `[{path, value}]`) and `diff` with the change as `rust` and `toml`. Every result's `next[]`
   gives each step as `cli` and as `argv`. Hand the user the diff only when
   `verdict` is `improved`: otherwise the change is not proven (the text says so, and the JSON

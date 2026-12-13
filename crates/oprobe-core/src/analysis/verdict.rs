@@ -27,7 +27,16 @@ pub(crate) fn t975(df: f64) -> f64 {
         return T[0];
     }
     let i = df.floor() as usize;
-    if i > 30 { 1.96 } else { T[i - 1] }
+    if i <= 30 {
+        return T[i - 1];
+    }
+    // Above 30 degrees of freedom, the Cornish–Fisher expansion of the t quantile around the
+    // normal one (|error| < 1e-4 from 31 on): 10.1 jumped to 1.96, up to 4 % narrow.
+    let z: f64 = 1.959_963_985;
+    let v = df.floor();
+    z + (z.powi(3) + z) / (4.0 * v)
+        + (5.0 * z.powi(5) + 16.0 * z.powi(3) + 3.0 * z) / (96.0 * v * v)
+        + (3.0 * z.powi(7) + 19.0 * z.powi(5) + 17.0 * z.powi(3) - 15.0 * z) / (384.0 * v.powi(3))
 }
 
 fn mean_var(v: &[f64]) -> (f64, f64) {
@@ -89,6 +98,27 @@ pub(crate) fn log_ratio(a: &[f64], b: &[f64], paired: bool, floor_sd: f64) -> In
 }
 
 /// The relative change of a log ratio `d` with half-width `h`.
+/// `i` (a fixed-sample interval of `pairs` paired differences, [`log_ratio`]) widened to the
+/// sequential boundary of a proof planned for `max_pairs` (W2, 11.0): a metric watched at
+/// every pair, and acted on when its interval excludes no change, needs the boundary the
+/// objective uses, or "sample until significant" multiplies its error rate.
+pub(crate) fn sequential(i: Interval, pairs: usize, max_pairs: usize) -> Interval {
+    if pairs < 2 {
+        return i;
+    }
+    let factor = (critical(max_pairs, pairs) / t975((pairs - 1) as f64)).max(1.0);
+    let d = (1.0 + i.estimate).ln();
+    let (lo, hi) = ((1.0 + i.low).ln(), (1.0 + i.high).ln());
+    if !(d.is_finite() && lo.is_finite() && hi.is_finite()) {
+        return i;
+    }
+    Interval {
+        estimate: i.estimate,
+        low: (d - (d - lo) * factor).exp() - 1.0,
+        high: (d + (hi - d) * factor).exp() - 1.0,
+    }
+}
+
 fn interval(d: f64, h: f64) -> Interval {
     Interval {
         estimate: d.exp() - 1.0,
@@ -642,6 +672,22 @@ impl AbTest {
 
 #[cfg(test)]
 mod tests {
+    /// W8 (11.0): the t quantile above 30 degrees of freedom, against tables.
+    #[test]
+    fn the_t_quantile_follows_its_table_past_thirty_degrees_of_freedom() {
+        for (df, t) in [
+            (31.0, 2.0395),
+            (40.0, 2.0211),
+            (60.0, 2.0003),
+            (120.0, 1.9799),
+            (1e6, 1.96),
+        ] {
+            assert!((t975(df) - t).abs() < 5e-4, "df {df}: {} vs {t}", t975(df));
+        }
+        // Monotone across the table's end.
+        assert!(t975(30.0) > t975(31.0) && t975(31.0) > t975(32.0));
+    }
+
     use rand::rngs::SmallRng;
     use rand::{RngExt, SeedableRng};
 

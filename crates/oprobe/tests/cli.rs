@@ -127,6 +127,21 @@ fn validate(name: &str, v: &Value) {
     assert!(errors.is_empty(), "{name}: {errors:#?}\n{v:#}");
 }
 
+/// 10.x schemas had `$id`s under `…/schemas/9/`, a path that never existed. Each now names its
+/// checked-in file at this version's tag, so a validator (or a person) can fetch it.
+#[test]
+fn every_schema_id_is_its_file_at_this_versions_tag() {
+    let base = format!(
+        "https://raw.githubusercontent.com/hxddh/oprobe/v{}/schemas/",
+        env!("CARGO_PKG_VERSION")
+    );
+    for name in oprobe::cli::schema::names() {
+        let file = format!("{name}.json");
+        assert!(root().join("schemas").join(&file).is_file(), "{file}");
+        assert_eq!(oprobe::cli::schema::id_of(name), format!("{base}{file}"));
+    }
+}
+
 #[test]
 fn checked_in_schemas_match_the_code() {
     let dir = root().join("schemas");
@@ -145,16 +160,12 @@ fn checked_in_schemas_match_the_code() {
             "removed",
             "lab",
             "operator",
-            "error",
-            "events"
+            "error"
         ]
     );
     for name in &names {
         let v = oprobe::cli::schema::schema(name).unwrap();
-        assert_eq!(
-            v["$id"],
-            format!("https://github.com/hxddh/oprobe/schemas/9/{name}.json")
-        );
+        assert_eq!(v["$id"], oprobe::cli::schema::id_of(name));
         let want = serde_json::to_string_pretty(&v).unwrap() + "\n";
         let path = dir.join(format!("{name}.json"));
         let have = std::fs::read_to_string(&path).unwrap_or_default();
@@ -209,13 +220,13 @@ fn run_saves_the_run_and_prints_one_json_document() {
     let run = &v["runs"][0];
     let report = &run["report"];
     validate("report", report);
-    assert_eq!(report["schema"], "oprobe.report/10");
+    assert_eq!(report["schema"], "oprobe.report/11");
     assert_eq!(report["spec"]["operator_ref"], "memory://");
     assert_eq!(report["spec"]["profile"]["operator"]["url"], "memory://");
     assert_eq!(report["workload"]["preset"], "small-files");
     assert!(v["next"].is_array() && v["warnings"].is_array());
     assert_eq!(env.runs().len(), 2);
-    // The run file is oprobe.run/10 and opens with `show`.
+    // The run file is oprobe.run/11 and opens with `show`.
     let id = run["run_id"].as_str().unwrap();
     let o = env.run(&["show", id, "-o", "json"]);
     assert_eq!(code(&o), 0, "{}", stderr(&o));
@@ -286,7 +297,7 @@ fn several_operators_run_one_after_another_on_the_same_workload() {
     let op = env.path("cap.toml");
     std::fs::write(
         &op,
-        "url = \"memory://\"\n[layers]\nconcurrent_limit = { http = 2 }\n",
+        "url = \"memory://\"\n[layers]\nconcurrent_limit = { operations = 2 }\n",
     )
     .unwrap();
     let o = env.run(&run_args(
@@ -310,7 +321,7 @@ fn operators_come_from_urls_files_and_the_config() {
     let op = env.path("op.toml");
     std::fs::write(
         &op,
-        "url = \"memory://\"\n[layers]\nconcurrent_limit = { http = 4 }\ntail_cut = true\n[read]\nconcurrent = 2\n",
+        "url = \"memory://\"\n[layers]\nconcurrent_limit = { operations = 4 }\ntail_cut = true\n[read]\nconcurrent = 2\n",
     )
     .unwrap();
     let o = env.run(&run_args(
@@ -326,7 +337,7 @@ fn operators_come_from_urls_files_and_the_config() {
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     let spec = &json(&o)["runs"][0]["report"]["spec"]["profile"]["operator"];
     validate("operator", spec);
-    assert_eq!(spec["layers"]["concurrent_limit"]["http"], 4);
+    assert_eq!(spec["layers"]["concurrent_limit"]["operations"], 4);
     assert_eq!(spec["layers"]["retry"]["max_times"], 5);
     assert_eq!(spec["read"]["concurrent"], 2);
     std::fs::write(
@@ -775,31 +786,37 @@ fn run_prove_profiles_then_proves_the_remedy() {
     let run_id = v["runs"][0]["run_id"].as_str().unwrap();
     let p = &v["prove"];
     assert_eq!(p["run_id"], run_id, "{p:#}");
-    // The run's first finding whose `next` is a prove (on a slow runner the throttling lab
-    // can read as `rate_limit`: macOS CI).
+    // The run's first finding whose `next` is a prove, a low-confidence lead last (W1, 11.0;
+    // on a slow runner the throttling lab can read as `rate_limit`: macOS CI).
     let first = v["runs"][0]["brief"]["findings"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|f| {
-            f["next"]["argv"][1] == "prove"
-                && f["next"]["cli"]
-                    .as_str()
-                    .is_some_and(|n| n.starts_with("oprobe prove"))
+        .filter(|f| {
+            f["next"]["cli"]
+                .as_str()
+                .is_some_and(|n| n.starts_with("oprobe prove"))
         })
+        .min_by_key(|f| f["confidence"] == "low")
         .unwrap_or_else(|| panic!("{v:#}"));
     assert_eq!(p["finding"], first["code"], "{p:#}");
     assert!(p["verdict"].is_string(), "{p:#}");
     // For agents (10.0 P2.5): the lead sentence, the change typed as {path, value} (the value
     // is a number, not a string inside Rust or TOML), and each next step as argv.
     assert!(p["lead"].as_str().unwrap().len() > 10, "{p:#}");
+    // The settings carry the proved finding's own remedy path, typed (under load the first
+    // provable finding can be `cold_connections` rather than `throttling`).
+    let path = first["remedy"]["path"].as_str().unwrap();
     let set = p["settings"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|s| s["path"] == "layers.concurrent_limit.http")
-        .unwrap_or_else(|| panic!("{p:#}"));
-    assert!(set["value"].is_u64(), "{set}");
+        .find(|s| s["path"] == path)
+        .unwrap_or_else(|| panic!("{path}: {p:#}"));
+    assert!(
+        !set["value"].is_string() && !set["value"].is_null(),
+        "{set}"
+    );
     for n in v["next"].as_array().unwrap() {
         let argv: Vec<&str> = n["argv"]
             .as_array()
@@ -1041,7 +1058,9 @@ fn a_budget_breach_keeps_the_partial_prove() {
         let v = json(&o);
         validate("prove", &v);
         assert_eq!(v["budget_exceeded"], true, "{v}");
-        assert!(v["pairs_count"].as_u64().unwrap() <= 1, "{v}");
+        // Stopped before the three pairs asked for. Where it stops varies: a 300 ms trial
+        // made 398 to 600 requests on one CI runner, so 2.5 trials' worth can hold four.
+        assert!(v["pairs_count"].as_u64().unwrap() < 3, "{v}");
         assert_eq!(v["verdict"], "inconclusive", "{v}");
         assert!(
             v["notes"]
@@ -1131,12 +1150,13 @@ fn with_and_set_pairs_apply_in_any_order() {
     let o = env.run(&run_args(&["memory://"], &["-q", "-o", "json"]));
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     for with in [
+        // `memory` has no HTTP client: its limit is on operations (W10).
         [
             "layers.concurrent_limit=on",
-            "layers.concurrent_limit.http=24",
+            "layers.concurrent_limit.operations=24",
         ],
         [
-            "layers.concurrent_limit.http=24",
+            "layers.concurrent_limit.operations=24",
             "layers.concurrent_limit=on",
         ],
     ] {
@@ -1367,12 +1387,13 @@ fn five_x_vestiges_are_gone() {
     let o = env.run(&["lab", "bogus"]);
     assert_eq!(code(&o), 2);
     assert!(
-        stderr(&o).contains("demo, throttle, stragglers, bandwidth, flaky, ratelimit"),
+        stderr(&o).contains("demo, throttle, stragglers, lossy, flaky, parquet, ratelimit"),
         "{}",
         stderr(&o)
     );
+    // Every scenario is listed (11.0; 10.x hid twelve of them).
     let h = stdout(&env.run(&["lab", "--help"]));
-    assert!(!h.contains("hotkey") && h.contains("ratelimit"), "{h}");
+    assert!(h.contains("hotkey") && h.contains("listing"), "{h}");
 }
 
 /// `lab --max-store-size` is hidden from the help (design 9.1 §3), and still taken.
@@ -1654,7 +1675,6 @@ fn zero_durations_are_refused() {
         vec!["run", "memory://", "-d", "0s"],
         vec!["run", "memory://", "-d", "0"],
         vec!["run", "memory://", "--max-duration", "0s"],
-        vec!["run", "memory://", "--set", "duration=0s"],
         vec!["prove", "last", "--trial", "0s"],
         vec!["prove", "last", "--max-duration", "0s"],
         vec!["run", "memory://", "-d", "-1s"],
@@ -1745,6 +1765,11 @@ fn show_compares_multiple_runs_and_prove_saves_when_improved() {
     let o_lim = env.run(&[
         "run",
         "lab://lossy",
+        // Small objects: the lab's default workload reads 4 MiB ones at 4 MiB/s.
+        "--objects",
+        "64",
+        "--object-size",
+        "16KiB",
         "-c",
         "16",
         "-d",
@@ -1857,6 +1882,11 @@ fn show_compares_multiple_runs_and_prove_saves_when_improved() {
     let o_free = env.run(&[
         "run",
         "lab://lossy",
+        // Small objects: the lab's default workload reads 4 MiB ones at 4 MiB/s.
+        "--objects",
+        "64",
+        "--object-size",
+        "16KiB",
         "-c",
         "16",
         "-d",
@@ -1932,7 +1962,7 @@ fn show_compares_multiple_runs_and_prove_saves_when_improved() {
     let pv = wv;
     assert_eq!(code(&last_p), 0, "{}", stderr(&last_p));
     assert_eq!(json(&last_p)["prove_id"], pv["prove_id"]);
-    assert_eq!(json(&last_p)["schema"], "oprobe.prove/10");
+    assert_eq!(json(&last_p)["schema"], "oprobe.prove/11");
     // Run-only flags on a prove result are refused cleanly instead of silently ignored.
     for extra in [
         &["--by", "stage"][..],
@@ -2147,36 +2177,23 @@ fn an_unset_warmup_fits_a_short_window() {
     assert_eq!(json(&o)["runs"][0]["report"]["workload"]["warmup_s"], 0.0);
 }
 
-/// N2: a flag and a `--set` of the same setting that disagree are refused (9.3.3 ran with
-/// the `--set` value, silently); the same value twice is fine.
+/// One spelling per knob (11.0): a workload setting with a flag is refused by `--set`, with
+/// the flag in the hint (9.3.3 ran `-c 4 --set concurrency=8` with 8, silently; 10.x refused
+/// only the two when they disagreed).
 #[test]
-fn a_flag_and_a_set_that_disagree_are_refused() {
+fn a_workload_setting_with_a_flag_is_refused_by_set() {
     let env = Env::new();
-    let o = env.run(&[
-        "run",
-        "memory://",
-        "-c",
-        "4",
-        "--set",
-        "concurrency=8",
-        "--dry-run",
-    ]);
-    assert_eq!(code(&o), 2, "{}", stderr(&o));
-    assert!(
-        stderr(&o).contains("disagrees with its flag"),
-        "{}",
-        stderr(&o)
-    );
-    let o = env.run(&[
-        "run",
-        "memory://",
-        "-c",
-        "4",
-        "--set",
-        "concurrency=4",
-        "--dry-run",
-    ]);
-    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    for set in ["concurrency=8", "concurrency=4"] {
+        let o = env.run(&["run", "memory://", "-c", "4", "--set", set, "--dry-run"]);
+        assert_eq!(code(&o), 2, "{}", stderr(&o));
+        assert!(stderr(&o).contains("has a flag"), "{}", stderr(&o));
+        let value = set.split_once('=').unwrap().1;
+        assert!(
+            stderr(&o).contains(&format!("-c {value}")),
+            "{}",
+            stderr(&o)
+        );
+    }
 }
 
 /// N3: a run of several operators names each run it made (9.3.3 printed a generic

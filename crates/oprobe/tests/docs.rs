@@ -285,6 +285,31 @@ fn the_release_smoke_test_looks_for_the_current_report_format() {
     }
 }
 
+/// 10.1.0 published while CI failed on its commit: the release ran its own Linux tests and
+/// nothing else. It now waits for CI's run on the same commit, and the crates.io job fails,
+/// rather than shows green, when nothing was published.
+#[test]
+fn the_release_waits_for_ci_and_fails_without_a_crates_token() {
+    // A Windows checkout ends its lines with CRLF.
+    let yml = std::fs::read_to_string(root().join(".github/workflows/release.yml"))
+        .unwrap()
+        .replace("\r\n", "\n");
+    let meta = yml
+        .split("\n  meta:\n")
+        .nth(1)
+        .and_then(|s| s.split("\n  build:\n").next())
+        .expect("the meta job");
+    assert!(meta.contains(".github/scripts/ci-gate.sh"), "{meta}");
+    assert!(meta.contains("actions: read"), "{meta}");
+    assert!(root().join(".github/scripts/ci-gate.sh").is_file());
+    let no_token = yml
+        .split("- name: crates.io token not configured")
+        .nth(1)
+        .and_then(|s| s.split("- uses:").next())
+        .expect("the no-token step");
+    assert!(no_token.contains("exit 1"), "{no_token}");
+}
+
 #[test]
 fn the_release_is_tagged_only_after_it_was_built() {
     let yml = std::fs::read_to_string(root().join(".github/workflows/release.yml")).unwrap();
@@ -456,5 +481,32 @@ fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {
         } else if p.extension().is_some_and(|x| x == "rs") {
             out.push(p);
         }
+    }
+}
+
+/// Both READMEs list every finding of the catalog in their table, and both mention `run --prove`
+/// (design v11 §7: README.zh-CN's table lagged a release behind, and 10.0's headline was in
+/// neither).
+#[test]
+fn both_readmes_list_every_finding_and_run_prove() {
+    let catalog =
+        std::fs::read_to_string(root().join("crates/oprobe-core/src/analysis/catalog.rs")).unwrap();
+    let codes: Vec<&str> = catalog
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("code: \""))
+        .filter_map(|rest| rest.split('"').next())
+        .collect();
+    assert!(codes.len() >= 14, "{codes:?}");
+    for readme in ["README.md", "README.zh-CN.md"] {
+        let text = std::fs::read_to_string(root().join(readme)).unwrap();
+        let missing: Vec<&&str> = codes
+            .iter()
+            .filter(|c| !text.contains(&format!("| `{c}` |")))
+            .collect();
+        assert!(missing.is_empty(), "{readme} has no row for {missing:?}");
+        assert!(
+            text.contains("--prove"),
+            "{readme} does not mention `run --prove`"
+        );
     }
 }

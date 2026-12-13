@@ -451,7 +451,12 @@ pub struct WaterfallRow {
     pub start_us: i64,
     pub queue_us: u64,
     pub connect_us: u64,
+    /// `connect_us` by phase (C3): `(dns|tcp|proxy|tls, µs)`, the phases it had, in order.
+    pub connect_phases: Vec<(&'static str, u64)>,
     pub send_us: u64,
+    /// When the kernel saw the request body acknowledged (an upload's end), µs into `send_us`;
+    /// a mark on the request's bar.
+    pub upload_acked_us: Option<u64>,
     pub ttfb_us: u64,
     /// The response body transfer, without the consumer's stall (`stall_us`).
     pub body_us: u64,
@@ -668,7 +673,19 @@ pub fn waterfall(run: &Run, op_id: u64) -> Option<WaterfallOp> {
                 start_us: q.t_us - o.t_us,
                 queue_us: q.queue_us,
                 connect_us: q.connect_us(),
+                connect_phases: [
+                    ("dns", q.dns_us),
+                    ("tcp", q.tcp_us),
+                    ("proxy", q.proxy_us),
+                    ("tls", q.tls_us),
+                ]
+                .into_iter()
+                .filter(|p| p.1 > 0)
+                .collect(),
                 send_us: q.send_us,
+                upload_acked_us: detail
+                    .and_then(|d| d.upload_acked_us)
+                    .filter(|us| *us > 0 && *us <= q.send_us),
                 ttfb_us: q.ttfb_us,
                 body_us: q.body_us,
                 stall_us: q.stall_us,
@@ -2283,6 +2300,43 @@ pub struct LatencyCdf {
 
 impl LatencyCdf {
     pub(crate) const MAX_POINTS: usize = 240;
+    /// The quantiles the views read off a distribution (p50, p90, p99, p99.9): a thinned
+    /// distribution keeps the point that first reaches each, so [`Self::quantile`] returns
+    /// the nearest rank, as the tables do (11.0: one point in every `n / 240` put the app's
+    /// marks up to a step above them).
+    pub(crate) const KEPT_QUANTILES: [f64; 4] = [0.5, 0.9, 0.99, 0.999];
+
+    /// The cumulative distribution of `items` (`(ms, weight)`, ascending by ms; a negative
+    /// weight counts for nothing; `total` their weight), thinned to every `n / MAX_POINTS`-th
+    /// point, the last, and the first to reach each of [`Self::KEPT_QUANTILES`]: the nearest
+    /// rank as [`crate::analysis::stats::weighted_value`] defines it.
+    pub(crate) fn thin(
+        items: impl ExactSizeIterator<Item = (f64, f64)>,
+        total: f64,
+    ) -> Vec<(f64, f64)> {
+        let n = items.len();
+        if n == 0 || total <= 0.0 {
+            return Vec::new();
+        }
+        let step = n.div_ceil(Self::MAX_POINTS).max(1);
+        let mut acc = 0.0;
+        let mut pts = Vec::with_capacity(n.min(Self::MAX_POINTS + Self::KEPT_QUANTILES.len()));
+        for (i, (ms, w)) in items.enumerate() {
+            let prev = acc;
+            acc += w.max(0.0);
+            let reaches = |q: &f64| {
+                crate::trace::quantile::reaches(acc, total, *q)
+                    && !crate::trace::quantile::reaches(prev, total, *q)
+            };
+            if (i + 1) % step == 0 || i + 1 == n || Self::KEPT_QUANTILES.iter().any(reaches) {
+                pts.push((ms, (acc / total).min(1.0)));
+            }
+        }
+        if let Some(last) = pts.last_mut() {
+            last.1 = 1.0;
+        }
+        pts
+    }
 
     pub fn of(r: &Report, run: Option<&Run>) -> Self {
         // Sampled rows are not a fair sample of the latencies.
@@ -2305,45 +2359,23 @@ impl LatencyCdf {
         }
         if !lat.is_empty() {
             lat.sort_unstable();
-            let n = lat.len();
-            let step = n.div_ceil(Self::MAX_POINTS).max(1);
-            let mut pts: Vec<(f64, f64)> = (step - 1..n)
-                .step_by(step)
-                .map(|i| (lat[i] as f64 / 1000.0, (i + 1) as f64 / n as f64))
-                .collect();
-            if pts.last().map(|p| p.1) != Some(1.0) {
-                pts.push((lat[n - 1] as f64 / 1000.0, 1.0));
-            }
+            let n = lat.len() as f64;
+            let pts = Self::thin(lat.iter().map(|us| (*us as f64 / 1000.0, 1.0)), n);
             return Self { pts, exact: true };
         }
         if !hist.is_empty() {
             let total = hist.total() as f64;
-            let mut acc = 0u64;
-            let mut pts: Vec<(f64, f64)> = hist
-                .upper_ms
-                .iter()
-                .zip(&hist.counts)
-                .map(|(upper, c)| {
-                    acc += c;
-                    (*upper, acc as f64 / total)
-                })
-                .collect();
+            let bins = hist.upper_ms.iter().zip(&hist.counts);
+            let mut pts = Self::thin(bins.map(|(upper, c)| (*upper, *c as f64)), total);
             // The last bin ends at the slowest operation.
             if let Some(last) = pts.last_mut() {
                 last.0 = last
                     .0
                     .min(hist.max_ms.max(0.0))
                     .max(hist.lower_ms.last().copied().unwrap_or(0.0));
-                last.1 = 1.0;
             }
-            if pts.len() > Self::MAX_POINTS {
-                let step = pts.len().div_ceil(Self::MAX_POINTS);
-                let last = *pts.last().expect("non-empty");
-                pts = pts.into_iter().skip(step - 1).step_by(step).collect();
-                if pts.last() != Some(&last) {
-                    pts.push(last);
-                }
-            }
+            let lower = |j: usize| hist.lower_ms.get(j).copied();
+            Self::mark_table(&mut pts, &hist.counts, lower, &r.summary.latency);
             return Self { pts, exact: false };
         }
         Self::default()
@@ -2401,9 +2433,13 @@ impl LatencyCdf {
         out
     }
 
-    /// The latency at quantile `q` (0–1): the first point whose share reaches it.
+    /// The latency at quantile `q` (0–1): the first point whose share reaches it, by the one
+    /// rank rule ([`crate::trace::quantile::reaches`]).
     pub fn quantile(&self, q: f64) -> Option<f64> {
-        self.pts.iter().find(|p| p.1 >= q).map(|p| p.0)
+        self.pts
+            .iter()
+            .find(|p| crate::trace::quantile::reaches(p.1, 1.0, q))
+            .map(|p| p.0)
     }
 
     /// The distribution of one verb's operations that started in `[t0, t1)` seconds, from
@@ -2454,7 +2490,7 @@ impl LatencyCdf {
             return None;
         }
         let mut acc = 0u64;
-        let pts = rows
+        let mut pts: Vec<(f64, f64)> = rows
             .iter()
             .enumerate()
             .filter(|(_, c)| **c > 0)
@@ -2464,7 +2500,54 @@ impl LatencyCdf {
                 (upper, acc as f64 / total as f64)
             })
             .collect();
+        if let Some(v) = r.verbs.iter().find(|v| v.verb == verb) {
+            Self::mark_table(&mut pts, &rows, |j| bounds.get(j).copied(), &v.latency);
+        }
         Some(Self { pts, exact: false })
+    }
+
+    /// Put the table's quantiles on a distribution read from bins (`counts`, the lower bound
+    /// of bin `j` from `lower`; `pts` at the bins' upper bounds): the recorder read the table
+    /// from the same operations at hdrhistogram's resolution, and each value lies in the bin
+    /// that reaches its rank. The bins alone put the app's mark at that bin's upper bound, up
+    /// to a bin above the table (11.0 D5); a point at the table's value with the rank's share
+    /// makes [`Self::quantile`] read the table. A value outside its bin (a table from other
+    /// operations) is left out.
+    fn mark_table(
+        pts: &mut Vec<(f64, f64)>,
+        counts: &[u64],
+        lower: impl Fn(usize) -> Option<f64>,
+        table: &crate::trace::Quantiles,
+    ) {
+        let total: u64 = counts.iter().sum();
+        if table.count == 0 || total == 0 {
+            return;
+        }
+        let marks = [
+            (0.5, table.p50),
+            (0.9, table.p90),
+            (0.99, table.p99),
+            (0.999, table.p999),
+        ];
+        for (q, v) in marks {
+            let (Some(j), Some(i)) = (
+                crate::trace::quantile::bucket(counts, q),
+                pts.iter()
+                    .position(|p| crate::trace::quantile::reaches(p.1, 1.0, q)),
+            ) else {
+                continue;
+            };
+            let prev = if i == 0 {
+                f64::NEG_INFINITY
+            } else {
+                pts[i - 1].0
+            };
+            let inside = lower(j).is_some_and(|lo| lo <= v) && prev < v && v < pts[i].0;
+            if v.is_finite() && inside {
+                let share = crate::trace::quantile::rank(total, q) as f64 / total as f64;
+                pts.insert(i, (v, share.min(pts[i].1)));
+            }
+        }
     }
 }
 
@@ -2650,6 +2733,9 @@ pub struct ConcurrencyView {
     /// `(n, per_s)`, over the levels the run spent at least 50 ms at (9.9 O3): flat past the
     /// ceiling, where more in flight only queued or was turned away. Empty without rows.
     pub served_per_s: Vec<(u64, f64)>,
+    /// The seconds the run held each level of `served_per_s` (C4: a level held for a moment
+    /// weighs less than one held for most of the run).
+    pub held_s: Vec<f64>,
     /// `(estimate, lo, hi)` in-flight requests, when a ceiling was fitted.
     pub ceiling: Option<(f64, f64, f64)>,
     pub confidence: Confidence,
@@ -2662,6 +2748,7 @@ impl ConcurrencyView {
         if o.levels.is_empty() || o.throttled_requests_count == 0 {
             return None;
         }
+        let served = run.map(served_by_inflight).unwrap_or_default();
         Some(Self {
             levels: o
                 .levels
@@ -2673,7 +2760,8 @@ impl ConcurrencyView {
                     throttled_ratio: l.throttled_count as f64 / l.requests_count as f64,
                 })
                 .collect(),
-            served_per_s: run.map(served_by_inflight).unwrap_or_default(),
+            served_per_s: served.iter().map(|x| (x.0, x.1)).collect(),
+            held_s: served.iter().map(|x| x.2).collect(),
             ceiling: r
                 .capacity
                 .inflight_ceiling
@@ -2685,8 +2773,9 @@ impl ConcurrencyView {
 
 /// Requests served per second at each number of requests in flight, from the request rows: the
 /// time the run spent at each level, and the requests answered (not throttled, not failed)
-/// while it was there. Levels held under 50 ms are left out.
-fn served_by_inflight(run: &Run) -> Vec<(u64, f64)> {
+/// while it was there: `(level, per second, seconds held)`. Levels held under 50 ms are left
+/// out.
+fn served_by_inflight(run: &Run) -> Vec<(u64, f64, f64)> {
     // (time, +1 start / −1 end, served at the end)
     let mut events: Vec<(i64, i8, bool)> = Vec::with_capacity(run.reqs.len() * 2);
     for q in run.reqs.iter().filter(|q| q.t_us >= 0) {
@@ -2723,7 +2812,7 @@ fn served_by_inflight(run: &Run) -> Vec<(u64, f64)> {
     }
     time.into_iter()
         .filter(|(_, s)| *s >= 0.05)
-        .map(|(n, s)| (n, served.get(&n).copied().unwrap_or(0) as f64 / s))
+        .map(|(n, s)| (n, served.get(&n).copied().unwrap_or(0) as f64 / s, s))
         .collect()
 }
 
@@ -2748,6 +2837,13 @@ pub enum EvidenceChart {
     HotKeys,
     /// Bytes asked for against bytes moved, and requests per operation ([`BytesView`]).
     Amplification,
+    /// Connections dialed per second with the p99 of the dials
+    /// ([`super::charts::ColdConnectionsView`]).
+    ColdConnections,
+    /// The client's CPU in cores over the run.
+    ClientCpu,
+    /// Where each API's slowest requests spent their time ([`super::charts::stages_by_api`]).
+    StagesByApi,
 }
 
 impl EvidenceChart {
@@ -2761,6 +2857,9 @@ impl EvidenceChart {
             "bandwidth_cap" => Self::Bandwidth,
             "tail_stragglers" | "hung_requests" => Self::Latency,
             "errors" => Self::ErrorsOverTime,
+            "cold_connections" => Self::ColdConnections,
+            "client_bound" => Self::ClientCpu,
+            "metadata_cost" | "slow_multipart" => Self::StagesByApi,
             _ => return None,
         })
     }
@@ -2785,7 +2884,8 @@ pub struct SetupView {
     pub seed: u64,
     pub started_at: String,
     pub host: String,
-    pub oprobe_version: String,
+    /// What made the run (`oprobe 11.0.0`, a trace's `oprobe-trace 1.0.0`).
+    pub made_by: String,
     /// An equivalent `oprobe run …` command.
     pub command: String,
     /// An open-loop run's schedule: the rate asked for, the rate achieved and the lag.
@@ -2840,7 +2940,7 @@ impl SetupView {
             seed: w.seed,
             started_at: r.run.started_at.clone(),
             host: format!("{} {} · {} CPUs", h.os, h.arch, h.cpus_count),
-            oprobe_version: r.run.oprobe_version.clone(),
+            made_by: r.made_by(),
             command: r.spec.command(),
             open_loop: OpenLoopView::of(r),
         }
@@ -3404,6 +3504,7 @@ pub fn prove_run(p: &crate::app::prove::ProveOutput) -> Run {
         target_name: None,
         profile: &prof,
         knobs: &crate::config::Knobs::of(&prof),
+        effective: Default::default(),
         snapshot: crate::trace::Snapshot::default(),
         trace: crate::trace::TraceRows::default(),
         cleanup: crate::engine::CleanupSummary::default(),
@@ -3551,7 +3652,9 @@ mod tests {
 
     #[test]
     fn a_comparison_says_whether_the_service_or_the_layers_differ() {
-        let a = crate::report::fixture::report();
+        let mut a = crate::report::fixture::report();
+        // An HTTP service: `memory` has no HTTP limit to set (W10).
+        a.spec.profile.operator.url = "s3://bucket/p".into();
         let mut b = a.clone();
         b.spec.profile.operator.url = "r2://other/prefix".into();
         let mut c = a.clone();
@@ -3631,6 +3734,40 @@ mod tests {
         r.latency_histogram =
             crate::trace::LatencyHistogram::from_counts((0..1000).map(|i| (lat(i), 1)));
         r
+    }
+
+    /// 11.0 D5: on a sampled run the app's p50, p90, p99 and p99.9 marks are the table's.
+    /// The recorder reads the table from its histogram at 0.1 %; the distribution's bins are
+    /// 12 % wide, and the marks sat at their upper bounds, up to a bin above the table.
+    #[test]
+    fn the_histogram_marks_are_the_table() {
+        let mut h = hdrhistogram::Histogram::<u64>::new_with_bounds(1, 3_600_000_000, 3).unwrap();
+        // 10 000 operations from 1 ms to about 1 s, log-spread, none on a bin bound.
+        for i in 0..10_000u64 {
+            let us = (1_000.0 * 10f64.powf(3.0 * i as f64 / 10_000.0)) as u64 + 7;
+            h.record(us).unwrap();
+        }
+        let mut r = crate::report::fixture::run().report;
+        r.summary.latency = crate::trace::recorder::quantiles(&h);
+        r.latency_histogram = crate::trace::LatencyHistogram::from_counts(
+            h.iter_recorded()
+                .map(|v| (v.value_iterated_to(), v.count_at_value())),
+        );
+        r.sampling.kept_ratio = 0.1;
+        r.sampling.seen_ops_count = 10_000;
+        let cdf = LatencyCdf::of(&r, None);
+        assert!(!cdf.exact);
+        let t = &r.summary.latency;
+        for (q, table) in [(0.5, t.p50), (0.9, t.p90), (0.99, t.p99), (0.999, t.p999)] {
+            assert_eq!(cdf.quantile(q), Some(table), "q {q}: {:?}", cdf.pts);
+        }
+        assert!(
+            cdf.pts
+                .windows(2)
+                .all(|w| w[0].0 <= w[1].0 && w[0].1 <= w[1].1),
+            "{:?}",
+            cdf.pts
+        );
     }
 
     #[test]
@@ -3809,11 +3946,20 @@ mod tests {
             "tail_stragglers",
             "hung_requests",
             "errors",
+            // C2: every finding has its evidence.
+            "cold_connections",
+            "client_bound",
+            "metadata_cost",
+            "slow_multipart",
         ] {
             assert!(EvidenceChart::of(code).is_some(), "{code}");
             assert!(crate::analysis::catalog::get(code).is_some(), "{code}");
         }
-        assert_eq!(EvidenceChart::of("cold_connections"), None);
+        assert_eq!(EvidenceChart::of("invalid_run"), None);
+        assert_eq!(
+            EvidenceChart::of("cold_connections"),
+            Some(EvidenceChart::ColdConnections)
+        );
     }
 
     /// 9.9 O5: a prove's trials pooled: equal bins add up, the share reaches 1 at the slowest.
@@ -3861,6 +4007,31 @@ mod tests {
         let one = 1.0 / 0.034_15;
         assert!((at(1) - one).abs() < 0.5, "{v:?}");
         assert!((at(2) - 2.0 * one).abs() < 1.0, "{v:?}");
+        // C4: and the seconds the run held each level, which weigh its dot.
+        let held = |n: u64| v.iter().find(|p| p.0 == n).map(|p| p.2).unwrap();
+        assert!((held(1) - 0.683).abs() < 0.01, "{v:?}");
+        assert!((held(2) - 0.3415).abs() < 0.01, "{v:?}");
+    }
+
+    /// C3: a request's connect stage split into its phases, and where its upload was acked.
+    #[test]
+    fn a_waterfall_row_splits_the_connect_stage_into_its_phases() {
+        let mut run = crate::report::fixture::run();
+        let q = &mut run.reqs[2];
+        (q.dns_us, q.tcp_us, q.proxy_us, q.tls_us) = (1_000, 2_000, 0, 7_000);
+        q.send_us = 5_000;
+        q.detail = Some(Box::new(crate::model::ReqDetail {
+            upload_acked_us: Some(4_200),
+            ..Default::default()
+        }));
+        let w = waterfall(&run, 2).unwrap();
+        let r = &w.rows[1];
+        assert_eq!(
+            r.connect_phases,
+            vec![("dns", 1_000), ("tcp", 2_000), ("tls", 7_000)]
+        );
+        assert_eq!(r.connect_us, 10_000);
+        assert_eq!(r.upload_acked_us, Some(4_200));
     }
 
     #[test]
@@ -4045,7 +4216,7 @@ mod tests {
         let mut r = crate::report::fixture::report();
         assert_eq!(WritePathView::of(&r), None, "a run that wrote nothing");
         r.bytes.logical_write = 96 << 20;
-        r.effective_write = crate::trace::EffectiveKnobs {
+        r.effective_write = crate::model::EffectiveKnobs {
             requested_chunk_size: 4 << 20,
             write_chunk_size: 5 << 20,
             service_min_part_size: Some(5 << 20),

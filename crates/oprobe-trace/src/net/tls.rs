@@ -3,16 +3,10 @@
 
 use std::sync::{Arc, OnceLock};
 
-#[cfg(feature = "__internal")]
-use anyhow::{Context, Result};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::CryptoProvider;
 use rustls::{DigitallySignedStruct, SignatureScheme};
-#[cfg(feature = "__internal")]
-use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
-#[cfg(feature = "__internal")]
-use tokio_rustls::TlsAcceptor;
 
 static CRYPTO_PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
 
@@ -94,41 +88,4 @@ impl ServerCertVerifier for InsecureCertVerifier {
             .signature_verification_algorithms
             .supported_schemes()
     }
-}
-
-/// Build a `tokio_rustls::TlsAcceptor` (the lab server) from PEM-encoded certificate chain and PKCS#8 private key.
-#[cfg(feature = "__internal")]
-pub fn build_tls_acceptor(cert_pem: &str, key_pem: &str, enable_h2: bool) -> Result<TlsAcceptor> {
-    let alpn: &[&[u8]] = if enable_h2 {
-        &[b"h2", b"http/1.1"]
-    } else {
-        &[b"http/1.1"]
-    };
-    build_tls_acceptor_alpn(cert_pem, key_pem, alpn)
-}
-
-/// A TLS acceptor offering exactly the `alpn` protocols (`[b"h2"]`: HTTP/2 only).
-#[cfg(feature = "__internal")]
-pub fn build_tls_acceptor_alpn(
-    cert_pem: &str,
-    key_pem: &str,
-    alpn: &[&[u8]],
-) -> Result<TlsAcceptor> {
-    let provider = crypto_provider();
-    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .context("failed to parse server certificate PEM")?;
-    let key = rustls_pki_types::PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
-        .context("failed to parse server private key PEM")?;
-
-    let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .context("failed to configure server TLS versions")?
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .context("invalid server TLS certificate or private key")?;
-
-    cfg.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
-
-    Ok(TlsAcceptor::from(Arc::new(cfg)))
 }

@@ -125,6 +125,9 @@ pub struct Launch {
     pub paths: Option<crate::store::Paths>,
     pub open: Option<String>,
     pub stop_grace: Option<Duration>,
+    /// While it holds `true`, reading a run waits (tests: a slow disk, to see what the window
+    /// shows meanwhile).
+    pub hold_reads: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 static LAUNCH: std::sync::Mutex<Option<Launch>> = std::sync::Mutex::new(None);
@@ -185,7 +188,11 @@ pub struct Store {
     /// so a selection compares them (9.9 L3: a trace opened alone could not be).
     pub opened: Signal<Vec<RunRow>>,
     pub current: Signal<Option<Rc<ProfileModel>>>,
+    /// The selection is being read: what shows stays until it has been.
     pub loading: Signal<bool>,
+    /// The selection has been read for longer than [`VEIL_AFTER`]: what shows is dimmed, and
+    /// the read's progress shows (Profile, Operator and Compare alike).
+    pub veil: Signal<bool>,
     pub form: Form,
     pub run_state: Signal<Option<State>>,
     pub prove_state: Signal<Option<State>>,
@@ -213,6 +220,12 @@ pub struct Store {
     /// The app's window (`window().id("main")`) once it opened (nsh's window model: the
     /// app root is an invisible host; its commands go to this window).
     pub window: Signal<Option<WindowRef>>,
+    /// The main window's size as it was left (Linux restores it, [`WindowSize`]).
+    pub window_size: Signal<Option<WindowSize>>,
+    /// The sidebar's list has the keyboard focus, and its element (the focus comes back to
+    /// it after a context menu, an alert or a dialog it opened).
+    pub list_focused: Signal<bool>,
+    pub list: Signal<Option<ElementRef>>,
     app: Stored<App>,
     data_dir: Stored<String>,
     config_file: Stored<String>,
@@ -236,7 +249,41 @@ pub struct Store {
     stop_grace: Stored<Duration>,
     /// Monotonic generation counter so stale async `load_run` / `compare` completions never overwrite newer selections.
     load_seq: Stored<u64>,
+    /// The latest run-history read ([`Store::refresh`]).
+    refresh_seq: Stored<u64>,
+    /// The runs opened last, with their rows, newest first ([`Store::cached_model`]).
+    models: Stored<Vec<Cached>>,
+    /// Reads of a run wait while this holds `true` ([`Launch::hold_reads`]).
+    hold_reads: Stored<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>>,
+    /// Notifications were asked for (once a session, when a job starts).
+    asked_notifications: Stored<bool>,
+    /// Jobs that ended while the window was in the background (the Dock's or taskbar's
+    /// badge, cleared when the window comes back).
+    unseen: Stored<u32>,
+    /// The run selected last ([`Settings::last_run`]).
+    last_run: Stored<Option<String>>,
+    /// The list had the focus when a dialog opened: it gets it back when the dialog closes.
+    focus_after_dialog: Stored<bool>,
 }
+
+/// A run opened before: its model (rows included) and its file's look when it was read.
+struct Cached {
+    id: String,
+    print: FilePrint,
+    model: Rc<data::ProfileModel>,
+}
+
+/// At most this many runs are kept opened, and at most this many rows (operations and
+/// requests) in all: a 637k-operation run is about 1.3 M rows.
+const CACHED_RUNS: usize = 4;
+
+/// How long the keyboard rests on a run before it is shown ([`Store::move_cursor`]).
+const SETTLE: Duration = Duration::from_millis(100);
+const CACHED_ROWS: u64 = 2_000_000;
+
+/// How long a read of the selection goes before what shows is dimmed and its progress shows:
+/// a quick read changes nothing on screen but the page.
+pub const VEIL_AFTER: Duration = Duration::from_millis(150);
 
 /// The store of the running app.
 pub fn store() -> Store {
@@ -255,6 +302,22 @@ struct Settings {
     page: Option<String>,
     #[serde(default)]
     recent: Vec<String>,
+    /// The run selected last (restored at the next start when it is still there).
+    #[serde(default)]
+    last_run: Option<String>,
+    /// The main window's size and whether it was maximized (Linux, where the platform does
+    /// not restore the window's placement).
+    #[serde(default)]
+    window: Option<WindowSize>,
+}
+
+/// The main window as it was left ([`Settings::window`]).
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct WindowSize {
+    pub w: f32,
+    pub h: f32,
+    #[serde(default)]
+    pub maximized: bool,
 }
 
 impl Store {
@@ -298,6 +361,7 @@ impl Store {
             opened: signal(Vec::new()),
             current: signal(None),
             loading: signal(false),
+            veil: signal(false),
             form: Form {
                 operator: signal("lab://demo".to_owned()),
                 preset: signal(PRESETS[0]),
@@ -321,6 +385,9 @@ impl Store {
             configured: signal(configured),
             running_label: signal(String::new()),
             window: signal(None),
+            window_size: signal(settings.window),
+            list_focused: signal(false),
+            list: signal(None),
             data_dir: stored(paths.data_dir.display().to_string()),
             config_file: stored(paths.config_file.display().to_string()),
             app: stored(app),
@@ -336,21 +403,72 @@ impl Store {
             quit_since: stored(None),
             stop_grace: stored(l.stop_grace.unwrap_or(crate::app::STOP_GRACE)),
             load_seq: stored(0),
+            refresh_seq: stored(0),
+            models: stored(Vec::new()),
+            hold_reads: stored(l.hold_reads.clone()),
+            asked_notifications: stored(false),
+            unseen: stored(0),
+            last_run: stored(settings.last_run.clone()),
+            focus_after_dialog: stored(false),
         };
         s.store_print.replace(Some(s.store_print_now()));
-        s.refresh();
+        // Read at once: the newest run is selected from it next, and the sidebar shows it
+        // on the first frame rather than the empty state.
+        s.show_list(data::list(&s.app()));
         // A run to open, else the newest run is selected.
         match l.open {
             // A run file the app was opened with (`oprobe RUN.oprobe`).
             Some(p) if std::path::Path::new(&p).is_file() => s.open_file(&p),
             Some(id) => s.open_run(&id),
+            // The run selected last when it is still there, else the newest.
             None => {
-                if let Some(id) = s.runs.with_untracked(|r| r.first().map(|r| r.id.clone())) {
+                let last = settings.last_run.as_deref();
+                let id = s.runs.with_untracked(|r| {
+                    r.iter()
+                        .find(|r| Some(r.id.as_str()) == last)
+                        .or_else(|| r.first())
+                        .map(|r| r.id.clone())
+                });
+                if let Some(id) = id {
                     s.open_run(&id);
                 }
             }
         }
         set_interval(Duration::from_millis(100), move || s.poll());
+        // The run selected alone is the one the next start selects.
+        effect(move || {
+            let one = s.selection.with(|v| (v.len() == 1).then(|| v[0].clone()));
+            if let Some(id) = one
+                && !untracked(|| s.is_opened(&id))
+                && s.last_run.with(|l| l.as_deref() != Some(id.as_str()))
+            {
+                s.last_run.replace(Some(id));
+                untracked(|| s.persist());
+            }
+        });
+        // The badge counts the jobs that ended unseen until the window comes back.
+        effect(move || {
+            if s.window_focused() && untracked(|| s.unseen.with(|n| *n > 0)) {
+                s.unseen.replace(0);
+                if !crate::ui::kit::in_terminal() {
+                    set_badge(0);
+                }
+            }
+        });
+        // The focus comes back to the list after a dialog it opened closes.
+        effect(move || {
+            let open = s.dialog.with(|d| d.is_some());
+            untracked(|| {
+                if open {
+                    if !s.focus_after_dialog.with(|f| *f) {
+                        s.focus_after_dialog.replace(s.list_focused.get_untracked());
+                    }
+                } else if s.focus_after_dialog.with(|f| *f) {
+                    s.focus_after_dialog.replace(false);
+                    s.focus_list();
+                }
+            });
+        });
         // The store is watched: runs the CLI makes (or removes) show without a restart
         // (9.x defect 4).
         set_interval(Duration::from_secs(1), move || s.watch_store());
@@ -405,6 +523,8 @@ impl Store {
                 .to_owned(),
             ),
             recent: self.recent.get_untracked(),
+            last_run: self.last_run.with(|l| l.clone()),
+            window: self.window_size.get_untracked(),
         };
         if let Ok(j) = serde_json::to_string(&settings) {
             let _ = Storage::set_item(SETTINGS_KEY, j);
@@ -496,8 +616,26 @@ impl Store {
     }
 
     /// Reload the run history.
+    /// The run history is read off the UI thread (every sidecar and prove of the store); a
+    /// newer refresh drops what an older one read.
     pub fn refresh(&self) {
-        match data::list(&self.app()) {
+        let seq = self.refresh_seq.with(|g| g.wrapping_add(1));
+        self.refresh_seq.replace(seq);
+        let (app, s) = (self.app(), *self);
+        self.root.run(|| {
+            spawn(async move {
+                let res = jobs::off_thread(move || data::list(&app)).await;
+                if s.refresh_seq.with(|g| *g) == seq
+                    && let Some(res) = res
+                {
+                    s.show_list(res);
+                }
+            })
+        });
+    }
+
+    fn show_list(&self, res: anyhow::Result<Vec<RunRow>>) {
+        match res {
             Ok(mut runs) => {
                 runs.extend(self.opened.get_untracked());
                 // No run left: the empty state's "Profile the lab…" opens on the lab again,
@@ -505,7 +643,10 @@ impl Store {
                 if runs.is_empty() && !self.running() {
                     self.form.operator.set("lab://demo".to_owned());
                 }
-                self.runs.set(runs);
+                // An unchanged list leaves the sidebar as it is: it rebuilds a row per run.
+                if self.runs.with_untracked(|r| *r != runs) {
+                    self.runs.set(runs);
+                }
             }
             Err(e) => self.say(format!("{e:#}"), Tone::Crit),
         }
@@ -676,6 +817,7 @@ impl Store {
         self.verify_origin.replace(None);
         let job = Job::run(self.app(), req);
         jobs::track(&job);
+        self.ask_notifications();
         self.dismiss();
         self.dialog.set(None);
         self.plan.set(None);
@@ -748,8 +890,8 @@ impl Store {
                     } else {
                         let seq = self.next_load_seq();
                         let _ = seq;
+                        self.end_loading();
                         batch(|| {
-                            self.loading.set(false);
                             self.selection.set(Vec::new());
                             self.compared.set(Vec::new());
                             self.current.set(Some(Rc::new(standalone)));
@@ -834,6 +976,11 @@ impl Store {
     /// Change the selection as a press on run `id` with `how` does, then show it: one run in
     /// Profile or Operator, two or more in Compare.
     pub fn select(&self, id: &str, how: Select) {
+        self.select_with(id, how, false);
+    }
+
+    /// [`Self::select`]; `settle`: from the keyboard, shown once it rests.
+    fn select_with(&self, id: &str, how: Select, settle: bool) {
         let before = self.selection.get_untracked();
         let ids: Vec<String> = untracked(|| self.ordered())
             .into_iter()
@@ -875,7 +1022,27 @@ impl Store {
         if next == before {
             return;
         }
-        self.show_selection(next);
+        if settle {
+            self.show_selection_settled(next);
+        } else {
+            self.show_selection(next);
+        }
+    }
+
+    /// Select `ids` at once, and show them once the keyboard has rested for [`SETTLE`]: a key
+    /// held down walks the list without reading every run it passes.
+    fn show_selection_settled(&self, ids: Vec<String>) {
+        self.selection.set(ids.clone());
+        // Drops what is loading for the selection before (its result is no longer wanted).
+        let seq = self.next_load_seq();
+        let s = *self;
+        self.root.run(|| {
+            set_timeout(SETTLE, move || {
+                if s.load_seq.with(|g| *g) == seq {
+                    s.show_selection(ids);
+                }
+            });
+        });
     }
 
     /// Move the keyboard's place in the sidebar (`extend`: Shift held, the range from the
@@ -902,7 +1069,7 @@ impl Store {
             (Move::Next, None) => 0,
         };
         let how = if extend { Select::Extend } else { Select::Only };
-        self.select(&ids[i].clone(), how);
+        self.select_with(&ids[i].clone(), how, true);
     }
 
     /// Type-select: the next run (after the keyboard's place) whose short id, operator or
@@ -939,7 +1106,42 @@ impl Store {
                 .any(|t| t.to_lowercase().starts_with(&typed))
         });
         if let Some(r) = hit {
-            self.select(&r.id.clone(), Select::Only);
+            self.select_with(&r.id.clone(), Select::Only, true);
+        }
+    }
+
+    /// The selection starts being read (read `seq`): after [`VEIL_AFTER`] still reading it,
+    /// the page is veiled.
+    fn begin_loading(&self, seq: u64) {
+        self.loading.set(true);
+        let s = *self;
+        self.root.run(|| {
+            set_timeout(VEIL_AFTER, move || {
+                if s.load_seq.with(|g| *g) == seq && s.loading.get_untracked() {
+                    s.veil.set(true);
+                }
+            });
+        });
+    }
+
+    /// The selection has been read (or is no longer being read).
+    fn end_loading(&self) {
+        batch(|| {
+            self.loading.set(false);
+            self.veil.set(false);
+        });
+    }
+
+    /// The reads of a run, off the UI thread: what waits while [`Launch::hold_reads`] holds.
+    fn reads_held(&self) -> impl Fn() + Send + Clone + 'static {
+        let hold = self.hold_reads.with(|h| h.clone());
+        move || {
+            while hold
+                .as_ref()
+                .is_some_and(|h| h.load(std::sync::atomic::Ordering::Relaxed))
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
     }
 
@@ -955,7 +1157,7 @@ impl Store {
         match ids.len() {
             0 => {
                 let _ = self.next_load_seq();
-                self.loading.set(false);
+                self.end_loading();
                 self.current.set(None);
                 self.compared.set(Vec::new());
             }
@@ -978,58 +1180,224 @@ impl Store {
     fn load_run_with(&self, id: &str, preferred_prove: Option<jobs::Proved>) {
         let seq = self.next_load_seq();
         let (app, id, s) = (self.app(), id.to_owned(), *self);
-        self.loading.set(true);
+        let held = self.reads_held();
+        self.begin_loading(seq);
+        // Opened before and unchanged on disk: its rows are not read again, only what changes
+        // of a stored run (its proves and case).
+        if let Some(model) = self.cached_model(&id) {
+            self.root.run(|| {
+                spawn(async move {
+                    let run_id = model.id.clone();
+                    let fresh = jobs::off_thread(move || {
+                        held();
+                        data::proves_and_case(&app, &id, &run_id)
+                    })
+                    .await;
+                    if s.load_seq.with(|g| *g) != seq {
+                        return;
+                    }
+                    let mut m = (*model).clone();
+                    if let Some((proves, case)) = fresh {
+                        if let Some(proves) = proves {
+                            m.proves = proves;
+                        }
+                        m.case = case;
+                    }
+                    s.end_loading();
+                    s.show_run(m, preferred_prove);
+                })
+            });
+            return;
+        }
         self.root.run(|| {
             spawn(async move {
-                let res = jobs::off_thread(move || {
-                    data::profile(&app, &id).map_err(|e| format!("{e:#}"))
+                // The report first: it paints at once, and the rows fill in behind.
+                let first = jobs::off_thread({
+                    let (app, id) = (app.clone(), id.clone());
+                    move || {
+                        held();
+                        data::profile_report(&app, &id)
+                    }
                 })
                 .await;
                 if s.load_seq.with(|g| *g) != seq {
                     return;
                 }
-                s.loading.set(false);
-                match res {
-                    Some(Ok(mut m)) => batch(|| {
-                        if let Some(ref p) = preferred_prove
-                            && !m.proves.iter().any(|x| x.prove_id == p.prove_id)
-                        {
-                            m.proves.insert(0, p.clone());
+                let painted = matches!(first, Some(Ok(_)));
+                // Painted from its report: the run shows, and its rows fill in behind.
+                if let Some(Ok(m)) = first {
+                    s.end_loading();
+                    s.show_run(m, preferred_prove.clone());
+                }
+                // Its file's look before its rows are read: a run rewritten meanwhile is not
+                // kept under the old look.
+                let print = file_print(&s.run_file(&id));
+                let shown = s.current.with_untracked(|c| {
+                    c.as_ref()
+                        .filter(|_| painted)
+                        .map(|m| (m.proves.clone(), m.case.clone()))
+                });
+                let read_case = shown.is_none();
+                let res = jobs::off_thread({
+                    let id = id.clone();
+                    move || {
+                        // The proves and case the report's model read already.
+                        let mut m = data::profile_rows(&app, &id)?;
+                        if read_case {
+                            let (proves, case) = data::proves_and_case(&app, &id, &m.id);
+                            m.proves = proves.unwrap_or_default();
+                            m.case = case;
                         }
-                        let active_prove = s
-                            .prove_job
-                            .with(|j| j.clone())
-                            .filter(|_| {
-                                s.prove_run_id
-                                    .with(|rid| rid.as_deref() == Some(m.id.as_str()))
-                            })
-                            .map(|j| j.peek());
-                        let chosen_prove = preferred_prove
-                            .or_else(|| m.proves.first().cloned())
-                            .map(|p| State {
-                                outcome: Some(Outcome::Proved(Box::new(p))),
-                                ..Default::default()
-                            });
-                        // The objective follows the run's top finding, as `show`'s `next` does
-                        // (9.10 B6: it kept the last prove's), unless a prove of it is running.
-                        if !s.prove_run_id.with(|r| r.as_deref() == Some(m.id.as_str())) {
-                            s.objective.set(
-                                m.rows
-                                    .0
-                                    .report
-                                    .findings
-                                    .first()
-                                    .map(|f| ProveObjective::of_finding(&f.code))
-                                    .unwrap_or_default(),
-                            );
+                        anyhow::Ok(m)
+                    }
+                })
+                .await
+                .map(|r| r.map_err(|e| format!("{e:#}")));
+                if s.load_seq.with(|g| *g) != seq {
+                    return;
+                }
+                s.end_loading();
+                if let (Some(Ok(m)), Some(print)) = (&res, print) {
+                    s.keep_model(&id, print, m);
+                }
+                match res {
+                    // The rows of the run already shown: the same choices, now with its rows.
+                    Some(Ok(mut m)) if !read_case => {
+                        if let Some((proves, case)) = shown {
+                            m.proves = proves;
+                            m.case = case;
                         }
                         s.current.set(Some(Rc::new(m)));
-                        s.edits.set(BTreeMap::new());
-                        s.prove_finding.set(None);
-                        s.prove_state.set(active_prove.or(chosen_prove));
-                    }),
+                    }
+                    Some(Ok(m)) => s.show_run(m, preferred_prove),
                     Some(Err(e)) => s.say(e, Tone::Crit),
                     None => s.say(i18n::tr("app.failed"), Tone::Crit),
+                }
+            })
+        });
+    }
+
+    /// The model of run `id` as it was last opened, when its file has not changed since.
+    fn cached_model(&self, id: &str) -> Option<Rc<data::ProfileModel>> {
+        let print = file_print(&self.run_file(id))?;
+        self.models.with(|c| {
+            c.iter()
+                .find(|c| c.id == id && c.print == print)
+                .map(|c| c.model.clone())
+        })
+    }
+
+    /// Keep the model of run `id` (its file's look `print`) for the next time it is opened,
+    /// newest first, dropping the oldest beyond [`CACHED_RUNS`] runs or [`CACHED_ROWS`] rows.
+    fn keep_model(&self, id: &str, print: FilePrint, m: &data::ProfileModel) {
+        let mut c = self.models.with(|c| {
+            c.iter()
+                .filter(|c| c.id != id)
+                .map(|c| Cached {
+                    id: c.id.clone(),
+                    print: c.print,
+                    model: c.model.clone(),
+                })
+                .collect::<Vec<_>>()
+        });
+        c.insert(
+            0,
+            Cached {
+                id: id.to_owned(),
+                print,
+                model: Rc::new(m.clone()),
+            },
+        );
+        let mut rows = 0;
+        c.retain(|c| {
+            rows += c.model.ops_count + c.model.requests_count;
+            rows <= CACHED_ROWS
+        });
+        c.truncate(CACHED_RUNS);
+        self.models.replace(c);
+    }
+
+    /// Show the model of a newly selected run, with the prove and objective it starts with.
+    fn show_run(self, mut m: data::ProfileModel, preferred_prove: Option<jobs::Proved>) {
+        let s = self;
+        batch(|| {
+            if let Some(ref p) = preferred_prove
+                && !m.proves.iter().any(|x| x.prove_id == p.prove_id)
+            {
+                m.proves.insert(0, p.clone());
+            }
+            let active_prove = s
+                .prove_job
+                .with(|j| j.clone())
+                .filter(|_| {
+                    s.prove_run_id
+                        .with(|rid| rid.as_deref() == Some(m.id.as_str()))
+                })
+                .map(|j| j.peek());
+            let chosen_prove = preferred_prove
+                .or_else(|| m.proves.first().cloned())
+                .map(|p| State {
+                    outcome: Some(Outcome::Proved(Box::new(p))),
+                    ..Default::default()
+                });
+            // The objective follows the run's top finding, as `show`'s `next` does
+            // (9.10 B6: it kept the last prove's), unless a prove of it is running.
+            if !s.prove_run_id.with(|r| r.as_deref() == Some(m.id.as_str())) {
+                s.objective.set(
+                    m.rows
+                        .0
+                        .report
+                        .findings
+                        .first()
+                        .map(|f| ProveObjective::of_finding(&f.code))
+                        .unwrap_or_default(),
+                );
+            }
+            s.current.set(Some(Rc::new(m)));
+            s.edits.set(BTreeMap::new());
+            s.prove_finding.set(None);
+            s.prove_state.set(active_prove.or(chosen_prove));
+        });
+    }
+
+    /// Give the keyboard focus to the sidebar's list (after a menu, an alert or a dialog it
+    /// opened).
+    pub fn focus_list(&self) {
+        if let Some(l) = self.list.get_untracked() {
+            l.focus();
+        }
+    }
+
+    /// Ask for notifications, once a session, as a job starts (the user did something that
+    /// ends later): macOS shows none until the app has asked.
+    fn ask_notifications(&self) {
+        if crate::ui::kit::in_terminal() || self.asked_notifications.with(|a| *a) {
+            return;
+        }
+        self.asked_notifications.replace(true);
+        let answer = request_notification_permission();
+        self.task(async move {
+            let _ = answer.await;
+        });
+    }
+
+    /// Open what a pressed notification is about (its id: `run:ID`, `runs:ID ID…` or
+    /// `prove:ID`), for as long as the app runs.
+    pub fn follow_notification_presses(&self) {
+        let s = *self;
+        self.root.run(|| {
+            spawn(async move {
+                loop {
+                    let id = next_notification_press().await;
+                    s.focus_window();
+                    if let Some(run) = id.strip_prefix("run:") {
+                        s.open_run(run);
+                    } else if let Some(runs) = id.strip_prefix("runs:") {
+                        s.show_selection(runs.split(' ').map(str::to_owned).collect());
+                    } else if let Some(run) = id.strip_prefix("prove:") {
+                        s.page.set(Page::Operator);
+                        s.open_run(run);
+                    }
                 }
             })
         });
@@ -1375,8 +1743,15 @@ impl Store {
     /// Open what was dropped on the window: files, or else the first web link that names a
     /// bucket (nsh 0.9 hands a drop's `http(s)` links over beside its files), on which New
     /// Run opens as on a pasted address. A link that names no storage opens nothing.
-    pub fn open_dropped(&self, uris: &[String], links: &[String]) {
+    pub fn open_dropped(&self, uris: &[String], links: &[String], files: &[(String, Vec<u8>)]) {
         self.drag_over.set(false);
+        // Files a drag only promises (macOS: an attachment out of Mail, a download out of a
+        // browser) come as their bytes: kept under the data directory, then opened.
+        if uris.is_empty() && !files.is_empty() {
+            let dir = std::path::Path::new(&self.data_dir()).join("received");
+            self.open_files(&keep_dropped(&dir, files));
+            return;
+        }
         if uris.is_empty() {
             let app = self.app();
             if let Some(target) = links.iter().find_map(|l| app.storage_target_of_link(l)) {
@@ -1386,10 +1761,7 @@ impl Store {
         }
         let paths: Vec<std::path::PathBuf> = uris
             .iter()
-            .filter_map(|u| {
-                let p = u.strip_prefix("file://")?;
-                Some(std::path::PathBuf::from(percent_decode(p)))
-            })
+            .filter_map(|u| file_url_path(u, cfg!(windows)).map(std::path::PathBuf::from))
             .collect();
         self.open_files(&paths);
     }
@@ -1418,6 +1790,7 @@ impl Store {
             .close_on_escape(true)
             .show();
         let s = *self;
+        let from_list = self.list_focused.get_untracked();
         self.alert.set(true);
         self.root.run(|| {
             spawn(async move {
@@ -1426,12 +1799,33 @@ impl Store {
                 if chosen.as_deref() == Some("delete") {
                     s.delete_runs(&ids);
                 }
+                if from_list {
+                    s.focus_list();
+                }
             })
         });
     }
 
     /// Move stored runs `ids` to the trash (`App::trash`); the notice offers Undo.
     pub fn delete_runs(&self, ids: &[String]) {
+        // The run after the last one deleted, else the one before the first: the neighbour,
+        // as a file manager selects (10.x went to the newest run).
+        let order: Vec<String> = untracked(|| self.ordered())
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        let at = |id: &String| order.iter().position(|x| x == id);
+        let neighbour = {
+            let places: Vec<usize> = ids.iter().filter_map(at).collect();
+            let after = places.iter().max().map(|i| i + 1);
+            let before = places.iter().min().and_then(|i| i.checked_sub(1));
+            after
+                .into_iter()
+                .chain(before)
+                .filter_map(|i| order.get(i))
+                .find(|x| !ids.contains(x))
+                .cloned()
+        };
         let refs: Vec<RunRef> = ids.iter().map(|i| RunRef::from(i.as_str())).collect();
         match self.app().trash(&refs) {
             Ok(t) => {
@@ -1454,10 +1848,13 @@ impl Store {
             .collect();
         self.refresh();
         if left.is_empty() {
-            if let Some(id) = self
-                .runs
-                .with_untracked(|r| r.first().map(|r| r.id.clone()))
-            {
+            if let Some(id) = neighbour.or_else(|| {
+                self.runs.with_untracked(|r| {
+                    r.iter()
+                        .find(|r| !ids.contains(&r.id))
+                        .map(|r| r.id.clone())
+                })
+            }) {
                 self.open_run(&id);
             } else {
                 self.selection.set(Vec::new());
@@ -1500,20 +1897,71 @@ impl Store {
     pub fn compare(&self, ids: Vec<String>) {
         let seq = self.next_load_seq();
         let (app, s) = (self.app(), *self);
-        self.loading.set(true);
+        let held = self.reads_held();
+        self.begin_loading(seq);
+        // Each run as it was last opened, when unchanged on disk; the look of the others' files
+        // before they are read (to keep them under).
+        let runs: Vec<(String, Option<ProfileModel>, Option<FilePrint>)> = ids
+            .into_iter()
+            .map(|id| {
+                let cached = self.cached_model(&id).map(|m| (*m).clone());
+                let print = file_print(&self.run_file(&id));
+                (id, cached, print)
+            })
+            .collect();
         self.root.run(|| {
             spawn(async move {
+                // Each run reads on a thread of its own (10.x read them one after another); a
+                // kept one reads its proves and case again only.
                 let res = jobs::off_thread(move || {
-                    ids.iter()
-                        .map(|id| data::profile(&app, id))
-                        .collect::<anyhow::Result<Vec<_>>>()
-                        .map_err(|e| format!("{e:#}"))
+                    held();
+                    std::thread::scope(|sc| {
+                        let loads: Vec<_> = runs
+                            .into_iter()
+                            .map(|(id, cached, print)| {
+                                let app = &app;
+                                sc.spawn(move || {
+                                    let (m, read) = match cached {
+                                        Some(mut m) => {
+                                            let (proves, case) =
+                                                data::proves_and_case(app, &id, &m.id.clone());
+                                            if let Some(proves) = proves {
+                                                m.proves = proves;
+                                            }
+                                            m.case = case;
+                                            (m, false)
+                                        }
+                                        None => (data::profile(app, &id)?, true),
+                                    };
+                                    anyhow::Ok((id, m, print.filter(|_| read)))
+                                })
+                            })
+                            .collect();
+                        loads
+                            .into_iter()
+                            .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+                            .collect::<anyhow::Result<Vec<_>>>()
+                    })
+                    .map_err(|e| format!("{e:#}"))
                 })
                 .await;
                 if s.load_seq.with(|g| *g) != seq {
                     return;
                 }
-                s.loading.set(false);
+                s.end_loading();
+                let res = res.map(|r| {
+                    r.map(|loaded| {
+                        loaded
+                            .into_iter()
+                            .map(|(id, m, print)| {
+                                if let Some(print) = print {
+                                    s.keep_model(&id, print, &m);
+                                }
+                                m
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                });
                 match res {
                     Some(Ok(mut ms)) => {
                         // By time, oldest first, whatever the selection's order: the first is
@@ -1625,6 +2073,7 @@ impl Store {
         };
         let job = Job::prove(self.app(), req, cur.operator.clone());
         jobs::track(&job);
+        self.ask_notifications();
         self.dismiss();
         self.prove_run_id.replace(Some(run_id));
         self.prove_state.set(Some(job.peek()));
@@ -1839,7 +2288,7 @@ impl Store {
 
     /// When a job ends while the window is in the background: a notification and the Dock's
     /// or taskbar's attention.
-    fn tell_in_background(&self, title: String, body: String) {
+    fn tell_in_background(&self, id: String, title: String, body: String) {
         if crate::ui::kit::in_terminal() {
             return;
         }
@@ -1849,12 +2298,11 @@ impl Store {
         if untracked(|| w.state()).is_none_or(|st| st.focused) {
             return;
         }
-        let _ = show_notification(nsh_core::notifications::Notification::new(
-            "oprobe-job",
-            title,
-            body,
-        ));
+        let _ = show_notification(nsh_core::notifications::Notification::new(id, title, body));
         w.request_attention(false);
+        let n = self.unseen.with(|n| *n + 1);
+        self.unseen.replace(n);
+        set_badge(n);
     }
 
     // ---------------------------------------------------------------------------------
@@ -1871,7 +2319,13 @@ impl Store {
             if let Some(o) = ended {
                 self.run_job.replace(None);
                 self.refresh();
+                let about = match &o {
+                    Outcome::Ran(ids) if ids.len() == 1 => format!("run:{}", ids[0]),
+                    Outcome::Ran(ids) if ids.len() > 1 => format!("runs:{}", ids.join(" ")),
+                    _ => "job".to_owned(),
+                };
                 self.tell_in_background(
+                    about,
                     i18n::tr(match &o {
                         Outcome::Failed { .. } => "notify.run_failed",
                         Outcome::Stopped => "notify.run_stopped",
@@ -1937,7 +2391,14 @@ impl Store {
                     Outcome::Failed { message, .. } => message.clone(),
                     _ => String::new(),
                 };
-                self.tell_in_background(i18n::tr("notify.prove_done").to_owned(), body);
+                self.tell_in_background(
+                    origin
+                        .as_ref()
+                        .map(|r| format!("prove:{r}"))
+                        .unwrap_or_else(|| "job".to_owned()),
+                    i18n::tr("notify.prove_done").to_owned(),
+                    body,
+                );
                 if let Outcome::Failed { message, hint } = o {
                     self.say(
                         match hint {
@@ -1998,17 +2459,108 @@ fn percent_decode(p: &str) -> String {
             i += 1;
         }
     }
-    let s = String::from_utf8_lossy(&out).into_owned();
-    // `file:///C:/x` on Windows.
-    if cfg!(windows) {
-        s.trim_start_matches('/').to_owned()
-    } else {
-        s
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The path of a `file:` URL (`windows`: as Windows writes it): `file:///x` and
+/// `file://localhost/x` are local, `file://server/share/x` a share (`\\server\share\x` on
+/// Windows, `//server/share/x` elsewhere; 10.x made it a relative path). `None` for another
+/// scheme.
+fn file_url_path(url: &str, windows: bool) -> Option<String> {
+    let rest = url.strip_prefix("file://")?;
+    let (host, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    let path = percent_decode(path);
+    let local = host.is_empty() || host.eq_ignore_ascii_case("localhost");
+    Some(match (local, windows) {
+        // `file:///C:/x`.
+        (true, true) => path.trim_start_matches('/').to_owned(),
+        (true, false) => path,
+        (false, true) => format!(r"\\{host}{}", path.replace('/', r"\")),
+        (false, false) => format!("//{host}{path}"),
+    })
+}
+
+/// Write the files a drag promised (`(name, bytes)`) into `dir`, each under its own name
+/// without its folders (nothing lands outside `dir`); the paths written.
+fn keep_dropped(dir: &std::path::Path, files: &[(String, Vec<u8>)]) -> Vec<std::path::PathBuf> {
+    if std::fs::create_dir_all(dir).is_err() {
+        return Vec::new();
     }
+    files
+        .iter()
+        .filter_map(|(name, bytes)| {
+            let name = std::path::Path::new(name).file_name()?;
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).ok()?;
+            Some(path)
+        })
+        .collect()
+}
+
+/// A file's modification time and length.
+type FilePrint = (std::time::SystemTime, u64);
+
+/// A file's modification time and length (`None`: it is not there).
+fn file_print(path: &std::path::Path) -> Option<FilePrint> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.modified().ok()?, m.len()))
 }
 
 #[cfg(test)]
 mod tests {
+    /// §5 native 10: a `file:` URL with a host is a share (Windows' UNC path, `//server/share`
+    /// elsewhere), not a path relative to the working directory.
+    #[test]
+    fn file_urls_with_a_host_are_shares() {
+        use super::file_url_path as p;
+        assert_eq!(
+            p("file://server/share/a.oprobe", true).as_deref(),
+            Some(r"\\server\share\a.oprobe")
+        );
+        assert_eq!(
+            p("file:///C:/runs/a%20b.oprobe", true).as_deref(),
+            Some("C:/runs/a b.oprobe")
+        );
+        assert_eq!(
+            p("file://localhost/C:/a.oprobe", true).as_deref(),
+            Some("C:/a.oprobe")
+        );
+        assert_eq!(
+            p("file:///tmp/a.oprobe", false).as_deref(),
+            Some("/tmp/a.oprobe")
+        );
+        assert_eq!(
+            p("file://localhost/tmp/a.oprobe", false).as_deref(),
+            Some("/tmp/a.oprobe")
+        );
+        assert_eq!(
+            p("file://nas/share/a.oprobe", false).as_deref(),
+            Some("//nas/share/a.oprobe")
+        );
+        assert_eq!(p("https://x/y", false), None);
+    }
+
+    /// §5 native 10: files a drag only promises (their bytes, no path) are kept where the app
+    /// can open them, under a name of their own that cannot leave that folder.
+    #[test]
+    fn promised_files_are_kept_to_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let kept = super::keep_dropped(
+            dir.path(),
+            &[
+                ("a.oprobe".to_owned(), b"one".to_vec()),
+                ("../../b.toml".to_owned(), b"two".to_vec()),
+            ],
+        );
+        assert_eq!(kept.len(), 2);
+        assert!(kept.iter().all(|p| p.starts_with(dir.path())), "{kept:?}");
+        assert_eq!(std::fs::read(&kept[0]).unwrap(), b"one");
+        assert!(kept[1].to_string_lossy().ends_with("b.toml"));
+    }
+
     #[test]
     fn dropped_file_urls_decode_to_paths() {
         if !cfg!(windows) {

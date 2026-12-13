@@ -69,7 +69,7 @@ suggested; "short of the proof by N points" otherwise. `-o json`: the run's `ver
 | `--rate OPS` | open-loop arrival rate (operations per second, 0.001 to 1 000 000); latency counts from the intended start |
 | `--existing PREFIX` | profile the objects already under `PREFIX`; writes nothing (implies `--read-only`) |
 | `--seed N` | seed of the workload's random choices |
-| `--set PATH=VALUE` | change one value of the operator or the workload, repeatable (`--set layers.retry.max_times=5`, `--set read.gap=1MiB`, `--set layers.cache=off`; [paths](operator.md#--set)) |
+| `--set PATH=VALUE` | change one value of the operator or the workload, repeatable (`--set layers.retry.max_times=5`, `--set read.gap=1MiB`, `--set layers.cache=off`; [paths](operator.md#--set)). A workload setting with a flag (`-c`, `-d`, `--objects`, `--object-size`, `--rate`, `--seed`, `--preset`, `--existing`) is given by its flag only |
 
 **Safety**
 
@@ -113,8 +113,8 @@ operator and the changed one run interleaved until a sequential test decides on 
 the budget ends. One sentence leads, in plain words: the change, the objective from A to B, the
 other metric and how sure ("Set `layers.concurrent_limit.http = 8`: p99 ≥ 252ms → 64.0ms, goodput
 unchanged, high confidence."), or why the operator stays as it is. `--detail` adds the statistics
-after it: the verdict with its 95 % interval, the pairs and the noise, the sizing, the secondary
-metrics and every note (`oprobe show PROVE_ID` prints them too). Then, when the change is proven
+after it: the verdict with its 95 % interval, the pairs and the noise, the sizing, every metric's
+change as a forest row (`├──●──┤` over its interval, `┊` no change, `░` the noise) and every note (`oprobe show PROVE_ID` prints them too). Then, when the change is proven
 (`improved`, `trade_off`), the layer diff (Rust and TOML); otherwise `change not proven: …` and no
 code to paste (the JSON keeps the diff). For agents, the JSON carries the lead as `lead` and the
 change typed as `settings` (`[{"path": "layers.concurrent_limit.http", "value": 8}]`: numbers
@@ -180,9 +180,9 @@ paired log ratios of the objective (B over A, pair by pair):
   pairs therefore needs clearer evidence at its early looks. `pairs_max_count` in the result is
   that plan.
 
-Shares, such as throttled requests, are compared with Newcombe's interval; the secondary
-metrics' intervals are plain 95 % intervals on each metric's own trial-to-trial spread, shown
-and never decisive. Besides the other latency metric, the throttled share and the error share,
+Shares, such as throttled requests, are compared with Newcombe's interval; each other secondary
+metric gets the objective's own sequential test on its pairs (`secondary[].interval`), so its
+row reads like the objective's. They are shown and never decisive. Besides the other latency metric, the throttled share and the error share,
 they show what the change costs: `requests_per_op` (a tail cut or a hedge sends more) and
 `backend_bytes_per_logical_byte` (a cache that fetches whole objects for small ranges moves
 more). After an early stop the estimate overstates the change on average (the
@@ -291,8 +291,32 @@ Serve a local S3-compatible lab with faults until Ctrl-C and print its endpoint 
 `schemas/lab.json`). Point any S3 client at it, or use `lab://SCENARIO` as an operator to start one
 inside a run.
 
-Scenarios (the same six as the app's): `demo`, `throttle`, `stragglers`, `bandwidth`, `flaky`,
-`ratelimit`. Without one, the lab has no faults.
+Without a scenario, the lab has no faults (`clean`). Each scenario has a default workload, used by
+`run lab://SCENARIO` when no flag says otherwise, and that workload shows the fault: a run finds
+the finding in the last column (a test runs each one). The app offers the first six.
+
+| Scenario | Faults | Default workload | Finding |
+|---|---|---|---|
+| `demo` | 8 ms latency, 2.5 % stragglers (+250 ms), 503 SlowDown above 40 concurrent requests | small-files, 64 × 64 KiB, 16 workers, 8 s | `tail_stragglers` |
+| `throttle` | 5 ms latency, 503 SlowDown above 8 concurrent requests | small-files, 64 workers | `throttling` |
+| `stragglers` | 5 ms latency, 3 % of requests wait 400 ms | the profile's | `tail_stragglers` |
+| `bandwidth` | 5 ms latency, all response bodies share 16 MiB/s | reads of 32 × 512 KiB, 8 workers | `bandwidth_cap` |
+| `flaky` | 5 ms latency, 4 % 500 InternalError, 2 % connection resets | the profile's | `errors` |
+| `ratelimit` | 12 ms latency, 503 SlowDown above 100 requests/s (token bucket, burst 30) | reads of 64 × 16 KiB, 16 workers | `rate_limit` |
+| `lossy` | 20 ms latency, responses capped at 4 MiB/s per stream | whole reads of 8 × 4 MiB, 4 workers, 2 s | `small_ranges` |
+| `parquet` | 8 ms latency, 503 SlowDown above 24 concurrent requests | the parquet preset, 6 workers | `small_ranges` |
+| `hotkey` | 5 ms latency, 503 SlowDown above 40 requests/s per key | zipf(1.2) reads of 64 × 16 KiB, 16 workers | `key_limit` |
+| `queueing` | an M/M/4 queue, 10 ms mean service time | reads of 64 × 16 KiB, 16 workers | none: latency grows with load, no limit to find |
+| `timevarying` | 5 ms latency, 503 SlowDown above 600 requests/s, 150 requests/s from 1.5 s on | reads of 64 × 16 KiB, 16 workers | `rate_limit` |
+| `noisy` | 5 ms latency, 5 % random 5xx unrelated to the load | reads of 64 × 16 KiB, 8 workers | `errors` |
+| `hang` | 20 ms latency, one GET in 50 stalls 2.5 s halfway through its body | reads of 64 × 64 KiB, 16 workers | `hung_requests` |
+| `uplink` | 5 ms latency, every upload stream is read at 32 MiB/s | large-objects, 4 workers | `slow_multipart` |
+| `dial` | 5 ms latency, every new connection waits 20 ms before its handshake | reads of 64 × 16 KiB, 4 workers, `http.keep_alive = false` | `cold_connections` |
+| `churn` | as `dial`, and every connection closes after one response (HTTP/1.1 only) | reads of 64 × 16 KiB, 4 workers | `cold_connections` |
+| `listing` | 5 ms latency, every list page 25 ms more | listings of 4 partitions of 128 keys, 4 workers, `list.limit = 16` | `metadata_cost` |
+
+A default operator value (`dial`, `listing`) applies to the bare `lab://SCENARIO` URL only, and
+`--set` overrides it.
 
 | Flag | Meaning |
 |---|---|

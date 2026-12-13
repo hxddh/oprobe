@@ -38,10 +38,10 @@ pub fn quantiles(h: &Histogram<u64>) -> Quantiles {
     Quantiles {
         count: h.len(),
         mean: h.mean() / 1000.0,
-        p50: ms(h.value_at_quantile(0.50)),
-        p90: ms(h.value_at_quantile(0.90)),
-        p99: ms(h.value_at_quantile(0.99)),
-        p999: ms(h.value_at_quantile(0.999)),
+        p50: ms(crate::quantile::of_histogram(h, 0.50)),
+        p90: ms(crate::quantile::of_histogram(h, 0.90)),
+        p99: ms(crate::quantile::of_histogram(h, 0.99)),
+        p999: ms(crate::quantile::of_histogram(h, 0.999)),
         max: ms(h.max()),
     }
 }
@@ -380,10 +380,10 @@ impl Bucket {
             return [0; 5];
         }
         [
-            h.value_at_quantile(0.5),
-            h.value_at_quantile(0.9),
-            h.value_at_quantile(0.99),
-            h.value_at_quantile(0.999),
+            crate::quantile::of_histogram(h, 0.5),
+            crate::quantile::of_histogram(h, 0.9),
+            crate::quantile::of_histogram(h, 0.99),
+            crate::quantile::of_histogram(h, 0.999),
             h.max(),
         ]
     }
@@ -1919,7 +1919,7 @@ impl Recorder {
         if a.all_latency.is_empty() {
             0
         } else {
-            a.all_latency.value_at_quantile(0.90)
+            crate::quantile::of_histogram(&a.all_latency, 0.90)
         }
     }
 
@@ -2209,7 +2209,6 @@ impl Recorder {
                 o
             }),
             interrupted: false,
-            effective_knobs: EffectiveKnobs::default(),
             timeline,
             slow_ops: a.slow.clone(),
             self_obs: None,
@@ -3000,6 +2999,26 @@ mod tests {
         assert!((h.max_ms - 10.0).abs() < 0.05);
         let back: Snapshot = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(back.latency_histogram, s.latency_histogram);
+    }
+
+    /// 11.0 D5: the histogram's quantile is the nearest rank of oprobe's other paths. 0.07 of
+    /// 100 operations is the 7th (`0.07 × 100 = 7.000000000000001` read the 8th), and the
+    /// recorder's own histograms read the same rank.
+    #[test]
+    fn the_latency_histogram_reads_the_nearest_rank() {
+        let h = LatencyHistogram::from_counts((1..=100u64).map(|i| (i * 1000, 1)));
+        let at = h.quantile_ms(0.07).unwrap();
+        let bin = h.upper_ms.iter().position(|u| *u >= at).unwrap();
+        assert!(
+            h.lower_ms[bin] <= 7.0 && 7.0 < h.upper_ms[bin],
+            "{at} is not the bin of the 7th: {h:?}"
+        );
+        let mut hdr = hist();
+        for i in 1..=100u64 {
+            rec(&mut hdr, i * 10);
+        }
+        let q = quantiles(&hdr);
+        assert_eq!((q.p50, q.p90, q.p99, q.max), (0.5, 0.9, 0.99, 1.0));
     }
 
     #[test]

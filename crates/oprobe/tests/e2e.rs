@@ -28,11 +28,22 @@ fn oprobe_cmd() -> Command {
 
 /// Build the Report v3 of a measured window (no trace rows).
 fn build(prof: &Profile, s: Snapshot, c: oprobe::engine::CleanupSummary) -> Report {
+    build_with(prof, s, c, Default::default())
+}
+
+/// [`build`], with what OpenDAL did with the knobs.
+fn build_with(
+    prof: &Profile,
+    s: Snapshot,
+    c: oprobe::engine::CleanupSummary,
+    effective: oprobe::model::EffectiveKnobs,
+) -> Report {
     oprobe::model::build_report(oprobe::model::ReportInput {
         run_id: &oprobe::model::RunId::new(),
         target_name: None,
         profile: prof,
         knobs: &oprobe::config::Knobs::of(prof),
+        effective,
         snapshot: s,
         trace: Default::default(),
         cleanup: c,
@@ -484,30 +495,6 @@ async fn report_roundtrips_through_json() {
     v["schema"] = "oprobe.report/6".into();
     std::fs::write(&path, v.to_string()).unwrap();
     assert!(oprobe::report::load_json(&path).is_err());
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn kept_data_is_swept_by_cleanup() {
-    let lab = lab(LabConfig::default()).await;
-    let mut p = lab.profile("bkt");
-    small(&mut p, Preset::SmallFiles);
-    p.workload.cleanup = false;
-    let (_, c, prof) = run_once(p, 300).await;
-    assert!(!c.enabled);
-    assert!(lab.stored_object_count() > 0);
-    let t = prof.operator.target().unwrap();
-    let base = oprobe::engine::operator::base_operator(&t).unwrap();
-    let admin = oprobe::engine::operator::admin_operator(&base, &t).unwrap();
-    let dry = oprobe::engine::cleanup::sweep(&admin, Duration::ZERO, false, true)
-        .await
-        .unwrap();
-    assert_eq!(dry.len(), 1);
-    assert!(lab.stored_object_count() > 0, "dry run deletes nothing");
-    let done = oprobe::engine::cleanup::sweep(&admin, Duration::ZERO, false, false)
-        .await
-        .unwrap();
-    assert!(done[0].deleted);
-    assert_eq!(lab.stored_object_count(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1146,8 +1133,17 @@ async fn effective_write_chunk_is_reported() {
     p.operator.write.chunk = Some(ByteSize::mib(1));
     p.operator.read.chunk = Some(ByteSize::mib(1));
     p.workload.concurrency = 2;
-    let (s, c, prof) = run_once(p, 400).await;
-    let e = &s.effective_knobs;
+    let session = Session::open(p, Cancel::new(), quiet())
+        .await
+        .expect("session opens");
+    let knobs = oprobe::config::Knobs::of(&session.profile);
+    let e = session.effective_knobs(&knobs);
+    let s = session
+        .run(&knobs, &opts(400), None)
+        .await
+        .expect("run succeeds");
+    let c = session.close().await;
+    let prof = session.profile.clone();
     assert_eq!(e.requested_chunk_size, ByteSize::mib(1).0);
     assert_eq!(e.write_chunk_size, ByteSize::mib(5).0);
     assert_eq!(e.service_min_part_size, Some(ByteSize::mib(5).0));
@@ -1155,7 +1151,7 @@ async fn effective_write_chunk_is_reported() {
     let parts = api(&s, Api::UploadPart).count as f64;
     let writes = s.verbs.iter().map(|v| v.count).sum::<u64>() as f64;
     assert!(parts / writes <= 2.5, "{parts} parts for {writes} writes");
-    let r = build(&prof, s, c);
+    let r = build_with(&prof, s, c, e);
     assert_eq!(r.effective_write.write_chunk_size, ByteSize::mib(5).0);
     assert_eq!(r.effective_write.requested_chunk_size, ByteSize::mib(1).0);
     assert!(

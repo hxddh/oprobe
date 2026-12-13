@@ -2,13 +2,12 @@
 //!
 //! [`super::limits::fit`] fits the limit models side by side and selects one by penalised
 //! likelihood; this module holds their shape and the helpers advice reads them with
-//! ([`selected`], [`asserted`]). A remembered in-flight ceiling (`source: history`) becomes an
-//! [`HypothesisKind::InflightLimit`] hypothesis ([`from_capacity`]).
+//! ([`selected`], [`asserted`]).
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::capacity::{Capacity, Confidence};
+use super::capacity::Confidence;
 
 /// The kind of limit a hypothesis asserts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -111,46 +110,6 @@ pub struct Hypothesis {
     pub selected: bool,
 }
 
-/// The 4.x estimate as hypotheses: its in-flight ceiling (selected), else "no limit".
-pub(crate) fn from_capacity(c: &Capacity) -> Vec<Hypothesis> {
-    match &c.inflight_ceiling {
-        Some(ceil) => {
-            let mut evidence = vec![format!(
-                "throttling starts between {} and {} requests in flight",
-                ceil.lo, ceil.hi
-            )];
-            if !c.confidence_reason.is_empty() {
-                evidence.push(c.confidence_reason.clone());
-            }
-            vec![Hypothesis {
-                kind: HypothesisKind::InflightLimit,
-                params: HypothesisParams {
-                    ceiling_inflight_count: Some(ceil.requests.round().max(0.0) as u64),
-                    requests_per_s: c.rate_ceiling_requests_per_s,
-                    ..Default::default()
-                },
-                log_likelihood: None,
-                bic: None,
-                evidence,
-                confidence: c.confidence,
-                explains_ratio: if c.observed.throttled_requests_count > 0 {
-                    1.0
-                } else {
-                    0.0
-                },
-                selected: true,
-            }]
-        }
-        None => vec![Hypothesis {
-            kind: HypothesisKind::None,
-            evidence: vec!["no limit was reached in this run".into()],
-            confidence: c.confidence,
-            selected: true,
-            ..Default::default()
-        }],
-    }
-}
-
 /// The selected hypothesis, if any.
 pub(crate) fn selected(hs: &[Hypothesis]) -> Option<&Hypothesis> {
     hs.iter().find(|h| h.selected)
@@ -160,29 +119,4 @@ pub(crate) fn selected(hs: &[Hypothesis]) -> Option<&Hypothesis> {
 /// is asserted below medium confidence (design v5 §4).
 pub(crate) fn asserted(hs: &[Hypothesis]) -> Option<&Hypothesis> {
     selected(hs).filter(|h| h.confidence >= Confidence::Medium)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::analysis::capacity::Ceiling;
-
-    #[test]
-    fn the_ceiling_becomes_one_selected_inflight_hypothesis() {
-        let mut c = Capacity::default();
-        let h = from_capacity(&c);
-        assert_eq!(h.len(), 1);
-        assert_eq!(h[0].kind, HypothesisKind::None);
-        c.inflight_ceiling = Some(Ceiling {
-            requests: 24.0,
-            lo: 24.0,
-            hi: 25.0,
-        });
-        c.observed.throttled_requests_count = 3;
-        let h = from_capacity(&c);
-        let s = selected(&h).unwrap();
-        assert_eq!(s.kind, HypothesisKind::InflightLimit);
-        assert_eq!(s.params.ceiling_inflight_count, Some(24));
-        assert_eq!(s.explains_ratio, 1.0);
-    }
 }

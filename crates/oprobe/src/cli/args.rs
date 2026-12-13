@@ -331,7 +331,9 @@ pub struct ShowArgs {
 
 #[derive(Args, Debug)]
 pub struct LabArgs {
-    /// The faults: demo, throttle, stragglers, bandwidth, flaky or ratelimit (default: none)
+    /// The faults: demo, throttle, stragglers, lossy, flaky, parquet, ratelimit, hotkey,
+    /// bandwidth, queueing, timevarying, noisy, hang, uplink, dial, churn or listing (default:
+    /// clean, none)
     #[arg(value_name = "SCENARIO", value_parser = parse::lab_scenario)]
     pub scenario: Option<String>,
     /// Address to listen on

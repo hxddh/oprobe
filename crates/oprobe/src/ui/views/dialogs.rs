@@ -68,10 +68,18 @@ fn modal_frame(s: Store, label: &'static str, content: View, closes: bool) -> im
                 .flex_1()
                 .items_center()
                 .justify_center()
+                .test_id("dialog-scrim")
+                // Black at 30 % in either mode (10.x used the foreground: a dark window grew
+                // lighter); none on macOS, whose sheets and dialogs do not dim the window.
                 .bg(move || -> AdaptiveColor {
-                    let mut c: Hsla = color(theme().foreground);
-                    c.a = 0.18;
-                    c.into()
+                    let a = if menus::mac() { 0.0 } else { 0.3 };
+                    Hsla {
+                        h: 0.0,
+                        s: 0.0,
+                        l: 0.0,
+                        a,
+                    }
+                    .into()
                 })
                 .child(
                     view()
@@ -173,6 +181,7 @@ fn buttons_reactive(
 }
 
 /// A labelled row of a form: the label in a fixed column, the control beside it.
+/// Its label wraps (two lines at most) rather than being cut at a large text size.
 fn form_row(label: &'static str, control: impl IntoElement) -> View {
     view()
         .flex_row()
@@ -184,10 +193,10 @@ fn form_row(label: &'static str, control: impl IntoElement) -> View {
                 .w(px(if kit::in_terminal() {
                     14.0 * 8.0
                 } else {
-                    104.0
+                    112.0 * font_scale().clamp(1.0, 1.5)
                 }))
                 .flex_shrink_0()
-                .child(caption(tr(label)).number_of_lines(1)),
+                .child(caption(tr(label)).number_of_lines(2)),
         )
         .child(view().flex_1().min_w(px(0.0)).child(control))
 }
@@ -213,7 +222,16 @@ fn popup_face(id: &'static str, value: impl Fn() -> SharedString + 'static) -> V
                 .flex_1()
                 .min_w(px(0.0)),
         )
-        .child((!kit::in_terminal()).then(|| small("▾")))
+        .child(crate::ui::icons::icon(
+            crate::ui::icons::Icon::ChevronDown,
+            12.0,
+            Some(|| theme().muted_foreground),
+        ))
+}
+
+/// A workload's name, as New Run lists it (its id is what the CLI's `--preset` takes).
+fn preset_name(id: &str) -> &'static str {
+    tr_dyn(&format!("preset.{id}")).unwrap_or("")
 }
 
 const POPUP_CLASS: &str = "bg-popover border border-border rounded-md shadow-lg p-1";
@@ -231,7 +249,7 @@ fn new_run(s: Store) -> View {
     // Return anywhere in the dialog presses its default button (a field takes its own).
     on_key("enter", move |_| s.submit_new_run());
     view()
-        .gap(px(14.0))
+        .gap(px(16.0))
         .test_id("new-run-dialog")
         .child(title(tr("dialog.new_run")))
         .child(form_row(
@@ -268,7 +286,7 @@ fn new_run(s: Store) -> View {
                 .items(
                     PRESETS
                         .iter()
-                        .map(|p| SelectItem::new(*p, *p))
+                        .map(|p| SelectItem::new(*p, preset_name(p)))
                         .collect::<Vec<_>>(),
                 )
                 .value(move || Some(SharedString::from(f.preset.get())))
@@ -281,40 +299,37 @@ fn new_run(s: Store) -> View {
                 .popup_class(POPUP_CLASS)
                 .item_class(ITEM_CLASS)
                 .trigger(popup_face("run-preset", move || {
-                    SharedString::from(f.preset.get())
+                    SharedString::from(preset_name(f.preset.get()))
                 }))
-                .w(px(200.0)),
+                .w(px(240.0)),
         ))
         .child(form_row(
             "runs.duration",
-            view()
-                .flex_row()
-                .items_center()
-                .gap_3()
-                .child(
-                    field(
-                        "run-duration",
-                        tr("runs.duration"),
-                        "10s",
-                        move || f.duration.get(),
-                        move |v| f.duration.set(v),
-                    )
-                    .on_submit(move |_: &str| s.submit_new_run())
-                    .w(px(80.0)),
-                )
-                .child(caption(tr("runs.concurrency")))
-                .child(
-                    field(
-                        "run-concurrency",
-                        tr("runs.concurrency"),
-                        "auto",
-                        move || f.concurrency.get(),
-                        move |v| f.concurrency.set(v),
-                    )
-                    .on_submit(move |_: &str| s.submit_new_run())
-                    .w(px(72.0)),
-                ),
+            field(
+                "run-duration",
+                tr("runs.duration"),
+                "10s",
+                move || f.duration.get(),
+                move |v| f.duration.set(v),
+            )
+            .on_submit(move |_: &str| s.submit_new_run())
+            .w(px(88.0)),
         ))
+        .child(
+            form_row(
+                "runs.concurrency",
+                field(
+                    "run-concurrency",
+                    tr("runs.concurrency"),
+                    "auto",
+                    move || f.concurrency.get(),
+                    move |v| f.concurrency.set(v),
+                )
+                .on_submit(move |_: &str| s.submit_new_run())
+                .w(px(88.0)),
+            )
+            .test_id("row-concurrency"),
+        )
         .child(form_row(
             "runs.existing",
             field(

@@ -52,6 +52,9 @@ pub struct Proved {
     pub trial_ids: Option<(String, String)>,
     /// The other metrics (shown, never decisive).
     pub secondary: Vec<Secondary>,
+    /// Every metric with its interval, for the forest plot (core's `charts::Forest`; `None`
+    /// when no pair was judged).
+    pub forest: Option<crate::report::charts::Forest>,
     /// The proven change as `PATH=VALUE` pairs (sized values included).
     pub change: Vec<String>,
     pub rust: String,
@@ -95,7 +98,9 @@ impl Proved {
                 .then(|| (a.run_id.clone(), b.run_id.clone()))
         });
         let max_pairs = p.planned_pairs();
+        let forest = crate::report::charts::Forest::of(&p);
         Self {
+            forest,
             prove_id: p.prove_id,
             run_id: p.run_id,
             objective: p.objective,
@@ -146,19 +151,10 @@ impl Secondary {
 
     /// The metric's name in the app's language.
     pub fn label(&self) -> String {
-        let key = match self.metric.as_str() {
-            "p99_ms" => "metric.p99",
-            "goodput_ops_per_s" => "metric.goodput",
-            "throttled_request_ratio" => "metric.throttled",
-            "error_ratio" => "metric.errors",
-            "requests_per_op" => "metric.requests_per_op",
-            "backend_bytes_per_logical_byte" => "metric.bytes_moved",
-            other => return other.to_owned(),
-        };
-        super::i18n::tr(key).to_owned()
+        metric_label(&self.metric)
     }
 
-    /// `p99 −12.0 %`, `Throttled +0.500 pp`.
+    /// `p99 −12.0%`, `Throttled +0.500 pp`.
     pub fn text(&self) -> String {
         let v = if self.points {
             super::fmt::points(self.change)
@@ -167,6 +163,20 @@ impl Secondary {
         };
         format!("{} {v}", self.label())
     }
+}
+
+/// A prove metric's name in the app's language (`p99_ms` → `p99`).
+pub fn metric_label(metric: &str) -> String {
+    let key = match metric {
+        "p99_ms" => "metric.p99",
+        "goodput_ops_per_s" => "metric.goodput",
+        "throttled_request_ratio" => "metric.throttled",
+        "error_ratio" => "metric.errors",
+        "requests_per_op" => "metric.requests_per_op",
+        "backend_bytes_per_logical_byte" => "metric.bytes_moved",
+        other => return other.to_owned(),
+    };
+    super::i18n::tr(key).to_owned()
 }
 
 /// The secondary metrics on one line, captioned as not decisive (shares in percentage
@@ -560,7 +570,7 @@ mod tests {
         // Each test runs on its own thread: the language is per thread.
         super::super::i18n::set(super::super::i18n::Lang::En);
         let en = secondary_line(&s);
-        assert!(en.contains("p99 −12.0 %"), "{en}");
+        assert!(en.contains("p99 −12.0%"), "{en}");
         assert!(en.contains("Throttled +0.500 pp"), "{en}");
         assert!(en.contains("Errors −0.0200 pp"), "{en}");
         assert!(en.contains("percentage points"), "{en}");

@@ -5,8 +5,8 @@
 `.github/workflows/release.yml` builds and publishes a release when:
 
 - a commit lands on `main` whose `Cargo.toml` version has no `v<version>` tag yet (the workflow
-  tags it, in its last job, only once the tests and every build passed: a failed release leaves
-  no tag, and the same version can be merged again);
+  tags it, in its last job, only once CI passed on that commit and every build passed: a failed
+  release leaves no tag, and the same version can be merged again);
 - a `v*` tag is pushed by hand;
 - the workflow is run manually (optionally naming an existing tag to rebuild).
 
@@ -17,14 +17,17 @@
    `README.md`, `README.zh-CN.md` and `docs/embedding.md` at the new tag (a docs test checks).
 2. Title and date the section at the top of `CHANGELOG.md` (`## Unreleased` becomes
    `## vX.Y.Z — <date>`): it becomes the release notes.
-3. Refresh generated files if anything changed: `OPROBE_BLESS=1 cargo test --test cli` (schemas)
-   and `OPROBE_BLESS=1 cargo test --test docs` (`llms-full.txt`).
+3. Refresh generated files: `OPROBE_BLESS=1 cargo test --test cli` (schemas: always, since
+   each `$id` names the version's tag) and `OPROBE_BLESS=1 cargo test --test docs`
+   (`llms-full.txt`).
 4. Check locally: `cargo package -p oprobe-trace` and
    `cargo bench -p oprobe-trace --bench overhead -- --quick`.
-5. Merge. The workflow tests, builds every platform (the app build and the CLI-only build of each
+5. Merge. The workflow waits for CI's run on the merged commit and stops unless every CI job
+   passed (`.github/scripts/ci-gate.sh`; CI's own release builds are not waited for). It then
+   builds every platform (the app build and the CLI-only build of each
    target), writes `latest.json`, attests every asset and publishes the GitHub release; then
-   `oprobe-trace` goes to crates.io when `CARGO_REGISTRY_TOKEN` is set (without it the publish
-   steps show as skipped, with a warning and a line in the run summary saying nothing was
+   `oprobe-trace` goes to crates.io when `CARGO_REGISTRY_TOKEN` is set (without it the
+   crates-io job fails, after the GitHub release is out, and the run summary says nothing was
    published). No package manager is updated: the release assets and the
    install scripts are the only channel of the binary.
 
@@ -32,7 +35,7 @@
 
 | Crate | Published | Promise |
 |---|---|---|
-| `oprobe-trace` | yes, when the release has `CARGO_REGISTRY_TOKEN` | semver for the documented API; an `oprobe.trace/10` file is read by the version that wrote it, with no promise across versions |
+| `oprobe-trace` | yes, when the release has `CARGO_REGISTRY_TOKEN` | semver for the documented API; an `oprobe.trace/11` file is read by the oprobe of its major and of the next one |
 | `oprobe-core` | no (`publish = false`) | none: internal, documented as such |
 | `oprobe` | no (`publish = false`): release assets, or `cargo install --git` | the CLI and the JSON output are stable across 10.x; `.oprobe` / `.prove.json` files are read by the version that wrote them, with no promise across versions |
 

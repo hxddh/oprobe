@@ -33,6 +33,8 @@ and proves that change with an interleaved A/B test on the objective you care ab
    (A B A B …), sizes the remedy where it has a size, and decides on the finding's objective (p99
    for throttling, goodput otherwise; or yours). When the change is better, the result is a
    **proven layer diff** you can copy; otherwise it says the change is not proven.
+   `oprobe run … --prove` does all three in one command, and in a terminal a run with a provable
+   finding asks "prove it now? [Y/n]".
 
 ## Start in 60 seconds
 
@@ -42,6 +44,7 @@ curl -fsSL https://github.com/hxddh/oprobe/releases/latest/download/install.sh |
 
 oprobe demo                      # profile a misbehaving S3 lab on your laptop: no account needed
 oprobe prove last                # A/B-test the remedy of the top finding (about a minute)
+oprobe run lab://throttle --prove   # or profile and prove in one command
 oprobe                           # the app: runs, profile, operator, compare
 ```
 
@@ -64,7 +67,7 @@ each with its remedy as an `op.toml` path, and the next command:
         one had started its body
       next: oprobe prove 20261130-102347-bb72 tail_stragglers
   1001.7 ops/s · 56.4 MiB/s · p50 9.71ms · p99 261ms · errors 0.00%
-  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v10.1.0/docs/concepts.md#glossary
+  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v11.0.0/docs/concepts.md#glossary
 ```
 
 `prove last` runs trials of the current operator (A) and of the remedy (B), interleaved, and ends
@@ -137,6 +140,7 @@ operators renders as Rust and as TOML. [The reference →](docs/operator.md)
 | `errors` | requests cut by the operator's own timeout | `layers.timeout.io` (or `layers.timeout.op`) |
 | `errors` | transient failures no retry recovered | `layers.retry`, or `layers.retry.max_times` |
 | `errors` | other failures that reached the application | none: fix their cause (`show RUN --by api`) |
+| `invalid_run` | nothing completed, most operations failed, or the window was shorter than the warmup | none: fix the run (credentials, endpoint, a longer `-d`); performance findings are withheld |
 
 `run` names the remedy; only `prove` puts a number on it.
 
@@ -146,7 +150,7 @@ Add one layer to your own operator and save a profile the workbench opens like a
 
 ```toml
 [dependencies]
-oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v10.1.0" }   # not on crates.io yet
+oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v11.0.0" }   # not on crates.io yet
 ```
 
 ```rust
@@ -194,7 +198,7 @@ oprobe prove last --with layers.retry.max_times=5 --max-duration 5m -o json > pr
 | macOS / Linux | `curl -fsSL https://github.com/hxddh/oprobe/releases/latest/download/install.sh \| sh` (`-s -- --cli` for the CLI without the app) |
 | Windows | `irm https://github.com/hxddh/oprobe/releases/latest/download/install.ps1 \| iex` or the `.msi` |
 | Debian / Ubuntu, Fedora / RHEL | `.deb` / `.rpm` from the release page |
-| Rust (from source) | `cargo install --locked --git https://github.com/hxddh/oprobe --tag v10.1.0 oprobe` (`--no-default-features --features cli` for the CLI only, `--features gui` for native windows on Linux) |
+| Rust (from source) | `cargo install --locked --git https://github.com/hxddh/oprobe --tag v11.0.0 oprobe` (`--no-default-features --features cli` for the CLI only, `--features gui` for native windows on Linux) |
 
 The macOS and Windows packages are **not code-signed**: the first open needs one confirmation
 ([how](docs/install.md#first-open-of-unsigned-packages)). Every asset has a SHA-256 in `SHA256SUMS`
@@ -248,7 +252,7 @@ with 16 workers for 8 seconds:
         one had started its body
       next: oprobe prove 20261130-102347-bb72 tail_stragglers
   1001.7 ops/s · 56.4 MiB/s · p50 9.71ms · p99 261ms · errors 0.00%
-  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v10.1.0/docs/concepts.md#glossary
+  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v11.0.0/docs/concepts.md#glossary
 ```
 
 The brief that `run` prints has three parts:
@@ -269,6 +273,9 @@ groups the requests by stage, and `oprobe show --list` lists the history.
 ```bash
 oprobe prove last
 ```
+
+(`oprobe run lab://demo --prove` does steps 1 and 3 in one command; in a terminal, a run with a
+provable finding also asks "prove it now? [Y/n]".)
 
 `prove` takes the run's operator (A) and the same operator with the top finding's remedy (B);
 `oprobe prove last FINDING` proves another finding's. For a remedy with a size, such as a
@@ -527,7 +534,8 @@ large a limit should be or how much it would help; claiming so would be a guess.
 
 ## Prove
 
-`oprobe prove RUN [FINDING]` is the only source of numbers:
+`oprobe prove RUN [FINDING]` is the only source of numbers (`oprobe run … --prove` runs it right
+after the run, on its first provable finding):
 
 1. **Choose the change**: the finding's remedy (the top finding by default), or `--with PATH=VALUE`.
 2. **Size it**: when the remedy has a size (a limit, a chunk), short trials over that one value
@@ -810,11 +818,13 @@ takes the same paths. The paths: `url`, `options.KEY`, `layers.NAME` (`on`/`off`
 `http.insecure`. `none` removes an optional value, except for `http.proxy`, where it means no proxy
 (`unset` goes back to the environment's).
 
-`--set` also takes the workload's keys, the ones without a flag of their own included:
-`concurrency`, `preset`, `duration`, `warmup` (e.g. `--set warmup=2s`; unset, it is 2 s or half the
-window, whichever is shorter), `max_ops`, `rate`,
-`arrivals`, `shape`, `access`, `objects`, `object_size`, `partitions`, `existing`, `persist`,
-`verify`, `cleanup`, `seed` and `mix`; and the run's `label`. There are no limits to set: the
+`--set` also takes the workload's keys that have no flag of their own: `warmup` (e.g.
+`--set warmup=2s`; unset, it is 2 s or half the window, whichever is shorter), `max_ops`,
+`arrivals`, `shape`, `access`, `partitions`, `persist`, `verify`, `cleanup` and `mix`; and the
+run's `label`. A setting has one spelling: the ones with a flag (`-c`, `-d`, `--objects`,
+`--object-size`, `--rate`, `--seed`, `--preset`, `--existing`) are refused by `--set`, and so are
+the 5.x short names of operator paths (`retries`, `tail_cut`, `max_inflight`, …), each with a hint
+naming the spelling to use. There are no limits to set: the
 findings judge a run, an open loop that stalled fails its checks by itself (see
 [reading the profile](reading-the-profile.md#how-it-is-measured)), and `prove --max-throttle`
 bounds the throttling a sized change may cause.
@@ -956,7 +966,7 @@ suggested; "short of the proof by N points" otherwise. `-o json`: the run's `ver
 | `--rate OPS` | open-loop arrival rate (operations per second, 0.001 to 1 000 000); latency counts from the intended start |
 | `--existing PREFIX` | profile the objects already under `PREFIX`; writes nothing (implies `--read-only`) |
 | `--seed N` | seed of the workload's random choices |
-| `--set PATH=VALUE` | change one value of the operator or the workload, repeatable (`--set layers.retry.max_times=5`, `--set read.gap=1MiB`, `--set layers.cache=off`; [paths](operator.md#--set)) |
+| `--set PATH=VALUE` | change one value of the operator or the workload, repeatable (`--set layers.retry.max_times=5`, `--set read.gap=1MiB`, `--set layers.cache=off`; [paths](operator.md#--set)). A workload setting with a flag (`-c`, `-d`, `--objects`, `--object-size`, `--rate`, `--seed`, `--preset`, `--existing`) is given by its flag only |
 
 **Safety**
 
@@ -1000,8 +1010,8 @@ operator and the changed one run interleaved until a sequential test decides on 
 the budget ends. One sentence leads, in plain words: the change, the objective from A to B, the
 other metric and how sure ("Set `layers.concurrent_limit.http = 8`: p99 ≥ 252ms → 64.0ms, goodput
 unchanged, high confidence."), or why the operator stays as it is. `--detail` adds the statistics
-after it: the verdict with its 95 % interval, the pairs and the noise, the sizing, the secondary
-metrics and every note (`oprobe show PROVE_ID` prints them too). Then, when the change is proven
+after it: the verdict with its 95 % interval, the pairs and the noise, the sizing, every metric's
+change as a forest row (`├──●──┤` over its interval, `┊` no change, `░` the noise) and every note (`oprobe show PROVE_ID` prints them too). Then, when the change is proven
 (`improved`, `trade_off`), the layer diff (Rust and TOML); otherwise `change not proven: …` and no
 code to paste (the JSON keeps the diff). For agents, the JSON carries the lead as `lead` and the
 change typed as `settings` (`[{"path": "layers.concurrent_limit.http", "value": 8}]`: numbers
@@ -1067,9 +1077,9 @@ paired log ratios of the objective (B over A, pair by pair):
   pairs therefore needs clearer evidence at its early looks. `pairs_max_count` in the result is
   that plan.
 
-Shares, such as throttled requests, are compared with Newcombe's interval; the secondary
-metrics' intervals are plain 95 % intervals on each metric's own trial-to-trial spread, shown
-and never decisive. Besides the other latency metric, the throttled share and the error share,
+Shares, such as throttled requests, are compared with Newcombe's interval; each other secondary
+metric gets the objective's own sequential test on its pairs (`secondary[].interval`), so its
+row reads like the objective's. They are shown and never decisive. Besides the other latency metric, the throttled share and the error share,
 they show what the change costs: `requests_per_op` (a tail cut or a hedge sends more) and
 `backend_bytes_per_logical_byte` (a cache that fetches whole objects for small ranges moves
 more). After an early stop the estimate overstates the change on average (the
@@ -1178,8 +1188,32 @@ Serve a local S3-compatible lab with faults until Ctrl-C and print its endpoint 
 `schemas/lab.json`). Point any S3 client at it, or use `lab://SCENARIO` as an operator to start one
 inside a run.
 
-Scenarios (the same six as the app's): `demo`, `throttle`, `stragglers`, `bandwidth`, `flaky`,
-`ratelimit`. Without one, the lab has no faults.
+Without a scenario, the lab has no faults (`clean`). Each scenario has a default workload, used by
+`run lab://SCENARIO` when no flag says otherwise, and that workload shows the fault: a run finds
+the finding in the last column (a test runs each one). The app offers the first six.
+
+| Scenario | Faults | Default workload | Finding |
+|---|---|---|---|
+| `demo` | 8 ms latency, 2.5 % stragglers (+250 ms), 503 SlowDown above 40 concurrent requests | small-files, 64 × 64 KiB, 16 workers, 8 s | `tail_stragglers` |
+| `throttle` | 5 ms latency, 503 SlowDown above 8 concurrent requests | small-files, 64 workers | `throttling` |
+| `stragglers` | 5 ms latency, 3 % of requests wait 400 ms | the profile's | `tail_stragglers` |
+| `bandwidth` | 5 ms latency, all response bodies share 16 MiB/s | reads of 32 × 512 KiB, 8 workers | `bandwidth_cap` |
+| `flaky` | 5 ms latency, 4 % 500 InternalError, 2 % connection resets | the profile's | `errors` |
+| `ratelimit` | 12 ms latency, 503 SlowDown above 100 requests/s (token bucket, burst 30) | reads of 64 × 16 KiB, 16 workers | `rate_limit` |
+| `lossy` | 20 ms latency, responses capped at 4 MiB/s per stream | whole reads of 8 × 4 MiB, 4 workers, 2 s | `small_ranges` |
+| `parquet` | 8 ms latency, 503 SlowDown above 24 concurrent requests | the parquet preset, 6 workers | `small_ranges` |
+| `hotkey` | 5 ms latency, 503 SlowDown above 40 requests/s per key | zipf(1.2) reads of 64 × 16 KiB, 16 workers | `key_limit` |
+| `queueing` | an M/M/4 queue, 10 ms mean service time | reads of 64 × 16 KiB, 16 workers | none: latency grows with load, no limit to find |
+| `timevarying` | 5 ms latency, 503 SlowDown above 600 requests/s, 150 requests/s from 1.5 s on | reads of 64 × 16 KiB, 16 workers | `rate_limit` |
+| `noisy` | 5 ms latency, 5 % random 5xx unrelated to the load | reads of 64 × 16 KiB, 8 workers | `errors` |
+| `hang` | 20 ms latency, one GET in 50 stalls 2.5 s halfway through its body | reads of 64 × 64 KiB, 16 workers | `hung_requests` |
+| `uplink` | 5 ms latency, every upload stream is read at 32 MiB/s | large-objects, 4 workers | `slow_multipart` |
+| `dial` | 5 ms latency, every new connection waits 20 ms before its handshake | reads of 64 × 16 KiB, 4 workers, `http.keep_alive = false` | `cold_connections` |
+| `churn` | as `dial`, and every connection closes after one response (HTTP/1.1 only) | reads of 64 × 16 KiB, 4 workers | `cold_connections` |
+| `listing` | 5 ms latency, every list page 25 ms more | listings of 4 partitions of 128 keys, 4 workers, `list.limit = 16` | `metadata_cost` |
+
+A default operator value (`dial`, `listing`) applies to the bare `lab://SCENARIO` URL only, and
+`--set` overrides it.
 
 | Flag | Meaning |
 |---|---|
@@ -1249,7 +1283,7 @@ The app's Profile view shows the same sections with charts ([app](app.md)).
         peers, after a short retry backoff (TailCutLayer + RetryLayer::with_min_delay)
       next: oprobe prove 20261123-135409-4b57 tail_stragglers
   1733.6 ops/s · 97.6 MiB/s · p50 9.65ms · p99 261ms · errors 0.00%
-  full profile: oprobe show 20261123-135409-4b57 --detail · terms: https://github.com/hxddh/oprobe/blob/v10.1.0/docs/concepts.md#glossary
+  full profile: oprobe show 20261123-135409-4b57 --detail · terms: https://github.com/hxddh/oprobe/blob/v11.0.0/docs/concepts.md#glossary
 ```
 
 (`oprobe demo`; your numbers differ from run to run.)
@@ -1400,18 +1434,18 @@ Each operation's wall time is split exactly; an instant counts once even when re
 ## JSON
 
 `-o json` prints one document on stdout. `run` and `show` print the report
-(`"schema": "oprobe.report/10"`), `prove` the prove result (`"schema": "oprobe.prove/10"`),
+(`"schema": "oprobe.report/11"`), `prove` the prove result (`"schema": "oprobe.prove/11"`),
 `show --list` the run list. Numeric fields carry their unit in the name (`_ms`, `_bytes`,
 `_ratio`, `_count`), enums are `snake_case`, and fields are only ever added within 9.x. Errors are
 `{"type":"error","error":{"code","message","hint","retryable","docs"}}`.
 
 ## Files
 
-A stored run lives in `<data dir>/oprobe/runs/` as one `.oprobe` file (format `oprobe.run/10`: a
+A stored run lives in `<data dir>/oprobe/runs/` as one `.oprobe` file (format `oprobe.run/11`: a
 zstd stream of the header with the operator spec and workload, columnar segments of operation and
-request rows, the per-second timeline, and the report). `oprobe-trace` writes `oprobe.trace/10`
+request rows, the per-second timeline, and the report). `oprobe-trace` writes `oprobe.trace/11`
 files (one JSON document: the aggregates, service posture and sampled rows). `oprobe show FILE`
-and the app open both, as well as standalone `.prove.json` (`oprobe.prove/10`) files.
+and the app open both, as well as standalone `.prove.json` (`oprobe.prove/11`) files.
 
 A run file keeps every row up to `max_requests` rows (`[defaults]`, 1 000 000). Past that the
 rows are thinned, each kept row carrying the operations it stands for; failed and throttled
@@ -1444,12 +1478,12 @@ With `opendal-core` alone (no `opendal` facade), install an executor before buil
 
 ```toml
 [dependencies]
-oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v10.1.0" }
+oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v11.0.0" }
 ```
 
 `oprobe-trace` is not on crates.io yet: the git dependency above is the one that resolves today
 (pin the tag of the release you read this from). Once a release publishes it, the same version
-is `oprobe-trace = "9"`.
+is `oprobe-trace = "1"`.
 
 ```rust
 let (layer, handle) = oprobe_trace::layer(oprobe_trace::Config::default());
@@ -1741,18 +1775,20 @@ is lost in the noise.
 
 ## Stability
 
-Within 9.x the API documented on docs.rs is stable: changes are additive. A trace file is read
-by the oprobe of the version that wrote it; reading the files of another version is not
-promised. Public structs and enums are `#[non_exhaustive]`,
+oprobe-trace has its own version line from 1.0 (it followed oprobe's version through 10.x). Within
+a major version the API documented on docs.rs is stable: changes are additive. A trace file names
+its format, and oprobe reads its own and the one before: oprobe-trace 1.x writes
+`oprobe.trace/11`, and oprobe 11 opens those and the `oprobe.trace/10` files of oprobe-trace 10.x
+(a checked-in 10.1 trace is tested), and refuses older formats with a hint. Public structs and enums are `#[non_exhaustive]`,
 so read fields freely but build `Config` with its methods. The `__internal` feature exists for the
 oprobe binary and has no semver promise; do not enable it.
 
 ## The file
 
-`oprobe.trace/10` is one JSON document, readable without oprobe:
+`oprobe.trace/11` is one JSON document, readable without oprobe:
 
 ```text
-{ "format": "oprobe.trace/10", "oprobe_trace_version": "10.1.0", "created_at": "…",
+{ "format": "oprobe.trace/11", "oprobe_trace_version": "1.0.0", "created_at": "…",
   "service": { "scheme": "s3", "name": "my-bucket", "root": "/data/", "http_version": "auto", "keep_alive": true },
   "snapshot": { … }, "rows": { "ops": [ … ], "reqs": [ … ], "info": { … }, "sampling": { … } } }
 ```
@@ -1819,34 +1855,42 @@ The window works like other professional tools on your platform (design:
   - Click a run to show it. With ⌘ (macOS) or Ctrl held, a click adds or removes a run; with
     Shift held, it extends the selection.
   - The runs are one list for the keyboard (one Tab stop) and for screen readers (a list of
-    options, the selected ones said so): ↑ / ↓ move the selection, Shift+↑ / ↓ extend it,
-    Home / End go to the ends, typing a run's short id, operator or preset finds it, Return
-    opens it, and Delete (⌘⌫ on macOS) asks to delete the selection.
+    options, the selected ones said so, the row under the cursor read out as it moves): ↑ / ↓
+    move the selection, Shift+↑ / ↓ extend it, Home / End go to the ends, typing a run's short
+    id, operator or preset finds it, Return opens it, Shift+F10 or the Menu key opens its menu,
+    and Delete (⌘⌫ on macOS) asks to delete the selection. After a menu, an alert or a dialog
+    closes, the keyboard is back on the list. The operators' names are headings.
   - The selection looks like the platform's: filled with the accent on macOS (grey while the
     list or the window is not active), a subtle fill with an accent mark on Windows and Linux.
   - Two or more selected runs show **Compare**.
   - Secondary-click a run for its menu: Open, Compare With Selected, Prove…, Copy Run ID,
     Copy Command and Delete…. The row the menu acts on is outlined while it is open.
   - Drag the sidebar's edge to resize it. Its width, whether it shows, the page (Profile or
-    Operator) and, on macOS and Windows, the window's size and position are restored at the
-    next start.
+    Operator), the run selected last and the window are restored at the next start: on macOS
+    and Windows its size and position, on Linux its size and whether it was maximized.
   - On macOS it is drawn on the window's sidebar material, on Windows 11 on Mica; elsewhere it
     has its own colour.
+- **Title**: the window's title names the selected run and its operator (`ID — OPERATOR —
+  oprobe`), or the runs compared.
 - **Toolbar**: it sits in the title bar, at the platform's height. It holds the run's id and
   operator, the **Profile / Operator** switch, **New Run** (＋), and **Run Again** ▶, which
   becomes **Stop** ■ while a job runs. On Windows and Linux it also holds the main menu (⋯ or ☰),
-  which opens under its button: New Run…, Open Run File…, Show/Hide Sidebar, Full Screen,
+  which opens under its button: New Run…, Open Run File…, Show/Hide Sidebar, Enter (Exit) Full Screen,
   Preferences (Settings on Windows), the documentation, About oprobe, and Quit (Exit on
-  Windows).
+  Windows). F10 opens it from the keyboard and F1 opens the documentation.
 - **Menus**: on macOS the menu bar holds oprobe, File, Edit, Run, View, Window and Help. Every
-  item, the system's own (Undo, Quit, …) included, is in the app's language. On Windows and
+  item, the system's own (Undo, Quit, …) included, is in the app's language. Window is the
+  system's (it lists the open windows), File ▸ Close Window (⌘W) closes the window in front and
+  View ▸ Enter Full Screen says Exit Full Screen while the window is full screen. On Windows and
   Linux the same menus' shortcuts work under the hidden title bar. Shortcuts that a text field
   also uses (Delete, ⌘⌫) are left to the field while you type, and the menus' actions wait while
-  a dialog is open.
+  a dialog is open. Context menus show a symbol beside each item.
 - **New Run** (mod+N) is a dialog: the operator (a URL, an `op.toml`, a configured name) with a
   **Choose** pop-up that lists the lab's scenarios, the operators of your config file
   (`[operators.NAME]`), the `op.toml` files you ran before and **Choose op.toml…**; the workload
-  (a pop-up); the duration, concurrency and an optional read-only **Existing prefix**. The operator field has the focus when it opens,
+  (a pop-up of their names: Small files, Large objects, …); the duration, the concurrency (a row
+  of its own) and an optional read-only **Existing prefix**. The labels wrap rather than clip at
+  a large text size. The operator field has the focus when it opens,
   Return anywhere presses the default button and Escape cancels. A `lab://` run starts at once;
   a real target is **planned first**: **Review Plan** shows what the run will write, read and
   delete (and under which prefix), how long it takes and the budgets that stop it, and only then
@@ -1871,8 +1915,9 @@ The window works like other professional tools on your platform (design:
   applies at once. On macOS it is a window of its own; on Windows and Linux a preferences dialog
   with a close button; in a terminal a dialog.
 - **About oprobe**: the version and links (the system's About panel on macOS).
-- **Delete** asks first with the system's alert (Cancel is the default button). The runs go to
-  oprobe's trash (`<data>/trash/`), not away: **Undo** in the notice bar brings them back. Once
+- **Delete** asks first with the system's alert (Cancel is the default button), then selects the
+  run beside the deleted one. The runs go to oprobe's trash (`<data>/trash/`), not away: **Undo**
+  in the notice bar, or Edit ▸ **Undo Delete** (mod+Z), brings them back. Once
   the notice goes, the folder goes on to the system's trash where there is one; oprobe's trash
   is emptied after a week. `oprobe show --rm` in the CLI still deletes for good.
 - **Quitting** (⌘Q, Ctrl+Q, Exit, or the window's close button) while a run or a prove goes on
@@ -1893,18 +1938,26 @@ The window works like other professional tools on your platform (design:
   opens nothing.
 - **Run files**: open a `.oprobe`, `.prove.json`, report `.json` or `op.toml` file with File ▸ Open Run File… (the
   system's open dialog, filtered to those types), drop it on the window (the window is outlined
-  while a file is dragged over it), or double-click a `.oprobe` / `.json` file: `oprobe.app` (macOS), the `.msi`
+  while a file is dragged over it; a file that arrives as data, such as a mail attachment, is kept
+  under `<data>/received/` and opened from there, and a Windows share `file://server/share/…`
+  opens as `\\server\share\…`), or double-click a `.oprobe` / `.json` file: `oprobe.app` (macOS), the `.msi`
   (Windows) and the Linux desktop archive's `.desktop` entry and MIME type
   (`application/x-oprobe-run`) register `.oprobe` files, and run `oprobe FILE`, which opens the
   file in the app. The archives and the `.deb` / `.rpm` register nothing. A run file opened from
   outside the store is listed in the sidebar beside the stored runs for the session, so it
   selects and compares like them: ⌘-click a production trace taken before a rollout and one
   taken after, or a trace and the run that reproduced it, for **Compare**.
-- **Progress**: a running job shows its progress on the Dock or taskbar icon. When it ends while
-  the window is in the background, a notification says so and the Dock icon or taskbar button
-  asks for attention.
-- **Accessibility**: messages in the notice bar are read out by screen readers; control heights
-  grow with the system's text size; the dialogs appear without a fade when reduced motion is on.
+- **Progress**: a running job shows its progress on the Dock or taskbar icon. The first run or
+  prove asks the system for leave to notify. When a job ends while the window is in the
+  background, a notification says so, the Dock icon or taskbar button asks for attention, and
+  the app's badge counts the jobs that ended unseen until the window comes back to the front.
+  Click the notification to open its run.
+- **Loading**: a run or a comparison that takes longer than 150 ms to read keeps the page you
+  were on, dimmed, with a progress indicator; a quick one just shows.
+- **Accessibility**: messages in the notice bar are read out by screen readers; sections are
+  headings, the toolbar is a toolbar, the comparison and the per-operation numbers are tables, and
+  meters and the job's status are progress bars; control heights (32 pt on Windows, 34 pt on
+  Linux) grow with the system's text size; the dimming behind a dialog is black (none on macOS); the dialogs appear without a fade when reduced motion is on.
 
 **Profile.** One run, from the verdict down to the raw numbers:
 
@@ -2009,7 +2062,7 @@ Each finding carries the evidence it rests on:
 | `errors` | failed operations per second |
 
 **Operator.** The run's layer stack beside each finding's remedy. A finding's **Prove** (and
-**Prove this remedy** in Profile) proves that finding as its `next` command (`oprobe prove RUN CODE`, with its objective) does: prove
+**Prove this remedy** in Profile; the CLI's `oprobe run … --prove` does the same right after a run) proves that finding as its `next` command (`oprobe prove RUN CODE`, with its objective) does: prove
 sizes the remedy from the run (a limit from the fitted throttling limit, say) and then proves
 it. Toggle a layer or change a value (a limit, a chunk size) yourself and **Prove** proves your
 change with the values you set. The trials stream in live and their A/B pairs are drawn as they
@@ -2070,7 +2123,8 @@ is the baseline the others are measured against.
 ## Language
 
 The app speaks **简体中文** and **English**. It follows the system locale (a `zh` locale selects
-Chinese) and a setting in the app overrides it. In Chinese, the headline names the run's findings
+Simplified Chinese, Traditional Chinese locales included: `zh-Hant`, `zh-TW`, `zh-HK` and `zh-MO`
+read the Simplified catalog) and a setting in the app overrides it. In Chinese, the headline names the run's findings
 and each finding says what it means in Chinese before core's cause (whose numbers stay as
 measured). The CLI, the JSON output and the run files are English only.
 
@@ -2091,11 +2145,15 @@ measured). The CLI, the JSON output and the run files are English only.
 | ctrl+⌘+S (macOS), mod+shift+S | Show or hide the sidebar |
 | mod+shift+C | Copy the selected run IDs |
 | ⌘⌫ (macOS), Delete | Delete the selected runs (asks first; Undo brings them back) |
+| mod+Z | Undo the last delete (while its notice shows) |
+| Shift+F10, Menu | The menu of the run under the cursor |
 | ↑ ↓, Shift+↑ ↓, Home, End, letters | Move, extend and find in the sidebar's list |
 | mod+, | Settings |
 | F11 (Windows, Linux), ctrl+⌘+F (macOS) | Full screen |
 | Ctrl+Q (Linux), ⌘Q (macOS) | Quit (asks first while a job runs) |
-| F10 (terminal) | The main menu |
+| ⌘W (macOS) | Close the window in front |
+| F10 (Windows, Linux, terminal) | The main menu |
+| F1 (Windows, Linux) | The documentation |
 | Ctrl+C (terminal) | Quit (stops a job and cleans up first) |
 
 ## Without a display
@@ -2117,7 +2175,7 @@ JSON.
 | macOS, Linux (CLI only) | `curl -fsSL https://github.com/hxddh/oprobe/releases/latest/download/install.sh \| sh -s -- --cli` |
 | Windows | `irm https://github.com/hxddh/oprobe/releases/latest/download/install.ps1 \| iex`, or the `.msi` |
 | Debian, Ubuntu, Fedora, RHEL | the `.deb` / `.rpm` from the release page |
-| Rust ≥ 1.97 (from source) | `cargo install --locked --git https://github.com/hxddh/oprobe --tag v10.1.0 oprobe` |
+| Rust ≥ 1.97 (from source) | `cargo install --locked --git https://github.com/hxddh/oprobe --tag v11.0.0 oprobe` |
 
 Then try it with no account: `oprobe demo` ([getting started](getting-started.md)).
 
@@ -2206,9 +2264,9 @@ sudo dnf install ./oprobe-<ver>-1.x86_64.rpm
 ## From source
 
 ```bash
-cargo install --locked --git https://github.com/hxddh/oprobe --tag v10.1.0 oprobe                                         # the app in the terminal
-cargo install --locked --git https://github.com/hxddh/oprobe --tag v10.1.0 oprobe --features gui                          # plus native windows (Linux: libgtk-4-dev)
-cargo install --locked --git https://github.com/hxddh/oprobe --tag v10.1.0 oprobe --no-default-features --features cli    # the CLI only
+cargo install --locked --git https://github.com/hxddh/oprobe --tag v11.0.0 oprobe                                         # the app in the terminal
+cargo install --locked --git https://github.com/hxddh/oprobe --tag v11.0.0 oprobe --features gui                          # plus native windows (Linux: libgtk-4-dev)
+cargo install --locked --git https://github.com/hxddh/oprobe --tag v11.0.0 oprobe --no-default-features --features cli    # the CLI only
 ```
 
 oprobe is not on crates.io. To embed oprobe's instrumentation in your own program use

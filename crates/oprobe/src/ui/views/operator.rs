@@ -11,7 +11,7 @@ use std::rc::Rc;
 use nsh_base::theme;
 use nsh_core::prelude::*;
 
-use super::shell::{fill, page};
+use super::shell::{Pane, fill, idle, page, veiled};
 use crate::app::{ProveObjective, ProveVerdict};
 use crate::ui::chart::chart;
 use crate::ui::data::{self, Field, FieldKind, ProfileModel};
@@ -27,11 +27,21 @@ use crate::ui::store::{Store, store};
 
 pub fn operator() -> impl IntoElement {
     let s = store();
+    let pane = computed(move || {
+        Pane::of(
+            s.current.with(|c| c.is_some()),
+            s.loading.get(),
+            s.veil.get(),
+        )
+    });
     dynamic(move || {
-        let cur = s.current.get();
+        let (cur, pane) = (s.current.get(), pane.get());
         untracked(|| match cur {
-            None => empty(tr("operator.none"), tr("operator.none_hint")).into_element(),
-            Some(m) => page(content(s, m)).into_element(),
+            Some(m) => veiled(s, page(content(s, m))).into_element(),
+            None => idle(pane, || {
+                empty(tr("operator.none"), tr("operator.none_hint"))
+            })
+            .into_element(),
         })
     })
 }
@@ -601,7 +611,11 @@ fn prove_state(s: Store, st: crate::ui::jobs::State, p99: bool, has_file: bool) 
                         )))
                         .child(small(fill("operator.pairs_count", &[&p.pairs]))),
                 )
-                .child(small(crate::ui::jobs::secondary_line(&p.secondary)))
+                // C1: every metric with its interval; the line where there is none.
+                .child(match p.forest.clone().filter(|f| f.rows.len() > 1) {
+                    Some(f) => crate::ui::forest::forest(f),
+                    None => view().child(small(crate::ui::jobs::secondary_line(&p.secondary))),
+                })
                 // 9.9 O5: the whole tail of A and of B, pooled over their trials.
                 .child(
                     p.tails

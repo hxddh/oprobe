@@ -20,7 +20,7 @@ cargo build                                        # default features: app (nsh,
 cargo build --features gui                         # native windows (Linux needs libgtk-4-dev)
 cargo build --no-default-features --features cli   # the CLI-only build
 cargo test --workspace                             # unit + integration tests (or: cargo nextest run --workspace --all-targets)
-cargo test -p oprobe --test convergence            # prove against every lab fault (~2 min)
+cargo test -p oprobe --test convergence            # prove against every lab fault (~10 min)
 OPROBE_BLESS=1 cargo test -p oprobe --test cli     # regenerate schemas/*.json
 OPROBE_BLESS=1 cargo test -p oprobe --test docs    # regenerate llms-full.txt
 cargo bench -p oprobe-trace --bench overhead       # oprobe-trace overhead (budget 2 µs/op)
@@ -44,20 +44,20 @@ The workspace has three crates. Front ends call only `oprobe_core::app::App`.
 
 | Path | What |
 |---|---|
-| `crates/oprobe-trace/` | The published library: `layer(Config) -> (TraceLayer, Handle)`, `Handle::snapshot/save/save_and_reset` (`oprobe.trace/10` files; older traces are refused with a hint), `Handle::retry_notify`, the instrumented `HttpTransport`, the `Exporter` hook, OpenTelemetry metrics (feature `otel`). Internals are public only under the hidden `__internal` feature that oprobe-core enables. |
+| `crates/oprobe-trace/` | The published library: `layer(Config) -> (TraceLayer, Handle)`, `Handle::snapshot/save/save_and_reset` (`oprobe.trace/11` files; `/10` is read, older traces are refused with a hint), `Handle::retry_notify`, the instrumented `HttpTransport`, the `Exporter` hook, OpenTelemetry metrics (feature `otel`). Internals are public only under the hidden `__internal` feature that oprobe-core enables. |
 | `crates/oprobe-core/src/operator/` | `OperatorSpec` (`op.toml`, `oprobe.operator/6`). `build.rs` builds the layer stack; `diff.rs` renders a diff as Rust and TOML; `resolve.rs` resolves the OPERATOR argument. |
 | `crates/oprobe-core/src/app/` | The service layer: `plan`, `run` (1..n operators), `prove`, `show`, `list`, `rm`, `lab`. |
 | `crates/oprobe-core/src/engine/` | Sessions, datasets, the runner and its schedule, the six workload presets, cleanup. |
 | `crates/oprobe-core/src/analysis/` | Findings, each with a `remedy` (`findings.rs`); limit fitting (`limits.rs`); statistics and intervals (`stats.rs`); the finding catalog (`catalog.rs`). |
-| `crates/oprobe-core/src/model/` | Run ids, the report (`oprobe.report/10`), the run spec, the report builder. |
+| `crates/oprobe-core/src/model/` | Run ids, the report (`oprobe.report/11`), the run spec, the report builder. |
 | `crates/oprobe-core/src/report/` | `view.rs` (the one presentation model used by the CLI and the app) and the terminal renderer. |
-| `crates/oprobe-core/src/store/` | The config file, the run store (`runfile.rs`: `oprobe.run/10`), prove results (`oprobe.prove/10`) and their child trials. |
+| `crates/oprobe-core/src/store/` | The config file, the run store (`runfile.rs`: `oprobe.run/11`), prove results (`oprobe.prove/11`) and their child trials. |
 | `crates/oprobe-core/src/{guard,errors,events,output}.rs` | Safety rails; error classification (`ErrorCode`, exit codes); the event bus; output formats (`text`, `json`). |
 | `crates/oprobe-core/src/lab/` | The in-process S3-compatible fault-injection server. |
 | `crates/oprobe/src/cli/` | The clap tree (`args.rs`), presentation (`commands.rs`) and the schema registry (`schema.rs`). |
 | `crates/oprobe/src/launch.rs`, `src/ui/` | Bare `oprobe` opens the nsh app: a sidebar of runs, a toolbar in the title bar, menus (`ui/menus.rs`), and Profile, Operator or Compare for the selection (design: `docs/design/app-native.md`). Its zh/en catalog is `ui/i18n.rs`, and `ui/data.rs` is its one adapter onto core. |
 | `crates/oprobe/tests/` | Integration tests (they spawn the binary); `ui.rs` runs nsh headless. |
-| `schemas/` | Generated JSON Schemas, one per result type (12; v6.md §8 lists them). Do not edit them by hand. |
+| `schemas/` | Generated JSON Schemas, one per result type (11; v6.md §8 lists them). Do not edit them by hand. |
 
 ## Conventions
 

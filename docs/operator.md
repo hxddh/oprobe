@@ -185,11 +185,13 @@ takes the same paths. The paths: `url`, `options.KEY`, `layers.NAME` (`on`/`off`
 `http.insecure`. `none` removes an optional value, except for `http.proxy`, where it means no proxy
 (`unset` goes back to the environment's).
 
-`--set` also takes the workload's keys, the ones without a flag of their own included:
-`concurrency`, `preset`, `duration`, `warmup` (e.g. `--set warmup=2s`; unset, it is 2 s or half the
-window, whichever is shorter), `max_ops`, `rate`,
-`arrivals`, `shape`, `access`, `objects`, `object_size`, `partitions`, `existing`, `persist`,
-`verify`, `cleanup`, `seed` and `mix`; and the run's `label`. There are no limits to set: the
+`--set` also takes the workload's keys that have no flag of their own: `warmup` (e.g.
+`--set warmup=2s`; unset, it is 2 s or half the window, whichever is shorter), `max_ops`,
+`arrivals`, `shape`, `access`, `partitions`, `persist`, `verify`, `cleanup` and `mix`; and the
+run's `label`. A setting has one spelling: the ones with a flag (`-c`, `-d`, `--objects`,
+`--object-size`, `--rate`, `--seed`, `--preset`, `--existing`) are refused by `--set`, and so are
+the 5.x short names of operator paths (`retries`, `tail_cut`, `max_inflight`, …), each with a hint
+naming the spelling to use. There are no limits to set: the
 findings judge a run, an open loop that stalled fails its checks by itself (see
 [reading the profile](reading-the-profile.md#how-it-is-measured)), and `prove --max-throttle`
 bounds the throttling a sized change may cause.

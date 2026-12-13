@@ -10,7 +10,7 @@ use nsh_base::theme;
 use nsh_core::prelude::*;
 
 use super::profile::{stage_bar, verdict_badge};
-use super::shell::page;
+use super::shell::{Pane, idle, page, veiled};
 
 use crate::ui::chart::chart;
 use crate::ui::data::{self, ProfileModel};
@@ -22,24 +22,114 @@ use crate::ui::store::store;
 
 pub fn compare() -> impl IntoElement {
     let s = store();
+    let pane = computed(move || {
+        Pane::of(
+            s.compared.with(|ms| ms.len() >= 2),
+            s.loading.get(),
+            s.veil.get(),
+        )
+    });
     dynamic(move || {
-        let (ms, loading) = (s.compared.get(), s.loading.get());
+        let (ms, pane) = (s.compared.get(), pane.get());
         untracked(|| {
-            if loading && ms.len() < 2 {
-                empty(tr("app.loading"), "").into_element()
-            } else if ms.len() < 2 {
-                empty(tr("compare.none"), tr("compare.none_hint")).into_element()
+            if ms.len() < 2 {
+                idle(pane, || empty(tr("compare.none"), tr("compare.none_hint"))).into_element()
             } else {
-                page(
-                    view()
-                        .child(table(&ms))
-                        .child(overlays(&ms))
-                        .child(api_table(&ms)),
+                veiled(
+                    s,
+                    page(
+                        view()
+                            .child(table(&ms))
+                            .child(stage_changes(&ms))
+                            .child(overlays(&ms))
+                            .child(api_table(&ms)),
+                    ),
                 )
                 .into_element()
             }
         })
     })
+}
+
+/// Each run's change by stage against the first (C6), in time per operation: a bar to the
+/// left for less time, to the right for more, all on one scale.
+fn stage_changes(ms: &[Rc<ProfileModel>]) -> Option<View> {
+    use crate::report::charts::stage_changes as changes;
+    let runs: Vec<(String, Vec<crate::report::charts::StageChange>)> = ms[1..]
+        .iter()
+        .map(|m| (m.id.clone(), changes(&ms[0].stage_ms, &m.stage_ms)))
+        .filter(|(_, c)| !c.is_empty())
+        .collect();
+    let max = runs
+        .iter()
+        .flat_map(|(_, c)| c.iter().map(|x| x.change_ms().abs()))
+        .fold(0.0, f64::max);
+    if runs.is_empty() || max <= 0.0 {
+        return None;
+    }
+    let half: f32 = if crate::ui::kit::in_terminal() {
+        96.0
+    } else {
+        120.0
+    };
+    let bar_h = crate::ui::kit::bar_h(8.0);
+    let mut v = section(tr("compare.stage_change")).test_id("compare-stage-change");
+    for (id, c) in runs {
+        let mut block = view()
+            .gap(px(2.0))
+            .role(AccessibilityRole::Image)
+            .label(plots::stage_change_summary(&id, &c))
+            .child(small(id.clone()).number_of_lines(1));
+        for x in c {
+            let d = x.change_ms();
+            let w = ((d.abs() / max) as f32 * half).max(if d == 0.0 { 0.0 } else { 1.0 });
+            let tone = if d < 0.0 { "ok" } else { "warn" };
+            let bar = move || {
+                view()
+                    .w(px(w))
+                    .h(px(bar_h))
+                    .rounded(px(2.0))
+                    .bg(crate::ui::kit::token(tone))
+            };
+            let sign = if d < 0.0 { "−" } else { "+" };
+            block = block.child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        caption(
+                            crate::ui::i18n::tr_dyn(&format!("stage.{}", x.key))
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| x.key.clone()),
+                        )
+                        .w(px(HEAD))
+                        .number_of_lines(1),
+                    )
+                    .child(
+                        view()
+                            .w(px(half))
+                            .flex_row()
+                            .justify_end()
+                            .child((d < 0.0).then(bar)),
+                    )
+                    .child(
+                        view()
+                            .w(px(1.0))
+                            .h(px(bar_h + 4.0))
+                            .bg(move || theme().border),
+                    )
+                    .child(view().w(px(half)).flex_row().child((d > 0.0).then(bar)))
+                    .child(
+                        small(format!("{sign}{}", fmt::dur_ms(d.abs())))
+                            .tabular_nums()
+                            .number_of_lines(1),
+                    ),
+            );
+        }
+        v = v.child(block);
+    }
+    Some(v.child(small(tr("compare.stage_change_note"))))
 }
 
 /// Their goodput, p99 and requests over time and their latency tails, one line per run.
@@ -79,6 +169,8 @@ fn api_table(ms: &[Rc<ProfileModel>]) -> Option<View> {
         |v: f64, base: f64| -> Option<String> { (base > 0.0).then(|| fmt::delta(v / base - 1.0)) };
     let min_w = HEAD + ms.len() as f32 * (COL + 8.0);
     let mut inner = view()
+        .role(AccessibilityRole::Table)
+        .label(tr("compare.apis"))
         .min_w(px(min_w))
         .child(row("").children(ms.iter().map(|m| cell(strong(m.id.clone())))));
     for a in &apis {
@@ -134,6 +226,7 @@ const HEAD: f32 = 120.0;
 
 fn cell(content: impl IntoElement) -> View {
     view()
+        .role(AccessibilityRole::Cell)
         .w(px(COL))
         .flex_shrink_0()
         .min_w(px(0.0))
@@ -142,6 +235,7 @@ fn cell(content: impl IntoElement) -> View {
 
 fn row(label: impl IntoReactive<SharedString>) -> View {
     view()
+        .role(AccessibilityRole::Row)
         .flex_row()
         .items_center()
         .gap_2()
@@ -189,6 +283,8 @@ fn table(ms: &[Rc<ProfileModel>]) -> View {
     let first = plain[0].operator.clone();
     let min_w = HEAD + ms.len() as f32 * (COL + 8.0);
     let mut inner = view()
+        .role(AccessibilityRole::Table)
+        .label(tr("compare.title"))
         .min_w(px(min_w))
         .child(row("").children(ms.iter().enumerate().map(|(i, m)| {
             let tok = plots::SERIES[i % plots::SERIES.len()];

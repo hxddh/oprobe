@@ -405,13 +405,18 @@ pub(crate) fn tail_split_of(
     if ops.is_empty() {
         return Vec::new();
     }
-    ops.sort_by_key(|o| std::cmp::Reverse(o.latency_us));
+    // The slowest 1 % (at least 5): selected, not sorted (a big run's sort was most of this).
     let n = (ops.len() / 100).max(5).min(ops.len());
-    let slow: HashMap<u64, &crate::model::OpRow> = ops[..n].iter().map(|o| (o.op_id, *o)).collect();
+    let slowest = |o: &&crate::model::OpRow| (std::cmp::Reverse(o.latency_us), o.op_id);
+    if n < ops.len() {
+        ops.select_nth_unstable_by_key(n - 1, slowest);
+    }
+    let slow: crate::util::IdMap<&crate::model::OpRow> =
+        ops[..n].iter().map(|o| (o.op_id, *o)).collect();
     // The stages a request is on the network in (the wait before it and the consumer's stall
     // after it are the operation's queue and client time).
     const NETWORK: [Stage; 4] = [Stage::Connect, Stage::Send, Stage::Ttfb, Stage::Body];
-    let mut network: HashMap<u64, [f64; 4]> = HashMap::new();
+    let mut network: crate::util::IdMap<[f64; 4]> = Default::default();
     for q in run.reqs.iter().filter(|q| slow.contains_key(&q.op_id)) {
         let e = network.entry(q.op_id).or_default();
         for (sum, stage) in e.iter_mut().zip(NETWORK) {
@@ -499,6 +504,7 @@ fn halves_agree(c: &Ctx, kind: HypothesisKind) -> bool {
     let inputs = capacity::FitInputs {
         client_cpu_busy_ratio: Some(client_busy_ratio(c.r)),
         client_saturated: c.r.self_stats.client_saturated,
+        sched_lag_p99_us: c.r.self_stats.sched_lag_p99_ms.map(|ms| ms * 1e3),
     };
     [(0, half), (half, end)].iter().all(|(a, b)| {
         let hs = capacity::fit(
@@ -1533,6 +1539,14 @@ fn hung_requests(c: &Ctx, capped: Option<Direction>) -> Option<Finding> {
     })
 }
 
+/// The per-stream rate past which one stream is at link speed (1 GiB/s, a 10 Gb/s link):
+/// splitting a read that already streams this fast frees nothing.
+const LINK_STREAM_BYTES_PER_S: f64 = 1024.0 * 1024.0 * 1024.0;
+
+/// The slope of ln rate on ln streams at or below which streams share one resource: halfway
+/// from a stream that keeps its rate (0) to one that gets the cap over the streams (−1).
+const SHARED_STREAM_SLOPE: f64 = -0.5;
+
 fn small_ranges(c: &Ctx, have_cap: bool) -> Option<Finding> {
     if !c.reads() {
         return None;
@@ -1666,6 +1680,18 @@ fn small_ranges(c: &Ctx, have_cap: bool) -> Option<Finding> {
             .collect();
         rates.sort_by(f64::total_cmp);
         let per_stream = super::stats::median(&rates);
+        // A stream already at link speed has nothing to gain from splitting (W1, 11.0):
+        // `lab://uplink`'s loopback reads ran at ~2 GB/s per stream, and 10.1 proposed
+        // splitting them ahead of the lab's real fault, its uploads.
+        if per_stream >= LINK_STREAM_BYTES_PER_S {
+            return None;
+        }
+        // Nor does a stream whose rate falls as streams are added: the streams share a link,
+        // CPU or disk, and more of them only divide it (`lab://uplink` with every core busy:
+        // its loopback reads fell below link speed, and `small_ranges` ranked first).
+        if super::limits::download_stream_slope(&reads).is_some_and(|s| s <= SHARED_STREAM_SLOPE) {
+            return None;
+        }
         return Some(Finding {
             code: "small_ranges".into(),
             severity: Severity::Warning,
@@ -2140,6 +2166,17 @@ fn client_bound(c: &Ctx, growth: Option<&TtfbGrowth>) -> Option<Finding> {
             ),
             Some("undecided"),
         ),
+        // W4 (11.0): the scheduler lagged while the CPU had room. 10.1 said "the client
+        // process set the pace" next to "CPU 8 %": something on the client held its threads
+        // (another process, a blocking call), and its timestamps include that wait.
+        (None, _) if cpu < super::limits::CLIENT_BOUND_RATIO => (
+            format!(
+                "The client's runtime fell behind its own clock (scheduling lag p99 {}) while its CPU had room ({:.0} %): something on the client held its threads, so the latencies include the client's own wait.",
+                fmt_ms(lag),
+                cpu * 100.0
+            ),
+            None,
+        ),
         (None, _) => (
             "The client process, not the service, set the pace: its numbers understate the service."
                 .to_owned(),
@@ -2290,6 +2327,29 @@ pub(crate) fn derive(run: &Run) -> Vec<Finding> {
 /// workers already keep the service at its limit.
 pub(crate) fn proof_objective(code: &str) -> Option<&'static str> {
     matches!(code, "throttling" | "rate_limit").then_some("p99")
+}
+
+/// The findings worth a proof (W1, 11.0): those whose next command proves a remedy, in rank
+/// order, the low-confidence ones after the rest. A low-confidence finding is a lead, proved
+/// only when nothing better is offered: 10.1's `run --prove` took the first provable finding whatever its
+/// confidence, and on `lab://noisy` spent 12 pairs (71 s) proving a low-confidence
+/// `throttling` before the high-confidence `errors`. The rank (severity, then cost) decides
+/// among the rest: a short throttled run's high-confidence `cold_connections` does not go
+/// before its `throttling`. A short throttled run whose one finding is a low-confidence
+/// `throttling` still proves it: its own next step says so.
+pub(crate) fn proof_candidates(findings: &[Finding]) -> Vec<&Finding> {
+    let mut c: Vec<&Finding> = findings
+        .iter()
+        .filter(|f| {
+            f.remedy
+                .next
+                .as_deref()
+                .is_some_and(|n| n.starts_with("oprobe prove"))
+        })
+        .collect();
+    // Stable: the rank order holds within the leads and within the rest.
+    c.sort_by_key(|f| f.confidence == Confidence::Low);
+    c
 }
 
 /// The next command of a finding: `oprobe prove RUN CODE` (with the objective it is proved
@@ -2966,6 +3026,55 @@ pub(crate) mod tests {
         }
     }
 
+    /// W1 (11.0): the proof goes to the first provable finding in rank order that is not a
+    /// low-confidence lead.
+    #[test]
+    fn the_finding_to_prove_is_the_first_provable_one_leads_last() {
+        let f = |code: &str, c: Confidence, prove: bool| {
+            let mut f = Finding {
+                code: code.into(),
+                confidence: c,
+                ..Default::default()
+            };
+            f.remedy.next = Some(if prove {
+                format!("oprobe prove r {code}")
+            } else {
+                "oprobe show r --detail".into()
+            });
+            f
+        };
+        let fs = vec![
+            f("throttling", Confidence::Low, true),
+            f("key_limit", Confidence::High, false),
+            f("small_ranges", Confidence::Medium, true),
+            f("errors", Confidence::High, true),
+        ];
+        let c: Vec<&str> = proof_candidates(&fs)
+            .iter()
+            .map(|f| f.code.as_str())
+            .collect();
+        assert_eq!(c, ["small_ranges", "errors", "throttling"]);
+        // A lead alone is still proved: its next step says so.
+        assert_eq!(proof_candidates(&fs[..2])[0].code, "throttling");
+    }
+
+    /// W4 (11.0): a lagging scheduler with an idle CPU is not "the client process set the
+    /// pace" (10.1 printed that next to "CPU 8 %").
+    #[test]
+    fn a_lagging_scheduler_with_cpu_to_spare_says_so() {
+        let mut run = base();
+        run.report.self_stats.client_saturated = true;
+        run.report.self_stats.sched_lag_p99_ms = Some(5.8);
+        run.report.self_stats.cpu_ratio = Some(0.08);
+        let f = derive(&run);
+        let c = f
+            .iter()
+            .find(|x| x.code == "client_bound")
+            .expect("client_bound");
+        assert!(!c.cause.contains("set the pace"), "{}", c.cause);
+        assert!(c.cause.contains("scheduling lag p99"), "{}", c.cause);
+    }
+
     /// K2-1: `layers.throttle.burst` below the write size makes OpenDAL's ThrottleLayer
     /// refuse every write as `RateLimited` before a byte is sent. 9.2 dropped that class from
     /// `errors` and found no 429/503 for `throttling`: a run in which 30 % of the operations
@@ -3494,6 +3603,40 @@ pub(crate) mod tests {
         run.report.self_stats.sched_lag_p99_ms = Some(transfer_ms);
         let f = derive(&run);
         assert!(!f.iter().any(|x| x.code == "bandwidth_cap"), "{f:#?}");
+    }
+
+    /// 11.0 (`lab://uplink` with every core busy proposed `small_ranges` once in nine runs):
+    /// a stream whose rate falls as streams are added shares its link, so splitting a read
+    /// into more streams frees nothing, even when no `bandwidth_cap` was found. Reads whose
+    /// streams keep their rate as more run are split.
+    #[test]
+    fn large_reads_are_split_only_when_more_streams_keep_their_rate() {
+        let (reqs, ops) = crate::analysis::limits::tests::capped_link(false);
+        let split = |reqs: Vec<ReqRow>| {
+            let mut run = with_capacity(base(), reqs, ops.clone());
+            run.report.workload.mix = vec![crate::model::MixEntry {
+                weight: 1,
+                op: "read".into(),
+                ..Default::default()
+            }];
+            let c = Ctx {
+                run: &run,
+                r: &run.report,
+                network: true,
+            };
+            small_ranges(&c, false)
+        };
+        // A shared 8 MiB/s link: each stream's rate is the cap over the streams beside it.
+        assert!(split(reqs.clone()).is_none());
+
+        // Each stream at its own 8 MiB/s, however many run.
+        let mut own = reqs;
+        for q in &mut own {
+            q.body_us = 125_000;
+            q.total_us = q.send_us + q.ttfb_us + q.body_us;
+        }
+        let f = split(own).expect("reads at a per-stream rate are split");
+        assert_eq!(f.remedy.path.as_deref(), Some("read.concurrent"));
     }
 
     /// Parts uploaded one after another stand beside a saturated client whose lag is far

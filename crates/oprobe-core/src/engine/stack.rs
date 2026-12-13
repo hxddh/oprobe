@@ -7,7 +7,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::config::Knobs;
-use crate::trace::EffectiveKnobs;
+use crate::model::EffectiveKnobs;
 
 /// The chunk OpenDAL writes with when asked for `requested` bytes: it raises it to the
 /// service's minimum multipart part size and lowers it to the maximum

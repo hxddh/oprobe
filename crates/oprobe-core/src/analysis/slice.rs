@@ -83,14 +83,14 @@ pub struct GroupRow {
 /// Group `reqs` by `by` (seconds in time order; other keys by request count, descending).
 #[cfg(test)]
 pub(crate) fn group(reqs: &[&ReqRow], by: By) -> Vec<GroupRow> {
-    group_weighted(reqs, by, &std::collections::HashMap::new())
+    group_weighted(reqs, by, &crate::util::IdMap::default())
 }
 
 /// [`group`] weighted by per-operation sampling weights (`op_id -> weight`, defaulting to 1).
 pub(crate) fn group_weighted(
     reqs: &[&ReqRow],
     by: By,
-    weights: &std::collections::HashMap<u64, f64>,
+    weights: &crate::util::IdMap<f64>,
 ) -> Vec<GroupRow> {
     use crate::analysis::stats::weighted_quantile_us_ms;
     let w = |r: &ReqRow| weights.get(&r.op_id).copied().unwrap_or(1.0);
@@ -195,11 +195,7 @@ impl StageRow {
     }
 }
 
-fn stage_row(
-    api: String,
-    reqs: &[&ReqRow],
-    weights: &std::collections::HashMap<u64, f64>,
-) -> StageRow {
+fn stage_row(api: String, reqs: &[&ReqRow], weights: &crate::util::IdMap<f64>) -> StageRow {
     use crate::analysis::stats::weighted_quantile_us_ms;
     let w = |r: &ReqRow| weights.get(&r.op_id).copied().unwrap_or(1.0);
     let q = |f: &dyn Fn(&ReqRow) -> Option<u64>| {
@@ -250,13 +246,13 @@ fn stage_row(
 /// Per-stage p50/p99 per API (busiest first) and for all requests (last).
 #[cfg(test)]
 pub(crate) fn stage_table(reqs: &[&ReqRow]) -> Vec<StageRow> {
-    stage_table_weighted(reqs, &std::collections::HashMap::new())
+    stage_table_weighted(reqs, &crate::util::IdMap::default())
 }
 
 /// [`stage_table`] weighted by per-operation sampling weights (`op_id -> weight`, defaulting to 1).
 pub(crate) fn stage_table_weighted(
     reqs: &[&ReqRow],
-    weights: &std::collections::HashMap<u64, f64>,
+    weights: &crate::util::IdMap<f64>,
 ) -> Vec<StageRow> {
     let mut m: BTreeMap<&str, Vec<&ReqRow>> = BTreeMap::new();
     for r in reqs {

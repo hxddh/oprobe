@@ -20,12 +20,12 @@ With `opendal-core` alone (no `opendal` facade), install an executor before buil
 
 ```toml
 [dependencies]
-oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v10.1.0" }
+oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v11.0.0" }
 ```
 
 `oprobe-trace` is not on crates.io yet: the git dependency above is the one that resolves today
 (pin the tag of the release you read this from). Once a release publishes it, the same version
-is `oprobe-trace = "9"`.
+is `oprobe-trace = "1"`.
 
 ```rust
 let (layer, handle) = oprobe_trace::layer(oprobe_trace::Config::default());
@@ -317,18 +317,20 @@ is lost in the noise.
 
 ## Stability
 
-Within 9.x the API documented on docs.rs is stable: changes are additive. A trace file is read
-by the oprobe of the version that wrote it; reading the files of another version is not
-promised. Public structs and enums are `#[non_exhaustive]`,
+oprobe-trace has its own version line from 1.0 (it followed oprobe's version through 10.x). Within
+a major version the API documented on docs.rs is stable: changes are additive. A trace file names
+its format, and oprobe reads its own and the one before: oprobe-trace 1.x writes
+`oprobe.trace/11`, and oprobe 11 opens those and the `oprobe.trace/10` files of oprobe-trace 10.x
+(a checked-in 10.1 trace is tested), and refuses older formats with a hint. Public structs and enums are `#[non_exhaustive]`,
 so read fields freely but build `Config` with its methods. The `__internal` feature exists for the
 oprobe binary and has no semver promise; do not enable it.
 
 ## The file
 
-`oprobe.trace/10` is one JSON document, readable without oprobe:
+`oprobe.trace/11` is one JSON document, readable without oprobe:
 
 ```text
-{ "format": "oprobe.trace/10", "oprobe_trace_version": "10.1.0", "created_at": "…",
+{ "format": "oprobe.trace/11", "oprobe_trace_version": "1.0.0", "created_at": "…",
   "service": { "scheme": "s3", "name": "my-bucket", "root": "/data/", "http_version": "auto", "keep_alive": true },
   "snapshot": { … }, "rows": { "ops": [ … ], "reqs": [ … ], "info": { … }, "sampling": { … } } }
 ```

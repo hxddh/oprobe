@@ -312,14 +312,6 @@
     "Capacity": {
       "description": "How much load the target takes (design v4 §3); `report.capacity`.",
       "properties": {
-        "calibration_bias_ratio": {
-          "description": "Measured / predicted throughput of earlier verifications of this target and workload\n([`calibrate`]); [`Capacity::predict`] scales its throughput by it.",
-          "format": "double",
-          "type": [
-            "number",
-            "null"
-          ]
-        },
         "confidence": {
           "$ref": "#/$defs/Confidence"
         },
@@ -359,9 +351,6 @@
             "number",
             "null"
           ]
-        },
-        "source": {
-          "$ref": "#/$defs/CapacitySource"
         }
       },
       "required": [
@@ -369,30 +358,9 @@
         "observed",
         "confidence",
         "confidence_reason",
-        "source",
         "hypotheses"
       ],
       "type": "object"
-    },
-    "CapacitySource": {
-      "description": "Where a capacity estimate comes from.",
-      "oneOf": [
-        {
-          "const": "this_run",
-          "description": "Estimated from this run's rows.",
-          "type": "string"
-        },
-        {
-          "const": "tune",
-          "description": "From a tuner search (oprobe 5 and earlier).",
-          "type": "string"
-        },
-        {
-          "const": "history",
-          "description": "Loaded from `<data>/capacity.toml` (an earlier run of the same target and workload).",
-          "type": "string"
-        }
-      ]
     },
     "Ceiling": {
       "description": "The in-flight level the service accepts before it throttles.",
@@ -404,7 +372,7 @@
           "type": "integer"
         },
         "inflight_count": {
-          "description": "In-flight requests the service accepts: the estimate (the likeliest split);\n`lo ≤ inflight_count < hi`.",
+          "description": "In-flight requests the service accepts: the in-flight hypothesis's ceiling (the\nlikeliest split, moved past the clean levels just above it); `lo ≤ inflight_count < hi`.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -2707,7 +2675,7 @@
         },
         {
           "const": "trace",
-          "description": "A production trace written by the `oprobe-trace` layer (`oprobe.trace/10`): the\napplication's own traffic, with no workload to replay.",
+          "description": "A production trace written by the `oprobe-trace` layer (`oprobe.trace/11`, or `/10`): the\napplication's own traffic, with no workload to replay.",
           "type": "string"
         }
       ]
@@ -4121,9 +4089,9 @@
       "type": "object"
     }
   },
-  "$id": "https://github.com/hxddh/oprobe/schemas/9/report.json",
+  "$id": "https://raw.githubusercontent.com/hxddh/oprobe/v11.0.0/schemas/report.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "Report v7 (oprobe.report/10): the profile of one run, as `show -o json` and `run --detail -o json` carry it (the other schemas refer to it)",
+  "description": "The report (oprobe.report/11): the profile of one run, as `show -o json` and `run --detail -o json` carry it (the other schemas refer to it)",
   "properties": {
     "apis": {
       "items": {
@@ -4160,8 +4128,7 @@
           "peak_inflight_per_op_count": 0,
           "requests_per_op_mean": 0.0,
           "sequential_ratio": 0.0
-        },
-        "source": "this_run"
+        }
       },
       "description": "How much load the target takes: the in-flight ceiling and the per-op request shape."
     },

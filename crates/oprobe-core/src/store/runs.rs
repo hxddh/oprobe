@@ -220,6 +220,44 @@ pub fn read_run_file(path: &Path) -> Result<Run> {
     decode_run(f).with_context(|| format!("cannot read run file `{}`", path.display()))
 }
 
+type Parsed = std::collections::HashMap<PathBuf, ((std::time::SystemTime, u64), serde_json::Value)>;
+static PARSED: std::sync::Mutex<Option<Parsed>> = std::sync::Mutex::new(None);
+
+/// Forget the parsed proves of directory `dir` that `kept` (by prove id) no longer lists.
+fn forget_proves(dir: &Path, kept: impl Fn(&str) -> bool) {
+    if let Ok(mut parsed) = PARSED.lock()
+        && let Some(m) = parsed.as_mut()
+    {
+        m.retain(|path, _| {
+            path.parent() != Some(dir)
+                || path
+                    .file_name()
+                    .and_then(|n| n.to_str()?.strip_suffix(".prove.json"))
+                    .is_some_and(&kept)
+        });
+    }
+}
+
+/// A prove file's JSON, parsed once per version of the file (its modification time and
+/// length): the app lists the store every time it changes, and opens a run with its proves.
+fn parsed_prove(path: &Path) -> Option<serde_json::Value> {
+    let meta = std::fs::metadata(path).ok()?;
+    let print = (meta.modified().ok()?, meta.len());
+    if let Ok(parsed) = PARSED.lock()
+        && let Some((p, v)) = parsed.as_ref().and_then(|m| m.get(path))
+        && *p == print
+    {
+        return Some(v.clone());
+    }
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    if let Ok(mut parsed) = PARSED.lock() {
+        parsed
+            .get_or_insert_default()
+            .insert(path.to_owned(), (print, v.clone()));
+    }
+    Some(v)
+}
+
 /// Runs under one directory.
 #[derive(Clone, Debug)]
 pub struct RunStore {
@@ -257,9 +295,19 @@ impl RunStore {
             .unwrap_or_default()
     }
 
-    /// Change the case record of stored run `id`.
+    /// Change the case record of stored run `id`, under an exclusive lock on its
+    /// `<id>.case.lock`: the CLI and the app may update one case at once, and a read-modify-
+    /// write without it lost one of the changes (10.1). The lock is released when its file
+    /// handle closes, a crashed process's included.
     pub(crate) fn update_case(&self, id: &str, f: impl FnOnce(&mut CaseRecord)) -> Result<()> {
         anyhow::ensure!(RunId::parse(id).is_some(), "invalid run id `{id}`");
+        std::fs::create_dir_all(&self.dir)?;
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.dir.join(format!("{id}.case.lock")))?;
+        lock.lock()?;
         let mut c = self.case(id);
         f(&mut c);
         super::atomic_write(
@@ -501,6 +549,7 @@ impl RunStore {
         })?;
         let _ = std::fs::remove_file(self.sidecar_path(id));
         let _ = std::fs::remove_file(self.case_path(id));
+        let _ = std::fs::remove_file(self.dir.join(format!("{id}.case.lock")));
         Ok(())
     }
 
@@ -550,10 +599,10 @@ impl RunStore {
             .filter_map(|e| {
                 let name = e.file_name().to_string_lossy().into_owned();
                 let id = name.strip_suffix(".prove.json")?.to_owned();
-                let raw = std::fs::read(e.path()).ok()?;
-                Some((id, serde_json::from_slice(&raw).ok()?))
+                Some((id, parsed_prove(&e.path())?))
             })
             .collect();
+        forget_proves(&self.dir, |id| v.iter().any(|x| x.0 == id));
         v.sort_by(|a, b| b.0.cmp(&a.0));
         Ok(v.into_iter().map(|x| x.1).collect())
     }
@@ -693,6 +742,10 @@ impl RunStore {
         if case.is_file() {
             push(case);
         }
+        let lock = self.dir.join(format!("{id}.case.lock"));
+        if lock.is_file() {
+            push(lock);
+        }
         Ok(v)
     }
 
@@ -802,7 +855,7 @@ fn json_document(path: &Path) -> Option<(Vec<u8>, String)> {
     Some((bytes, format.unwrap_or_default()))
 }
 
-/// Load a run file, a production trace written by `oprobe-trace` (`oprobe.trace/10`; whatever
+/// Load a run file, a production trace written by `oprobe-trace` (`oprobe.trace/11` or `/10`; whatever
 /// its extension: recognised by its content), or a report `.json` (without trace rows).
 pub(crate) fn load_path(path: &Path) -> Result<Run> {
     let doc = json_document(path);
@@ -850,6 +903,36 @@ pub(crate) fn load_path(path: &Path) -> Result<Run> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// 11.0: `update_case` is a read-modify-write; two processes (the CLI and the app) that
+    /// update one case at once lost one of the changes in 10.1.
+    #[test]
+    fn concurrent_case_updates_lose_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(RunStore::new(d.path().join("runs")));
+        std::fs::create_dir_all(d.path().join("runs")).unwrap();
+        let id = RunId::new().to_string();
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                let (store, id) = (store.clone(), id.clone());
+                s.spawn(move || {
+                    for _ in 0..50 {
+                        store
+                            .update_case(&id, |c| {
+                                let o = c.observed.get_or_insert(CaseObserved {
+                                    file: String::new(),
+                                    objective: crate::app::ProveObjective::P99,
+                                    observed_ratio: 0.0,
+                                });
+                                o.observed_ratio += 1.0;
+                            })
+                            .unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(store.case(&id).observed.unwrap().observed_ratio, 200.0);
+    }
 
     #[test]
     fn the_format_is_read_from_the_start_of_a_document() {
@@ -928,6 +1011,7 @@ pub(crate) mod tests {
             target_name: Some("local".into()),
             profile: &p,
             knobs: &crate::config::Knobs::of(&p),
+            effective: Default::default(),
             snapshot: snap,
             trace: Default::default(),
             cleanup: Default::default(),
@@ -1147,6 +1231,14 @@ pub(crate) mod tests {
             )
             .unwrap();
         assert_eq!(store.proves().unwrap().len(), 1);
+        // Parsed once per version of the file: a rewritten prove reads as rewritten.
+        store
+            .save_prove(
+                "20261122-095959-b1b1",
+                &serde_json::json!({"prove_id": "20261122-095959-b1b1", "verdict": "holds"}),
+            )
+            .unwrap();
+        assert_eq!(store.proves().unwrap()[0]["verdict"], "holds");
         assert!(store.delete_prove("20261122-095959-b1b1").unwrap());
         assert!(store.children("20261122-095959-b1b1").unwrap().is_empty());
         assert!(!store.delete_prove("20261122-095959-b1b1").unwrap());

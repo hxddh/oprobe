@@ -1,4 +1,4 @@
-//! Report v7 (`oprobe.report/10`, design v3 §6, v4 §1/§3 and v5 §2; the v9 formats): the
+//! The report (`oprobe.report/10`, design v3 §6, v4 §1/§3 and v5 §2; the v9 formats): the
 //! machine-clean result of one run, with the run's replayable spec (`spec`) and the capacity
 //! estimate (`capacity`).
 //!
@@ -17,12 +17,41 @@ use crate::analysis::diagnosis::{Bottleneck, Severity};
 use crate::engine::CleanupSummary;
 use crate::model::TraceInfo;
 use crate::trace::{
-    ApiStats, ByteStats, CacheStats, ConnStats, EffectiveKnobs, IntegrityStats, LatencyHistogram,
-    OpBreakdown, OpenLoopStats, Quantiles, ResilienceStats, Summary, TimelinePoint, VerbStats,
+    ApiStats, ByteStats, CacheStats, ConnStats, IntegrityStats, LatencyHistogram, OpBreakdown,
+    OpenLoopStats, Quantiles, ResilienceStats, Summary, TimelinePoint, VerbStats,
 };
 
+/// Knob values as OpenDAL applies them, which can differ from what was requested.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct EffectiveKnobs {
+    /// The chunk size the workload asked for (bytes).
+    #[serde(rename = "requested_chunk_bytes")]
+    pub requested_chunk_size: u64,
+    /// Chunk (multipart part size) OpenDAL writes with: the requested chunk clamped to the
+    /// service's `write_multi_min_size ..= write_multi_max_size` (reads use it unchanged).
+    #[serde(rename = "write_chunk_bytes")]
+    pub write_chunk_size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "service_min_part_bytes")]
+    pub service_min_part_size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "service_max_part_bytes")]
+    pub service_max_part_size: Option<u64>,
+}
+
+impl EffectiveKnobs {
+    /// OpenDAL changed the requested write chunk.
+    pub fn write_chunk_clamped(&self) -> bool {
+        self.requested_chunk_size != 0 && self.write_chunk_size != self.requested_chunk_size
+    }
+}
+
 /// Schema id of [`Report`].
-pub const REPORT_SCHEMA: &str = "oprobe.report/10";
+pub const REPORT_SCHEMA: &str = "oprobe.report/11";
+
+/// The report schemas this version reads: its own and the major before (they read as this
+/// version's; the fields 11.0 dropped are ignored).
+pub(crate) const REPORT_SCHEMAS_READ: &[&str] = &[REPORT_SCHEMA, "oprobe.report/10"];
 
 /// Unit suffixes a numeric report field name ends with (design §6). Each names its unit:
 /// `_us` / `_ms` / `_s` time; `_bytes`, `_mib`, `_gib` sizes (`_mib`/`_gib` only where the
@@ -189,6 +218,17 @@ impl Report {
         self.run.source == RunSource::Trace
     }
 
+    /// What made the run, with its version: `oprobe 11.0.0`, or for a trace the layer that
+    /// wrote it (`oprobe-trace 1.0.0`, which has its own version line from 1.0).
+    pub fn made_by(&self) -> String {
+        let maker = if self.is_trace() {
+            "oprobe-trace"
+        } else {
+            "oprobe"
+        };
+        format!("{maker} {}", self.run.oprobe_version)
+    }
+
     /// What `oprobe show` takes to open this report again: the run id, or a trace's file (its
     /// `run.label`, the path as it was given).
     pub fn show_ref(&self) -> &str {
@@ -232,7 +272,9 @@ impl Report {
         };
         // Say what the file is and which command takes it, not that it is of another version.
         match str_of("schema") {
-            Some(REPORT_SCHEMA) => {}
+            Some(s) if REPORT_SCHEMAS_READ.contains(&s) => {
+                v["schema"] = REPORT_SCHEMA.into();
+            }
             Some(other) if other.starts_with("oprobe.report/") => {
                 return Err(bad(
                     format!(
@@ -344,7 +386,7 @@ pub enum RunSource {
     /// A workload `oprobe run` drove (replayable: `oprobe prove` can A/B it).
     #[default]
     Run,
-    /// A production trace written by the `oprobe-trace` layer (`oprobe.trace/10`): the
+    /// A production trace written by the `oprobe-trace` layer (`oprobe.trace/11`, or `/10`): the
     /// application's own traffic, with no workload to replay.
     Trace,
 }
@@ -1044,6 +1086,24 @@ mod tests {
         // A report of another version still says so.
         let (_, h) = err(serde_json::json!({"schema": "oprobe.report/6"}));
         assert!(h.contains("other oprobe versions"), "{h}");
+        let (m, _) = err(serde_json::json!({"schema": "oprobe.report/9"}));
+        assert!(m.contains("oprobe.report/11"), "{m}");
+    }
+
+    /// 11.0 writes `oprobe.report/11` and reads 10.x reports too: they read as this version's.
+    #[test]
+    fn a_10_x_report_reads_as_this_versions() {
+        assert_eq!(REPORT_SCHEMA, "oprobe.report/11");
+        let run = crate::report::fixture::run();
+        let mut v = serde_json::to_value(&run.report).unwrap();
+        v["schema"] = "oprobe.report/10".into();
+        // A 10.x capacity named its source (`this_run`); 11.0 dropped the field.
+        if let Some(c) = v.get_mut("capacity").and_then(|c| c.as_object_mut()) {
+            c.insert("source".into(), "this_run".into());
+        }
+        let r = Report::from_json_value(v).unwrap();
+        assert_eq!(r.schema, REPORT_SCHEMA);
+        assert_eq!(r.findings, run.report.findings);
     }
 
     /// Every `*_count` field of every registered schema is an integer (design v4 §4).

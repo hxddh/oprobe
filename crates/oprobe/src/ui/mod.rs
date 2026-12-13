@@ -10,6 +10,7 @@
 mod chart;
 pub mod data;
 mod fmt;
+mod forest;
 mod heatmap;
 pub mod i18n;
 mod icons;
@@ -166,6 +167,8 @@ pub fn App() -> impl IntoElement {
         sb.horizontal = Some(look);
         nsh_base::set_scrollbar_theme(Some(sb));
     }
+    // The macOS copy (⌘, 拷贝) where the menus are the system's; elsewhere Ctrl and 复制.
+    i18n::set_global_mac(menus::mac() && !kit::in_terminal());
     let s = store::Store::new();
     provide_context(s);
     i18n::set_global(s.lang.get_untracked());

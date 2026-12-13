@@ -1,0 +1,592 @@
+//! `oprobe prove RUN [FINDING] [--with PATH=VALUE]…` (design v6 §8 "Prove"): the only source
+//! of numbers.
+//!
+//! 1. **Choose the change**: the finding's remedy, or `--with`.
+//! 2. **Size it**: when the remedy is a size (a limit, a gap, a concurrency), a bracket search
+//!    over that one value with short trials picks the objective's knee — the smallest value
+//!    within `KNEE_RATIO` of the best — subject to `--max-throttle`.
+//! 3. **A/B test**: interleaved A/B pairs in a balanced order (blocks of one `AB` and one
+//!    `BA`, drawn from the run's seed) with a sequential test (`AbTest`) on the objective
+//!    against a noise floor learned from each side's trial-to-trial spread, until a decision,
+//!    the pair limit or the wall-time budget (`--max-duration`). A trial that ends throttled
+//!    is followed by a cool-down (`cool_down`), so it does not drain the limit the next
+//!    trial — often the other arm — starts against.
+//! 4. **Decide**: `improved | worse | inconclusive` on the objective (goodput = successful
+//!    operations per second, or p99): whether its sequential, order-adjusted 95 % interval
+//!    excludes no change — the one rule every look and the verdict share. A changed operator
+//!    that throttles or fails more than the run allows, and more than the current one, is
+//!    `inconclusive` whatever its objective says (`throttle_gate`, `error_gate`).
+//!    Intervals are log-ratio (never below −100 %) and Wilson/Newcombe for shares; secondary
+//!    metrics are shown, never decisive.
+//! 5. **Save**: every trial is a run whose `parent_id` is this prove (hidden from
+//!    `show --list` unless `--all`); the result is stored as `<id>.prove.json`.
+
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use super::Ctx;
+use super::input::{OutputOptions, Safety};
+use crate::analysis::stats::Interval;
+use crate::analysis::verdict::{
+    AbDecision, AbTest, AbVerdict, MIN_EFFECT, P99_CLIFF_RATIO, candidate_first, count_resolution,
+    log_ratio, noise_floor_of_pairs, p99_on_a_cliff, p99_rank_band, p99_spread, ratio_difference,
+};
+pub use crate::analysis::verdict::{AbPair, MAX_PAIRS, MIN_DECISIVE_PAIRS};
+use crate::config::Profile;
+use crate::engine::Cancel;
+use crate::errors::{ErrorCode, OprobeError, exit};
+use crate::model::{Finding, Run, RunId};
+use crate::operator::{OperatorDiff, OperatorSpec};
+use crate::output::{CommandOutput, NextStep};
+use crate::report::style::{bold, dim, green, red, yellow};
+use crate::util::ByteSize;
+
+mod ab;
+mod output;
+mod plan;
+mod save;
+mod size;
+#[cfg(test)]
+mod tests;
+mod trials;
+
+pub use self::ab::{Converged, ab_pairs, convergence};
+pub use self::output::ProveOutput;
+pub use self::plan::ProofEstimate;
+use self::{ab::*, output::*, plan::*, save::*, size::*, trials::*};
+
+/// Schema id of [`ProveOutput`].
+pub const PROVE_SCHEMA: &str = "oprobe.prove/11";
+
+/// The prove schemas this version reads: its own and the major before.
+pub(crate) const PROVE_SCHEMAS_READ: &[&str] = &[PROVE_SCHEMA, "oprobe.prove/10"];
+
+/// A value within this share of the best objective is as good: the knee is the smallest one.
+pub(crate) const KNEE_RATIO: f64 = 0.03;
+
+/// TailCutLayer sets no deadline before its first samples: trials of a tail-cut change warm up.
+use crate::operator::TAIL_CUT_WARMUP;
+
+/// What prove judges a change on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProveObjective {
+    /// Successful operations per second.
+    #[default]
+    Goodput,
+    /// The p99 operation latency.
+    P99,
+}
+
+impl ProveObjective {
+    /// The objective the remedy of finding `code` is proved on (the one its `next` names).
+    pub fn of_finding(code: &str) -> Self {
+        match crate::analysis::findings::proof_objective(code) {
+            Some("p99") => Self::P99,
+            _ => Self::Goodput,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Goodput => "goodput",
+            Self::P99 => "p99",
+        }
+    }
+
+    /// The objective of a trial.
+    fn value(self, t: &ProveTrial) -> f64 {
+        match self {
+            Self::Goodput => t.goodput_ops_per_s,
+            Self::P99 => t.p99_ms,
+        }
+    }
+
+    /// More of the objective is better (goodput), or less is (p99).
+    fn higher_is_better(self) -> bool {
+        self == Self::Goodput
+    }
+
+    /// `v` is within the knee ratio of `best`.
+    fn within(self, v: f64, best: f64) -> bool {
+        match self {
+            Self::Goodput => v >= best * (1.0 - KNEE_RATIO),
+            Self::P99 => v <= best * (1.0 + KNEE_RATIO),
+        }
+    }
+
+    /// `a` is better than `b`.
+    fn better(self, a: f64, b: f64) -> bool {
+        match self {
+            Self::Goodput => a > b,
+            Self::P99 => a < b,
+        }
+    }
+}
+
+/// `oprobe prove`.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct ProveRequest {
+    /// The run whose operator to change (RUNREF)
+    pub run: String,
+    /// The finding whose remedy to prove (default: the first finding with a remedy)
+    pub finding: Option<String>,
+    /// The change to prove instead of the finding's remedy: `PATH=VALUE` pairs
+    pub with: Vec<String>,
+    /// What the change is judged on (unset: the finding's own, [`ProveObjective::of_finding`]:
+    /// p99 for `throttling` and `rate_limit`, whose remedies pace and cannot raise goodput).
+    /// 9.7: the CLI defaulted to goodput while `next` and the app said p99, so the docs'
+    /// `oprobe prove last throttling --save op.toml` ended inconclusive and saved nothing.
+    pub objective: Option<ProveObjective>,
+    /// Share of throttled requests a sized value may cause (default 0.001)
+    pub max_throttle_ratio: Option<f64>,
+    /// Wall-time budget of the whole proof, e.g. 5m (`safety.max_duration` when unset): no
+    /// trial starts that would not end within it
+    pub budget: Option<String>,
+    /// A/B pairs at most (3–12; at least 3 are needed to decide)
+    pub pairs: usize,
+    /// Measurement window of one trial (default 2s, at most the run's own window)
+    pub trial_duration: Option<String>,
+    /// Write the proven operator to an `op.toml` file or `[operators.NAME]` when `improved`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub save: Option<String>,
+    pub safety: Safety,
+}
+
+impl Default for ProveRequest {
+    fn default() -> Self {
+        Self {
+            run: "last".into(),
+            finding: None,
+            with: Vec::new(),
+            objective: None,
+            max_throttle_ratio: None,
+            budget: None,
+            pairs: crate::config::prove_defaults::MAX_PAIRS,
+            trial_duration: None,
+            save: None,
+            safety: Safety::default(),
+        }
+    }
+}
+
+/// The verdict on the objective.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProveVerdict {
+    Improved,
+    /// The objective improved, and the other performance metric (goodput for a p99 objective,
+    /// p99 for a goodput one) regressed beyond its own interval: a choice, not a fix
+    /// (design v10 P1.5).
+    TradeOff,
+    Worse,
+    Inconclusive,
+}
+
+impl ProveVerdict {
+    /// The objective is proven better: improved, or a trade-off at a stated cost.
+    pub fn proven(self) -> bool {
+        matches!(self, Self::Improved | Self::TradeOff)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Improved => "improved",
+            Self::TradeOff => "trade_off",
+            Self::Worse => "worse",
+            Self::Inconclusive => "inconclusive",
+        }
+    }
+}
+
+/// What a trial was for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TrialKind {
+    /// A sizing trial of the bracket search (the change at `value`).
+    Sizing,
+    /// The current operator (A).
+    Baseline,
+    /// The changed operator (B).
+    Candidate,
+}
+
+/// One trial run of a prove (an event as it finishes, and a row of the result).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ProveTrial {
+    pub kind: TrialKind,
+    /// The A/B pair (0-based) of a baseline or candidate trial.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair: Option<u64>,
+    /// The sized value of a sizing trial (or the candidate's), as `--set` writes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    /// The stored trial run (a child of the prove).
+    pub run_id: String,
+    pub goodput_ops_per_s: f64,
+    /// A lower bound ("≥") when `censored_ops_count` > 0.
+    pub p99_ms: f64,
+    pub ops_count: u64,
+    /// Operations still in flight when the trial's window ended: cut there, their latencies
+    /// are censored at the window's end (lower bounds) and counted in `p99_ms`.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub censored_ops_count: u64,
+    pub requests_count: u64,
+    pub throttled_count: u64,
+    pub throttled_request_ratio: f64,
+    /// Operations that failed for reasons other than throttling, per operation.
+    pub error_ratio: f64,
+    /// Within `--max-throttle` and the error ratio a run allows (1 %), and, for the remedy of
+    /// a `rate_limit` finding, sending no more requests per second than the fitted limit.
+    pub feasible: bool,
+    /// How far off this trial's p99 can be, as a log ratio: a quarter of the log width of the
+    /// latencies at the ranks 0.99·n ± 2·√(0.0099·n) of its n operations (the p99's
+    /// order-statistic interval). Above 0.17 those latencies differ by more than 2×: the p99
+    /// sits on a cliff. Absent when 0, and in results of 9.2 and earlier.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub p99_spread_ratio: f64,
+    /// Bytes the service sent and received in request and response bodies (9.4; absent in
+    /// earlier results): what a remedy costs in transfer, against `logical_bytes`.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub backend_bytes: u64,
+    /// Bytes the application read and wrote (9.4; absent in earlier results).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub logical_bytes: u64,
+}
+
+fn is_zero(v: &f64) -> bool {
+    *v == 0.0
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+/// The sizing step: the path, the values tried and the knee.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Sizing {
+    /// The sized operator path.
+    pub path: String,
+    /// The chosen value (the knee), as `--set` writes it.
+    pub value: String,
+    /// Where the search started and why.
+    pub start: String,
+    /// Some value met `--max-throttle` (otherwise the least throttled one was chosen).
+    pub feasible: bool,
+    /// Why no trial ran (the value was taken from the evidence instead).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unmeasured: Option<String>,
+}
+
+/// A secondary metric: shown, never decisive.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SecondaryMetric {
+    /// `p99_ms`, `goodput_ops_per_s`, `throttled_request_ratio`, `error_ratio`.
+    pub metric: String,
+    /// Mean over the baseline trials (in the metric's unit).
+    pub baseline: f64,
+    /// Mean over the candidate trials.
+    pub candidate: f64,
+    /// Relative change (log ratio) for positive metrics, absolute difference (Newcombe) for
+    /// shares; always within range.
+    pub change: Interval,
+}
+
+/// One operator path and its value (`--with`/`--set PATH=VALUE`, typed).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Setting {
+    pub path: String,
+    pub value: serde_json::Value,
+}
+
+impl Setting {
+    /// `PATH=VALUE` edits as settings: a value TOML reads as a number or a boolean is one
+    /// (`on`/`off` are booleans, as `--set` takes them); anything else is a string.
+    pub(crate) fn of(edits: &[String]) -> Vec<Self> {
+        edits
+            .iter()
+            .filter_map(|e| e.split_once('='))
+            .map(|(path, raw)| {
+                let value = match raw.trim() {
+                    "on" => serde_json::Value::Bool(true),
+                    "off" => serde_json::Value::Bool(false),
+                    v => format!("v = {v}")
+                        .parse::<toml::Table>()
+                        .ok()
+                        .and_then(|t| t.get("v").cloned())
+                        .filter(|v| {
+                            matches!(
+                                v,
+                                toml::Value::Integer(_)
+                                    | toml::Value::Float(_)
+                                    | toml::Value::Boolean(_)
+                            )
+                        })
+                        .and_then(|v| serde_json::to_value(v).ok())
+                        .unwrap_or_else(|| serde_json::Value::String(v.to_owned())),
+                };
+                Self {
+                    path: path.to_owned(),
+                    value,
+                }
+            })
+            .collect()
+    }
+}
+
+/// What `prove` produced.
+#[derive(Clone, Debug)]
+pub enum ProveOutcome {
+    /// `safety.dry_run`: the plan of one trial (every trial runs the same workload).
+    Plan(Box<super::run::PlanOutput>),
+    Proved(Box<ProveOutput>),
+}
+
+/// The secret options of `spec` that were given by value: oprobe stores no secret, and where
+/// the operator came from (a configured operator, an operator file) does not give them back.
+fn unstored_secrets(ctx: &Ctx, spec: &crate::model::RunSpec) -> Vec<String> {
+    let redacted = |v: &String| v == crate::model::spec::REDACTED;
+    let Ok(replayed) = super::profile::spec_profile(ctx, spec.clone()) else {
+        return Vec::new();
+    };
+    spec.profile
+        .operator
+        .options
+        .iter()
+        .filter(|(k, v)| redacted(v) && !replayed.operator.options.contains_key(*k))
+        .map(|(k, _)| format!("options.{k}"))
+        .collect()
+}
+
+/// A prove that fails for want of credentials, of a run whose secrets were given by value
+/// (`unstored`, [`unstored_secrets`]): the error says they were not stored, and how to give
+/// them again. Any other error is returned as it is.
+fn explain_unstored_secrets(e: anyhow::Error, scheme: &str, unstored: &[String]) -> anyhow::Error {
+    if unstored.is_empty() {
+        return e;
+    }
+    let body = crate::errors::classify(&e, scheme);
+    if !matches!(
+        body.code,
+        ErrorCode::AuthNoCredentials | ErrorCode::AuthDenied
+    ) {
+        return e;
+    }
+    OprobeError::new(
+        body.code,
+        format!(
+            "{}: the run was given {} by value, and oprobe stores no secret value",
+            body.message,
+            unstored.join(", ")
+        ),
+    )
+    .with_hint(
+        "provide the credentials through the environment or a configured operator, then prove again",
+    )
+    .into()
+}
+
+/// `oprobe prove`.
+pub(crate) async fn prove(ctx: &Ctx, req: ProveRequest, cancel: Cancel) -> Result<ProveOutcome> {
+    let run = ctx.store().load(&req.run)?;
+    let unstored = unstored_secrets(ctx, &run.report.spec);
+    let scheme = run.report.spec.profile.operator.scheme();
+    let shared = SharedDataset::new(RunId::new().to_string());
+    let res = prove_run(ctx, &run, req, cancel, &shared).await;
+    // Every way out of the trials, an error or an interruption included.
+    shared.delete(ctx, &run.report.spec.profile).await;
+    res.map_err(|e| explain_unstored_secrets(e, &scheme, &unstored))
+}
+
+async fn prove_run(
+    ctx: &Ctx,
+    run: &Run,
+    req: ProveRequest,
+    cancel: Cancel,
+    shared: &SharedDataset,
+) -> Result<ProveOutcome> {
+    let Planned {
+        max_pairs,
+        max_throttle,
+        change,
+        base,
+        trial_window,
+        window_note,
+        short_warmup,
+        budget,
+        estimate,
+        times,
+    } = match plan_step(ctx, run, &req)? {
+        Ok(p) => p,
+        Err(plan) => return Ok(ProveOutcome::Plan(plan)),
+    };
+    let defaults = crate::config::defaults().prove;
+    let prove_id = shared.prove_id.clone();
+    let mut safety = req.safety.clone();
+    // The budget also bounds the trials themselves (with room for the last one's cleanup).
+    safety.max_duration = budget.map(|b| format!("{}ms", (b.as_millis() as u64) * 2));
+    let guard = crate::engine::measure::guard_for(&super::run::budgets(ctx, &safety)?);
+    let target_name =
+        crate::operator::resolve::resolve(&run.report.spec.operator_ref, &*ctx.config()?)
+            .ok()
+            .and_then(|(_, s)| s.name());
+    // Until the prove result is saved, its trial runs belong to nothing: an interruption, an
+    // error or a dropped future deletes them, or no `show --rm` could ever reach them.
+    let mut orphans = OrphanTrials {
+        store: ctx.store(),
+        prove_id: prove_id.clone(),
+        armed: true,
+    };
+    let mut t = Trials {
+        ctx,
+        run,
+        base: base.clone(),
+        prove_id: prove_id.clone(),
+        shared,
+        safety,
+        guard,
+        cancel: cancel.clone(),
+        pace: Pacing::new(budget),
+        // The changed operator's trials are expected to take what a warmed one does; a cold
+        // TailCutLayer's (its long warm-up) have their own expectation.
+        per_trial: [Expected::new(times.a_s), Expected::new(times.b_warm_s)],
+        per_cold_tail_cut: Expected::new(
+            times
+                .b_first_s
+                .max(times.a_s - short_warmup.as_secs_f64() + TAIL_CUT_WARMUP.as_secs_f64()),
+        ),
+        short_warmup,
+        warmed_baseline_tc: None,
+        warmed_candidate_tc: None,
+        limits: Feasible {
+            max_throttle: sizing_throttle_limit(run, change.finding.as_deref(), max_throttle),
+            max_error: crate::analysis::diagnosis::MAX_ERROR_RATIO,
+            max_requests_per_s: change.max_requests_per_s,
+        },
+        out: Vec::new(),
+        target_name,
+        breach: None,
+    };
+    let obj = objective_of(&req, change.finding.as_deref());
+    ctx.out.info(format!(
+        "{} {} · {} · run {} · prove {}",
+        bold("prove"),
+        change.finding.as_deref().unwrap_or("change"),
+        obj.label(),
+        run.id(),
+        prove_id
+    ));
+    ctx.out.info(dim(&estimate.line()));
+    ctx.out.bus().emit(crate::events::EventKind::Estimate {
+        proof: estimate.clone(),
+    });
+    // Step 2: size.
+    let mut notes = change.notes.clone();
+    notes.extend(window_note);
+    let (sizing, value) = size_step(
+        &mut t,
+        &change,
+        obj,
+        (defaults.max_sizing_trials, max_throttle),
+        &mut notes,
+    )
+    .await?;
+    let sets = sets_at(&change, value, run);
+    // Step 3: interleaved A/B with the sequential test.
+    let ab = ab_step(
+        ctx,
+        &mut t,
+        obj,
+        &sets,
+        sizing.as_ref().map(|s| s.value.clone()),
+        (defaults.min_pairs.max(MIN_DECISIVE_PAIRS), max_pairs),
+        run.report.spec.seed,
+        change.long_warmup,
+        &mut notes,
+    )
+    .await?;
+    let pairs = ab.test.pairs() as u64;
+    // Complete pairs that ran, judged or not: what the gates read.
+    let ran = pairs + u64::from(ab.unjudged.is_some());
+    // Ctrl-C between two trials stops the loop like one during a trial: the prove is
+    // interrupted (exit 130, its trials deleted), not a result of the pairs that happened to run.
+    if cancel.is_cancelled() && t.breach.is_none() {
+        return Err(OprobeError::new(ErrorCode::RunInterrupted, "prove interrupted").into());
+    }
+    // No trial ran at all (the wall-time budget): nothing to show. A breach saved its trial,
+    // so the prove is saved too.
+    if pairs == 0 && t.out.is_empty() && t.breach.is_none() {
+        return Err(t.breach.take().unwrap_or_else(|| {
+            OprobeError::new(
+                ErrorCode::SafetyBudgetExceeded,
+                "the budget ran out before one pair of trials could run",
+            )
+            .with_hint("raise --max-duration")
+            .into()
+        }));
+    }
+    // Trials ran but a budget stopped the prove early: the result reads what was measured,
+    // and is saved, so its trials stay attached (`show --rm PROVE` removes them).
+    let budget_exceeded = t.breach.is_some() || ran == 0;
+    if let Some(e) = &t.breach {
+        notes.push(format!(
+            "a budget stopped the prove after {pairs} pair{} of trials ({e:#}): the verdict reads what was measured",
+            if pairs == 1 { "" } else { "s" }
+        ));
+    } else if ran == 0 {
+        notes.push("the budget ran out before one pair of trials could run".to_owned());
+    }
+    let cooled = t.pace.cooled;
+    if cooled.0 > 0 {
+        notes.push(format!(
+            "{} trial{} ended throttled: the prove cooled down before the next one ({} in all), so no trial started against a limit the one before it had drained",
+            cooled.0,
+            if cooled.0 == 1 { "" } else { "s" },
+            crate::util::fmt_ms(cooled.1.as_secs_f64() * 1000.0)
+        ));
+    }
+    // Step 4: decide.
+    let decided = decide(
+        ab,
+        &t.out,
+        (pairs, ran, max_pairs),
+        obj,
+        run,
+        trial_window,
+        (max_throttle, t.limits.max_error),
+        &mut notes,
+    );
+    // Step 5: save.
+    let out = save_step(
+        ctx,
+        run,
+        &req,
+        &prove_id,
+        Measured {
+            finding: change.finding.clone(),
+            sets,
+            sizing,
+            obj,
+            decided,
+            pairs,
+            max_pairs,
+            max_throttle,
+            trials: std::mem::take(&mut t.out),
+            budget_exceeded,
+            notes,
+        },
+        &mut orphans,
+    )?;
+    Ok(ProveOutcome::Proved(Box::new(out)))
+}
+
+/// What a proof is judged on: the request's, else the finding's own (9.7 P1).
+fn objective_of(req: &ProveRequest, finding: Option<&str>) -> ProveObjective {
+    req.objective
+        .unwrap_or_else(|| ProveObjective::of_finding(finding.unwrap_or("")))
+}

@@ -455,6 +455,10 @@ pub fn classify_http(method: &http::Method, path: &str, query: Option<&str>) -> 
                 Api::ListObjects
             } else if has("uploadId") {
                 Api::Other // ListParts
+            } else if has("session") {
+                // S3 Express One Zone's CreateSession (`GET /?session`): the signer's own
+                // call, not a read (10.1 counted it in GetObject's latency).
+                Api::Control
             } else {
                 Api::GetObject
             }
@@ -678,6 +682,13 @@ mod tests {
     /// A key holding `?` or `&` hides whole: the URL is split into its path and query before
     /// either is decoded (9.9 decoded first, and `q1%3Fsalaries.csv` kept `?salaries.csv` as a
     /// query, T4). A listing's cursors name the last key: hidden too.
+    /// W11 (11.0): S3 Express's session call is control, not a GetObject.
+    #[test]
+    fn an_s3_express_session_is_control() {
+        assert_eq!(classify_http(&Method::GET, "/", Some("session")), Api::Control);
+        assert_eq!(classify_http(&Method::GET, "/k", Some("x-id=GetObject")), Api::GetObject);
+    }
+
     #[test]
     fn a_key_with_query_characters_hides_whole() {
         let e = hidden("error: url: https://h/bkt/t/q1%3Fsalaries.csv: refused", &[]);

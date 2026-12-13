@@ -111,6 +111,9 @@ pub struct FindingRow {
 pub struct Seg {
     pub stage: &'static str,
     pub us: u64,
+    /// A phase of the stage (`dns`, `tcp`, `proxy`, `tls` of `connect`, C3): drawn in the
+    /// stage's colour, set apart from the phase before it, and named in the readout.
+    pub phase: Option<&'static str>,
 }
 
 /// One request of a waterfall: when it started after the operation, and its stages.
@@ -214,6 +217,9 @@ pub struct ProfileModel {
     pub slowest: Vec<Waterfall>,
     /// The series of the window (every verb).
     pub timeline: view::TimelineView,
+    /// p99 and p99.9 over merged windows where one interval has too few operations for them
+    /// (core's `charts::merged_quantile`, every verb).
+    pub merged: Vec<crate::report::charts::MergedQuantile>,
     /// Which timeline charts carry something of their own (core's `TimelineView::layout`).
     pub layout: view::TimelineLayout,
     /// The limit the run measured, when it found one.
@@ -227,6 +233,17 @@ pub struct ProfileModel {
     pub verbs: Vec<VerbRow>,
     /// The in-flight levels behind a concurrency ceiling (when anything was throttled).
     pub concurrency: Option<view::ConcurrencyView>,
+    /// The evidence of the findings that have no series of the timeline (C2), each computed
+    /// only when a finding of the run needs it: the time to first byte by level with the
+    /// fitted queue, the dials, the capped direction's bytes, each API's slowest requests.
+    pub queueing: Option<crate::report::charts::QueueingView>,
+    pub cold: Option<crate::report::charts::ColdConnectionsView>,
+    pub bandwidth: Option<crate::report::charts::BandwidthView>,
+    pub api_stages: Vec<crate::report::charts::ApiStages>,
+    /// When a time-varying limit moved (C5).
+    pub segments: Option<crate::report::charts::LimitSegments>,
+    /// Each stage's mean time per operation (C6: Compare's change by stage).
+    pub stage_ms: Vec<(String, f64)>,
     pub setup: view::SetupView,
     pub trust: view::TrustView,
     /// The backend's requests by API, busiest first.
@@ -248,6 +265,9 @@ pub struct ProfileModel {
     pub warnings: Vec<String>,
     /// The run and its rows: what a range, a filter or a drill-down is recomputed from.
     pub rows: Rows,
+    /// The model is the report's alone, and the rows are still being read
+    /// ([`profile_report`]): the row-based sections fill in when [`profile`] replaces it.
+    pub rows_pending: bool,
 }
 
 impl ProfileModel {
@@ -271,6 +291,15 @@ impl ProfileModel {
             .unwrap_or_else(|| self.timeline.clone())
     }
 
+    /// The quantiles of `t` (the timeline of `verb`) over merged windows: those of every verb
+    /// are kept, a verb's are computed.
+    pub fn merged_for(&self, t: &view::TimelineView) -> Vec<crate::report::charts::MergedQuantile> {
+        if t.verb.is_none() {
+            return self.merged.clone();
+        }
+        merged(t, (!self.rows_pending).then_some(&*self.rows.0))
+    }
+
     /// The latency distribution of one verb (`None`, or a verb without rows: every verb).
     pub fn cdf_for(&self, verb: Option<&str>) -> view::LatencyCdf {
         verb.and_then(|v| view::LatencyCdf::of_verb(&self.rows.0, v))
@@ -291,16 +320,7 @@ impl ProfileModel {
 
     /// The time range `[t0, t1)` (seconds into the window), recomputed from the rows.
     pub fn range(&self, t0: f64, t1: f64) -> RangeModel {
-        let v = view::RangeView::of(&self.rows.0, t0, t1);
-        let slowest = view::examples(&self.rows.0, &v.slowest_op_ids, view::SLOWEST_COUNT)
-            .iter()
-            .map(waterfall_of)
-            .collect();
-        RangeModel {
-            verbs: v.verbs.iter().cloned().map(verb_row).collect(),
-            slowest,
-            view: v,
-        }
+        range_of(&self.rows.0, t0, t1)
     }
 
     /// Operations `ids` (a finding's examples) request by request, at most `n`.
@@ -345,8 +365,31 @@ pub struct RangeModel {
     pub slowest: Vec<Waterfall>,
 }
 
+/// The time range `[t0, t1)` of `run` (seconds into the window), recomputed from its rows:
+/// on any thread (the Profile computes it off the UI thread).
+pub fn range_of(run: &Run, t0: f64, t1: f64) -> RangeModel {
+    let v = view::RangeView::of(run, t0, t1);
+    let slowest = view::examples(run, &v.slowest_op_ids, view::SLOWEST_COUNT)
+        .iter()
+        .map(waterfall_of)
+        .collect();
+    RangeModel {
+        verbs: v.verbs.iter().cloned().map(verb_row).collect(),
+        slowest,
+        view: v,
+    }
+}
+
 /// A stored run, ready to show (`App::show`).
 pub fn profile(app: &App, id: &str) -> Result<ProfileModel> {
+    let mut m = profile_rows(app, id)?;
+    with_proves_and_case(app, id, &mut m);
+    Ok(m)
+}
+
+/// A stored run and its rows, without its proves and case ([`proves_and_case`]): what the app
+/// reads second, after the report, and keeps for the next time the run is opened.
+pub fn profile_rows(app: &App, id: &str) -> Result<ProfileModel> {
     let p = app.show(RunRef::from(id))?;
     let run = match p.full {
         Some(run) => *run,
@@ -356,21 +399,53 @@ pub fn profile(app: &App, id: &str) -> Result<ProfileModel> {
             reqs: Vec::new(),
         },
     };
-    let mut m = of_rows(Arc::new(run));
-    if let Ok(docs) = app.store().proves() {
-        m.proves = view::proves_of_run(docs, &m.id)
+    let m = of_rows(Arc::new(run), true);
+    // What building the views freed.
+    crate::util::release_memory();
+    Ok(m)
+}
+
+/// The model of stored run `id` from its report alone, without decoding its rows: what the app
+/// paints first while [`profile`] reads them.
+pub fn profile_report(app: &App, id: &str) -> Result<ProfileModel> {
+    let run = Run {
+        report: app.show_report(RunRef::from(id))?,
+        ops: Vec::new(),
+        reqs: Vec::new(),
+    };
+    let mut m = of_rows(Arc::new(run), false);
+    with_proves_and_case(app, id, &mut m);
+    Ok(m)
+}
+
+fn with_proves_and_case(app: &App, id: &str, m: &mut ProfileModel) {
+    let (proves, case) = proves_and_case(app, id, &m.id);
+    if let Some(proves) = proves {
+        m.proves = proves;
+    }
+    m.case = case;
+}
+
+/// The stored proves of run `run_id` (`None`: the store's proves did not read) and the case of
+/// run `id`: what changes of a run after it was stored.
+pub fn proves_and_case(
+    app: &App,
+    id: &str,
+    run_id: &str,
+) -> (Option<Vec<super::jobs::Proved>>, Option<crate::app::Case>) {
+    let proves = app.store().proves().ok().map(|docs| {
+        view::proves_of_run(docs, run_id)
             .into_iter()
             .map(|p| super::jobs::Proved::from_output(p.clone()).with_tails(app, &p))
-            .collect();
-    }
-    m.case = app.case(&RunRef::from(id)).ok().flatten();
-    Ok(m)
+            .collect()
+    });
+    (proves, app.case(&RunRef::from(id)).ok().flatten())
 }
 
 /// A `.prove.json` whose run is not in the local store (a prove shared by a teammate), shown
 /// over the run core makes of it ([`view::prove_run`]).
 pub fn of_standalone_prove(p: &crate::app::ProveOutput) -> ProfileModel {
-    let mut m = of_rows(Arc::new(view::prove_run(p)));
+    let mut m = of_rows(Arc::new(view::prove_run(p)), true);
     m.proves = vec![super::jobs::Proved::from_output(p.clone())];
     m
 }
@@ -397,19 +472,52 @@ fn verb_row(v: view::VerbView) -> VerbRow {
     }
 }
 
-/// The model of a run with its trace rows.
-pub fn of_run(run: &Run) -> ProfileModel {
-    of_rows(Arc::new(run.clone()))
+/// p99 and p99.9 of `t` over merged windows (C0), where core finds any.
+fn merged(t: &view::TimelineView, run: Option<&Run>) -> Vec<crate::report::charts::MergedQuantile> {
+    let Some(run) = run else {
+        return Vec::new();
+    };
+    [0.99, 0.999]
+        .into_iter()
+        .filter_map(|q| crate::report::charts::merged_quantile(t, &run.report, Some(run), q))
+        .collect()
 }
 
-fn of_rows(rows: Arc<Run>) -> ProfileModel {
+/// The model of a run with its trace rows.
+pub fn of_run(run: &Run) -> ProfileModel {
+    of_rows(Arc::new(run.clone()), true)
+}
+
+/// The model of a run; without its rows (`loaded` false) every view reads the report alone.
+fn of_rows(rows: Arc<Run>, loaded: bool) -> ProfileModel {
     let run: &Run = &rows;
     let r = &run.report;
+    let full = loaded.then_some(run);
     let n = view::NumbersView::of(r);
-    let time = view::TimeView::of(r, Some(run));
+    let time = view::TimeView::of(r, full);
     let timeline = view::TimelineView::of(r);
-    let heat = heat(r, run, &timeline);
+    let heat = heat_of(view::HeatmapView::of(r, full), &timeline);
+    let merged = merged(&timeline, full);
+    let has = |codes: &[&str]| r.findings.iter().any(|f| codes.contains(&f.code.as_str()));
+    let concurrency = view::ConcurrencyView::of(r, full);
     ProfileModel {
+        merged,
+        queueing: (has(&["throttling"]) && concurrency.is_none())
+            .then(|| full.and_then(crate::report::charts::QueueingView::of))
+            .flatten(),
+        cold: has(&["cold_connections"])
+            .then(|| crate::report::charts::ColdConnectionsView::of(&timeline, run))
+            .flatten(),
+        bandwidth: has(&["bandwidth_cap"])
+            .then(|| crate::report::charts::BandwidthView::of(&timeline, run))
+            .flatten(),
+        api_stages: if has(&["metadata_cost", "slow_multipart"]) {
+            crate::report::charts::stages_by_api(run, 6)
+        } else {
+            Vec::new()
+        },
+        segments: crate::report::charts::LimitSegments::of(r),
+        stage_ms: crate::report::charts::stage_ms_per_op(r, Some(run)),
         id: r.run.id.clone(),
         operator_ref: r.spec.operator_ref.clone(),
         operator_file: crate::operator::resolve::operator_file_path(&r.spec.operator_ref),
@@ -454,23 +562,24 @@ fn of_rows(rows: Arc<Run>) -> ProfileModel {
         timeline,
         timeline_verbs: view::TimelineView::verbs(r),
         heat,
-        cdf: view::LatencyCdf::of(r, Some(run)),
+        cdf: view::LatencyCdf::of(r, full),
         verbs: view::verbs(r).into_iter().map(verb_row).collect(),
-        concurrency: view::ConcurrencyView::of(r, Some(run)),
+        concurrency,
         setup: view::SetupView::of(r),
         trust: view::TrustView::of(r),
         apis: view::apis(r),
         retry: view::RetryView::of(r),
         bytes: view::BytesView::of(r),
         spread: view::SpreadView::of(r),
-        conns: view::ConnectionView::of(r, Some(run)),
-        write_path: view::WritePathView::of_with(r, Some(run)),
+        conns: view::ConnectionView::of(r, full),
+        write_path: view::WritePathView::of_with(r, full),
         cache: view::CacheView::of(r),
-        list_path: view::ListView::of(r, Some(run)),
+        list_path: view::ListView::of(r, full),
         proves: Vec::new(),
         case: None,
         warnings: r.warnings.clone(),
         rows: Rows(rows.clone()),
+        rows_pending: !loaded,
     }
 }
 
@@ -531,16 +640,36 @@ fn waterfall_of(w: &view::WaterfallOp) -> Waterfall {
                     // The body waiting for the consumer: client time, not the network's.
                     ("stall", r.stall_us),
                 ];
+                let phases_sum: u64 = r.connect_phases.iter().map(|p| p.1).sum();
                 let mut segs: Vec<Seg> = parts
                     .into_iter()
                     .filter(|(_, us)| *us > 0)
-                    .map(|(stage, us)| Seg { stage, us })
+                    .flat_map(|(stage, us)| {
+                        // C3: connect by its phases, when they are what it was.
+                        if stage == "connect" && phases_sum == us && r.connect_phases.len() > 1 {
+                            r.connect_phases
+                                .iter()
+                                .map(|(p, us)| Seg {
+                                    stage,
+                                    us: *us,
+                                    phase: Some(*p),
+                                })
+                                .collect::<Vec<_>>()
+                        } else {
+                            vec![Seg {
+                                stage,
+                                us,
+                                phase: None,
+                            }]
+                        }
+                    })
                     .collect();
                 let sum: u64 = segs.iter().map(|s| s.us).sum();
                 if r.total_us > sum {
                     segs.push(Seg {
                         stage: "client",
                         us: r.total_us - sum,
+                        phase: None,
                     });
                 }
                 let status = if r.status == 0 {
@@ -593,10 +722,6 @@ fn waterfall_of(w: &view::WaterfallOp) -> Waterfall {
             .collect(),
         await_tree: w.await_tree.clone(),
     }
-}
-
-fn heat(r: &Report, run: &Run, t: &view::TimelineView) -> Option<Heat> {
-    heat_of(view::HeatmapView::of(r, Some(run)), t)
 }
 
 fn heat_of(h: view::HeatmapView, t: &view::TimelineView) -> Option<Heat> {
@@ -852,6 +977,55 @@ pub fn plan_view(p: &crate::app::RunPlan) -> PlanView {
 mod tests {
     use super::*;
 
+    /// What the app holds for a big run: `OPROBE_DECODE_BENCH=FILE cargo test --release -p
+    /// oprobe --lib profile_memory -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement, run by hand"]
+    fn profile_memory() {
+        let Ok(path) = std::env::var("OPROBE_DECODE_BENCH") else {
+            return;
+        };
+        let rss = || {
+            let s = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+            let get = |k: &str| {
+                s.lines()
+                    .find(|l| l.starts_with(k))
+                    .and_then(|l| l.split_whitespace().nth(1)?.parse::<f64>().ok())
+                    .unwrap_or(0.0)
+                    / 1024.0
+            };
+            format!(
+                "rss {:.0} MiB, peak {:.0} MiB",
+                get("VmRSS:"),
+                get("VmHWM:")
+            )
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::store::Paths {
+            config_file: dir.path().join("config.toml"),
+            data_dir: dir.path().join("data"),
+        };
+        let id = "20261213-003713-3171";
+        std::fs::create_dir_all(paths.data_dir.join("runs")).unwrap();
+        std::fs::copy(
+            &path,
+            paths.data_dir.join("runs").join(format!("{id}.oprobe")),
+        )
+        .unwrap();
+        let app = App::new(paths);
+        println!("before: {}", rss());
+        let run = crate::store::read_run_file(&app.store().run_path(id)).unwrap();
+        println!("rows read: {} ({} ops)", rss(), run.ops.len());
+        drop(run);
+        println!("rows dropped: {}", rss());
+        let m = profile(&app, id).unwrap();
+        println!("model: {} ({} ops)", rss(), m.ops_count);
+        let r = range_of(&m.rows.0, 0.0, m.window_s / 10.0);
+        println!("range: {} ({} verbs)", rss(), r.verbs.len());
+        drop(m);
+        println!("dropped: {}", rss());
+    }
+
     /// 9.7: the Operator view shows every operator path core accepts, so an op.toml keeps
     /// what it sets there (9.6 had lost `layers.concurrent_limit.operations` and
     /// `layers.retry.factor`). The connection settings are not remedies and stay in the file.
@@ -893,9 +1067,40 @@ mod tests {
         );
     }
 
+    /// The app paints a run from its report before its rows are read: the same lead, numbers
+    /// and findings, the row-based parts marked pending until the rows replace it.
+    #[test]
+    fn a_run_paints_from_its_report_before_its_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::store::Paths {
+            config_file: dir.path().join("config.toml"),
+            data_dir: dir.path().join("data"),
+        };
+        let run = crate::report::fixture::run();
+        let id = run.report.run.id.clone();
+        crate::store::runs::write_run_file(
+            &paths.data_dir.join("runs").join(format!("{id}.oprobe")),
+            &run,
+        )
+        .unwrap();
+        let app = App::new(paths);
+        let first = profile_report(&app, &id).unwrap();
+        let full = profile(&app, &id).unwrap();
+        assert!(first.rows_pending && !first.has_rows());
+        assert!(!full.rows_pending && full.has_rows());
+        assert_eq!(first.headline, full.headline);
+        assert_eq!(first.ops_count, full.ops_count);
+        assert_eq!(first.p99_ms, full.p99_ms);
+        assert_eq!(
+            first.findings.iter().map(|f| &f.code).collect::<Vec<_>>(),
+            full.findings.iter().map(|f| &f.code).collect::<Vec<_>>()
+        );
+        assert!(first.slowest.is_empty() && !full.slowest.is_empty());
+    }
+
     #[test]
     fn every_field_reads_and_writes_back() {
-        let base = OperatorSpec::from_url("memory://");
+        let base = OperatorSpec::from_url("s3://bucket");
         for (_, fields) in sections() {
             for fd in fields {
                 let v = value_of(&base, fd.path);

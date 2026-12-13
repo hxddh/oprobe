@@ -4,6 +4,267 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## v11.0.0 — 2026-12-13
+
+The plan is `docs/design/v11-plan.md`, all of it in one release. 11.0 opens the runs, proves
+and traces of 10.x.
+
+### Upgrading from 10.x
+
+| 10.x | 11.0 |
+|---|---|
+| `oprobe.run/10`, `oprobe.report/10`, `oprobe.prove/10`, `oprobe.trace/10` | `/11` (10.x files still open) |
+| schema `$id` `…/schemas/9/<name>.json` | `…/v11.0.0/schemas/<name>.json` |
+| `--set concurrency=…` (and `duration`, `objects`, `object_size`, `rate`, `seed`, `preset`, `existing`) | the flag (`--concurrency …`) |
+| `--set retries=…`, `tail_cut`, `max_inflight`, `io_concurrency`, `cache`, `endpoint`, … | the operator path (`layers.retry.max_times`, …; the hint names it) |
+| `report.capacity.source`, `capacity.calibration_bias_ratio` | gone |
+| `schemas/events.json`, `oprobe.events` | gone (no command printed events) |
+| oprobe-trace 10.x, versioned with oprobe | oprobe-trace 1.0.0, its own version line |
+| `oprobe_trace::{Summary, ApiStats, VerbStats, RetryLinking, DimensionStats, …}` | reached through `Snapshot`'s fields, not named |
+| `oprobe_trace::EffectiveKnobs`, `Snapshot::effective_knobs` | gone (the report's `effective_write` is unchanged) |
+
+
+### Added
+
+- **A prove as a forest plot.** Prove's result shows every metric as a row: its change with a
+  95 % interval, no change ruled and the noise floor shaded, the objective first. The CLI prints
+  the same rows as `├──●──┤`, each on its own sequential interval (`SecondaryMetric.change`).
+- **Every finding shows its evidence.** Queueing: the time to first byte at each in-flight level
+  with the fitted queue. A limit that moved: its change points and each segment's rate, on the
+  evidence and on the timeline's requests and problems charts. A bandwidth cap: the capped
+  direction against the cap. Cold connections: new connections per second with the dial p99.
+  Client-bound: the CPU. Metadata cost and slow multipart: each API's slowest requests by stage.
+  Dots weigh by their requests.
+- **Waterfall detail.** A request's connect stage is split into DNS, TCP, proxy and TLS, and the
+  waterfall has a time axis.
+- **Compare by stage.** Compare draws each run's change per operation by stage as diverging bars.
+- **Did it get what prove promised?** A verified or observed case draws the prove's interval
+  against what the verifying run and production observed.
+- **Whose tail is it?** The whole run's tail plot overlays each verb's tail, and an open-loop
+  run shades where arrivals that never started make the tail a lower bound.
+
+### Changed
+
+- **Formats `/11`, and 10.x files still open.** Runs are `oprobe.run/11`, reports
+  `oprobe.report/11`, prove results `oprobe.prove/11` and traces `oprobe.trace/11`. 11.0 reads its
+  own and 10.x's `/10` files (they read as this version's; the fields 11.0 dropped are ignored),
+  and refuses older ones with a hint. A consumer that checks the schema string accepts `/11`.
+- **Schema `$id`s resolve.** Each is its checked-in file at the version's tag
+  (`https://raw.githubusercontent.com/hxddh/oprobe/v<version>/schemas/<name>.json`); 10.x used
+  `…/schemas/9/`, a path that never existed.
+
+- **A setting has one spelling.** `--set` refuses the workload keys that have a flag
+  (`concurrency`, `duration`, `objects`, `object_size`, `rate`, `seed`, `preset`, `existing`) and
+  the 5.x short names of operator paths (`retries`, `tail_cut`, `max_inflight`, `io_concurrency`,
+  `cache`, `endpoint`, …), each with a hint naming the flag or the path. A trace's reproduction
+  command passes `--objects` as a flag.
+
+- **The app paints a run from its report, and the rows fill in behind.** A run file ends with
+  an index to its report (a zstd skippable frame, so 10.x readers and files are unaffected): the
+  report reads in under a millisecond, and the Profile shows the lead, the numbers, the findings
+  and the timeline at once; ranges, the waterfall and the heatmap's cells follow when the rows
+  are read. A selected range is recomputed off the UI thread (a drag that moves on ends the
+  stale computation), and weights and keys are looked up by operation id without SipHash: a
+  tenth of a 637k-operation run takes 128 ms instead of 174 ms, all of it 0.97 s instead of
+  1.57 s.
+
+- **Opening a run is about three times faster.** Segments are parsed and their rows built on
+  several threads while the file decompresses, and rows are put in time order by sorting their
+  keys and moving each row once. A 1.27 M-row run file reads in 0.53 s instead of 1.51 s
+  (4 cores).
+
+- **The sidebar makes only the rows in view.** The run history is a virtualized list: 200 runs
+  make the rows that show (under 60 instead of 200), and ↑/↓, Home/End and type-select scroll a
+  run out of view into it. The history is re-read off the UI thread when the store changes on
+  disk, and a list that comes back the same costs the window no work.
+
+- **A big run holds about half the memory on Linux.** What a run's decode and its views free
+  is given back to the system (glibc kept it in per-thread arenas): a 637k-operation run open in
+  the app holds 429 MiB instead of 787 MiB, and 133 MiB instead of 483 MiB once closed.
+
+- **A run opened again shows at once.** The app keeps the last four runs it opened (2 M rows
+  at most) and shows one again without reading its file, while it is unchanged on disk; only
+  its proves and case are read again; Compare uses the same runs. A key held down in the
+  sidebar selects as it goes and shows the run it rests on (100 ms), without reading every run
+  it passes. Opening a run reads the store's proves once, not twice, and each prove file is
+  parsed once per version.
+- **A range is faster.** Each operation's weight is looked up once, hot keys hash with
+  foldhash, and the tail split selects the slowest 1 % instead of sorting every operation: a
+  tenth of a 637k-operation run takes 74 ms instead of 114, the whole run 525 instead of 680.
+
+- **Charts that misled.** Terminal heatmap cells fill at least half a cell and shade by
+  lightness, not transparency. A p99 or p99.9 with too few operations per interval is drawn
+  over merged intervals ("p99 per 2 s") instead of as dots. Throttled and failed intervals are a
+  hatched strip under the plot, not full-height bands. Compare's runs differ by dash pattern
+  too. The palette reads apart under deuteranopia and every series colour is at least 3:1 on
+  its background. Every chart's accessibility summary states its fact (the limit, the p99, the
+  interval), not only its axes.
+- **Throughput against concurrency.** What was served at each in-flight level weighs by the
+  time the run held it, and a numeric sizing sweep is drawn on the value's own axis (the axis
+  of concurrency) instead of in the order tried.
+- **The app tells you when a job ends, and the notification opens it.** The first run or prove
+  asks the system for leave to notify (on macOS notifications never showed: nothing asked). A
+  job that ends while the window is in the background notifies, badges the app's icon with the
+  jobs that ended unseen (cleared when the window comes back) and opens its run when clicked.
+
+- **A slow read keeps the page.** A run or comparison that takes longer than 150 ms to read
+  dims the page you were on and shows a progress indicator, on Profile, Operator and Compare
+  alike; Profile and Compare no longer blank, and Operator no longer shows the old run with no
+  sign.
+
+- **Screen readers hear the app.** The sidebar reads the row under the cursor as ↑/↓ move it;
+  the operators' names and the sections are headings with a level, the toolbar is a toolbar,
+  the comparison and the per-operation numbers are tables, and meters and the job's status are
+  progress bars.
+
+- **The keyboard reaches everything and comes back.** Shift+F10 and the Menu key open a run's
+  menu; F10 opens the main menu and F1 the documentation in the window on Windows and Linux;
+  type-select takes any character; the keyboard returns to the run list after a menu, an alert or
+  a dialog closes.
+
+- **The window's title names the run** and its operator (or the runs compared), and the app
+  restores the run selected last and, on Linux, the window's size and whether it was maximized.
+
+- **A delete selects the run beside it and undoes with mod+Z** (Edit ▸ Undo Delete).
+
+- **macOS menus are the system's.** Window is the system's Window menu (File was taken for it),
+  File ▸ Close Window is ⌘W, View ▸ Enter / Exit Full Screen follows the window, and sidebar rows
+  and buttons do not light up under the pointer.
+
+- **Dialogs dim the window with black** (none on macOS); dark mode used to lighten it.
+
+- **New Run names workloads** (Small files, Large objects, …), gives Concurrency its own row and
+  wraps its labels at a large text size. Push buttons are 32 pt high on Windows and 34 pt on
+  Linux, the page inset is 20 pt and spacing is on the 4 pt grid.
+
+- **One set of outlined icons** (Run Again's ▶ was filled), a real chevron on pop-ups and
+  disclosures, and symbols in the context menus.
+
+- **Copy.** Percentages have no space before % ("12.3%"); Chinese says 复制 off macOS and 拷贝
+  on it, and Operator one way; a hint names only this platform's modifier key; "Running"; the
+  empty Profile no longer names a Runs page that is gone. Chart labels write percentages the
+  same way.
+- **Every lab is documented, and each finds its fault.** `docs/cli.md` and `oprobe lab --help`
+  list all 18 scenarios with their faults, default workload and finding (12 were hidden), and an
+  unknown scenario's hint names them all. `lab://lossy` now reads 8 × 4 MiB objects whole and
+  finds `small_ranges`; `lab://dial` runs with `http.keep_alive = false` and finds
+  `cold_connections`; `lab://listing` lists with `list.limit = 16` and finds `metadata_cost`
+  (each found nothing before). These operator values apply to the bare `lab://` URL only.
+- **The trace compatibility promise says one thing.** oprobe reads the trace files of its own
+  major and of the one before: 11.0 opens `oprobe.trace/10` files, tested against a checked-in
+  trace written by oprobe-trace 10.1 (`docs/embedding.md` said a file was read only by the
+  version that wrote it).
+
+### Removed
+
+- **Dead report fields:** `capacity.source` (only ever `this_run`; `tune` and `history` were
+  never built) and `capacity.calibration_bias_ratio` (never set). The 4.x fallbacks that rebuilt
+  hypotheses from the ceiling, and the throttled-seconds rate that `reconcile` always
+  overwrote, are gone with them.
+- **`schemas/events.json` and the `oprobe.events` format.** No command prints events; they are
+  the in-process bus the app draws from, and the schema described a stream that did not exist.
+- **Breaking (oprobe-trace): a smaller public API before its first publish.** The crate root
+  names `layer`, `Config`, `Handle`, `TraceLayer`, `Exporter` and its record types, and
+  `Snapshot`; the ~30 types of a snapshot's parts (`Summary`, `ApiStats`, `VerbStats`,
+  `RetryLinking`, `DimensionStats`, …) are reached through `Snapshot`'s fields and are no
+  longer named or promised. `EffectiveKnobs` and `Snapshot::effective_knobs` left the crate:
+  what OpenDAL did with the run's write chunk is oprobe's own (the report's `effective_write`,
+  unchanged), and trace files no longer carry it. The lab's TLS acceptor moved from
+  oprobe-trace's `__internal` into oprobe's lab, and oprobe-trace no longer depends on
+  `tokio-rustls`.
+- **oprobe-trace has its own version line: 1.0.0.** It followed oprobe's version through 10.x
+  (and was never published); from 1.0 its semver tracks its own API, and its first crates.io
+  release is `oprobe-trace = "1"`. A trace file still names its format (`oprobe.trace/11`); a
+  trace's profile now says what wrote it (`oprobe-trace 1.0.0 · run …`), not "oprobe 1.0.0".
+
+### Fixed
+
+- **Secondary text on the macOS selection reads.** It was white at 70 % on the accent (3.3:1);
+  it is now at full strength (5.2:1 light, 4.7:1 dark).
+
+- **Dropped files.** A file promised by the source (a mail attachment) opens, kept under
+  `<data>/received/`; a Windows share (`file://server/share/…`) opens as `\\server\share\…`
+  instead of a relative path.
+
+- **The proof a run offers is its first finding worth one.** `run --prove` and the run's
+  `next` keep the finding rank and put low-confidence leads last (10.1 proved a
+  low-confidence `throttling` on `lab://noisy` before its high-confidence `errors`). An
+  inconclusive proof offers the next finding to prove.
+- **The trade-off gate holds its error rate.** A secondary metric's interval widens with the
+  pairs, as the objective's does (10.1's gate read a trade-off in 7 % of proofs of no change).
+  The t quantile past 30 degrees of freedom follows its table.
+- **No hello-retry where there was none.** rustls 0.23.49 offers two key shares; the TLS
+  stage reads a retry only when the server asked for a group not offered.
+- **A local file oprobe may not write is a config error**, with a hint naming
+  `OPROBE_DATA_DIR` and `OPROBE_CONFIG`, not a denied storage credential.
+- **A report with a value that is not a number reads back** (`null` was written for NaN).
+- **A lagging scheduler with CPU to spare says so** (10.1 printed "the client set the pace"
+  next to CPU 8 %).
+- **Exact percentiles** come from the rows only when at most 0.05 % of the operations lack
+  one; otherwise the histogram.
+- **`memory` and `fs` refuse `http.*` and `layers.concurrent_limit.http`**: they have no HTTP
+  client, so the setting changed nothing. The hint names `layers.concurrent_limit.operations`.
+- **S3 Express `CreateSession`** is a control request, not a GET of data.
+- **`small_ranges` ignores reads at link speed** (1 GiB/s and more per stream: loopback).
+- **The prove ETA** charges a trial that reads the shared dataset its warm-up, window and half
+  a second (`lab://throttle`: "1m 25s – 6m 2s" for a proof of 17 s; now "17s – 1m 30s").
+- **The heatmap's straggler band shows on a terminal**: cells are opaque, their count a
+  lightness, and at least half a text cell.
+- **One in-flight kernel.** Capacity and the limit fit share one request interval, ending
+  when the response body has arrived (the server holds the request until then), and one
+  level kernel whose burst windows grow with the client's measured scheduler lag. The lab
+  puts its own in-flight level in each request id (`oprobe-s3-req-000123-at-17`), and the
+  tests judge the ceiling against it.
+- **A buffered upload is no shared cap.** An upload lasts until the first response byte, when
+  the server has read its body; the send alone ends once the body is in the socket buffer,
+  and a loaded client read `lab://uplink`'s per-stream limit as `bandwidth_cap`.
+- **Large reads are split only when more streams keep their rate.** `small_ranges` no longer
+  proposes `read.concurrent` when each stream's rate falls as streams are added (they share a
+  link, CPU or disk); with every core busy, `lab://uplink`'s loopback reads drew it.
+- **Cleanup deletes only a run's prefix**, never the root or another name; the unused
+  `cleanup::sweep` (which deleted any `oprobe-run-*` whose age did not parse) is gone.
+- **Case records** are updated under a file lock: the CLI and the app updating one case at
+  once lost a change.
+
+- **The app's p50, p99 and p99.9 marks are the table's.** A distribution thinned to 240 points
+  read them up to a step above the nearest rank; every thinned distribution (rows, weighted
+  ranges, the histogram) now keeps the point that first reaches each reported quantile, through
+  one thinning kernel.
+- **One in-flight sweep and one ceiling.** The capacity chart's peak and mean come from the
+  sweep that gives each arrival its level (an arrival could sit above the reported peak), and
+  the chart and the in-flight hypothesis read their ceiling from one kernel: the likeliest
+  split, moved past the clean levels just above it. 10.1 charted the split, the hypothesis
+  moved it, and `reconcile` widened the bracket to hold both; it no longer widens. The level
+  table is built in one pass (the fit scanned every arrival once per level).
+- **One quantile rank.** The recorder's histograms, a snapshot's `LatencyHistogram`, the
+  report's exact and weighted percentiles and the app's distributions use one nearest-rank
+  rule (`q·n` up to float error: 0.07 of 100 is the 7th, which the exact and histogram paths
+  read as the 8th). On a sampled run the app's p50–p99.9 marks are the table's values, not
+  the upper bound of the 12 % bin that holds them.
+
+### Release and CI
+
+- **A release waits for CI on its commit.** The release workflow's `meta` job waits for CI's run
+  on the same commit and stops unless every job passed (`.github/scripts/ci-gate.sh`; CI's own
+  release builds excepted). It no longer runs its own Linux-only tests: 10.1.0 published while
+  CI failed on its commit.
+- **A speed budget in CI**: the headless UI test bounds what opening a run and selecting a range
+  cost the window in nsh's work counts (commits, mount items, layouts, text measures).
+- **The crates.io job fails without `CARGO_REGISTRY_TOKEN`**, after the GitHub release is out,
+  instead of showing green with nothing published.
+- **The lab tests run in their own CI job, in three shards**: on Linux for every pull request,
+  and on macOS and Windows for main (which a release waits for) and nightly. Serialized, they
+  were 783 s of the 898 s test job.
+- fake-gcs-server and Azurite are pinned by digest; `deny.toml` ignores no advisory (all five
+  entries were no longer encountered); taiki-e/install-action 2.91.0, action-gh-release 3.0.5.
+- tokio and hyper-util pin only a version in the workspace, and each member names its features:
+  oprobe-trace inherits them instead of keeping private copies. The MSRV stays 1.97.
+
+### Docs
+
+- `docs/design/v11-plan.md`: the plan of 11.0, one release (wrong results to
+  fix first, dependencies, charts, the app's speed and native conventions, the major's debt).
+
 ## v10.1.0 — 2026-12-10
 
 ### Added

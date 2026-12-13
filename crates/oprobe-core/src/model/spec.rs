@@ -183,7 +183,7 @@ impl RunSpec {
     /// The arguments of [`Self::command`] after `oprobe`: those of the request that runs
     /// this spec again ([`crate::app::RunRequest::args`]).
     pub(crate) fn args(&self) -> Vec<String> {
-        self.args_on(&OperatorSpec::from_url(self.profile.operator.url.clone()))
+        self.args_on(&crate::config::Profile::from_url(&self.profile.operator.url).operator)
     }
 
     /// [`Self::args`] on top of `given`, the operator its reference names
@@ -203,7 +203,7 @@ impl RunSpec {
     /// (what a URL names): see [`Self::replay_on`]. [`Self::args`] is these as a command
     /// line.
     pub(crate) fn replay(&self) -> (crate::app::WorkloadInput, Vec<String>) {
-        self.replay_on(&OperatorSpec::from_url(self.profile.operator.url.clone()))
+        self.replay_on(&crate::config::Profile::from_url(&self.profile.operator.url).operator)
     }
 
     /// What runs this spec again on top of `given`, the operator its reference names (the
@@ -465,48 +465,66 @@ pub(crate) const SET_KEYS: &[SetKey] = &[
     key("label", Section::Run, &[]),
 ];
 
-/// Short names of operator values (the 5.x `--set` keys) and the operator paths they set.
-/// `max_inflight_requests=0` and `retries=0` take the layer out; `cache=SIZE` sizes the cache.
-fn alias_paths(name: &str, v: &str) -> Option<Vec<(&'static str, String)>> {
+/// The 5.x short names of operator values, refused (one spelling per knob, 11.0): the
+/// `--set` pairs of the paths that replace `name=v`.
+fn renamed(name: &str, v: &str) -> Option<String> {
     let off = |v: &str| matches!(v.trim(), "0");
-    Some(match name {
+    let paths: Vec<(&str, String)> = match name {
         "io_concurrency" => vec![
-            ("read.concurrent", v.to_owned()),
-            ("write.concurrent", v.to_owned()),
+            ("read.concurrent", v.into()),
+            ("write.concurrent", v.into()),
         ],
-        "chunk_size" => vec![("read.chunk", v.to_owned()), ("write.chunk", v.to_owned())],
-        "range_gap" => vec![("read.gap", v.to_owned())],
+        "chunk_size" => vec![("read.chunk", v.into()), ("write.chunk", v.into())],
+        "range_gap" => vec![("read.gap", v.into())],
         "max_inflight_requests" | "max_inflight" if off(v) => {
-            vec![("layers.concurrent_limit", "off".to_owned())]
+            vec![("layers.concurrent_limit", "off".into())]
         }
         "max_inflight_requests" | "max_inflight" => {
-            vec![("layers.concurrent_limit.http", v.to_owned())]
+            vec![("layers.concurrent_limit.http", v.into())]
         }
-        "http_version" | "http" => vec![("http.version", v.to_owned())],
-        "keep_alive" => vec![("http.keep_alive", v.to_owned())],
+        "http_version" | "http" => vec![("http.version", v.into())],
+        "keep_alive" => vec![("http.keep_alive", v.into())],
         "cache" => match v.trim().to_ascii_lowercase().as_str() {
-            "on" | "off" | "true" | "false" | "yes" | "no" => {
-                vec![("layers.cache", v.to_owned())]
-            }
-            _ => vec![("layers.cache.memory", v.to_owned())],
+            "on" | "off" | "true" | "false" | "yes" | "no" => vec![("layers.cache", v.into())],
+            _ => vec![("layers.cache.memory", v.into())],
         },
-        "cache_size" => vec![("layers.cache.memory", v.to_owned())],
-        "retries" if off(v) => vec![("layers.retry", "off".to_owned())],
-        "retries" => vec![("layers.retry.max_times", v.to_owned())],
-        "tail_cut" => vec![("layers.tail_cut", v.to_owned())],
-        "timeout" => vec![("layers.timeout.op", v.to_owned())],
-        "endpoint" => vec![("options.endpoint", v.to_owned())],
-        "region" => vec![("options.region", v.to_owned())],
+        "cache_size" => vec![("layers.cache.memory", v.into())],
+        "retries" if off(v) => vec![("layers.retry", "off".into())],
+        "retries" => vec![("layers.retry.max_times", v.into())],
+        "tail_cut" => vec![("layers.tail_cut", v.into())],
+        "timeout" => vec![("layers.timeout.op", v.into())],
+        "endpoint" => vec![("options.endpoint", v.into())],
+        "region" => vec![("options.region", v.into())],
         _ => return None,
-    })
+    };
+    Some(
+        paths
+            .iter()
+            .map(|(p, v)| format!("--set {p}={v}"))
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
 }
+
+/// The workload settings with a flag of their own: `--set` refuses them (one spelling per
+/// knob, design v11 §9.4).
+const FLAGGED: &[(&str, &str)] = &[
+    ("concurrency", "-c"),
+    ("duration", "-d"),
+    ("objects", "--objects"),
+    ("object_size", "--object-size"),
+    ("rate", "--rate"),
+    ("seed", "--seed"),
+    ("preset", "--preset"),
+    ("existing", "--existing"),
+];
 
 /// Whether the `--set` pair `pair` changes the operator (an operator path or one of its short
 /// names) and not the workload.
 pub(crate) fn is_operator_set(pair: &str) -> bool {
     let key = pair.split_once('=').map_or(pair, |(k, _)| k);
     let key = key.trim().to_ascii_lowercase().replace('-', "_");
-    is_operator_path(&key) || alias_paths(&key, "").is_some()
+    is_operator_path(&key)
 }
 
 /// Whether `name` is an operator path (`url`, `options.KEY`, `layers.…`, `read.…`, …).
@@ -534,7 +552,7 @@ pub(crate) fn set_key(name: &str) -> Result<&'static SetKey, OprobeError> {
     let hint = match input::suggest(&n, names.iter().copied()) {
         Some(s) => format!("did you mean `{s}`?"),
         None => "operator paths: url, options.KEY, layers.NAME[.FIELD], read.*, write.*, http.*; \
-                 workload keys: concurrency, preset, duration, warmup, rate, objects, object_size, …"
+                 workload keys: warmup, max_ops, access, partitions, mix, arrivals, shape, …"
             .to_owned(),
     };
     Err(input::invalid(format!("unknown --set key `{}`", name.trim())).with_hint(hint))
@@ -672,11 +690,12 @@ impl Overrides {
     pub(crate) fn set(&mut self, key: &str, value: &str) -> Result<&mut Self, OprobeError> {
         let k = key.trim().to_ascii_lowercase().replace('-', "_");
         let v = value.trim().to_owned();
-        if let Some(paths) = alias_paths(&k, &v) {
-            for (p, pv) in paths {
-                self.set_operator(p, &pv)?;
-            }
-            return Ok(self);
+        if let Some(spelling) = renamed(&k, &v) {
+            return Err(input::invalid(format!(
+                "`--set {}` is an old name of an operator path",
+                key.trim()
+            ))
+            .with_hint(format!("use `{spelling}`")));
         }
         if is_operator_path(&k) {
             self.set_operator(key.trim(), &v)?;
@@ -723,6 +742,15 @@ impl Overrides {
         let mut o = Self::default();
         for s in sets {
             let (k, v) = input::key_value("--set", s.as_ref())?;
+            let n = k.trim().to_ascii_lowercase().replace('-', "_");
+            if !is_operator_path(&n)
+                && renamed(&n, &v).is_none()
+                && let Ok(sk) = set_key(&n)
+                && let Some((_, flag)) = FLAGGED.iter().find(|(name, _)| *name == sk.name)
+            {
+                return Err(input::invalid(format!("`--set {}` has a flag", k.trim()))
+                    .with_hint(format!("use `{flag} {}`", v.trim())));
+            }
             o.set(&k, &v)?;
         }
         Ok(o)
@@ -771,7 +799,6 @@ impl Overrides {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::util::ByteSize;
 
     fn profile() -> Profile {
         let mut p = Profile::from_url("s3://bkt/x");
@@ -866,7 +893,7 @@ mod tests {
         let s = RunSpec::new(&profile(), "s3://bkt/x");
         let o = Overrides::new()
             .with_set("concurrency", "48")
-            .with_set("tail_cut", "off")
+            .with_set("layers.tail_cut", "off")
             .with_set("layers.retry.max_times", "5")
             .with_set("warmup", "2s");
         assert_eq!(o.workload["concurrency"], "48");
@@ -895,31 +922,45 @@ mod tests {
         assert_eq!(
             RunSpec::prove_command(
                 "20261121-101010-abcd",
-                &Overrides::new().with_set("tail_cut", "on")
+                &Overrides::new().with_set("layers.tail_cut", "on")
             ),
             "oprobe prove 20261121-101010-abcd --with layers.tail_cut=on"
         );
     }
 
+    /// One spelling per knob (11.0, design v11 §9.4): a workload setting with a flag is given
+    /// by its flag, and an operator value by its path; the other spellings are refused with a
+    /// hint naming the one that stays.
     #[test]
-    fn aliases_map_to_operator_paths() {
-        let o = Overrides::parse(&[
-            "http=h2",
-            "max-inflight=4",
-            "cache=128MiB",
-            "io_concurrency=3",
-        ])
-        .unwrap();
+    fn a_knob_has_one_spelling() {
+        for (pair, hint) in [
+            ("concurrency=8", "-c 8"),
+            ("duration=5s", "-d 5s"),
+            ("objects=10", "--objects 10"),
+            ("object-size=1MiB", "--object-size 1MiB"),
+            ("rate=50", "--rate 50"),
+            ("seed=7", "--seed 7"),
+            ("preset=lake", "--preset lake"),
+            ("existing=data/", "--existing data/"),
+            ("existing_prefix=data/", "--existing data/"),
+            (
+                "io_concurrency=3",
+                "--set read.concurrent=3 --set write.concurrent=3",
+            ),
+            ("max-inflight=4", "--set layers.concurrent_limit.http=4"),
+            ("retries=0", "--set layers.retry=off"),
+            ("tail_cut=on", "--set layers.tail_cut=on"),
+            ("cache=128MiB", "--set layers.cache.memory=128MiB"),
+        ] {
+            let e = Overrides::parse(&[pair]).unwrap_err();
+            assert_eq!(e.code, ErrorCode::UsageInvalidArgument, "{pair}");
+            let h = e.hint.unwrap_or_default();
+            assert!(h.contains(hint), "{pair}: {h}");
+        }
+        // The keys without a flag stay, and operator paths.
+        let o = Overrides::parse(&["warmup=1s", "access=zipf:1.1", "http.version=h2"]).unwrap();
+        assert_eq!(o.workload["warmup"], "1s");
         assert_eq!(o.operator["http.version"], "h2");
-        assert_eq!(o.operator["layers.concurrent_limit.http"], "4");
-        assert_eq!(o.operator["read.concurrent"], "3");
-        let s = RunSpec::default().with(&o);
-        let op = &s.profile.operator;
-        assert_eq!(op.layers.cache.as_ref().unwrap().memory, ByteSize::mib(128));
-        assert_eq!(op.http_limit(), Some(4));
-        assert_eq!(op.write_concurrent(), 3);
-        let o = Overrides::parse(&["retries=0"]).unwrap();
-        assert_eq!(RunSpec::default().with(&o).profile.operator.retries(), 0);
     }
 
     #[test]
@@ -935,7 +976,7 @@ mod tests {
             "preset=nope",
             "access=weird",
             "mix=[",
-            "chunk_size=1",
+            "read.chunk=1",
             "read.concurrent=0",
             "novalue",
         ] {

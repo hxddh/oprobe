@@ -1,0 +1,417 @@
+//! The result of a prove ([`ProveOutput`]) and how it reads.
+
+use super::*;
+
+/// Result of `oprobe prove`: the proven layer diff with its evidence.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ProveOutput {
+    /// Always [`PROVE_SCHEMA`].
+    pub schema: String,
+    /// This prove (its trials are runs with this `parent_id`).
+    pub prove_id: String,
+    /// The run whose operator was changed.
+    pub run_id: String,
+    /// The run's operator as given.
+    pub operator_ref: String,
+    /// The proven candidate operator (secrets redacted), so `.prove.json` stands on its own.
+    pub operator: OperatorSpec,
+    /// Where it was validated (design v6 D3): the scheme and target.
+    pub environment: String,
+    /// The finding whose remedy was proven (absent for `--with` alone).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finding: Option<String>,
+    /// The change, as `PATH=VALUE` pairs (the sized value included).
+    pub change: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sizing: Option<Sizing>,
+    pub objective: ProveObjective,
+    pub verdict: ProveVerdict,
+    /// Relative change of the objective (candidate vs baseline) with its 95 % interval,
+    /// signed in the metric's own direction (goodput +: more; p99 −: faster). The interval is
+    /// sequential (valid whenever the prove stopped) and adjusted for the order of the trials
+    /// within a pair; the verdict is whether it excludes no change.
+    pub objective_delta: Interval,
+    /// The A/A noise floor: the per-pair spread of the objective's log ratio.
+    pub noise_floor_ratio: f64,
+    /// Interleaved A/B pairs that ran.
+    pub pairs_count: u64,
+    /// The A/B pairs the prove planned at most (`--pairs`): the interval's sequential boundary
+    /// is the one of that plan.
+    pub pairs_max_count: u64,
+    pub max_throttle_ratio: f64,
+    /// The other metrics (shown, never decisive).
+    pub secondary: Vec<SecondaryMetric>,
+    /// Every trial: sizing, then the A/B pairs.
+    pub trials: Vec<ProveTrial>,
+    /// The operator change as Rust and TOML.
+    pub diff: OperatorDiff,
+    /// A budget (`--max-duration`, `--max-requests`, `--max-bytes`) stopped the
+    /// prove before it could finish: the result reads what was measured (exit 4).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub budget_exceeded: bool,
+    /// Where the proven operator was written (`--save`, when `verdict == improved`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_to: Option<String>,
+    /// `oprobe run` of the run's workload on the proven operator: the next profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+    /// The result in one plain sentence (the text's first line).
+    #[serde(default)]
+    pub lead: String,
+    /// The change, typed: each operator path with its value as a JSON value (a number, a
+    /// boolean or a string).
+    #[serde(default)]
+    pub settings: Vec<Setting>,
+    /// Print the statistics after the lead sentence (`--detail`; not serialized).
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub detail: bool,
+    /// The run's other provable findings, in rank order, as their prove commands: what
+    /// to prove after an inconclusive or worse result (not serialized).
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub others: Vec<(String, String)>,
+}
+
+impl ProveOutput {
+    /// Parse a stored or `-o json` prove result, verifying its schema version.
+    pub fn from_json_slice(raw: &[u8]) -> Result<Self, String> {
+        let mut v: serde_json::Value = serde_json::from_slice(raw).map_err(|e| e.to_string())?;
+        if v.get("schema").is_none()
+            && let Some(inner) = v.get_mut("data")
+        {
+            v = inner.take();
+        }
+        match v.get("schema").and_then(|s| s.as_str()) {
+            Some(s) if PROVE_SCHEMAS_READ.contains(&s) => {
+                v["schema"] = PROVE_SCHEMA.into();
+                serde_json::from_value(v).map_err(|e| e.to_string())
+            }
+            Some(other) => Err(format!(
+                "prove schema `{other}` is not supported; this oprobe reads `{PROVE_SCHEMA}`"
+            )),
+            None => Err("not an oprobe prove result (missing `schema`)".into()),
+        }
+    }
+
+    /// The A/B pairs to draw the trials of this result with ([`convergence`]): its plan,
+    /// within the range the sequential test is calibrated for.
+    pub fn planned_pairs(&self) -> usize {
+        (self.pairs_max_count as usize).clamp(MIN_DECISIVE_PAIRS, MAX_PAIRS)
+    }
+
+    /// Add a note. Every note of a result goes through here: a note may quote an error of the
+    /// storage library or of a save, and those quote URLs as configured, so credentials in a
+    /// URL (`user:pass@`, a presigned signature) are removed before the note is printed or
+    /// stored.
+    pub(super) fn add_note(&mut self, note: impl AsRef<str>) {
+        self.notes
+            .push(crate::util::strip_url_credentials(note.as_ref()));
+    }
+
+    pub(super) fn metric_label(m: &str) -> &str {
+        match m {
+            "p99_ms" => "p99",
+            "goodput_ops_per_s" => "goodput",
+            "throttled_request_ratio" => "throttled",
+            "error_ratio" => "errors",
+            "requests_per_op" => "requests/op",
+            "backend_bytes_per_logical_byte" => "bytes moved/byte",
+            other => other,
+        }
+    }
+}
+
+/// How the note on the proof's method starts: the order of the pairs and what the interval
+/// is. It says nothing about this result, so `prove` keeps it out of its summary; the JSON and
+/// `show PROVE` carry it (9.5 U1: the longest line of every proof).
+pub(super) const METHOD_NOTE: &str = "the A/B order of the pairs is";
+
+pub(super) fn pct(x: f64) -> String {
+    format!("{:+.1}", x * 100.0)
+}
+
+impl ProveOutput {
+    /// The proof as text; with `method`, the note on the proof's method too (`show PROVE`).
+    /// The objective's mean over the judged A trials and over the B trials, each with whether
+    /// any of its trials was censored (its p99 is then a lower bound).
+    pub(super) fn arm_means(&self) -> Option<((f64, bool), (f64, bool))> {
+        let arm = |k: TrialKind| {
+            let v: Vec<&ProveTrial> = self
+                .trials
+                .iter()
+                .filter(|t| t.kind == k && t.pair.is_some())
+                .collect();
+            (!v.is_empty()).then(|| {
+                let mean = v.iter().map(|t| self.objective.value(t)).sum::<f64>() / v.len() as f64;
+                (mean, v.iter().any(|t| t.censored_ops_count > 0))
+            })
+        };
+        Some((arm(TrialKind::Baseline)?, arm(TrialKind::Candidate)?))
+    }
+
+    /// The one sentence that leads the result (10.0 P2.4): the change, the objective from A to
+    /// B, the other performance metric, and how sure; or why the operator stays as it is.
+    pub fn lead_sentence(&self) -> String {
+        let change = self
+            .change
+            .iter()
+            .map(|c| format!("`{}`", c.replacen('=', " = ", 1)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let obj = self.objective.label();
+        if self.pairs_count == 0 {
+            return format!(
+                "Not measured: {change} was not tested (no pair of trials was judged)."
+            );
+        }
+        let value = |(v, censored): (f64, bool)| match self.objective {
+            ProveObjective::P99 => {
+                format!(
+                    "{}{}",
+                    if censored { "≥ " } else { "" },
+                    crate::util::fmt_ms(v)
+                )
+            }
+            ProveObjective::Goodput => format!("{v:.0} ops/s"),
+        };
+        let moved = match self.arm_means() {
+            Some((a, b)) => format!("{obj} {} → {}", value(a), value(b)),
+            None => format!("{obj} {} %", pct(self.objective_delta.estimate)),
+        };
+        // The other performance metric: unchanged while its interval holds 0.
+        let (other, other_label) = match self.objective {
+            ProveObjective::P99 => ("goodput_ops_per_s", "goodput"),
+            ProveObjective::Goodput => ("p99_ms", "p99"),
+        };
+        let other = self.secondary.iter().find(|m| m.metric == other).map(|m| {
+            let c = &m.change;
+            if c.low <= 0.0 && c.high >= 0.0 {
+                format!("{other_label} unchanged")
+            } else {
+                format!("{other_label} {} %", pct(c.estimate))
+            }
+        });
+        let d = &self.objective_delta;
+        // High: the whole interval is at least half the estimate (the effect is not just
+        // beyond chance, it is about the size shown).
+        let near = d.low.abs().min(d.high.abs());
+        let sure = if d.low.signum() == d.high.signum() && near >= d.estimate.abs() / 2.0 {
+            "high"
+        } else {
+            "moderate"
+        };
+        match self.verdict {
+            ProveVerdict::Improved => match other {
+                Some(other) => format!("Set {change}: {moved}, {other}, {sure} confidence."),
+                None => format!("Set {change}: {moved}, {sure} confidence."),
+            },
+            ProveVerdict::TradeOff => format!(
+                "Set {change} if {obj} matters more: {moved}, but {}.",
+                other.unwrap_or_else(|| format!("{other_label} worse"))
+            ),
+            ProveVerdict::Worse => {
+                format!("Keep the current operator: {change} makes {obj} worse ({moved}).")
+            }
+            ProveVerdict::Inconclusive => format!(
+                "Not proven: with {change}, {moved} is within the noise of {} pairs; keep the current operator.",
+                self.pairs_count
+            ),
+        }
+    }
+
+    /// The result as text: the lead sentence, then with `detail` the statistics (the
+    /// interval, the pairs and noise, the sizing, the secondary metrics, every note), then the
+    /// diff of a proven change.
+    pub(crate) fn render(&self, detail: bool) -> String {
+        let d = &self.objective_delta;
+        let measured = self.pairs_count > 0;
+        let lead = format!("{}\n", bold(&self.lead_sentence()));
+        if !detail {
+            let mut o = lead;
+            // Nothing was compared: the notes say why.
+            if !measured {
+                for n in self.notes.iter().filter(|n| !n.starts_with(METHOD_NOTE)) {
+                    o += &dim(&format!("note: {n}\n"));
+                }
+            }
+            return o + &self.change_text(measured);
+        }
+        let verdict = match self.verdict {
+            ProveVerdict::Improved => green("improved"),
+            ProveVerdict::TradeOff => yellow("trade-off"),
+            ProveVerdict::Worse => red("worse"),
+            ProveVerdict::Inconclusive if !measured => yellow("not measured"),
+            ProveVerdict::Inconclusive => yellow("inconclusive"),
+        };
+        let mut o = lead;
+        o += &if measured {
+            format!(
+                "{} on {}: {} %, 95 % interval [{}, {}] ({} pair{} of trials, noise ±{:.1} %) · {}\n",
+                bold(&verdict),
+                self.objective.label(),
+                pct(d.estimate),
+                pct(d.low),
+                pct(d.high),
+                self.pairs_count,
+                if self.pairs_count == 1 { "" } else { "s" },
+                self.noise_floor_ratio * 100.0,
+                self.environment
+            )
+        } else {
+            format!(
+                "{} on {}: no pair of trials was judged · {}\n",
+                bold(&verdict),
+                self.objective.label(),
+                self.environment
+            )
+        };
+        if let Some(s) = &self.sizing {
+            let tried: Vec<String> = self
+                .trials
+                .iter()
+                .filter(|t| t.kind == TrialKind::Sizing)
+                .filter_map(|t| {
+                    t.value
+                        .as_ref()
+                        .map(|v| format!("{v}{}", if t.feasible { "" } else { "✗" }))
+                })
+                .collect();
+            o += &format!(
+                "sized {} = {}{}\n",
+                s.path,
+                bold(&s.value),
+                match &s.unmeasured {
+                    Some(why) => format!(" ({why})"),
+                    None => format!(
+                        " (knee of {}; tried {}{})",
+                        self.objective.label(),
+                        tried.join(" → "),
+                        if s.feasible {
+                            ""
+                        } else {
+                            "; none met --max-throttle"
+                        }
+                    ),
+                }
+            );
+        }
+        // C1: the forest, one row per metric (the objective decisive, the others not).
+        if let Some(f) = crate::report::charts::Forest::of(self).filter(|f| f.rows.len() > 1) {
+            o += &dim(
+                "change by metric (95 % intervals; ┊ no change, ░ noise; only the objective decides):\n",
+            );
+            for row in f.text_rows(|m| Self::metric_label(m).to_owned(), 32) {
+                o += &dim(&format!("  {row}\n"));
+            }
+        }
+        for n in &self.notes {
+            o += &dim(&format!("note: {n}\n"));
+        }
+        o + &self.change_text(measured)
+    }
+
+    /// The change: not tested, not proven, or the proven diff (and where it was saved).
+    pub(super) fn change_text(&self, measured: bool) -> String {
+        let mut o = String::new();
+        if !measured {
+            // Nothing was compared: a diff here would read as a finished proof.
+            o += &dim(&format!("change not tested: {}\n", self.change.join(" ")));
+            return o;
+        }
+        if !self.verdict.proven() {
+            // Measured, and not shown better: printed as code to paste it read as a proven
+            // diff (9.7). The JSON keeps the diff. A trade-off is proven, at its cost (its
+            // note says which).
+            o += &dim(&format!("change not proven: {}\n", self.change.join(" ")));
+            return o;
+        }
+        o += &self.diff.rust;
+        if !self.diff.rust.ends_with('\n') {
+            o.push('\n');
+        }
+        if !self.diff.toml.is_empty() {
+            o += &format!("{}\n{}", dim("op.toml:"), self.diff.toml);
+        }
+        if let Some(dest) = &self.saved_to {
+            o += &format!("{} {dest}\n", green("saved"));
+            // The loop's last step: the saved file on the run's workload, then the two compared
+            // (9.11 B3: only the JSON carried it).
+            if let Some(cmd) = &self.run_command {
+                o += &dim(&format!(
+                    "next: {cmd}, then `oprobe show {} last`\n",
+                    self.run_id
+                ));
+            }
+        }
+        o
+    }
+}
+
+impl CommandOutput for ProveOutput {
+    fn text(&self) -> String {
+        self.render(self.detail)
+    }
+
+    fn exit_code(&self) -> u8 {
+        if self.budget_exceeded {
+            exit::BUDGET
+        } else if self.verdict == ProveVerdict::Worse {
+            exit::GATE
+        } else {
+            exit::OK
+        }
+    }
+
+    fn next(&self) -> Vec<NextStep> {
+        // Nothing was compared: there is no changed operator worth a profile yet. The trials
+        // that did run are still stored.
+        if self.pairs_count == 0 {
+            return if self.trials.is_empty() {
+                Vec::new()
+            } else {
+                vec![NextStep::new("its trials", "oprobe show --list --all")]
+            };
+        }
+        // A change that was not proven better has no operator worth a profile (9.7: after
+        // `worse`, `next` said to profile the worse operator): its trials are what is left.
+        if !self.verdict.proven() {
+            // W1 (11.0): the next finding is worth a proof (10.1 offered only the trials).
+            let mut v: Vec<NextStep> = self
+                .others
+                .iter()
+                .take(1)
+                .map(|(code, cli)| {
+                    NextStep::new(format!("prove the {code} remedy instead"), cli.clone())
+                })
+                .collect();
+            v.push(NextStep::new("its trials", "oprobe show --list --all"));
+            return v;
+        }
+        // The run's own workload (preset, `-c`, `-d`, `--existing`, …) on the proven operator;
+        // a result stored without it falls back to the operator and the change alone.
+        let command = self.run_command.clone().unwrap_or_else(|| {
+            let mut sets = String::new();
+            for c in &self.change {
+                sets += &format!(" --set {}", shell_edit(c));
+            }
+            format!(
+                "oprobe run {}{sets}",
+                crate::model::spec::shell_quote(&self.operator_ref)
+            )
+        });
+        vec![
+            NextStep::new(
+                if self.saved_to.is_some() {
+                    "profile the saved operator"
+                } else {
+                    "profile the changed operator"
+                },
+                command,
+            ),
+            NextStep::new("its trials", "oprobe show --list --all"),
+        ]
+    }
+}

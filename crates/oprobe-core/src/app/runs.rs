@@ -216,8 +216,13 @@ pub(crate) fn list(app: &App, all: bool) -> Result<RunList> {
         })
         .collect();
     // Each run's case (10.0 P4): proves are newest first, so the first of a run is its newest.
+    // The newest prove of each run, found once (10.x searched every prove for every run).
+    let mut newest: std::collections::HashMap<&str, _> = std::collections::HashMap::new();
+    for p in &proves {
+        newest.entry(p.run_id.as_str()).or_insert(p.verdict);
+    }
     for r in &mut runs {
-        let verdict = proves.iter().find(|p| p.run_id == r.id).map(|p| p.verdict);
+        let verdict = newest.get(r.id.as_str()).copied();
         r.case = super::case::state(r.remedies_count, verdict, &store.case(&r.id));
     }
     Ok(RunList {
@@ -944,6 +949,17 @@ pub(crate) fn show(app: &App, r: &RunRef) -> Result<Profile> {
         range: None,
         case: super::case::case(app, r).ok().flatten(),
     })
+}
+
+/// The report of the run `r` names, without its rows: a run file's report is read from its
+/// own frame (a fraction of a millisecond where decoding the rows takes most of a second);
+/// any other file is loaded whole.
+pub(crate) fn show_report(app: &App, r: &RunRef) -> Result<crate::model::Report> {
+    let path = app.store().resolve(&r.0)?;
+    match crate::store::runfile::read_report_file(&path) {
+        Ok(report) => Ok(report),
+        Err(_) => Ok(crate::store::runs::load_path(&path)?.report),
+    }
 }
 
 /// Result of `oprobe show --rm`.

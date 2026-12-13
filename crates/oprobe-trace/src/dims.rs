@@ -96,7 +96,7 @@ impl Slice {
             p99_ms: if self.lat.is_empty() {
                 0.0
             } else {
-                self.lat.value_at_quantile(0.99) as f64 / 1000.0
+                crate::quantile::of_histogram(&self.lat, 0.99) as f64 / 1000.0
             },
         }
     }

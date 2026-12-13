@@ -51,6 +51,8 @@ pub fn install_app_effects(s: Store) {
         on_reopen(move || s.focus_window());
         s.follow_open_files();
         s.follow_second_instance();
+        s.follow_notification_presses();
+        install_window_keys(s);
     } else {
         install_terminal_keys(s);
     }
@@ -62,7 +64,14 @@ pub fn shell() -> impl IntoElement {
         .flex_1()
         .min_h(px(0.0))
         .flex_row()
-        .on_file_drop(move |e: &FileDropEvent| s.open_dropped(&e.uris, &e.links))
+        .on_file_drop(move |e: &FileDropEvent| {
+            let promised: Vec<(String, Vec<u8>)> = e
+                .files
+                .iter()
+                .map(|f| (f.name.clone(), f.data.bytes().to_vec()))
+                .collect();
+            s.open_dropped(&e.uris, &e.links, &promised)
+        })
         .on_file_drag_enter(move || s.drag_over.set(true))
         .on_file_drag_leave(move || s.drag_over.set(false))
         .child(dynamic(move || {
@@ -118,6 +127,8 @@ fn toolbar(s: Store) -> View {
     let term = kit::in_terminal();
     let menu_ref = element_ref();
     view()
+        .role(AccessibilityRole::Toolbar)
+        .label(tr("app.toolbar"))
         .flex_row()
         .items_center()
         .gap_2()
@@ -277,23 +288,33 @@ fn job_status(s: Store) -> impl IntoElement {
                 ),
                 _ => return None,
             };
+            // A progress bar for screen readers: its value while it is known.
+            let bar = view()
+                .role(AccessibilityRole::Progressbar)
+                .label(what.clone())
+                .accessibility_value(frac.map(|f| nsh_core::AccessibilityValue {
+                    min: Some(0.0),
+                    max: Some(100.0),
+                    now: Some((f * 100.0) as f32),
+                    ..Default::default()
+                }));
             if kit::in_terminal() {
                 return Some(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .w(px(96.0))
-                        .test_id("job-status")
-                        .child(small(what).tabular_nums().number_of_lines(1)),
+                    view().test_id("job-status").child(
+                        bar.flex_row()
+                            .items_center()
+                            .w(px(96.0))
+                            .child(small(what).tabular_nums().number_of_lines(1)),
+                    ),
                 );
             }
             Some(
-                view()
-                    .gap(px(3.0))
-                    .w(px(150.0))
-                    .test_id("job-status")
-                    .child(small(what).tabular_nums().number_of_lines(1))
-                    .child(frac.map(|f| kit::meter(f, "series-a").h(px(3.0)))),
+                view().test_id("job-status").child(
+                    bar.gap(px(4.0))
+                        .w(px(152.0))
+                        .child(small(what).tabular_nums().number_of_lines(1))
+                        .child(frac.map(|f| kit::meter(f, "series-a").h(px(4.0)))),
+                ),
             )
         })
     })
@@ -370,10 +391,19 @@ fn notice(s: Store) -> impl IntoElement {
 /// screen.
 pub fn main_window<E: IntoElements>(s: Store, content: impl Fn() -> E + 'static) -> Window {
     let busy = computed(move || s.running() || s.proving());
-    window()
+    let left = s.window_size.get_untracked().filter(|_| keeps_size());
+    let w = window()
         .id("main")
-        .title("oprobe")
-        .default_size(size(px(1280.0), px(860.0)))
+        .title(move || window_title(s))
+        .default_size(match left {
+            Some(l) => size(px(l.w), px(l.h)),
+            None => size(px(1280.0), px(860.0)),
+        });
+    let w = match left {
+        Some(l) if l.maximized => w.default_mode(nsh_core::desktop::WindowMode::Maximized),
+        _ => w,
+    };
+    w
         // On GTK the bounds reported exclude the client-side frame that a restore then
         // includes, so a restored window would shrink by its frame at every start (and
         // Wayland places windows itself).
@@ -393,9 +423,88 @@ pub fn main_window<E: IntoElements>(s: Store, content: impl Fn() -> E + 'static)
         })
         .content(move || {
             let w = current_window();
-            untracked(|| s.window.set(Some(w)));
+            untracked(|| s.window.set(Some(w.clone())));
+            if keeps_size() {
+                remember_size(s, w);
+            }
             content()
         })
+}
+
+/// Whether the app remembers the window's size itself: Linux, where the platform's placement
+/// is not restored (GTK's client-side frame would shrink a restored window at every start).
+fn keeps_size() -> bool {
+    !kit::in_terminal() && !matches!(os(), Os::MacOs | Os::Windows)
+}
+
+/// Keep the main window's size and whether it is maximized, once it has rested for half a
+/// second (a drag of its edge reports every step).
+fn remember_size(s: Store, w: nsh_core::element::desktop::WindowRef) {
+    let seq = stored(0u64);
+    effect(move || {
+        let Some(st) = w.state() else { return };
+        let maximized = st.mode == nsh_core::desktop::WindowMode::Maximized;
+        let size = st.content_bounds.size;
+        let next = match (maximized, s.window_size.get_untracked()) {
+            // Maximized: the size it comes back to is the one before.
+            (true, Some(l)) => crate::ui::store::WindowSize {
+                maximized: true,
+                ..l
+            },
+            _ => crate::ui::store::WindowSize {
+                w: size.width.0,
+                h: size.height.0,
+                maximized,
+            },
+        };
+        if st.mode == nsh_core::desktop::WindowMode::FullScreen
+            || s.window_size.get_untracked() == Some(next)
+        {
+            return;
+        }
+        let n = seq.with(|n| *n + 1);
+        seq.replace(n);
+        untracked(|| {
+            set_timeout(std::time::Duration::from_millis(500), move || {
+                if seq.with(|x| *x) == n {
+                    s.window_size.set(Some(next));
+                    s.persist();
+                }
+            });
+        });
+    });
+}
+
+/// The window's title: the run shown and its operator (`oprobe` with none; how many runs
+/// when several are compared), as the Dock's, the taskbar's and the window list's name.
+fn window_title(s: Store) -> String {
+    let n = s.selection.with(|v| v.len());
+    if n >= 2 {
+        return format!("{} — oprobe", trf("compare.of", &[&n]));
+    }
+    s.current
+        .with(|c| {
+            c.as_ref()
+                .map(|m| format!("{} — {} — oprobe", m.id, m.operator_ref))
+        })
+        .unwrap_or_else(|| "oprobe".to_owned())
+}
+
+/// The window's keys no menu item has: F10 opens the primary menu (GNOME and Windows; a
+/// terminal binds its own), F1 the documentation (off macOS, whose Help menu is ⌘?).
+fn install_window_keys(s: Store) {
+    if menus::mac() {
+        return;
+    }
+    let opts = KeyOptions::default();
+    on_key_with("f10", opts, move |_| {
+        if !s.modal() {
+            menus::show_primary(s, None)
+        }
+    });
+    on_key_with("f1", opts, move |_| {
+        let _ = open_url(menus::docs());
+    });
 }
 
 /// The running job's progress for the Dock icon or the taskbar button.
@@ -556,7 +665,7 @@ pub fn page(body: View) -> impl IntoElement {
         .child(
             view().w_full().items_center().child(
                 body.w_full()
-                    .px(px(if term { 1.0 } else { 24.0 }))
+                    .px(px(if term { 1.0 } else { 20.0 }))
                     .py(px(if term { 0.0 } else { 20.0 }))
                     .gap(px(if term { 16.0 } else { 20.0 }))
                     .min_w(px(0.0))
@@ -619,4 +728,84 @@ pub fn scroll_content(by: ScrollBy) {
 /// `{}` filled in a translated string.
 pub fn fill(key: &'static str, args: &[&dyn std::fmt::Display]) -> String {
     trf(key, args)
+}
+
+/// What a page shows when it has nothing of its own to show ([`Pane::of`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pane {
+    /// The page's own content (it has a run to show).
+    Content,
+    /// Nothing yet: the selection is being read, for less than [`crate::ui::store::VEIL_AFTER`].
+    Blank,
+    /// The selection is still being read: its progress.
+    Loading,
+    /// Nothing selected: the page's empty state.
+    Empty,
+}
+
+impl Pane {
+    /// The pane of a page with (`has`) or without something to show, while the selection is
+    /// being read (`loading`) and has been for a while (`veil`): what shows stays while the
+    /// next is read (dimmed once [`crate::ui::store::VEIL_AFTER`] passes), so a quick read changes nothing on
+    /// screen but the page.
+    pub fn of(has: bool, loading: bool, veil: bool) -> Pane {
+        match (has, loading, veil) {
+            (true, _, _) => Pane::Content,
+            (false, true, true) => Pane::Loading,
+            (false, true, false) => Pane::Blank,
+            (false, false, _) => Pane::Empty,
+        }
+    }
+}
+
+/// A page with nothing to show for `pane` (not [`Pane::Content`]); `empty` is its empty state.
+pub fn idle(pane: Pane, empty: impl FnOnce() -> View) -> View {
+    match pane {
+        Pane::Loading => loading_state().flex_1().items_center().justify_center(),
+        Pane::Blank => view().flex_1(),
+        Pane::Empty | Pane::Content => empty(),
+    }
+}
+
+/// The progress of a read that takes a while: a progress bar screen readers hear (its value
+/// unknown) and its word.
+fn loading_state() -> View {
+    view()
+        .role(AccessibilityRole::Progressbar)
+        .label(tr("app.loading"))
+        .test_id("loading")
+        .child(small(tr("app.loading")).number_of_lines(1))
+}
+
+/// `content`, dimmed with the read's progress over it while the next selection has been read
+/// for longer than [`crate::ui::store::VEIL_AFTER`] (Profile, Operator and Compare alike).
+pub fn veiled(s: Store, content: impl IntoElement) -> View {
+    view()
+        .flex_1()
+        .min_h(px(0.0))
+        .child(
+            view()
+                .flex_1()
+                .min_h(px(0.0))
+                .opacity(move || if s.veil.get() { 0.45_f32 } else { 1.0 })
+                .child(content),
+        )
+        .child(dynamic(move || {
+            let on = s.veil.get();
+            untracked(|| {
+                on.then(|| {
+                    view()
+                        .absolute()
+                        .top(px(if kit::in_terminal() { 0.0 } else { 12.0 }))
+                        .right(px(if kit::in_terminal() { 1.0 } else { 20.0 }))
+                        .px(px(if kit::in_terminal() { 1.0 } else { 12.0 }))
+                        .py(px(if kit::in_terminal() { 0.0 } else { 4.0 }))
+                        .rounded(px(12.0))
+                        .bg(move || theme().popover)
+                        .border_1()
+                        .border_color(move || theme().border)
+                        .child(loading_state())
+                })
+            })
+        }))
 }

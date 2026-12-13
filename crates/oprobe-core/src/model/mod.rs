@@ -25,7 +25,10 @@ pub(crate) use trace::{OpBreakdownUs, TcpRow, TlsRow, TraceInfo, WireProtocol};
 pub use trace::{OpRow, ReqDetail, ReqRow};
 
 /// Format id of a run file (design §4).
-pub(crate) const RUN_FORMAT: &str = "oprobe.run/10";
+pub(crate) const RUN_FORMAT: &str = "oprobe.run/11";
+
+/// The run file formats this version reads: its own and the major before.
+pub(crate) const RUN_FORMATS_READ: &[&str] = &[RUN_FORMAT, "oprobe.run/10"];
 
 /// One complete run: its report and trace rows (what a `.oprobe` file holds).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -62,10 +65,9 @@ impl Run {
     /// rows) ÷ its other rows` (the timeline's exact counts; one ratio over the window for
     /// reports without them). Quantiles over sampled rows are taken with these weights, so
     /// the always-kept tail is not over-weighed.
-    pub(crate) fn op_weights(&self) -> std::collections::HashMap<u64, f64> {
-        use std::collections::HashMap;
+    pub(crate) fn op_weights(&self) -> crate::util::IdMap<f64> {
         let s = &self.report.sampling;
-        let mut out: HashMap<u64, f64> = HashMap::new();
+        let mut out = crate::util::IdMap::<f64>::default();
         for o in &self.ops {
             if (o.weight - 1.0).abs() > f64::EPSILON {
                 out.insert(o.op_id, o.weight);
@@ -102,7 +104,7 @@ impl Run {
         let have_counts = !tl.is_empty() && (0..tl.len()).any(|i| seen_in(i) > 0);
         if have_counts {
             // Kept rows per interval: (always kept, sampled).
-            let mut kept: HashMap<usize, (u64, u64)> = HashMap::new();
+            let mut kept: std::collections::HashMap<usize, (u64, u64)> = Default::default();
             for o in measured.iter().filter(|o| forced(o)).chain(&rest[..slow]) {
                 if let Some(i) = interval(o.t_us) {
                     kept.entry(i).or_default().0 += 1;

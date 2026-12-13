@@ -41,6 +41,9 @@ pub(crate) struct FitInputs {
     /// The client's scheduler lagged (`report.self.client_saturated`, T7): its timing, not
     /// the service, set the pace.
     pub client_saturated: bool,
+    /// The client's scheduler lag, p99 (µs): how far one wave of requests spreads
+    /// ([`Burst::for_lag`]).
+    pub sched_lag_p99_us: Option<f64>,
 }
 
 /// BIC gap to the runner-up for high confidence.
@@ -76,22 +79,261 @@ struct Obs {
     api: u32,
     body: (i64, i64),
     bytes_down: u64,
-    /// When the request body was sent (µs), and its bytes.
+    /// From the start of the send until the first response byte (µs), and its bytes.
     upload: (i64, i64),
     bytes_up: u64,
     /// Service time as the server sees it: send + time to first byte (µs).
     svc_us: i64,
 }
 
-/// `[start, end)` as the server sees a request (as in `capacity`).
-fn server_interval(q: &ReqRow) -> (i64, i64) {
+/// `[start, end)` of a request in flight, the one interval of the in-flight models (capacity
+/// and limits): from the end of the client's queue and connection setup until its response
+/// body has arrived. A server holds a request's slot until it has sent the body (the lab
+/// does, `lab/mod.rs` `InflightBody`); 10.1 ended it at the first byte, so the client's
+/// level trailed the server's by the bodies still streaming. Starting at the send and
+/// ending at the last byte, it contains the server's interval: the client's level leads.
+/// Rows without a time to first byte end with the request.
+pub(crate) fn server_interval(q: &ReqRow) -> (i64, i64) {
     let start = q.t_us + (q.queue_us + q.connect_us()) as i64;
     let end = if q.ttfb_us > 0 {
-        start + (q.send_us + q.ttfb_us) as i64
+        start + (q.send_us + q.ttfb_us + q.body_us) as i64
     } else {
         q.t_us + q.total_us as i64
     };
     (start, end.max(start + 1))
+}
+
+/// When starts are one burst ([`arrival_levels`]): chained within `gap_us` of each other,
+/// over at most `span_us`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Burst {
+    pub gap_us: i64,
+    pub span_us: i64,
+}
+
+impl Burst {
+    /// The requests of a wave (a window's first, retries after one backoff) start within
+    /// tens of microseconds of each other on an idle client: 250 µs chains them, and no
+    /// burst spans more than 1 ms, so a steady stream never chains into one. A client whose
+    /// scheduler lags (p99 `sched_lag_p99_us`) spreads one wave over that lag: the windows
+    /// grow with it (10.1 kept them fixed, and a loaded CI runner read one wave as several).
+    pub(crate) fn for_lag(sched_lag_p99_us: Option<f64>) -> Self {
+        let lag = sched_lag_p99_us
+            .filter(|l| l.is_finite() && *l > 0.0)
+            .map_or(0, |l| l.round() as i64);
+        Self {
+            gap_us: 250.max(lag),
+            span_us: 1_000.max(4 * lag),
+        }
+    }
+}
+
+/// The requests in flight over time: one sweep gives each arrival's level, the peak and the
+/// time-weighted mean, so no request arrives above the peak (11.0 D5: capacity swept the
+/// stamps a second time for its peak and mean, and read a peak below an arrival's level).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Inflight {
+    /// Requests in flight when each request arrived, itself included (in the order given).
+    pub levels: Vec<u32>,
+    /// The most requests in flight at once, carried ones included.
+    pub peak: u64,
+    /// The in-flight count integrated over time (request·µs) from `from_us` to `to_us`.
+    pub area: f64,
+    /// The first start and the last end of the sweep (µs).
+    pub from_us: i64,
+    pub to_us: i64,
+}
+
+impl Inflight {
+    /// Time-weighted mean of requests in flight over the sweep.
+    pub(crate) fn mean(&self) -> f64 {
+        self.area / (self.to_us - self.from_us).max(1) as f64
+    }
+}
+
+/// Requests in flight when each request of `reqs` arrived, itself included: the one level
+/// kernel of capacity and limits. `iv` are their [`server_interval`]s; `carried` the
+/// intervals of requests issued before them that still ran (in flight, not arrivals: 9.7 A1).
+///
+/// A burst reaches the server in an order its stamps do not show, and an in-flight limit
+/// throttles whichever arrive last: its requests arrive together, the clean ones before the
+/// throttled. Read in the client's order, a throttle stamped early in a burst sat far below
+/// the limit (the 10.0 release: 9 and 12–15 on a lab limited at 24). So each start moves
+/// back to its burst's first, which only counts more in flight. A burst holds only requests
+/// in flight together: a clean request that ended since the burst's first start closes it
+/// (fast sequential requests are no burst), and so does any ended request before a throttled
+/// one (a refused request ending first is what a burst against a limit looks like).
+pub(crate) fn arrival_levels(
+    reqs: &[&ReqRow],
+    iv: &[(i64, i64)],
+    carried: &[(i64, i64)],
+    burst: Burst,
+) -> Inflight {
+    let mut order: Vec<usize> = (0..iv.len()).collect();
+    order.sort_unstable_by_key(|&i| iv[i].0);
+    let mut key = vec![0i64; iv.len()];
+    let mut ends_all: Vec<i64> = iv.iter().map(|x| x.1).collect();
+    let mut ends_clean: Vec<i64> = iv
+        .iter()
+        .zip(reqs)
+        .filter(|(_, q)| !q.is_throttle())
+        .map(|(x, _)| x.1)
+        .collect();
+    ends_all.sort_unstable();
+    ends_clean.sort_unstable();
+    let ended_within = |ends: &[i64], from: i64, to: i64| {
+        let i = ends.partition_point(|e| *e <= from);
+        ends.get(i).is_some_and(|e| *e <= to)
+    };
+    let (mut first, mut prev) = (i64::MIN, i64::MIN);
+    for i in order {
+        let s = iv[i].0;
+        if prev == i64::MIN
+            || s - prev > burst.gap_us
+            || s - first > burst.span_us
+            || ended_within(&ends_clean, first, s)
+            || (reqs[i].is_throttle() && ended_within(&ends_all, first, s))
+        {
+            first = s;
+        }
+        key[i] = first;
+        prev = s;
+    }
+    let from = iv.iter().map(|x| x.0).min().unwrap_or(0);
+    let mut ev: Vec<(i64, i32, usize)> = Vec::with_capacity(iv.len() * 2 + carried.len() * 2);
+    for (i, (_, e)) in iv.iter().enumerate() {
+        ev.push((key[i], 1, i));
+        ev.push((*e, -1, i));
+    }
+    for (s, e) in carried {
+        ev.push(((*s).max(from), 1, usize::MAX));
+        ev.push((*e, -1, usize::MAX));
+    }
+    // At one instant: ends first, then what was carried, then the own arrivals, the clean
+    // before the throttled, each in the order of its own start.
+    ev.sort_unstable_by_key(|e| {
+        let own = e.2 != usize::MAX;
+        let (throttled, at) = if own {
+            (reqs[e.2].is_throttle(), iv[e.2].0)
+        } else {
+            (false, e.0)
+        };
+        (e.0, e.1, own, throttled, at)
+    });
+    let mut out = Inflight {
+        levels: vec![1u32; iv.len()],
+        from_us: ev.first().map_or(0, |e| e.0),
+        ..Default::default()
+    };
+    let (mut cur, mut last) = (0i64, out.from_us);
+    for (t, d, i) in ev {
+        out.area += cur as f64 * (t - last) as f64;
+        last = t;
+        cur += i64::from(d);
+        out.peak = out.peak.max(cur.max(0) as u64);
+        if d > 0 && i != usize::MAX {
+            out.levels[i] = cur.max(1) as u32;
+        }
+    }
+    out.to_us = last;
+    out
+}
+
+/// Arrivals per in-flight level: `(level, clean, throttled)` for every level an arrival was
+/// seen at, ascending; one pass over the arrivals (10.1 scanned them once per level).
+pub(crate) fn level_table(arrivals: impl IntoIterator<Item = (u32, bool)>) -> Vec<(u64, u64, u64)> {
+    let mut dense: Vec<(u64, u64)> = Vec::new();
+    for (l, thr) in arrivals {
+        let l = l as usize;
+        if dense.len() <= l {
+            dense.resize(l + 1, (0, 0));
+        }
+        dense[l].0 += 1;
+        dense[l].1 += u64::from(thr);
+    }
+    dense
+        .iter()
+        .enumerate()
+        .filter(|(_, (n, _))| *n > 0)
+        .map(|(l, (n, t))| (l as u64, n - t, *t))
+        .collect()
+}
+
+/// The split of `lv` (`(level, clean, throttled)`, ascending) at each of its levels: the
+/// arrivals at or below it predicted clean, those above throttled.
+pub(crate) fn level_splits(lv: &[(u64, u64, u64)]) -> impl Iterator<Item = (u64, Split)> + '_ {
+    let n: u64 = lv.iter().map(|x| x.1 + x.2).sum();
+    let k: u64 = lv.iter().map(|x| x.2).sum();
+    let (mut n0, mut k0) = (0u64, 0u64);
+    lv.iter().map(move |(l, c, t)| {
+        n0 += c + t;
+        k0 += t;
+        let s = Split {
+            n0,
+            k0,
+            n1: n - n0,
+            k1: k - k0,
+        };
+        (*l, s)
+    })
+}
+
+/// The in-flight ceiling of `lv` (`(level, clean, throttled)`, ascending), the one kernel of
+/// the capacity chart and the in-flight hypothesis (11.0 D5: the chart read the likeliest
+/// split, the hypothesis that split moved past the clean levels above it, and `reconcile`
+/// widened the chart's bracket to hold both). Returns `(split, ceiling, the split at the
+/// ceiling)`:
+/// - `split`: the level `k` that best separates throttled arrivals (above it) from served
+///   ones by likelihood, two throttle shares at their MLE ([`Split::ll`], which scores a
+///   split whose throttled side is the cleaner as no split); the first of equally likely
+///   ones, and 0 when no split beats none;
+/// - `ceiling`: `k` moved up past the levels right above it that were served (almost)
+///   cleanly ([`nudge_past_clean_levels`]): a level or two of client-side timing error
+///   reads a few clean arrivals just above the limit.
+///
+/// `None` without a level above the first split (nothing predicted throttled).
+pub(crate) fn inflight_ceiling(lv: &[(u64, u64, u64)]) -> Option<(u64, u64, Split)> {
+    let k: u64 = lv.iter().map(|x| x.2).sum();
+    let n: u64 = lv.iter().map(|x| x.1 + x.2).sum();
+    let none = Split {
+        n1: n,
+        k1: k,
+        ..Default::default()
+    };
+    let mut best: Option<(u64, Split)> = None;
+    for (l, s) in std::iter::once((0, none)).chain(level_splits(lv)) {
+        if s.n1 == 0 {
+            break;
+        }
+        if best.as_ref().is_none_or(|b| s.ll() > b.1.ll()) {
+            best = Some((l, s));
+        }
+    }
+    let (split, s) = best?;
+    let c = nudge_past_clean_levels(lv, split);
+    let at = if c == split {
+        s
+    } else {
+        level_splits(lv)
+            .find(|(l, _)| *l == c)
+            .map_or(s, |(_, s)| s)
+    };
+    Some((split, c, at))
+}
+
+/// Move the split `k` up past the levels right above it that were served (almost) cleanly:
+/// ≥ 3 arrivals, at most 10 % throttled. `lv` is `(level, clean, throttled)` in level order.
+pub(crate) fn nudge_past_clean_levels(lv: &[(u64, u64, u64)], mut k: u64) -> u64 {
+    let start = k;
+    for (l, c, t) in lv.iter().filter(|x| x.0 > start) {
+        let n = c + t;
+        if *l == k + 1 && n >= 3 && (*t as f64) <= 0.1 * n as f64 {
+            k = *l;
+        } else {
+            break;
+        }
+    }
+    k
 }
 
 fn prefix_of(key: &str) -> &str {
@@ -105,6 +347,7 @@ fn observations(
     reqs: &[&ReqRow],
     ops: &[&OpRow],
     carried: &[(i64, i64)],
+    burst: Burst,
 ) -> (Vec<Obs>, Vec<String>, Vec<String>) {
     let key_of: HashMap<u64, &str> = ops.iter().map(|o| (o.op_id, o.key.as_str())).collect();
     let mut keys: Vec<String> = Vec::new();
@@ -113,25 +356,7 @@ fn observations(
     let mut pidx: HashMap<&str, u32> = HashMap::new();
     let mut aidx: HashMap<&str, u32> = HashMap::new();
     let iv: Vec<(i64, i64)> = reqs.iter().map(|q| server_interval(q)).collect();
-    let mut ev: Vec<(i64, i32, usize)> = Vec::with_capacity(iv.len() * 2);
-    for (i, (s, e)) in iv.iter().enumerate() {
-        ev.push((*s, 1, i));
-        ev.push((*e, -1, i));
-    }
-    for (s, e) in carried {
-        ev.push((*s, 1, usize::MAX));
-        ev.push((*e, -1, usize::MAX));
-    }
-    // At one instant: ends first, then what was carried, then the rows' own arrivals.
-    ev.sort_unstable_by_key(|e| (e.0, e.1, e.2 != usize::MAX));
-    let mut level = vec![1u32; reqs.len()];
-    let mut cur = 0i64;
-    for (_, d, i) in &ev {
-        cur += i64::from(*d);
-        if *d > 0 && *i != usize::MAX {
-            level[*i] = cur.max(1) as u32;
-        }
-    }
+    let level = arrival_levels(reqs, &iv, carried, burst).levels;
     let mut out: Vec<Obs> = reqs
         .iter()
         .enumerate()
@@ -163,9 +388,18 @@ fn observations(
                 prefix: p,
                 body: (body_start, body_start + q.body_us as i64),
                 bytes_down: q.bytes_down,
-                upload: (send_start, send_start + q.send_us as i64),
+                // Until the first response byte: a send ends once the body is in the
+                // socket buffer, and the server reads the rest during what the client
+                // times as the first byte (`lab://uplink`: sends at 73–155 MiB/s, send and
+                // first byte at its 32 MiB/s).
+                upload: (send_start, body_start),
                 bytes_up: q.bytes_up,
-                svc_us: iv[i].1 - iv[i].0,
+                // Service time ends at the first byte: the body is the transfer's.
+                svc_us: if q.ttfb_us > 0 {
+                    (q.send_us + q.ttfb_us).max(1) as i64
+                } else {
+                    iv[i].1 - iv[i].0
+                },
             }
         })
         .collect();
@@ -188,12 +422,12 @@ fn bern_ll(k: u64, n: u64) -> f64 {
 
 /// Counts of a two-class prediction: `(predicted clean, of which throttled, predicted
 /// throttled, of which throttled)`.
-#[derive(Clone, Copy, Debug, Default)]
-struct Split {
-    n0: u64,
-    k0: u64,
-    n1: u64,
-    k1: u64,
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Split {
+    pub n0: u64,
+    pub k0: u64,
+    pub n1: u64,
+    pub k1: u64,
 }
 
 impl Split {
@@ -207,7 +441,7 @@ impl Split {
     }
     /// The log-likelihood with the two rates at their MLE. A model whose "throttled" side is
     /// cleaner than its clean side predicts backwards: it scores as no split.
-    fn ll(&self) -> f64 {
+    pub(crate) fn ll(&self) -> f64 {
         let r0 = self.k0 as f64 / self.n0.max(1) as f64;
         let r1 = self.k1 as f64 / self.n1.max(1) as f64;
         if self.n1 > 0 && r1 < r0 {
@@ -774,33 +1008,9 @@ fn throttle_family(
         )],
     });
     // In-flight: a step at `c`, tolerant of ±1 level of client-side measurement error.
-    if let Some((c, s)) = best_threshold(obs.iter().map(|o| (o.level, o.thr))) {
-        let lv: Vec<(u64, u64, u64)> = (1..=c + 64)
-            .map(|l| {
-                let (n, t) = obs
-                    .iter()
-                    .filter(|o| o.level == l)
-                    .fold((0u64, 0u64), |a, o| (a.0 + 1, a.1 + u64::from(o.thr)));
-                (u64::from(l), n - t, t)
-            })
-            .collect();
-        let c2 = super::capacity::nudge_past_clean_levels(&lv, u64::from(c)) as u32;
-        let s = if c2 == c {
-            s
-        } else {
-            let mut sp = Split::default();
-            for o in obs {
-                if o.level > c2 {
-                    sp.n1 += 1;
-                    sp.k1 += u64::from(o.thr);
-                } else {
-                    sp.n0 += 1;
-                    sp.k0 += u64::from(o.thr);
-                }
-            }
-            sp
-        };
-        let c = c2;
+    let lv = level_table(obs.iter().map(|o| (o.level, o.thr)));
+    if let Some((_, c, s)) = inflight_ceiling(&lv) {
+        let c = c as u32;
         let lo_share = s.k0 as f64 / s.n0.max(1) as f64;
         let hi_share = s.k1 as f64 / s.n1.max(1) as f64;
         step = Some((c, s.ll(), lo_share, hi_share));
@@ -1213,7 +1423,7 @@ pub(crate) fn queue_wait(reqs: &[ReqRow], window: (i64, i64), servers: u64) -> O
         .iter()
         .filter(|q| q.t_us >= window.0 && q.t_us < window.1)
         .collect();
-    let (obs, _, _) = observations(&rows, &[], &[]);
+    let (obs, _, _) = observations(&rows, &[], &[], Burst::for_lag(None));
     let answered = || obs.iter().filter(|o| o.ok && !o.thr && o.ttfb_us > 0);
     let wait = |o: &Obs| o.ttfb_us as f64 * (1.0 - 1.0 / queue_factor(o.level, servers));
     let mut per_level: HashMap<u32, (f64, f64)> = HashMap::new();
@@ -1271,7 +1481,7 @@ pub(crate) fn ttfb_growth(reqs: &[ReqRow], window: (i64, i64)) -> Option<TtfbGro
         .iter()
         .filter(|q| q.t_us >= window.0 && q.t_us < window.1)
         .collect();
-    let (obs, _, _) = observations(&rows, &[], &[]);
+    let (obs, _, _) = observations(&rows, &[], &[], Burst::for_lag(None));
     // (API, level, ln level, ln ttfb ms)
     let pts: Vec<(u32, u32, f64, f64)> = obs
         .iter()
@@ -1331,6 +1541,45 @@ pub(crate) fn ttfb_growth(reqs: &[ReqRow], window: (i64, i64)) -> Option<TtfbGro
     })
 }
 
+/// The typical time to first byte at each level of requests in flight, over the requests that
+/// started in `[from_us, to_us)` and the levels the queueing fit reads (`observations`), so a
+/// chart of it shows what the fit saw: `(level, requests, ms)`, ascending. Typical is the
+/// geometric mean with the mix of APIs taken out, as the fit does (each request's distance in
+/// `ln` from its API's mean, around the mean of all). Answered, unthrottled requests only.
+pub(crate) fn ttfb_by_level(reqs: &[ReqRow], window: (i64, i64)) -> Vec<(u32, u64, f64)> {
+    let rows: Vec<&ReqRow> = reqs
+        .iter()
+        .filter(|q| q.t_us >= window.0 && q.t_us < window.1)
+        .collect();
+    let (obs, _, _) = observations(&rows, &[], &[], Burst::for_lag(None));
+    let pts: Vec<(u32, u32, f64)> = obs
+        .iter()
+        .filter(|o| o.ok && !o.thr && o.ttfb_us > 0)
+        .map(|o| (o.api, o.level, (o.ttfb_us as f64 / 1000.0).ln()))
+        .collect();
+    if pts.is_empty() {
+        return Vec::new();
+    }
+    let mut api: HashMap<u32, (f64, f64)> = HashMap::new();
+    for p in &pts {
+        let e = api.entry(p.0).or_default();
+        e.0 += 1.0;
+        e.1 += p.2;
+    }
+    let all = pts.iter().map(|p| p.2).sum::<f64>() / pts.len() as f64;
+    let mut levels: std::collections::BTreeMap<u32, (u64, f64)> = Default::default();
+    for p in &pts {
+        let (n, sum) = api[&p.0];
+        let e = levels.entry(p.1).or_default();
+        e.0 += 1;
+        e.1 += p.2 - sum / n;
+    }
+    levels
+        .into_iter()
+        .map(|(l, (n, dev))| (l, n, (all + dev / n as f64).exp()))
+        .collect()
+}
+
 /// When `o` moved its body in direction `dir` (µs), and how many bytes.
 fn stream(dir: Direction, o: &Obs) -> ((i64, i64), u64) {
     match dir {
@@ -1339,17 +1588,10 @@ fn stream(dir: Direction, o: &Obs) -> ((i64, i64), u64) {
     }
 }
 
-/// Aggregate vs per-stream bandwidth over the body rates of large transfers in one
-/// direction: responses, or — by the same standards — request bodies (a saturated uplink
-/// slows uploads as a shared cap slows downloads).
-fn bandwidth_fits(obs: &[Obs], dir: Direction) -> Option<(Fit, Fit, f64)> {
-    let streams: Vec<(bool, (i64, i64), u64)> = obs
-        .iter()
-        .map(|o| {
-            let (span, bytes) = stream(dir, o);
-            (o.ok, span, bytes)
-        })
-        .collect();
+/// For each successful transfer of at least 128 KiB that lasted 1 ms, the log of the streams
+/// that ran beside it (its time-averaged count, itself included) and the log of its rate.
+/// `None` with fewer than 30 transfers or 60 stream events.
+fn rates_on_streams(streams: &[(bool, (i64, i64), u64)]) -> Option<(Vec<f64>, Vec<f64>)> {
     // Concurrent bodies over time.
     let mut ev: Vec<(i64, i32)> = streams
         .iter()
@@ -1391,10 +1633,54 @@ fn bandwidth_fits(obs: &[Obs], dir: Direction) -> Option<(Fit, Fit, f64)> {
         xs.push(nbar.ln());
         ys.push((*bytes as f64 / (d / 1e6)).ln());
     }
+    (xs.len() >= 30).then_some((xs, ys))
+}
+
+/// The slope of ln rate on ln streams over the response bodies of successful `reqs`: 0 when
+/// each stream keeps its rate however many run, −1 when they share one cap. `None` when too
+/// few bodies were large enough or the streams beside them never varied.
+pub(crate) fn download_stream_slope(reqs: &[&ReqRow]) -> Option<f64> {
+    let streams: Vec<(bool, (i64, i64), u64)> = reqs
+        .iter()
+        .map(|q| {
+            let start = q.t_us + (q.queue_us + q.connect_us() + q.send_us + q.ttfb_us) as i64;
+            (
+                !q.is_error(),
+                (start, start + q.body_us as i64),
+                q.bytes_down,
+            )
+        })
+        .collect();
+    let (xs, ys) = rates_on_streams(&streams)?;
     let n = xs.len() as f64;
-    if n < 30.0 {
+    let mx = xs.iter().sum::<f64>() / n;
+    let my = ys.iter().sum::<f64>() / n;
+    let sxx: f64 = xs.iter().map(|x| (x - mx) * (x - mx)).sum();
+    if (sxx / n).sqrt() < 0.02 {
         return None;
     }
+    Some(
+        xs.iter()
+            .zip(&ys)
+            .map(|(x, y)| (x - mx) * (y - my))
+            .sum::<f64>()
+            / sxx,
+    )
+}
+
+/// Aggregate vs per-stream bandwidth over the body rates of large transfers in one
+/// direction: responses, or — by the same standards — request bodies (a saturated uplink
+/// slows uploads as a shared cap slows downloads).
+fn bandwidth_fits(obs: &[Obs], dir: Direction) -> Option<(Fit, Fit, f64)> {
+    let streams: Vec<(bool, (i64, i64), u64)> = obs
+        .iter()
+        .map(|o| {
+            let (span, bytes) = stream(dir, o);
+            (o.ok, span, bytes)
+        })
+        .collect();
+    let (xs, ys) = rates_on_streams(&streams)?;
+    let n = xs.len() as f64;
     let mx = xs.iter().sum::<f64>() / n;
     let my = ys.iter().sum::<f64>() / n;
     let sxx: f64 = xs.iter().map(|x| (x - mx) * (x - mx)).sum();
@@ -1569,7 +1855,8 @@ fn fit_rows(
             Confidence::Low,
         )];
     }
-    let (obs, keys, prefixes) = observations(reqs, ops, carried);
+    let (obs, keys, prefixes) =
+        observations(reqs, ops, carried, Burst::for_lag(inputs.sched_lag_p99_us));
     let n = obs.len() as f64;
     let thr = obs.iter().filter(|o| o.thr).count() as u64;
     let thr_ratio = thr as f64 / n;
@@ -1729,6 +2016,20 @@ pub(crate) mod tests {
         r
     }
 
+    /// C2: the queueing chart reads the levels the fit reads: time to first byte rising past
+    /// four served at once.
+    #[test]
+    fn the_ttfb_by_level_is_what_the_queueing_fit_reads() {
+        let (reqs, _) = queueing_bursts(|_| 8);
+        let levels = ttfb_by_level(&reqs, (i64::MIN, i64::MAX));
+        assert!(levels.len() >= 6, "{levels:?}");
+        assert!(levels.windows(2).all(|w| w[0].0 < w[1].0));
+        let at = |l: u32| levels.iter().find(|x| x.0 == l).map_or(0.0, |x| x.2);
+        assert!((at(1) - 10.0).abs() < 1.5, "{levels:?}");
+        assert!(at(8) > at(4) * 1.5, "{levels:?}");
+        assert_eq!(levels.iter().map(|x| x.1).sum::<u64>(), 300 * 8);
+    }
+
     /// 9.8 A3: a request issued before the window that reached the server after the window's
     /// first arrival (it queued) is in flight from then on: the arrivals after it count it.
     #[test]
@@ -1743,8 +2044,67 @@ pub(crate) mod tests {
         let carried = carried_intervals(&all, &window, inw);
         let ops: Vec<OpRow> = (1..=3).map(|i| op(i, "k", 0.0)).collect();
         let ops: Vec<&OpRow> = ops.iter().collect();
-        let (obs, ..) = observations(&window, &ops, &carried);
+        let (obs, ..) = observations(&window, &ops, &carried, Burst::for_lag(None));
         assert_eq!(obs.iter().map(|o| o.level).collect::<Vec<_>>(), [1, 3]);
+    }
+
+    /// The flake root cause (11.0 M1): a request is in flight until its body has arrived, as
+    /// the server holds it; 10.1 ended it at the first byte, so a large GET streaming its body
+    /// was gone from the client's level while the server still counted it.
+    #[test]
+    fn a_request_is_in_flight_until_its_body_has_arrived() {
+        let mut big = req(0.0, 5.0, 200, 1);
+        big.body_us = 40_000;
+        let next = req(20.0, 5.0, 200, 2);
+        let (s, e) = server_interval(&big);
+        assert_eq!(e - s, (big.send_us + big.ttfb_us + 40_000) as i64);
+        let rows = [&big, &next];
+        let iv: Vec<_> = rows.iter().map(|q| server_interval(q)).collect();
+        assert_eq!(
+            arrival_levels(&rows, &iv, &[], Burst::for_lag(None)).levels,
+            [1, 2],
+            "the second arrives while the first's body streams"
+        );
+        // Its service time still ends at the first byte.
+        let ops: Vec<OpRow> = (1..=2).map(|i| op(i, "k", 0.0)).collect();
+        let ops: Vec<&OpRow> = ops.iter().collect();
+        let (obs, ..) = observations(&rows, &ops, &[], Burst::for_lag(None));
+        assert_eq!(obs[0].svc_us, (big.send_us + big.ttfb_us) as i64);
+    }
+
+    /// A loaded client spreads one wave of requests over its scheduler lag: the burst windows
+    /// grow with it, never below the idle client's.
+    #[test]
+    fn the_burst_windows_grow_with_the_scheduler_lag() {
+        assert_eq!(
+            Burst::for_lag(None),
+            Burst {
+                gap_us: 250,
+                span_us: 1_000
+            }
+        );
+        assert_eq!(Burst::for_lag(Some(100.0)), Burst::for_lag(None));
+        assert_eq!(
+            Burst::for_lag(Some(3_000.0)),
+            Burst {
+                gap_us: 3_000,
+                span_us: 12_000
+            }
+        );
+        assert_eq!(Burst::for_lag(Some(f64::NAN)), Burst::for_lag(None));
+        // A wave spread 600 µs apart by a lagging scheduler, its throttled request stamped
+        // first: one burst only when the lag says so, and then the throttle is its last
+        // arrival, at the level the limit refused.
+        let mut rows: Vec<ReqRow> = (0..4)
+            .map(|i| req(i as f64 * 0.6, 50.0, 200, i + 1))
+            .collect();
+        rows[0].status = 503;
+        let refs: Vec<&ReqRow> = rows.iter().collect();
+        let iv: Vec<_> = refs.iter().map(|q| server_interval(q)).collect();
+        let idle = arrival_levels(&refs, &iv, &[], Burst::for_lag(None)).levels;
+        let lagged = arrival_levels(&refs, &iv, &[], Burst::for_lag(Some(1_000.0))).levels;
+        assert_eq!(idle, [1, 2, 3, 4]);
+        assert_eq!(lagged, [4, 1, 2, 3]);
     }
 
     fn op(id: u64, key: &str, t_ms: f64) -> OpRow {
@@ -2193,7 +2553,7 @@ pub(crate) mod tests {
     fn a_bucket_slower_than_an_unsaturated_cap_restates_it() {
         let (reqs, ops) = closed_loop(48, 10.0, 1.0, 1000.0, 2300.0, |_, n| n < 24);
         let (r, o): (Vec<&ReqRow>, Vec<&OpRow>) = (reqs.iter().collect(), ops.iter().collect());
-        let (obs, _, _) = observations(&r, &o, &[]);
+        let (obs, _, _) = observations(&r, &o, &[], Burst::for_lag(None));
         let bucket = |segs: Vec<f64>, burst: u64| Fit {
             kind: HypothesisKind::TimeVarying,
             params: HypothesisParams {
@@ -2337,7 +2697,7 @@ pub(crate) mod tests {
         let peak = |reqs: &[ReqRow], ops: &[OpRow], c: f64| {
             let r: Vec<&ReqRow> = reqs.iter().collect();
             let o: Vec<&OpRow> = ops.iter().collect();
-            let (obs, _, _) = observations(&r, &o, &[]);
+            let (obs, _, _) = observations(&r, &o, &[], Burst::for_lag(None));
             peak_served_ratio(&obs, c, served_service_s(&obs)).0
         };
         for (c, late) in [(24usize, 3.0), (24, 0.3), (8, 1.0), (2, 0.3)] {
@@ -2646,6 +3006,30 @@ pub(crate) mod tests {
         (reqs, ops)
     }
 
+    /// 11.0 (`lab://uplink` on a loaded CI runner read `bandwidth_cap`): a PUT's send ends
+    /// once its body is in the socket buffer, and the server reads the rest during what the
+    /// client times as the first byte. Each stream here moves 1 MiB at its own 8 MiB/s, but
+    /// the share that is buffered grows as fewer streams run, so the send alone reads as a
+    /// shared cap. An upload lasts until the first response byte: a per-stream rate.
+    #[test]
+    fn a_buffered_upload_is_read_until_its_first_response_byte() {
+        let (mut reqs, ops) = capped_link(true);
+        let per_stream_us = 125_000u64;
+        let mut i = 0;
+        for burst in 0..60 {
+            let streams = 1 + burst % 8;
+            for _ in 0..streams {
+                let q = &mut reqs[i];
+                q.send_us = per_stream_us * streams as u64 / 8;
+                q.ttfb_us = per_stream_us - q.send_us + 2_000;
+                q.total_us = q.send_us + q.ttfb_us;
+                i += 1;
+            }
+        }
+        let hs = fit(&reqs, &ops, (i64::MIN, i64::MAX), &FitInputs::default());
+        assert_ne!(selected(&hs).kind, HypothesisKind::BandwidthCap, "{hs:#?}");
+    }
+
     /// 9.1 fitted the cap on response bodies only: a saturated uplink had no limit model.
     #[test]
     fn a_saturated_uplink_is_a_bandwidth_cap_on_the_uploads() {
@@ -2784,6 +3168,7 @@ pub(crate) mod tests {
             &FitInputs {
                 client_cpu_busy_ratio: Some(0.97),
                 client_saturated: false,
+                sched_lag_p99_us: None,
             },
         );
         assert_eq!(selected(&hs).kind, HypothesisKind::ClientBound);

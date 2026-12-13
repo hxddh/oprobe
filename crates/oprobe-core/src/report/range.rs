@@ -163,22 +163,10 @@ impl Weighted {
 
     /// The weighted distribution, at most [`LatencyCdf::MAX_POINTS`] points.
     pub(crate) fn cdf(&self, exact: bool) -> LatencyCdf {
-        let total: f64 = self.sorted.iter().map(|x| x.1).sum();
-        if self.sorted.is_empty() || total <= 0.0 {
+        let items = self.sorted.iter().map(|(us, w)| (*us as f64 / 1000.0, *w));
+        let pts = LatencyCdf::thin(items, self.total);
+        if pts.is_empty() {
             return LatencyCdf::default();
-        }
-        let n = self.sorted.len();
-        let step = n.div_ceil(LatencyCdf::MAX_POINTS).max(1);
-        let mut acc = 0.0;
-        let mut pts = Vec::new();
-        for (i, (us, w)) in self.sorted.iter().enumerate() {
-            acc += w;
-            if (i + 1) % step == 0 || i + 1 == n {
-                pts.push((*us as f64 / 1000.0, (acc / total).min(1.0)));
-            }
-        }
-        if let Some(last) = pts.last_mut() {
-            last.1 = 1.0;
         }
         LatencyCdf { pts, exact }
     }
@@ -202,12 +190,13 @@ fn first_n<T, K: Ord>(items: Vec<T>, n: usize, key: impl Fn(&T) -> K) -> Vec<T> 
 
 /// The keys of `reqs` (by their operation's key), busiest first, at most 20.
 fn hot_keys(
-    ops: &[&OpRow],
+    ops: &[Weighed],
     reqs: &[&ReqRow],
     weight: &dyn Fn(u64) -> f64,
 ) -> Vec<crate::model::HotKey> {
-    let key_of: HashMap<u64, &str> = ops.iter().map(|o| (o.op_id, o.key.as_str())).collect();
-    let mut by: HashMap<&str, (f64, f64)> = HashMap::new();
+    let key_of: crate::util::IdMap<&str> =
+        ops.iter().map(|(o, _)| (o.op_id, o.key.as_str())).collect();
+    let mut by: crate::util::StrMap<&str, (f64, f64)> = Default::default();
     let (mut total, mut throttled) = (0.0f64, 0.0f64);
     for q in reqs {
         let Some(key) = key_of.get(&q.op_id).filter(|k| !k.is_empty()) else {
@@ -261,21 +250,29 @@ impl RangeView {
         let s = &run.report.sampling;
         let sampled = s.seen_ops_count > 0 && s.kept_ops_count < s.seen_ops_count;
 
-        let ops: Vec<&OpRow> = run.ops.iter().filter(|o| inside(o.t_us)).collect();
+        // Each operation's weight, looked up once: the sections below read it many times.
+        let weighed: Vec<Weighed> = run
+            .ops
+            .iter()
+            .filter(|o| inside(o.t_us))
+            .map(|o| (o, weight(o.op_id)))
+            .collect();
+        let ops: Vec<&OpRow> = weighed.iter().map(|(o, _)| *o).collect();
         let reqs: Vec<&ReqRow> = run.reqs.iter().filter(|q| inside(q.t_us)).collect();
-        let total_w: f64 = ops.iter().map(|o| weight(o.op_id)).sum();
+        let total_w: f64 = weighed.iter().map(|(_, w)| w).sum();
         // An operation counts in the range it started in (docs/cli.md), failed or not: the
         // failures, the goodput and the verbs describe the same operations.
-        let failed_w: f64 = ops.iter().filter(|o| !o.ok).map(|o| weight(o.op_id)).sum();
-        let bytes_w: f64 = ops.iter().map(|o| o.bytes as f64 * weight(o.op_id)).sum();
+        let failed_w: f64 = weighed.iter().filter(|(o, _)| !o.ok).map(|(_, w)| w).sum();
+        let bytes_w: f64 = weighed.iter().map(|(o, w)| o.bytes as f64 * w).sum();
         // The arrivals that never started count in the percentiles at their lower bound, as
         // in the whole run's (no coordinated omission).
         let missed = missed_arrivals(run, lo, hi);
         let missed_w: f64 = missed.iter().map(|m| m.1).sum();
         let missed_count = missed_w.round() as u64;
         let lat = Weighted::new(
-            ops.iter()
-                .map(|o| (o.latency_us, weight(o.op_id)))
+            weighed
+                .iter()
+                .map(|(o, w)| (o.latency_us, *w))
                 .chain(missed.into_iter().filter(|_| missed_count > 0))
                 .collect(),
         );
@@ -318,14 +315,14 @@ impl RangeView {
             throttled_requests_count: throttled_w.round() as u64,
             throttled_request_ratio: ratio(throttled_w, requests_w),
             retries_count: retries_w.round() as u64,
-            stages: stages(&ops, &weight),
+            stages: stages(&weighed),
             tail: super::view::tail_shares(crate::analysis::findings::tail_split_of(
                 run,
                 ops.clone(),
             )),
-            hot_keys: hot_keys(&ops, &reqs, &weight),
+            hot_keys: hot_keys(&weighed, &reqs, &weight),
             apis: apis(&reqs, &weight),
-            verbs: verbs(&ops, &weight, span),
+            verbs: verbs(&weighed, span),
             slowest_op_ids: first_n(ops.clone(), Self::SLOWEST, |o| {
                 std::cmp::Reverse(o.latency_us)
             })
@@ -348,7 +345,10 @@ impl RangeView {
 }
 
 /// Shares of the operations' time by stage (the verbs' keys); empty when nothing was timed.
-fn stages(ops: &[&OpRow], weight: &dyn Fn(u64) -> f64) -> Vec<StageShare> {
+/// An operation and its weight ([`Run::op_weights`]).
+type Weighed<'a> = (&'a OpRow, f64);
+
+fn stages(ops: &[Weighed]) -> Vec<StageShare> {
     let mut parts = [
         ("queue", "queue", 0.0),
         ("cache", "cache", 0.0),
@@ -356,8 +356,7 @@ fn stages(ops: &[&OpRow], weight: &dyn Fn(u64) -> f64) -> Vec<StageShare> {
         ("retry", "retry backoff", 0.0),
         ("client", "client", 0.0),
     ];
-    for o in ops {
-        let w = weight(o.op_id);
+    for &(o, w) in ops {
         let b = &o.breakdown;
         for (i, us) in [
             b.queue_us,
@@ -394,33 +393,50 @@ fn apis(reqs: &[&ReqRow], weight: &dyn Fn(u64) -> f64) -> Vec<ApiRow> {
     let mut v: Vec<ApiRow> = by
         .into_iter()
         .map(|(api, qs)| {
-            let w = |q: &ReqRow| weight(q.op_id);
-            let n: f64 = qs.iter().map(|q| w(q)).sum();
+            // One pass: each request's weight is looked up once.
             let mut status: HashMap<u16, f64> = HashMap::new();
+            let (mut ttfb, mut total) =
+                (Vec::with_capacity(qs.len()), Vec::with_capacity(qs.len()));
+            let [
+                mut n,
+                mut errors,
+                mut throttled,
+                mut reused,
+                mut connected,
+                mut up,
+                mut down,
+            ] = [0.0_f64; 7];
             for q in &qs {
-                *status.entry(q.status).or_default() += w(q);
+                let w = weight(q.op_id);
+                let one = |yes: bool| if yes { w } else { 0.0 };
+                n += w;
+                *status.entry(q.status).or_default() += w;
+                ttfb.push((q.ttfb_us, w));
+                total.push((q.total_us, w));
+                errors += one(q.is_error()
+                    && q.status != 404
+                    && !q.detail.as_ref().is_some_and(|d| d.cut));
+                throttled += one(q.is_throttle());
+                reused += one(q.reused);
+                connected += one(q.status != 0 || q.connect_us() > 0);
+                up += q.bytes_up as f64 * w;
+                down += q.bytes_down as f64 * w;
             }
             let mut status: Vec<(u16, u64)> = status
                 .into_iter()
                 .map(|(k, c)| (k, c.round() as u64))
                 .collect();
             status.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-            let ttfb = Weighted::new(qs.iter().map(|q| (q.ttfb_us, w(q))).collect());
-            let total = Weighted::new(qs.iter().map(|q| (q.total_us, w(q))).collect());
-            let sum = |f: &dyn Fn(&ReqRow) -> f64| qs.iter().map(|q| f(q) * w(q)).sum::<f64>();
-            let connected = sum(&|q| f64::from(u8::from(q.status != 0 || q.connect_us() > 0)));
-            let is_err = |q: &ReqRow| {
-                q.is_error() && q.status != 404 && !q.detail.as_ref().is_some_and(|d| d.cut)
-            };
+            let (ttfb, total) = (Weighted::new(ttfb), Weighted::new(total));
             ApiRow {
                 api: api.to_owned(),
                 requests_count: n.round() as u64,
-                errors_count: sum(&|q| f64::from(u8::from(is_err(q)))).round() as u64,
-                throttled_count: sum(&|q| f64::from(u8::from(q.is_throttle()))).round() as u64,
+                errors_count: errors.round() as u64,
+                throttled_count: throttled.round() as u64,
                 status,
-                reused_ratio: ratio(sum(&|q| f64::from(u8::from(q.reused))), connected),
-                up_bytes: sum(&|q| q.bytes_up as f64).round() as u64,
-                down_bytes: sum(&|q| q.bytes_down as f64).round() as u64,
+                reused_ratio: ratio(reused, connected),
+                up_bytes: up.round() as u64,
+                down_bytes: down.round() as u64,
                 ttfb_p50_ms: ttfb.quantile_ms(0.5),
                 ttfb_p99_ms: ttfb.quantile_ms(0.99),
                 total_p50_ms: total.quantile_ms(0.5),
@@ -432,40 +448,32 @@ fn apis(reqs: &[&ReqRow], weight: &dyn Fn(u64) -> f64) -> Vec<ApiRow> {
     v
 }
 
-fn verbs(ops: &[&OpRow], weight: &dyn Fn(u64) -> f64, span: f64) -> Vec<VerbView> {
-    let mut by: BTreeMap<&str, Vec<&OpRow>> = BTreeMap::new();
-    for o in ops {
-        by.entry(o.verb.as_ref()).or_default().push(o);
+fn verbs(ops: &[Weighed], span: f64) -> Vec<VerbView> {
+    let mut by: BTreeMap<&str, Vec<Weighed>> = BTreeMap::new();
+    for &(o, w) in ops {
+        by.entry(o.verb.as_ref()).or_default().push((o, w));
     }
     let mut v: Vec<VerbView> = by
         .into_iter()
         .map(|(verb, os)| {
-            let n: f64 = os.iter().map(|o| weight(o.op_id)).sum();
+            let n: f64 = os.iter().map(|(_, w)| w).sum();
             let share = |f: &dyn Fn(&OpRow) -> bool| {
-                ratio(os.iter().filter(|o| f(o)).map(|o| weight(o.op_id)).sum(), n)
+                ratio(os.iter().filter(|(o, _)| f(o)).map(|(_, w)| w).sum(), n)
             };
-            let lat = Weighted::new(os.iter().map(|o| (o.latency_us, weight(o.op_id))).collect());
+            let lat = Weighted::new(os.iter().map(|(o, w)| (o.latency_us, *w)).collect());
             VerbView {
                 verb: verb.to_owned(),
                 ops_count: n.round() as u64,
                 ops_per_s: n / span,
-                mib_per_s: os
-                    .iter()
-                    .map(|o| o.bytes as f64 * weight(o.op_id))
-                    .sum::<f64>()
+                mib_per_s: os.iter().map(|(o, w)| o.bytes as f64 * w).sum::<f64>()
                     / span
                     / (1024.0 * 1024.0),
                 p50_ms: lat.quantile_ms(0.5),
                 p99_ms: lat.quantile_ms(0.99),
                 error_ratio: share(&|o| !o.ok),
                 throttled_ratio: share(&|o| o.throttled),
-                requests_per_op: ratio(
-                    os.iter()
-                        .map(|o| f64::from(o.requests) * weight(o.op_id))
-                        .sum(),
-                    n,
-                ),
-                stages: stages(&os, weight),
+                requests_per_op: ratio(os.iter().map(|(o, w)| f64::from(o.requests) * w).sum(), n),
+                stages: stages(&os),
             }
         })
         .collect();
@@ -585,6 +593,83 @@ mod tests {
     use super::*;
     use crate::report::fixture;
     use std::borrow::Cow;
+
+    /// What a range of a big run costs: `OPROBE_DECODE_BENCH=FILE cargo test --release -p
+    /// oprobe-core --lib range_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement, run by hand"]
+    fn range_cost() {
+        let Ok(path) = std::env::var("OPROBE_DECODE_BENCH") else {
+            return;
+        };
+        let run = crate::store::runfile::read_run(std::fs::File::open(&path).unwrap()).unwrap();
+        let w = run.report.run.window_s;
+        let t = std::time::Instant::now();
+        let weights = run.op_weights();
+        println!("op_weights {:?} ({} weighted)", t.elapsed(), weights.len());
+        let t = std::time::Instant::now();
+        let ops: Vec<&OpRow> = run.ops.iter().collect();
+        crate::analysis::findings::tail_split_of(&run, ops);
+        println!("tail_split_of all {:?}", t.elapsed());
+        {
+            let (lo, hi) = (0.0, w);
+            let weight = |id: u64| weights.get(&id).copied().unwrap_or(1.0);
+            let ops: Vec<&OpRow> = run.ops.iter().collect();
+            let weighed: Vec<Weighed> = run.ops.iter().map(|o| (o, weight(o.op_id))).collect();
+            let reqs: Vec<&ReqRow> = run.reqs.iter().collect();
+            let step = |what: &str, f: &mut dyn FnMut()| {
+                let t = std::time::Instant::now();
+                f();
+                println!("  {what} {:?}", t.elapsed());
+            };
+            step("missed", &mut || drop(missed_arrivals(&run, lo, hi)));
+            step("weighted+cdf", &mut || {
+                let lat = Weighted::new(
+                    ops.iter()
+                        .map(|o| (o.latency_us, weight(o.op_id)))
+                        .collect(),
+                );
+                lat.quantile_ms(0.99);
+                drop(lat.cdf(false));
+            });
+            step("stages", &mut || drop(stages(&weighed)));
+            step("tail", &mut || {
+                drop(crate::analysis::findings::tail_split_of(&run, ops.clone()))
+            });
+            step("hot_keys", &mut || drop(hot_keys(&weighed, &reqs, &weight)));
+            step("apis", &mut || drop(apis(&reqs, &weight)));
+            step("verbs", &mut || drop(verbs(&weighed, w)));
+        }
+        for (a, b) in [(0.0, w), (w * 0.4, w * 0.5)] {
+            let t = std::time::Instant::now();
+            let v = RangeView::of(&run, a, b);
+            println!(
+                "range {a:.0}..{b:.0}: {:?} ({} rows)",
+                t.elapsed(),
+                v.rows_count
+            );
+        }
+    }
+
+    /// 11.0: the distribution keeps one point in every `n / 240`, so the app's p50, p99 and
+    /// p99.9 marks (read off it) landed up to a step above the table's nearest rank. The
+    /// points of the quantiles it reports are kept exactly.
+    #[test]
+    fn a_thinned_distribution_keeps_the_quantiles_it_reports() {
+        let w = Weighted::new((1..=10_007u64).map(|us| (us, 1.0)).collect());
+        let cdf = w.cdf(true);
+        assert!(cdf.pts.len() <= LatencyCdf::MAX_POINTS + LatencyCdf::KEPT_QUANTILES.len());
+        for q in LatencyCdf::KEPT_QUANTILES {
+            assert_eq!(cdf.quantile(q), Some(w.quantile_ms(q)), "q={q}");
+        }
+        // Still a distribution: ascending in both coordinates, ending at 1.
+        assert!(
+            cdf.pts
+                .windows(2)
+                .all(|p| p[0].0 < p[1].0 && p[0].1 <= p[1].1)
+        );
+        assert_eq!(cdf.pts.last().unwrap().1, 1.0);
+    }
 
     /// Ten operations a second for 10 s: op `i` starts at `i × 100 ms` and takes
     /// `(i % 10 + 1) ms`, the ones in second 6 take 100 ms more and the second request of
@@ -955,10 +1040,14 @@ mod tests {
         }
         let v = RangeView::of(&run, 0.0, 100.0);
         // The distribution: from the fastest to the slowest, the share reaching 1.
+        // Thinned to 239 points, and the four the table reports kept: the marks read off it
+        // are the table's.
         let n = v.cdf.pts.len();
-        assert_eq!(n, 239);
-        assert_eq!((v.cdf.pts[0].0, v.cdf.pts[n / 2].0), (0.75, 51.25));
+        assert_eq!(n, 239 + LatencyCdf::KEPT_QUANTILES.len());
+        assert_eq!(v.cdf.pts[0].0, 0.75);
         assert_eq!(v.cdf.pts[n - 1], (100.25, 1.0));
+        let marks = LatencyCdf::KEPT_QUANTILES.map(|q| v.cdf.quantile(q).unwrap());
+        assert_eq!(marks, [v.p50_ms, v.p90_ms, v.p99_ms, v.p999_ms]);
         // The slowest first, the earlier of equals first.
         assert_eq!(v.slowest_op_ids, [220, 1057, 1082, 1104, 1658]);
         let verbs: Vec<(&str, f64, f64)> = v

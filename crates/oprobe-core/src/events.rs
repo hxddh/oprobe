@@ -1,4 +1,5 @@
-//! Events (`oprobe.events/10`, design §7): what a running command reports while it works.
+//! Events: what a running command reports while it works, in process only (no command prints
+//! them, so they have no schema or format version).
 //!
 //! One [`Event`] enum feeds every in-process consumer (the app, Prove's live pairs). Producers emit
 //! into an [`EventBus`].
@@ -15,10 +16,6 @@ use crate::errors::ErrorBody;
 use crate::model::{Finding, Report};
 use crate::trace::Phase;
 
-/// Schema id of the event stream.
-#[cfg(test)]
-pub(crate) const EVENTS_SCHEMA: &str = "oprobe.events/10";
-
 /// Log level of a `log` event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -33,11 +30,6 @@ pub enum LogLevel {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EventKind {
-    /// First line of every stream.
-    Version {
-        schema: String,
-        oprobe: String,
-    },
     Phase {
         phase: Phase,
     },
@@ -129,15 +121,6 @@ impl Event {
             ts: now_rfc3339_ms(),
             kind,
         }
-    }
-
-    /// The `version` event that starts every stream.
-    #[cfg(test)]
-    pub(crate) fn version() -> Self {
-        Self::now(EventKind::Version {
-            schema: EVENTS_SCHEMA.to_owned(),
-            oprobe: env!("CARGO_PKG_VERSION").to_owned(),
-        })
     }
 
     pub(crate) fn log(level: LogLevel, message: impl Into<String>) -> Self {
@@ -321,7 +304,6 @@ mod tests {
             b.push_str(&serde_json::to_string(e).unwrap());
             b.push('\n');
         }));
-        bus.emit_event(&Event::version());
         let progress = bus.progress_fn(Some(10.0));
         progress(Progress::Message("preparing".into()));
         let mut s = Snapshot {
@@ -347,9 +329,6 @@ mod tests {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
-        assert_eq!(lines[0]["type"], "version");
-        // The events changed shape in 9.0: their version follows the other v9 formats.
-        assert_eq!(lines[0]["schema"], "oprobe.events/10");
         for l in &lines {
             assert!(l["type"].is_string());
             assert!(l["ts"].as_str().unwrap().ends_with('Z'));
@@ -359,11 +338,9 @@ mod tests {
         // third to close (requests and retries count when operations end).
         assert_eq!(
             types,
-            [
-                "version", "log", "phase", "interval", "progress", "progress", "error"
-            ]
+            ["log", "phase", "interval", "progress", "progress", "error"]
         );
-        assert_eq!(lines[2]["phase"], "measure");
+        assert_eq!(lines[1]["phase"], "measure");
         assert_eq!(lines.last().unwrap()["error"]["code"], "net.timeout");
         // Round trip.
         for l in text.lines() {

@@ -17,7 +17,7 @@ handle.save("prod.oprobe")?; // then: oprobe show prod.oprobe
 - **The API:** `layer(Config) -> (TraceLayer, Handle)`, `Handle::snapshot()` for the aggregates
   (per API and stage, per verb, connections, bytes, timeline), `Handle::save(path)` /
   `Handle::save_and_reset(path)` / `Snapshot::save(path)` for a `.oprobe` file (format
-  `oprobe.trace/10`, one JSON document); `Handle::cache_layer()` records local cache hits
+  `oprobe.trace/11`, one JSON document); `Handle::cache_layer()` records local cache hits
   (`CacheLayer`) and `Handle::queue_layer()` measures semaphore wait in outer
   concurrency layers.
 - **Your own sink:** implement `Exporter` and pass it with `Config::exporter`. With the `otel`
@@ -50,8 +50,11 @@ handle.save("prod.oprobe")?; // then: oprobe show prod.oprobe
   month-long timeline keeps under 2 000 intervals.
 - **Cheap:** `cargo bench -p oprobe-trace --bench overhead` compares the same operations with
   and without the layer; the budget is 2 µs per operation.
-- **Stable:** the documented API is stable across 9.x; public structs and enums are
-  `#[non_exhaustive]`. A trace file is read by the version that wrote it.
+- **Stable:** oprobe-trace has its own version line from 1.0; the documented API is stable
+  within a major version; public structs and enums
+  are `#[non_exhaustive]`. `Snapshot` is read through its fields; the types of its parts are
+  not named at the crate root and not part of the API. A trace file names its format, and oprobe reads its own and the one
+  before (oprobe 11 reads `oprobe.trace/11`, which 1.x writes, and `/10`).
 - **Requires:** OpenDAL 0.60, Tokio, Rust 1.95 (OpenDAL 0.60's own minimum).
 
 Features: `otel` (OpenTelemetry metrics), `schemars` (`JsonSchema` for the snapshot types).

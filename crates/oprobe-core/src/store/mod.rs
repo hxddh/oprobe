@@ -77,6 +77,31 @@ impl Paths {
     }
 }
 
+/// `v` as JSON that reads back as its own type (W7, 11.0). JSON has no NaN or infinity:
+/// serde_json writes `null`, which an `f64` does not read back, so one undefined value made a
+/// whole stored run "damaged". Each such `null` becomes `0.0`, found where reading it back
+/// fails, at the same length so the other positions hold.
+pub(crate) fn finite_json<T: serde::Serialize + serde::de::DeserializeOwned>(
+    v: &T,
+) -> Result<Vec<u8>> {
+    let mut bytes = serde_json::to_vec(v)?;
+    for _ in 0..1024 {
+        let Err(e) = serde_json::from_slice::<T>(&bytes) else {
+            return Ok(bytes);
+        };
+        // The column of a `null` refused as a number is its last byte (one line: `to_vec`).
+        let end = e.column();
+        let at = end
+            .checked_sub(4)
+            .filter(|&a| bytes.get(a..end) == Some(b"null"));
+        match at {
+            Some(a) if e.line() == 1 => bytes[a..end].copy_from_slice(b"0.0 "),
+            _ => return Err(e.into()),
+        }
+    }
+    anyhow::bail!("too many values that are not numbers")
+}
+
 /// Write `bytes` to `path` atomically: a temporary file in the same directory, flushed and
 /// synced, then renamed over `path`. Parent directories are created.
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {

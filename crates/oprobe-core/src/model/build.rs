@@ -21,6 +21,8 @@ pub struct ReportInput<'a> {
     pub profile: &'a Profile,
     /// Knobs the window ran with.
     pub knobs: &'a Knobs,
+    /// What OpenDAL did with them on this service (default: not known, as for a trace).
+    pub effective: super::EffectiveKnobs,
     pub snapshot: Snapshot,
     pub trace: TraceRows,
     pub cleanup: CleanupSummary,
@@ -35,7 +37,7 @@ pub struct ReportInput<'a> {
 /// Replace the recorder's histogram percentiles (summary and per verb) with exact ones from
 /// the operation rows, so the report and its findings read the same estimator (design v4
 /// §4). Only when the rows are complete: not sampled, the rows of the window are the
-/// operations the recorder counted (within 1 %, for operations straddling the end), and no
+/// operations the recorder counted (within 0.05 %, for operations straddling the end), and no
 /// latency was censored: a missed open-loop arrival and an operation cut at the end of a prove
 /// trial have no row, and their lower bounds must stay in the percentiles (T3: no coordinated
 /// omission), so the recorder's histogram is kept.
@@ -54,7 +56,9 @@ fn exact_latency(snapshot: &mut Snapshot, ops: &[super::OpRow], sampled: bool) {
         .filter(|o| o.t_us >= 0 && o.t_us < window_us.max(1))
         .collect();
     let counted = snapshot.summary.ops;
-    let close = |n: u64, m: u64| n.abs_diff(m) as f64 <= (m as f64 * 0.01).max(1.0);
+    // At most 0.05 % of the operations without a row (W9, 11.0: 10.1 allowed 1 %, a whole
+    // p99's worth): the slowest could be the ones missing, and p99.9 moves by at most as much.
+    let close = |n: u64, m: u64| n.abs_diff(m) as f64 <= (m as f64 * 0.0005).max(1.0);
     if !close(rows.len() as u64, counted) {
         return;
     }
@@ -208,7 +212,7 @@ pub(crate) fn mark_partial(run: &mut Run, reason: PartialReason) {
     finish(run);
 }
 
-fn request_p99(reqs: &[ReqRow], weights: &HashMap<u64, f64>) -> RequestStagesP99 {
+fn request_p99(reqs: &[ReqRow], weights: &crate::util::IdMap<f64>) -> RequestStagesP99 {
     let w = |r: &ReqRow| weights.get(&r.op_id).copied().unwrap_or(1.0);
     let col = |f: &dyn Fn(&ReqRow) -> Option<u64>| -> f64 {
         let mut v: Vec<(u64, f64)> = reqs.iter().filter_map(|r| Some((f(r)?, w(r)))).collect();
@@ -225,7 +229,7 @@ fn request_p99(reqs: &[ReqRow], weights: &HashMap<u64, f64>) -> RequestStagesP99
     }
 }
 
-fn remotes(reqs: &[ReqRow], weights: &HashMap<u64, f64>) -> Vec<RemoteStats> {
+fn remotes(reqs: &[ReqRow], weights: &crate::util::IdMap<f64>) -> Vec<RemoteStats> {
     #[derive(Default)]
     struct RemoteAccum {
         requests: f64,
@@ -402,8 +406,8 @@ fn ensure_slowest(snapshot: &Snapshot, trace: &mut TraceRows) {
                 .push(crate::trace::log::req_row(r, s.op_id, t_us, n));
         }
     }
-    trace.ops.sort_by_key(|o| (o.t_us, o.op_id));
-    trace.reqs.sort_by_key(|r| (r.t_us, r.op_id));
+    crate::store::runfile::sort_rows(&mut trace.ops, |o| (o.t_us, o.op_id));
+    crate::store::runfile::sort_rows(&mut trace.reqs, |r| (r.t_us, r.op_id));
 }
 
 /// Build the report and keep the trace rows next to it.
@@ -413,6 +417,7 @@ pub fn build_run(i: ReportInput<'_>) -> Run {
         target_name,
         profile,
         knobs,
+        effective,
         mut snapshot,
         mut trace,
         cleanup,
@@ -438,7 +443,6 @@ pub fn build_run(i: ReportInput<'_>) -> Run {
     let mut options = crate::util::redact_options(&t.options);
     options.remove("ca_cert_pem");
     let interrupted = snapshot.interrupted;
-    let effective = snapshot.effective_knobs.clone();
     let workload = workload_info(profile);
     let mut warnings = warnings;
     let chunked_writes = workload
@@ -462,7 +466,7 @@ pub fn build_run(i: ReportInput<'_>) -> Run {
     } else {
         exit::OK
     };
-    let op_weights: HashMap<u64, f64> = trace
+    let op_weights: crate::util::IdMap<f64> = trace
         .ops
         .iter()
         .filter(|o| (o.weight - 1.0).abs() > f64::EPSILON)
@@ -514,9 +518,13 @@ pub fn build_run(i: ReportInput<'_>) -> Run {
                 .self_obs
                 .as_ref()
                 .is_some_and(|o| o.client_saturated),
+            sched_lag_p99_us: snapshot
+                .self_obs
+                .as_ref()
+                .and_then(|o| o.sched_lag_p99_ms)
+                .map(|ms| ms * 1e3),
         },
-    )
-    .finished();
+    );
     let partial = interrupted.then_some(PartialInfo {
         reason: PartialReason::Interrupted,
         measured_s: snapshot.elapsed_s,
@@ -635,6 +643,35 @@ mod tests {
             snap.summary.latency.p99, 2_000.0,
             "a censored lower bound is kept"
         );
+    }
+
+    /// W9 (11.0): rows missing more operations than the tail can spare keep the histogram.
+    /// 10.1 replaced it when the rows were within 1 % of the count: if the missing 1 % are the
+    /// slowest, p99 reads near p98 and p99.9 means nothing.
+    #[test]
+    fn rows_missing_a_tails_worth_of_operations_keep_the_histogram() {
+        let template = crate::report::fixture::run().ops[0].clone();
+        let ops: Vec<super::super::OpRow> = (0..2000u64)
+            .map(|i| super::super::OpRow {
+                t_us: i as i64,
+                latency_us: 1_000 + i,
+                ..template.clone()
+            })
+            .collect();
+        let mut snap = Snapshot {
+            elapsed_s: 10.0,
+            ..Default::default()
+        };
+        snap.summary.latency.p99 = 9_999.0;
+        // 0.5 % of the operations have no row: within 10.1's 1 %, past the tail's.
+        snap.summary.ops = 2010;
+        let mut s = snap.clone();
+        exact_latency(&mut s, &ops, false);
+        assert_eq!(s.summary.latency.p99, 9_999.0);
+        // One straddler in 2 000 is fine.
+        snap.summary.ops = 2001;
+        exact_latency(&mut snap, &ops, false);
+        assert_ne!(snap.summary.latency.p99, 9_999.0);
     }
 
     fn report() -> Report {

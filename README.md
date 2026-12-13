@@ -26,6 +26,8 @@ and proves that change with an interleaved A/B test on the objective you care ab
    (A B A B …), sizes the remedy where it has a size, and decides on the finding's objective (p99
    for throttling, goodput otherwise; or yours). When the change is better, the result is a
    **proven layer diff** you can copy; otherwise it says the change is not proven.
+   `oprobe run … --prove` does all three in one command, and in a terminal a run with a provable
+   finding asks "prove it now? [Y/n]".
 
 ## Start in 60 seconds
 
@@ -35,6 +37,7 @@ curl -fsSL https://github.com/hxddh/oprobe/releases/latest/download/install.sh |
 
 oprobe demo                      # profile a misbehaving S3 lab on your laptop: no account needed
 oprobe prove last                # A/B-test the remedy of the top finding (about a minute)
+oprobe run lab://throttle --prove   # or profile and prove in one command
 oprobe                           # the app: runs, profile, operator, compare
 ```
 
@@ -57,7 +60,7 @@ each with its remedy as an `op.toml` path, and the next command:
         one had started its body
       next: oprobe prove 20261130-102347-bb72 tail_stragglers
   1001.7 ops/s · 56.4 MiB/s · p50 9.71ms · p99 261ms · errors 0.00%
-  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v10.1.0/docs/concepts.md#glossary
+  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v11.0.0/docs/concepts.md#glossary
 ```
 
 `prove last` runs trials of the current operator (A) and of the remedy (B), interleaved, and ends
@@ -130,6 +133,7 @@ operators renders as Rust and as TOML. [The reference →](docs/operator.md)
 | `errors` | requests cut by the operator's own timeout | `layers.timeout.io` (or `layers.timeout.op`) |
 | `errors` | transient failures no retry recovered | `layers.retry`, or `layers.retry.max_times` |
 | `errors` | other failures that reached the application | none: fix their cause (`show RUN --by api`) |
+| `invalid_run` | nothing completed, most operations failed, or the window was shorter than the warmup | none: fix the run (credentials, endpoint, a longer `-d`); performance findings are withheld |
 
 `run` names the remedy; only `prove` puts a number on it.
 
@@ -139,7 +143,7 @@ Add one layer to your own operator and save a profile the workbench opens like a
 
 ```toml
 [dependencies]
-oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v10.1.0" }   # not on crates.io yet
+oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v11.0.0" }   # not on crates.io yet
 ```
 
 ```rust
@@ -187,7 +191,7 @@ oprobe prove last --with layers.retry.max_times=5 --max-duration 5m -o json > pr
 | macOS / Linux | `curl -fsSL https://github.com/hxddh/oprobe/releases/latest/download/install.sh \| sh` (`-s -- --cli` for the CLI without the app) |
 | Windows | `irm https://github.com/hxddh/oprobe/releases/latest/download/install.ps1 \| iex` or the `.msi` |
 | Debian / Ubuntu, Fedora / RHEL | `.deb` / `.rpm` from the release page |
-| Rust (from source) | `cargo install --locked --git https://github.com/hxddh/oprobe --tag v10.1.0 oprobe` (`--no-default-features --features cli` for the CLI only, `--features gui` for native windows on Linux) |
+| Rust (from source) | `cargo install --locked --git https://github.com/hxddh/oprobe --tag v11.0.0 oprobe` (`--no-default-features --features cli` for the CLI only, `--features gui` for native windows on Linux) |
 
 The macOS and Windows packages are **not code-signed**: the first open needs one confirmation
 ([how](docs/install.md#first-open-of-unsigned-packages)). Every asset has a SHA-256 in `SHA256SUMS`

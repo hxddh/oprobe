@@ -591,7 +591,7 @@ mod tests {
     #[tokio::test]
     async fn every_layer_builds_and_serves() {
         let spec = OperatorSpec::parse(
-            "url = \"memory://\"\n[layers]\nconcurrent_limit = { http = 4, operations = 8 }\ntail_cut = true\nthrottle = { bandwidth = \"64MiB\", burst = \"8MiB\" }\ncache = { memory = \"8MiB\" }\n",
+            "url = \"s3://bucket\"\n[layers]\nconcurrent_limit = { http = 4, operations = 8 }\ntail_cut = true\nthrottle = { bandwidth = \"64MiB\", burst = \"8MiB\" }\ncache = { memory = \"8MiB\" }\n",
         )
         .unwrap();
         let base = Operator::new(opendal::services::Memory::default()).unwrap();
@@ -601,7 +601,7 @@ mod tests {
         // Read twice: the second read can come from the cache.
         assert_eq!(op.read("a").await.unwrap().len(), 1024);
         let t = spec.target().unwrap();
-        assert_eq!(t.scheme, "memory");
+        assert_eq!(t.scheme, "s3");
     }
 
     /// An in-memory service and the same service under `layers` (a `[layers]` table).
