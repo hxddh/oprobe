@@ -505,6 +505,9 @@ impl App {
             match key {
                 "preset" => req.workload.preset = Some(value),
                 "concurrency" => req.workload.concurrency = value.parse().ok(),
+                // Settings with a flag are refused by `--set` (one spelling, 11.0).
+                "object_size" => req.workload.object_size = Some(value),
+                "objects" => req.workload.objects = value.parse().ok(),
                 _ => req.set.push(format!("{key}={value}")),
             }
         }
@@ -822,6 +825,31 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A trace's reproduction runs as it is planned: its object size and count go in their
+    /// flags, which `--set` refuses since 11.0 (the app's Reproduce could not plan).
+    #[test]
+    fn a_reproduction_passes_flagged_settings_as_flags() {
+        let mut r = crate::report::fixture::report();
+        r.run.source = crate::model::report::RunSource::Trace;
+        r.spec.operator_ref = "s3://bkt/data".into();
+        r.network.remotes.clear();
+        r.verbs = vec![crate::trace::VerbStats {
+            verb: "read.range".into(),
+            count: 100,
+            ops_per_s: 10.0,
+            bytes_per_op: 32.0 * 1024.0 * 1024.0,
+            ..Default::default()
+        }];
+        let dir = tempfile::tempdir().unwrap();
+        let app = App::new(crate::store::Paths {
+            config_file: dir.path().join("config.toml"),
+            data_dir: dir.path().join("data"),
+        });
+        let req = app.reproducing(&r).expect("a reproduction");
+        assert!(req.workload.object_size.is_some(), "{:?}", req.set);
+        crate::model::spec::Overrides::parse(&req.set).unwrap();
+    }
 
     /// An app on a temporary directory whose config file declares `[operators.prod]` (with a
     /// secret and a layer of its own), and an operator file `op.toml` beside it.
