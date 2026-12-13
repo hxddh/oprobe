@@ -190,12 +190,13 @@ fn first_n<T, K: Ord>(items: Vec<T>, n: usize, key: impl Fn(&T) -> K) -> Vec<T> 
 
 /// The keys of `reqs` (by their operation's key), busiest first, at most 20.
 fn hot_keys(
-    ops: &[&OpRow],
+    ops: &[Weighed],
     reqs: &[&ReqRow],
     weight: &dyn Fn(u64) -> f64,
 ) -> Vec<crate::model::HotKey> {
-    let key_of: crate::util::IdMap<&str> = ops.iter().map(|o| (o.op_id, o.key.as_str())).collect();
-    let mut by: HashMap<&str, (f64, f64)> = HashMap::new();
+    let key_of: crate::util::IdMap<&str> =
+        ops.iter().map(|(o, _)| (o.op_id, o.key.as_str())).collect();
+    let mut by: crate::util::StrMap<&str, (f64, f64)> = Default::default();
     let (mut total, mut throttled) = (0.0f64, 0.0f64);
     for q in reqs {
         let Some(key) = key_of.get(&q.op_id).filter(|k| !k.is_empty()) else {
@@ -249,21 +250,29 @@ impl RangeView {
         let s = &run.report.sampling;
         let sampled = s.seen_ops_count > 0 && s.kept_ops_count < s.seen_ops_count;
 
-        let ops: Vec<&OpRow> = run.ops.iter().filter(|o| inside(o.t_us)).collect();
+        // Each operation's weight, looked up once: the sections below read it many times.
+        let weighed: Vec<Weighed> = run
+            .ops
+            .iter()
+            .filter(|o| inside(o.t_us))
+            .map(|o| (o, weight(o.op_id)))
+            .collect();
+        let ops: Vec<&OpRow> = weighed.iter().map(|(o, _)| *o).collect();
         let reqs: Vec<&ReqRow> = run.reqs.iter().filter(|q| inside(q.t_us)).collect();
-        let total_w: f64 = ops.iter().map(|o| weight(o.op_id)).sum();
+        let total_w: f64 = weighed.iter().map(|(_, w)| w).sum();
         // An operation counts in the range it started in (docs/cli.md), failed or not: the
         // failures, the goodput and the verbs describe the same operations.
-        let failed_w: f64 = ops.iter().filter(|o| !o.ok).map(|o| weight(o.op_id)).sum();
-        let bytes_w: f64 = ops.iter().map(|o| o.bytes as f64 * weight(o.op_id)).sum();
+        let failed_w: f64 = weighed.iter().filter(|(o, _)| !o.ok).map(|(_, w)| w).sum();
+        let bytes_w: f64 = weighed.iter().map(|(o, w)| o.bytes as f64 * w).sum();
         // The arrivals that never started count in the percentiles at their lower bound, as
         // in the whole run's (no coordinated omission).
         let missed = missed_arrivals(run, lo, hi);
         let missed_w: f64 = missed.iter().map(|m| m.1).sum();
         let missed_count = missed_w.round() as u64;
         let lat = Weighted::new(
-            ops.iter()
-                .map(|o| (o.latency_us, weight(o.op_id)))
+            weighed
+                .iter()
+                .map(|(o, w)| (o.latency_us, *w))
                 .chain(missed.into_iter().filter(|_| missed_count > 0))
                 .collect(),
         );
@@ -306,14 +315,14 @@ impl RangeView {
             throttled_requests_count: throttled_w.round() as u64,
             throttled_request_ratio: ratio(throttled_w, requests_w),
             retries_count: retries_w.round() as u64,
-            stages: stages(&ops, &weight),
+            stages: stages(&weighed),
             tail: super::view::tail_shares(crate::analysis::findings::tail_split_of(
                 run,
                 ops.clone(),
             )),
-            hot_keys: hot_keys(&ops, &reqs, &weight),
+            hot_keys: hot_keys(&weighed, &reqs, &weight),
             apis: apis(&reqs, &weight),
-            verbs: verbs(&ops, &weight, span),
+            verbs: verbs(&weighed, span),
             slowest_op_ids: first_n(ops.clone(), Self::SLOWEST, |o| {
                 std::cmp::Reverse(o.latency_us)
             })
@@ -336,7 +345,10 @@ impl RangeView {
 }
 
 /// Shares of the operations' time by stage (the verbs' keys); empty when nothing was timed.
-fn stages(ops: &[&OpRow], weight: &dyn Fn(u64) -> f64) -> Vec<StageShare> {
+/// An operation and its weight ([`Run::op_weights`]).
+type Weighed<'a> = (&'a OpRow, f64);
+
+fn stages(ops: &[Weighed]) -> Vec<StageShare> {
     let mut parts = [
         ("queue", "queue", 0.0),
         ("cache", "cache", 0.0),
@@ -344,8 +356,7 @@ fn stages(ops: &[&OpRow], weight: &dyn Fn(u64) -> f64) -> Vec<StageShare> {
         ("retry", "retry backoff", 0.0),
         ("client", "client", 0.0),
     ];
-    for o in ops {
-        let w = weight(o.op_id);
+    for &(o, w) in ops {
         let b = &o.breakdown;
         for (i, us) in [
             b.queue_us,
@@ -437,40 +448,32 @@ fn apis(reqs: &[&ReqRow], weight: &dyn Fn(u64) -> f64) -> Vec<ApiRow> {
     v
 }
 
-fn verbs(ops: &[&OpRow], weight: &dyn Fn(u64) -> f64, span: f64) -> Vec<VerbView> {
-    let mut by: BTreeMap<&str, Vec<&OpRow>> = BTreeMap::new();
-    for o in ops {
-        by.entry(o.verb.as_ref()).or_default().push(o);
+fn verbs(ops: &[Weighed], span: f64) -> Vec<VerbView> {
+    let mut by: BTreeMap<&str, Vec<Weighed>> = BTreeMap::new();
+    for &(o, w) in ops {
+        by.entry(o.verb.as_ref()).or_default().push((o, w));
     }
     let mut v: Vec<VerbView> = by
         .into_iter()
         .map(|(verb, os)| {
-            let n: f64 = os.iter().map(|o| weight(o.op_id)).sum();
+            let n: f64 = os.iter().map(|(_, w)| w).sum();
             let share = |f: &dyn Fn(&OpRow) -> bool| {
-                ratio(os.iter().filter(|o| f(o)).map(|o| weight(o.op_id)).sum(), n)
+                ratio(os.iter().filter(|(o, _)| f(o)).map(|(_, w)| w).sum(), n)
             };
-            let lat = Weighted::new(os.iter().map(|o| (o.latency_us, weight(o.op_id))).collect());
+            let lat = Weighted::new(os.iter().map(|(o, w)| (o.latency_us, *w)).collect());
             VerbView {
                 verb: verb.to_owned(),
                 ops_count: n.round() as u64,
                 ops_per_s: n / span,
-                mib_per_s: os
-                    .iter()
-                    .map(|o| o.bytes as f64 * weight(o.op_id))
-                    .sum::<f64>()
+                mib_per_s: os.iter().map(|(o, w)| o.bytes as f64 * w).sum::<f64>()
                     / span
                     / (1024.0 * 1024.0),
                 p50_ms: lat.quantile_ms(0.5),
                 p99_ms: lat.quantile_ms(0.99),
                 error_ratio: share(&|o| !o.ok),
                 throttled_ratio: share(&|o| o.throttled),
-                requests_per_op: ratio(
-                    os.iter()
-                        .map(|o| f64::from(o.requests) * weight(o.op_id))
-                        .sum(),
-                    n,
-                ),
-                stages: stages(&os, weight),
+                requests_per_op: ratio(os.iter().map(|(o, w)| f64::from(o.requests) * w).sum(), n),
+                stages: stages(&os),
             }
         })
         .collect();
@@ -612,6 +615,7 @@ mod tests {
             let (lo, hi) = (0.0, w);
             let weight = |id: u64| weights.get(&id).copied().unwrap_or(1.0);
             let ops: Vec<&OpRow> = run.ops.iter().collect();
+            let weighed: Vec<Weighed> = run.ops.iter().map(|o| (o, weight(o.op_id))).collect();
             let reqs: Vec<&ReqRow> = run.reqs.iter().collect();
             let step = |what: &str, f: &mut dyn FnMut()| {
                 let t = std::time::Instant::now();
@@ -628,13 +632,13 @@ mod tests {
                 lat.quantile_ms(0.99);
                 drop(lat.cdf(false));
             });
-            step("stages", &mut || drop(stages(&ops, &weight)));
+            step("stages", &mut || drop(stages(&weighed)));
             step("tail", &mut || {
                 drop(crate::analysis::findings::tail_split_of(&run, ops.clone()))
             });
-            step("hot_keys", &mut || drop(hot_keys(&ops, &reqs, &weight)));
+            step("hot_keys", &mut || drop(hot_keys(&weighed, &reqs, &weight)));
             step("apis", &mut || drop(apis(&reqs, &weight)));
-            step("verbs", &mut || drop(verbs(&ops, &weight, w)));
+            step("verbs", &mut || drop(verbs(&weighed, w)));
         }
         for (a, b) in [(0.0, w), (w * 0.4, w * 0.5)] {
             let t = std::time::Instant::now();

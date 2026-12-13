@@ -66,6 +66,9 @@ All notable changes to this project are documented here. The format follows
   sidebar selects as it goes and shows the run it rests on (100 ms), without reading every run
   it passes. Opening a run reads the store's proves once, not twice, and each prove file is
   parsed once per version.
+- **A range is faster.** Each operation's weight is looked up once, hot keys hash with
+  foldhash, and the tail split selects the slowest 1 % instead of sorting every operation: a
+  tenth of a 637k-operation run takes 74 ms instead of 114, the whole run 525 instead of 680.
 
 - **Charts that misled.** Terminal heatmap cells fill at least half a cell and shade by
   lightness, not transparency. A p99 or p99.9 with too few operations per interval is drawn

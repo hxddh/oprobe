@@ -44,6 +44,7 @@ bytes = "1.10"
 futures = "0.3"
 tokio = { version = "1.52" }
 hdrhistogram = "7.5"
+foldhash = { version = "0.2", default-features = false, features = ["std"] }
 rand = "0.10"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["float_roundtrip"] }

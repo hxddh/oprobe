@@ -162,6 +162,11 @@ impl<'de> Deserialize<'de> for HumanDuration {
 pub(crate) type IdMap<V> =
     std::collections::HashMap<u64, V, std::hash::BuildHasherDefault<IdHasher>>;
 
+/// A map keyed by strings of the run (object keys, verbs) that a range aggregates per row:
+/// foldhash, not SipHash, which was most of `hot_keys`'s cost. The keys are the user's own,
+/// so collisions made on purpose are not a concern.
+pub(crate) type StrMap<K, V> = std::collections::HashMap<K, V, foldhash::fast::RandomState>;
+
 #[derive(Default)]
 pub(crate) struct IdHasher(u64);
 

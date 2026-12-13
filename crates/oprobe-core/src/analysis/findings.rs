@@ -405,13 +405,18 @@ pub(crate) fn tail_split_of(
     if ops.is_empty() {
         return Vec::new();
     }
-    ops.sort_by_key(|o| std::cmp::Reverse(o.latency_us));
+    // The slowest 1 % (at least 5): selected, not sorted (a big run's sort was most of this).
     let n = (ops.len() / 100).max(5).min(ops.len());
-    let slow: HashMap<u64, &crate::model::OpRow> = ops[..n].iter().map(|o| (o.op_id, *o)).collect();
+    let slowest = |o: &&crate::model::OpRow| (std::cmp::Reverse(o.latency_us), o.op_id);
+    if n < ops.len() {
+        ops.select_nth_unstable_by_key(n - 1, slowest);
+    }
+    let slow: crate::util::IdMap<&crate::model::OpRow> =
+        ops[..n].iter().map(|o| (o.op_id, *o)).collect();
     // The stages a request is on the network in (the wait before it and the consumer's stall
     // after it are the operation's queue and client time).
     const NETWORK: [Stage; 4] = [Stage::Connect, Stage::Send, Stage::Ttfb, Stage::Body];
-    let mut network: HashMap<u64, [f64; 4]> = HashMap::new();
+    let mut network: crate::util::IdMap<[f64; 4]> = Default::default();
     for q in run.reqs.iter().filter(|q| slow.contains_key(&q.op_id)) {
         let e = network.entry(q.op_id).or_default();
         for (sum, stage) in e.iter_mut().zip(NETWORK) {

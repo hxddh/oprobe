@@ -88,6 +88,7 @@ futures.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "sync", "time", "macros", "fs", "io-util", "signal", "process"] }
 rand.workspace = true
 hdrhistogram.workspace = true
+foldhash.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true

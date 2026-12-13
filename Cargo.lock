@@ -4305,6 +4305,7 @@ dependencies = [
  "bytes",
  "crc32c",
  "dirs",
+ "foldhash 0.2.0",
  "foyer",
  "futures",
  "hdrhistogram",
