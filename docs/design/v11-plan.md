@@ -1,7 +1,8 @@
 # oprobe 11 — review of 10.1, and evaluation of the next major
 
 Status: decided 2026-12-12: everything ships in one release, 11.0 (§8). The defaults of §9
-stand unless the owner overturns them.
+stand unless the owner overturns them. Implemented 2026-12-13 on PR #61; what shipped short of
+the plan is in §10.
 
 ## 1. How this was evaluated
 
@@ -340,3 +341,25 @@ Taken as defaults so the work does not wait; the owner can overturn any of them.
 6. **Upstream nsh:** the system accent, high contrast and the missing macOS menu roles are
    requests to nsh, not oprobe work; 11.0 uses what 0.9 has.
 7. **The nsh updater:** deferred (only 0.7.x upstream).
+
+## 10. Outcome (2026-12-13)
+
+M1–M8 are in. Short of the plan, each stated where it is not met:
+
+- **D9, rows in columns in memory:** `oprobe.run/11` is columnar on disk; in memory the rows stay
+  `OpRow`/`ReqRow` structs. A big run holds 429 MiB open and 133 MiB closed (10.1: 787/483) against
+  the 250 MiB target. Struct-of-arrays rows touch ~320 sites in 27 files; narrowing fields alone
+  saves ~13 % (u32 timings saturate past 71 min). Open for the owner.
+- **Charts (M5):** C3 draws no upload-acked, Server-Timing or Retry-After marks on the bars; C4 has
+  no separately fitted throughput curve; C6's per-stage diff needs both runs' rows; C7 has no API
+  overlay on the tail.
+- **Native (M6):** nsh 0.9 has no Bring All to Front, Help search, system accent or contrast API,
+  and its destructive style is iOS-only (§9.6).
+- **Convergence (M7):** `http.version` and `layers.throttle.bandwidth` cannot converge on the lab;
+  their remedies are tested as plans, not proofs.
+- **Quantile marks (D5):** a per-verb distribution read from heatmap rows, or one on the histogram
+  while the table reads exact rows, anchors its marks to the table only when the value lies in
+  the bin that reaches its rank.
+- **oprobe-trace 1.0.0** has its own version line (D6); it is not on crates.io until the owner sets
+  `CARGO_REGISTRY_TOKEN` (§9.2).
+
