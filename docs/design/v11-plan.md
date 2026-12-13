@@ -176,7 +176,12 @@ without LTO: the whole read took 1.51 s, of which 0.76 s was the stable sort of 
 0.38 s the segments' JSON; segments now decode on worker threads and rows sort by key (0.46–0.53 s).
 The report alone reads in 0.4 ms from the index at the end of the file (78–99 ms for a 10.x file,
 read through without parsing segments). A range of a tenth of that run took 174 ms on the UI
-thread, now 128 ms off it; the whole run 1.57 s, now 0.97 s (`apis` and `hot_keys` dominate).
+thread, now 128 ms off it; the whole run 1.57 s, now 0.97 s (`apis` and `hot_keys` dominate;
+`apis` in one pass is 121 ms). The rows of that run hold 336 MiB: `ReqRow` is 304 B × 637k
+(185 MiB) and `OpRow` 192 B × 637k (117 MiB) plus 35 MiB of keys; none of its requests carries
+an id, an error or TLS detail, so the cost is the fixed-width fields (ten `u64` timings, a
+`SocketAddr`, `Cow`s), which a columnar layout (D9) narrows. The sidebar makes under 60 rows of
+a 200-run history (it made all 200); a run opened again is shown from the model cache.
 
 **The work, by value:**
 1. **Open from the report, rows later.** The report and sidecar draw the lead, findings and

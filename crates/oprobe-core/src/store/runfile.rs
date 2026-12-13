@@ -2087,6 +2087,56 @@ mod tests {
             raw.len(),
             run.ops.len()
         );
+        // Where the memory of the rows goes: the structs, and what each owns on the heap.
+        let s = |x: &Option<String>| x.as_ref().map_or(0, |s| s.capacity());
+        let op_heap: usize = run
+            .ops
+            .iter()
+            .map(|o| o.key.capacity() + s(&o.error) + s(&o.await_tree))
+            .sum();
+        let (mut ids, mut errs, mut boxes, mut details) = (0, 0, 0, 0);
+        for q in &run.reqs {
+            ids += s(&q.request_id);
+            errs += s(&q.error);
+            boxes += q
+                .tls
+                .as_ref()
+                .map_or(0, |_| std::mem::size_of::<crate::trace::rows::TlsRow>())
+                + q.tcp
+                    .as_ref()
+                    .map_or(0, |_| std::mem::size_of::<crate::trace::rows::TcpRow>());
+            details += q.detail.as_ref().map_or(0, |d| {
+                std::mem::size_of::<crate::trace::rows::ReqDetail>()
+                    + [
+                        &d.error_code,
+                        &d.host_id,
+                        &d.region,
+                        &d.server_timing,
+                        &d.cache_status,
+                    ]
+                    .into_iter()
+                    .map(s)
+                    .sum::<usize>()
+            });
+        }
+        let mib = |b: usize| b as f64 / 1048576.0;
+        println!(
+            "OpRow {} B × {} = {:.1} MiB + heap {:.1} MiB (keys, errors, await trees)",
+            std::mem::size_of::<OpRow>(),
+            run.ops.len(),
+            mib(std::mem::size_of::<OpRow>() * run.ops.len()),
+            mib(op_heap)
+        );
+        println!(
+            "ReqRow {} B × {} = {:.1} MiB + request ids {:.1} MiB, errors {:.1} MiB, tls/tcp {:.1} MiB, details {:.1} MiB",
+            std::mem::size_of::<ReqRow>(),
+            run.reqs.len(),
+            mib(std::mem::size_of::<ReqRow>() * run.reqs.len()),
+            mib(ids),
+            mib(errs),
+            mib(boxes),
+            mib(details)
+        );
     }
 
     fn rows() -> Run {
