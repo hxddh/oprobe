@@ -934,6 +934,10 @@ mod tests {
         .unwrap();
         let app = App::new(paths);
         println!("before: {}", rss());
+        let run = crate::store::read_run_file(&app.store().run_path(id)).unwrap();
+        println!("rows read: {} ({} ops)", rss(), run.ops.len());
+        drop(run);
+        println!("rows dropped: {}", rss());
         let m = profile(&app, id).unwrap();
         println!("model: {} ({} ops)", rss(), m.ops_count);
         let r = range_of(&m.rows.0, 0.0, m.window_s / 10.0);
