@@ -1898,6 +1898,8 @@ fn read_run_within(r: impl Read, limits: Limits) -> Result<Run> {
     }
     sort_rows(&mut ops, |o| (o.t_us, o.op_id));
     sort_rows(&mut reqs, |r| (r.t_us, r.op_id));
+    // The segments' payloads and per-segment rows are gone: give their pages back.
+    crate::util::release_memory();
     Ok(Run {
         report: *report,
         ops,

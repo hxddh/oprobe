@@ -373,7 +373,10 @@ pub fn profile_rows(app: &App, id: &str) -> Result<ProfileModel> {
             reqs: Vec::new(),
         },
     };
-    Ok(of_rows(Arc::new(run), true))
+    let m = of_rows(Arc::new(run), true);
+    // What building the views freed.
+    crate::util::release_memory();
+    Ok(m)
 }
 
 /// The model of stored run `id` from its report alone, without decoding its rows: what the app

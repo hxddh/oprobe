@@ -37,6 +37,10 @@ All notable changes to this project are documented here. The format follows
   run out of view into it. The history is re-read off the UI thread when the store changes on
   disk, and a list that comes back the same costs the window no work.
 
+- **A big run holds about half the memory on Linux.** What a run's decode and its views free
+  is given back to the system (glibc kept it in per-thread arenas): a 637k-operation run open in
+  the app holds 429 MiB instead of 787 MiB, and 133 MiB instead of 483 MiB once closed.
+
 - **A run opened again shows at once.** The app keeps the last four runs it opened (2 M rows
   at most) and shows one again without reading its file, while it is unchanged on disk; only
   its proves and case are read again; Compare uses the same runs. A key held down in the
