@@ -230,6 +230,11 @@ and traces of 10.x.
   read them up to a step above the nearest rank; every thinned distribution (rows, weighted
   ranges, the histogram) now keeps the point that first reaches each reported quantile, through
   one thinning kernel.
+- **A stalled machine no longer turns an in-flight cap into a rate limit.** The request-rate
+  check that tells a bucket from a cap summed each request's service as the client saw it; a
+  stall that delayed a dozen responses doubled the sum, and 4 of 10 `lab://throttle` runs on a
+  loaded machine (and macOS CI) read `rate_limit`. Each request now counts up to twice the
+  median service; a bucket's burst of ordinary requests is unaffected.
 - **One in-flight sweep and one ceiling.** The capacity chart's peak and mean come from the
   sweep that gives each arrival its level (an arrival could sit above the reported peak), and
   the chart and the in-flight hypothesis read their ceiling from one kernel: the likeliest

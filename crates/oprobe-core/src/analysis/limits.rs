@@ -847,7 +847,8 @@ const CAP_WINDOW_SERVICES: f64 = 8.0;
 /// Request-rate evidence against an in-flight cap of `c` (design 6.3 A1): the most service the
 /// requests served (by arrival) within any window of [`CAP_WINDOW_SERVICES`] mean service
 /// times took, as a multiple of what `c` requests in flight hold in it (`c × window`, Little's
-/// law with each request's own service time), and the window (µs). A cap never serves
+/// law with each request's own service time, up to twice the median), and the window (µs). A
+/// cap never serves
 /// much more than that, however blurred its client-side in-flight counts are (arrival times
 /// stay exact); a token bucket that refilled during a lull serves its whole burst at once.
 fn peak_served_ratio(obs: &[Obs], c: f64, service_s: f64) -> (f64, i64) {
@@ -859,10 +860,25 @@ fn peak_served_ratio(obs: &[Obs], c: f64, service_s: f64) -> (f64, i64) {
     // of `c` holds at most `c × window` of service in it. The run's mean service time alone
     // refuted a cap when the service sped up (10.0, macOS CI: a runner stalled for the first
     // 1.3 s, then the same cap served 1.6× what 24 requests carry at the run's mean).
+    // Each request's service counts up to twice the median served one's: a machine that stalls
+    // reads its responses late, which lengthens the client's service times but not the
+    // server's (11.0: a dozen 7 ms requests of a cap of 8, seen 45 ms late, summed to twice
+    // what 8 carry). A bucket's burst is many requests of ordinary length, which the clip
+    // leaves whole.
+    let mut svc: Vec<i64> = obs
+        .iter()
+        .filter(|o| !o.thr)
+        .map(|o| o.svc_us.max(0))
+        .collect();
+    if svc.is_empty() {
+        return (0.0, window_us);
+    }
+    let mid = svc.len() / 2;
+    let clip = 2 * *svc.select_nth_unstable(mid).1;
     let served: Vec<(i64, i64)> = obs
         .iter()
         .filter(|o| !o.thr)
-        .map(|o| (o.t, o.svc_us.max(0)))
+        .map(|o| (o.t, o.svc_us.clamp(0, clip)))
         .collect();
     let (mut j, mut busy, mut peak) = (0usize, 0i64, 0i64);
     for i in 0..served.len() {
@@ -2721,6 +2737,25 @@ pub(crate) mod tests {
         }
         let p = peak(&reqs, &ops, 2.0);
         assert!(p >= 2.0, "{p}");
+    }
+
+    /// A machine that stalls makes a cap's requests look long: the client reads their responses
+    /// late, their arrivals stay exact. Twelve requests of a cap of 8 (7 ms each) seen 45 ms
+    /// late summed to twice what 8 in flight carry, and refuted the cap (11.0, macOS CI: 4 of
+    /// 10 `lab://throttle` runs on a loaded Linux read a rate limit).
+    #[test]
+    fn a_stall_does_not_refute_a_cap() {
+        let (mut reqs, mut ops) = (Vec::new(), Vec::new());
+        for i in 0..4000u64 {
+            let ttfb = if (2000..2012).contains(&i) { 45.0 } else { 7.0 };
+            reqs.push(req(i as f64 * 0.875, ttfb, 200, i + 1));
+            ops.push(op(i + 1, "k", i as f64 * 0.875));
+        }
+        let r: Vec<&ReqRow> = reqs.iter().collect();
+        let o: Vec<&OpRow> = ops.iter().collect();
+        let (obs, _, _) = observations(&r, &o, &[], Burst::for_lag(None));
+        let p = peak_served_ratio(&obs, 8.0, served_service_s(&obs)).0;
+        assert!(p < CAP_RATE_RATIO, "{p}");
     }
 
     /// `lab://ratelimit` with OpenDAL's default retry (1 s backoff, no jitter): 16 workers
