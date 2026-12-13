@@ -196,20 +196,37 @@ mod tests {
         assert!(o.rss_peak_bytes >= o.rss_current_bytes);
         assert_eq!(o.runtime_workers_count, Some(2));
 
-        // Both workers blocked: the 1 ms probe wakes late.
+        // Both workers blocked: the 1 ms probe wakes late. Each blocker spins until both run,
+        // then 360 ms more, never yielding: a blocker that yielded, or rounds spawned from this
+        // (non-worker) thread, could share one worker while the other parked, and a loaded
+        // machine read 0.46 busy. Spawned from outside the runtime, the second blocker waits in
+        // the injection queue for the other worker, so the first's wait ends.
         let p = SelfProbe::start();
         tokio::time::sleep(Duration::from_millis(20)).await;
+        let running = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let block = || {
-            tokio::spawn(async {
+            let running = running.clone();
+            tokio::spawn(async move {
+                running.fetch_add(1, Ordering::AcqRel);
+                while running.load(Ordering::Acquire) < 2 {
+                    std::hint::spin_loop();
+                }
                 let t = Instant::now();
-                while t.elapsed() < Duration::from_millis(30) {
+                while t.elapsed() < Duration::from_millis(360) {
                     std::hint::spin_loop();
                 }
             })
         };
-        for _ in 0..12 {
-            let (a, b) = (block(), block());
-            let _ = tokio::join!(a, b);
+        let (a, b) = (block(), block());
+        let _ = tokio::join!(a, b);
+        // tokio publishes a worker's busy time when the worker parks: on a loaded machine the
+        // worker that ran a blocker may not have parked yet, and its 360 ms read as idle (0.46).
+        let m = tokio::runtime::Handle::current().metrics();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while (0..2).any(|w| m.worker_total_busy_duration(w) < Duration::from_millis(360))
+            && Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
         let o = p.finish(None).await;
         assert!(o.sched_lag_max_ms.unwrap() > SATURATED_LAG_P99_MS, "{o:?}");
