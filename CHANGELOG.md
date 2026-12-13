@@ -40,6 +40,9 @@ All notable changes to this project are documented here. The format follows
 - **A buffered upload is no shared cap.** An upload lasts until the first response byte, when
   the server has read its body; the send alone ends once the body is in the socket buffer,
   and a loaded client read `lab://uplink`'s per-stream limit as `bandwidth_cap`.
+- **Large reads are split only when more streams keep their rate.** `small_ranges` no longer
+  proposes `read.concurrent` when each stream's rate falls as streams are added (they share a
+  link, CPU or disk); with every core busy, `lab://uplink`'s loopback reads drew it.
 - **Cleanup deletes only a run's prefix**, never the root or another name; the unused
   `cleanup::sweep` (which deleted any `oprobe-run-*` whose age did not parse) is gone.
 - **Case records** are updated under a file lock: the CLI and the app updating one case at

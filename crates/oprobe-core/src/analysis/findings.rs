@@ -1538,6 +1538,10 @@ fn hung_requests(c: &Ctx, capped: Option<Direction>) -> Option<Finding> {
 /// splitting a read that already streams this fast frees nothing.
 const LINK_STREAM_BYTES_PER_S: f64 = 1024.0 * 1024.0 * 1024.0;
 
+/// The slope of ln rate on ln streams at or below which streams share one resource: halfway
+/// from a stream that keeps its rate (0) to one that gets the cap over the streams (−1).
+const SHARED_STREAM_SLOPE: f64 = -0.5;
+
 fn small_ranges(c: &Ctx, have_cap: bool) -> Option<Finding> {
     if !c.reads() {
         return None;
@@ -1675,6 +1679,12 @@ fn small_ranges(c: &Ctx, have_cap: bool) -> Option<Finding> {
         // `lab://uplink`'s loopback reads ran at ~2 GB/s per stream, and 10.1 proposed
         // splitting them ahead of the lab's real fault, its uploads.
         if per_stream >= LINK_STREAM_BYTES_PER_S {
+            return None;
+        }
+        // Nor does a stream whose rate falls as streams are added: the streams share a link,
+        // CPU or disk, and more of them only divide it (`lab://uplink` with every core busy:
+        // its loopback reads fell below link speed, and `small_ranges` ranked first).
+        if super::limits::download_stream_slope(&reads).is_some_and(|s| s <= SHARED_STREAM_SLOPE) {
             return None;
         }
         return Some(Finding {
@@ -3588,6 +3598,40 @@ pub(crate) mod tests {
         run.report.self_stats.sched_lag_p99_ms = Some(transfer_ms);
         let f = derive(&run);
         assert!(!f.iter().any(|x| x.code == "bandwidth_cap"), "{f:#?}");
+    }
+
+    /// 11.0 (`lab://uplink` with every core busy proposed `small_ranges` once in nine runs):
+    /// a stream whose rate falls as streams are added shares its link, so splitting a read
+    /// into more streams frees nothing, even when no `bandwidth_cap` was found. Reads whose
+    /// streams keep their rate as more run are split.
+    #[test]
+    fn large_reads_are_split_only_when_more_streams_keep_their_rate() {
+        let (reqs, ops) = crate::analysis::limits::tests::capped_link(false);
+        let split = |reqs: Vec<ReqRow>| {
+            let mut run = with_capacity(base(), reqs, ops.clone());
+            run.report.workload.mix = vec![crate::model::MixEntry {
+                weight: 1,
+                op: "read".into(),
+                ..Default::default()
+            }];
+            let c = Ctx {
+                run: &run,
+                r: &run.report,
+                network: true,
+            };
+            small_ranges(&c, false)
+        };
+        // A shared 8 MiB/s link: each stream's rate is the cap over the streams beside it.
+        assert!(split(reqs.clone()).is_none());
+
+        // Each stream at its own 8 MiB/s, however many run.
+        let mut own = reqs;
+        for q in &mut own {
+            q.body_us = 125_000;
+            q.total_us = q.send_us + q.ttfb_us + q.body_us;
+        }
+        let f = split(own).expect("reads at a per-stream rate are split");
+        assert_eq!(f.remedy.path.as_deref(), Some("read.concurrent"));
     }
 
     /// Parts uploaded one after another stand beside a saturated client whose lag is far

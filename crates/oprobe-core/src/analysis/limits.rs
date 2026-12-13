@@ -1445,17 +1445,10 @@ fn stream(dir: Direction, o: &Obs) -> ((i64, i64), u64) {
     }
 }
 
-/// Aggregate vs per-stream bandwidth over the body rates of large transfers in one
-/// direction: responses, or — by the same standards — request bodies (a saturated uplink
-/// slows uploads as a shared cap slows downloads).
-fn bandwidth_fits(obs: &[Obs], dir: Direction) -> Option<(Fit, Fit, f64)> {
-    let streams: Vec<(bool, (i64, i64), u64)> = obs
-        .iter()
-        .map(|o| {
-            let (span, bytes) = stream(dir, o);
-            (o.ok, span, bytes)
-        })
-        .collect();
+/// For each successful transfer of at least 128 KiB that lasted 1 ms, the log of the streams
+/// that ran beside it (its time-averaged count, itself included) and the log of its rate.
+/// `None` with fewer than 30 transfers or 60 stream events.
+fn rates_on_streams(streams: &[(bool, (i64, i64), u64)]) -> Option<(Vec<f64>, Vec<f64>)> {
     // Concurrent bodies over time.
     let mut ev: Vec<(i64, i32)> = streams
         .iter()
@@ -1497,10 +1490,54 @@ fn bandwidth_fits(obs: &[Obs], dir: Direction) -> Option<(Fit, Fit, f64)> {
         xs.push(nbar.ln());
         ys.push((*bytes as f64 / (d / 1e6)).ln());
     }
+    (xs.len() >= 30).then_some((xs, ys))
+}
+
+/// The slope of ln rate on ln streams over the response bodies of successful `reqs`: 0 when
+/// each stream keeps its rate however many run, −1 when they share one cap. `None` when too
+/// few bodies were large enough or the streams beside them never varied.
+pub(crate) fn download_stream_slope(reqs: &[&ReqRow]) -> Option<f64> {
+    let streams: Vec<(bool, (i64, i64), u64)> = reqs
+        .iter()
+        .map(|q| {
+            let start = q.t_us + (q.queue_us + q.connect_us() + q.send_us + q.ttfb_us) as i64;
+            (
+                !q.is_error(),
+                (start, start + q.body_us as i64),
+                q.bytes_down,
+            )
+        })
+        .collect();
+    let (xs, ys) = rates_on_streams(&streams)?;
     let n = xs.len() as f64;
-    if n < 30.0 {
+    let mx = xs.iter().sum::<f64>() / n;
+    let my = ys.iter().sum::<f64>() / n;
+    let sxx: f64 = xs.iter().map(|x| (x - mx) * (x - mx)).sum();
+    if (sxx / n).sqrt() < 0.02 {
         return None;
     }
+    Some(
+        xs.iter()
+            .zip(&ys)
+            .map(|(x, y)| (x - mx) * (y - my))
+            .sum::<f64>()
+            / sxx,
+    )
+}
+
+/// Aggregate vs per-stream bandwidth over the body rates of large transfers in one
+/// direction: responses, or — by the same standards — request bodies (a saturated uplink
+/// slows uploads as a shared cap slows downloads).
+fn bandwidth_fits(obs: &[Obs], dir: Direction) -> Option<(Fit, Fit, f64)> {
+    let streams: Vec<(bool, (i64, i64), u64)> = obs
+        .iter()
+        .map(|o| {
+            let (span, bytes) = stream(dir, o);
+            (o.ok, span, bytes)
+        })
+        .collect();
+    let (xs, ys) = rates_on_streams(&streams)?;
+    let n = xs.len() as f64;
     let mx = xs.iter().sum::<f64>() / n;
     let my = ys.iter().sum::<f64>() / n;
     let sxx: f64 = xs.iter().map(|x| (x - mx) * (x - mx)).sum();
