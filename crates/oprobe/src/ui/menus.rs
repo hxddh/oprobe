@@ -58,6 +58,8 @@ const ALL: &[&str] = &[
     "mod+shift+p",
     "mod+1",
     "mod+2",
+    "mod+w",
+    "mod+z",
     SIDEBAR_MAC,
     SIDEBAR,
     DELETE_MAC,
@@ -139,6 +141,40 @@ fn quit_item(s: Store) -> MenuItem {
     }
 }
 
+/// Whether the main window is in full screen.
+fn full_screen(s: Store) -> bool {
+    s.window
+        .get()
+        .and_then(|w| w.state())
+        .is_some_and(|st| st.mode == WindowMode::FullScreen)
+}
+
+/// "Enter Full Screen" or "Exit Full Screen", as the window is.
+fn full_screen_key(on: bool) -> &'static str {
+    if on {
+        "menu.exit_full_screen"
+    } else {
+        "menu.enter_full_screen"
+    }
+}
+
+/// A symbol beside a menu item (Lucide's, in the menu's text colour).
+fn with_icon(item: MenuItem, icon: crate::ui::icons::Icon) -> MenuItem {
+    item.icon(nsh_core::element::ImageSrc::svg_markup(&icon.markup()))
+}
+
+/// Close the window that has the focus (macOS's File ▸ Close Window, ⌘W): Settings when it is
+/// in front, else the main window (which quits, asking first while a job runs).
+fn close_key_window(s: Store) {
+    if s.settings_open.get_untracked() {
+        s.settings_open.set(false);
+    } else if s.running() || s.proving() {
+        s.request_quit();
+    } else if let Some(w) = s.window.get_untracked() {
+        w.close();
+    }
+}
+
 /// Enter or leave full screen (off macOS).
 fn toggle_full_screen(s: Store) {
     let Some(w) = s.window.get_untracked() else {
@@ -174,6 +210,10 @@ struct Shown {
     selected: Selected,
     page: Page,
     sidebar: bool,
+    /// The last Delete can be undone (Edit ▸ Undo Delete).
+    undo: bool,
+    /// The window is in full screen (Enter or Exit Full Screen).
+    full_screen: bool,
 }
 
 impl Shown {
@@ -190,6 +230,8 @@ impl Shown {
             }),
             page: s.page.get(),
             sidebar: s.sidebar.get(),
+            undo: s.trashed.with(|t| t.is_some()),
+            full_screen: full_screen(s),
         }
     }
 }
@@ -203,6 +245,8 @@ fn application(s: Store, shown: Shown) -> Vec<MenuItem> {
         selected,
         page,
         sidebar,
+        undo,
+        full_screen,
         ..
     } = shown;
     // Run Again and Prove act on the run that is shown: while it still loads they do
@@ -235,7 +279,16 @@ fn application(s: Store, shown: Shown) -> Vec<MenuItem> {
             .disabled(modal)
             .on_select(move || s.pick_run_file()),
         MenuItem::separator(),
-        role(MenuRole::Close, "menu.close"),
+        // On macOS, the system's Window menu is the first menu with Close, Minimize or Zoom:
+        // File ▸ Close is the app's own item there (10.x's role made File the Window menu),
+        // closing the key window as ⌘W does.
+        if mac() {
+            MenuItem::new(tr("menu.close"))
+                .shortcut("mod+w")
+                .on_select(move || close_key_window(s))
+        } else {
+            role(MenuRole::Close, "menu.close")
+        },
     ];
     if !mac() {
         file.push(MenuItem::separator());
@@ -247,7 +300,17 @@ fn application(s: Store, shown: Shown) -> Vec<MenuItem> {
     menus.push(MenuItem::submenu(
         tr("menu.edit"),
         [
-            role(MenuRole::Undo, "menu.undo"),
+            // After a Delete, Undo brings the runs back (a text field keeps its own undo: the
+            // shortcut goes to the field while it edits).
+            if undo {
+                MenuItem::new(tr("menu.undo_delete"))
+                    .shortcut("mod+z")
+                    .shortcut_when(When::NotEditing)
+                    .disabled(modal)
+                    .on_select(move || s.undo_delete())
+            } else {
+                role(MenuRole::Undo, "menu.undo")
+            },
             role(MenuRole::Redo, "menu.redo"),
             MenuItem::separator(),
             role(MenuRole::Cut, "menu.cut"),
@@ -289,6 +352,7 @@ fn application(s: Store, shown: Shown) -> Vec<MenuItem> {
                 .on_select(move || s.show_selection(s.selection.get_untracked())),
             MenuItem::separator(),
             MenuItem::new(tr("menu.delete"))
+                .destructive(true)
                 .shortcut(if mac() { DELETE_MAC } else { DELETE })
                 .shortcut_when(When::NotEditing)
                 .disabled(modal || selected == Selected::None)
@@ -318,10 +382,14 @@ fn application(s: Store, shown: Shown) -> Vec<MenuItem> {
         MenuItem::separator(),
     ];
     if mac() {
-        view.push(role(MenuRole::ToggleFullScreen, "menu.full_screen"));
+        // The system's toggle, named as macOS names it for the window's state.
+        view.push(role(
+            MenuRole::ToggleFullScreen,
+            full_screen_key(full_screen),
+        ));
     } else {
         view.push(
-            MenuItem::new(tr("menu.full_screen"))
+            MenuItem::new(tr(full_screen_key(full_screen)))
                 .shortcut(FULL_SCREEN)
                 .on_select(move || toggle_full_screen(s)),
         );
@@ -407,6 +475,7 @@ pub fn primary(s: Store) -> Vec<MenuItem> {
         );
         items.push(
             MenuItem::new(tr("menu.delete"))
+                .destructive(true)
                 .disabled(modal || sel.is_empty())
                 .on_select(move || s.ask_delete(sel.clone())),
         );
@@ -435,7 +504,10 @@ pub fn primary(s: Store) -> Vec<MenuItem> {
         .on_select(move || s.sidebar.update(|v| *v = !*v)),
     );
     if !term {
-        items.push(MenuItem::new(tr("menu.full_screen")).on_select(move || toggle_full_screen(s)));
+        items.push(
+            MenuItem::new(tr(full_screen_key(untracked(|| full_screen(s)))))
+                .on_select(move || toggle_full_screen(s)),
+        );
     }
     items.push(MenuItem::separator());
     items.push(
@@ -490,30 +562,36 @@ pub fn run_context(s: Store, id: &str) {
         format!("oprobe show {}", ids.join(" ")),
         ids.clone(),
     );
+    use crate::ui::icons::Icon;
     let items = vec![
-        MenuItem::new(if one {
-            tr("menu.open").to_owned()
-        } else {
-            trf("menu.compare_n", &[&ids.len()])
-        })
+        with_icon(
+            MenuItem::new(if one {
+                tr("menu.open").to_owned()
+            } else {
+                trf("menu.compare_n", &[&ids.len()])
+            }),
+            Icon::Open,
+        )
         .on_select(move || s.show_selection(open.clone())),
-        MenuItem::new(tr("menu.compare_with"))
+        with_icon(MenuItem::new(tr("menu.compare_with")), Icon::Columns)
             .disabled(!one || s.selection.with_untracked(|v| v.is_empty() || v == &cmp))
             .on_select({
                 let id = cmp[0].clone();
                 move || s.select(&id, crate::ui::store::Select::Toggle)
             }),
-        MenuItem::new(tr("menu.prove"))
+        with_icon(MenuItem::new(tr("menu.prove")), Icon::Flask)
             .disabled(!one || s.proving())
             .on_select(move || {
                 s.open_run(&prove);
                 s.page.set(Page::Operator);
             }),
         MenuItem::separator(),
-        MenuItem::new(tr("menu.copy_id")).on_select(move || s.copy(copy.clone())),
-        MenuItem::new(tr("menu.copy_command")).on_select(move || s.copy(cmd.clone())),
+        with_icon(MenuItem::new(tr("menu.copy_id")), Icon::Copy)
+            .on_select(move || s.copy(copy.clone())),
+        with_icon(MenuItem::new(tr("menu.copy_command")), Icon::Terminal)
+            .on_select(move || s.copy(cmd.clone())),
         // The run's file, to hand a teammate (a run id means nothing to them).
-        MenuItem::new(tr(reveal_key()))
+        with_icon(MenuItem::new(tr(reveal_key())), Icon::Folder)
             .disabled(!one || crate::ui::kit::in_terminal())
             .on_select(move || {
                 let file = if reveal_outside {
@@ -526,15 +604,21 @@ pub fn run_context(s: Store, id: &str) {
                 });
             }),
         MenuItem::separator(),
-        MenuItem::new(tr("menu.delete"))
+        with_icon(MenuItem::new(tr("menu.delete")), Icon::Trash)
+            .destructive(true)
             .disabled(outside)
             .on_select(move || s.ask_delete(del.clone())),
     ];
     s.context_row.set(Some(id.to_owned()));
+    // The focus comes back to the list once the menu closes, if it had it.
+    let from_list = s.list_focused.get_untracked();
     let closed = popup_menu(items);
     s.task(async move {
         closed.await;
         s.context_row.set(None);
+        if from_list && !s.modal() {
+            s.focus_list();
+        }
     });
 }
 

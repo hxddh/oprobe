@@ -331,6 +331,56 @@ async fn other_trace_majors_are_refused_with_a_hint() {
     }
 }
 
+/// A trace written by oprobe-trace 10.1 (`tests/fixtures/trace-10.1.oprobe`, checked in: 30
+/// writes, 30 reads, 10 stats and 3 stats of missing keys on a lab with a 2 ms latency and a
+/// 60 ms straggler every 20th request) opens in this version: 11.0 reads `oprobe.trace/10`
+/// (design v11 D7), and a later format change must keep reading it.
+#[test]
+fn a_10_1_trace_file_still_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/trace-10.1.oprobe");
+    let doc: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(doc["format"], "oprobe.trace/10");
+    assert_eq!(doc["oprobe_trace_version"], "10.1.0");
+    let o = oprobe(dir.path(), &["show", file.to_str().unwrap(), "-o", "json"]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let v = json(&o);
+    let r = &v["report"];
+    validate("report", r);
+    assert_eq!(r["run"]["source"], "trace");
+    assert_eq!(r["spec"]["operator_ref"], "s3://app-bucket/prod");
+    assert_eq!(r["summary"]["ops_count"].as_u64().unwrap(), 73);
+    assert_eq!(r["summary"]["failed_ops_count"].as_u64().unwrap(), 3);
+    let verbs: Vec<&str> = r["verbs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["verb"].as_str().unwrap())
+        .collect();
+    for v in ["read.full", "write", "stat"] {
+        assert!(verbs.contains(&v), "{v}: {verbs:?}");
+    }
+    // The rows came along: the slowest operations have their requests.
+    assert!(
+        r["connections"]["requests_count"].as_u64().unwrap() >= 73,
+        "{}",
+        r["connections"]
+    );
+    // The text view opens it too.
+    let o = oprobe(dir.path(), &["show", file.to_str().unwrap()]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+}
+
 /// One 404 in a production trace (an application checking for a key that is not there) is not
 /// an `errors` finding: a trace's failures meet the same minimum share as a run's (K14). Many
 /// of them are.

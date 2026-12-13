@@ -394,20 +394,15 @@ pub(crate) fn lab_scenario(raw: &str) -> Result<crate::lab::Scenario, OprobeErro
         .into_iter()
         .find(|x| x.name() == s)
         .ok_or_else(|| {
-            // The listed scenarios (the app's six); a typo of an unlisted one still finds it.
-            let listed: Vec<&str> = crate::lab::Scenario::LISTED
-                .iter()
-                .map(|x| x.name())
-                .collect();
             let all: Vec<&str> = crate::lab::Scenario::ALL.iter().map(|x| x.name()).collect();
             let hint = match suggest(&s, all.iter().copied()) {
-                Some(m) => format!("did you mean `{m}`? (scenarios: {})", listed.join(", ")),
-                None => format!("scenarios: {}", listed.join(", ")),
+                Some(m) => format!("did you mean `{m}`? (scenarios: {})", all.join(", ")),
+                None => format!("use one of: {}", all.join(", ")),
             };
             invalid(format!(
                 "unknown lab scenario `{}` (scenarios: {})",
                 raw.trim(),
-                listed.join(", ")
+                all.join(", ")
             ))
             .with_hint(hint)
         })
@@ -1031,12 +1026,13 @@ mod tests {
         assert!(endpoint("ftp://x").is_err());
         assert!(endpoint("not a url").is_err());
         assert!(lab_scenario("demo").is_ok());
-        // Unlisted scenarios still run; an unknown one lists the six.
+        // An unknown scenario lists all eighteen.
         assert!(lab_scenario("hotkey").is_ok());
         let h = lab_scenario("bogus").unwrap_err().hint.unwrap();
         assert_eq!(
             h,
-            "scenarios: demo, throttle, stragglers, bandwidth, flaky, ratelimit"
+            "use one of: clean, demo, throttle, stragglers, lossy, flaky, parquet, ratelimit, \
+             hotkey, bandwidth, queueing, timevarying, noisy, hang, uplink, dial, churn, listing"
         );
         assert!(
             lab_scenario("dmeo")

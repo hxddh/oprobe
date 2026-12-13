@@ -183,7 +183,7 @@ impl RunSpec {
     /// The arguments of [`Self::command`] after `oprobe`: those of the request that runs
     /// this spec again ([`crate::app::RunRequest::args`]).
     pub(crate) fn args(&self) -> Vec<String> {
-        self.args_on(&OperatorSpec::from_url(self.profile.operator.url.clone()))
+        self.args_on(&crate::config::Profile::from_url(&self.profile.operator.url).operator)
     }
 
     /// [`Self::args`] on top of `given`, the operator its reference names
@@ -203,7 +203,7 @@ impl RunSpec {
     /// (what a URL names): see [`Self::replay_on`]. [`Self::args`] is these as a command
     /// line.
     pub(crate) fn replay(&self) -> (crate::app::WorkloadInput, Vec<String>) {
-        self.replay_on(&OperatorSpec::from_url(self.profile.operator.url.clone()))
+        self.replay_on(&crate::config::Profile::from_url(&self.profile.operator.url).operator)
     }
 
     /// What runs this spec again on top of `given`, the operator its reference names (the

@@ -77,6 +77,11 @@ impl Tone {
     }
 }
 
+/// Whether the app runs on macOS in a window.
+fn mac() -> bool {
+    matches!(os(), Os::MacOs) && !in_terminal()
+}
+
 /// Whether the app draws on a terminal grid (character cells).
 pub fn in_terminal() -> bool {
     nsh_base::terminal::is_terminal()
@@ -150,12 +155,12 @@ pub fn metrics() -> Metrics {
             small: 11.0,
         },
         Os::Windows => Metrics {
-            control_h: 30.0,
+            control_h: 32.0,
             body: 14.0,
             small: 12.0,
         },
         _ => Metrics {
-            control_h: 32.0,
+            control_h: 34.0,
             body: 14.0,
             small: 12.0,
         },
@@ -181,11 +186,14 @@ pub fn title(t: impl IntoReactive<SharedString>) -> Text {
         .font_weight(FontWeight::SEMIBOLD)
 }
 
-/// A section's heading: body size, semibold, sentence case.
+/// A section's heading: body size, semibold, sentence case; a header of level 2 for screen
+/// readers (the run's title is the page's first).
 pub fn heading(t: impl IntoReactive<SharedString>) -> Text {
     text(t)
         .text_size(px(metrics().body))
         .font_weight(FontWeight::SEMIBOLD)
+        .role(AccessibilityRole::Header)
+        .accessibility_level(2)
 }
 
 pub fn small(t: impl IntoReactive<SharedString>) -> Text {
@@ -274,8 +282,16 @@ pub fn btn(
             Kind::Ghost => transparent_black().into(),
             _ => bg(),
         })
-        .hover(|s| s.opacity(0.88))
-        .active(|s| s.opacity(0.7))
+        // macOS's push buttons neither fade under the pointer nor when pressed (they darken,
+        // which the system draws); Windows and GNOME light them.
+        .hover(|s| if mac() { s } else { s.opacity(0.88) })
+        .active(|s| {
+            if mac() {
+                s.opacity(0.85)
+            } else {
+                s.opacity(0.7)
+            }
+        })
         .focus_visible(ring)
         .disabled_style(|s| s.opacity(0.4))
         .child(
@@ -398,7 +414,7 @@ pub fn segmented<T: Copy + PartialEq + 'static>(
                 .pressed(move || value() == key)
                 .accessibility_label(label.clone())
                 .on_change(move |_: &bool| set(key))
-                .px(px(10.0))
+                .px(px(12.0))
                 .min_h(px((control_h() - 4.0).max(16.0)))
                 .justify_center()
                 .rounded(radius)
@@ -456,7 +472,7 @@ pub fn badge(
     view()
         .flex_row()
         .items_center()
-        .gap(px(5.0))
+        .gap(px(4.0))
         .self_start()
         .flex_shrink_0()
         .child(dot(tone))
@@ -509,7 +525,7 @@ pub fn tile(
         .h(px(if term { 48.0 } else { 56.0 }))
         .justify_center()
         .gap(px(2.0))
-        .px(px(10.0))
+        .px(px(12.0))
         .child(caption(label).number_of_lines(1))
         .child(
             text(value)
@@ -529,7 +545,7 @@ pub fn tile_row() -> View {
     panel()
         .flex_row()
         .flex_wrap()
-        .py(px(if in_terminal() { 0.0 } else { 6.0 }))
+        .py(px(if in_terminal() { 0.0 } else { 8.0 }))
 }
 
 /// A centred message for an empty pane.
@@ -583,10 +599,19 @@ pub fn prop(name: impl IntoReactive<SharedString>, value: impl IntoReactive<Shar
         )
 }
 
-/// A horizontal bar of `ratio` (0–1) in a token's colour, on the muted track.
+/// A horizontal bar of `ratio` (0–1) in a token's colour, on the muted track; a progress bar
+/// of its percentage for screen readers.
 pub fn meter(ratio: f64, tok: &'static str) -> View {
     let r = ratio.clamp(0.0, 1.0) as f32;
+    let value = nsh_core::AccessibilityValue {
+        min: Some(0.0),
+        max: Some(100.0),
+        now: Some(r * 100.0),
+        ..Default::default()
+    };
     view()
+        .role(AccessibilityRole::Progressbar)
+        .accessibility_value(Some(value))
         .flex_1()
         .h(px(bar_h(8.0)))
         .min_w(px(40.0))
@@ -678,6 +703,11 @@ fn table_cell(c: Col, first: bool, t: String, head: bool, bar: Option<CellBar>) 
             ),
         None => view().min_w(px(0.0)).child(t.number_of_lines(1)),
     };
+    let v = v.role(if head {
+        AccessibilityRole::ColumnHeader
+    } else {
+        AccessibilityRole::Cell
+    });
     let v = if first {
         v.flex_1().min_w(px(120.0))
     } else {
@@ -714,10 +744,11 @@ pub fn table_bars(
     let row =
         |cells: Vec<String>, bars: Vec<Option<CellBar>>, head: bool, cols: &[Col]| {
             view()
+                .role(AccessibilityRole::Row)
                 .flex_row()
                 .items_center()
                 .gap_3()
-                .py(px(if in_terminal() { 0.0 } else { 5.0 }))
+                .py(px(if in_terminal() { 0.0 } else { 4.0 }))
                 .border_t(px(if head { 0.0 } else { 1.0 }))
                 .border_color(move || theme().border)
                 .children(cols.iter().zip(cells).enumerate().map(|(i, (c, t))| {
@@ -731,6 +762,7 @@ pub fn table_bars(
     let mut bars = bars.into_iter();
     scroll().horizontal().min_w(px(0.0)).child(
         view()
+            .role(AccessibilityRole::Table)
             .min_w(px(total))
             .child(row(heads, Vec::new(), true, &cols))
             .children(
@@ -740,13 +772,13 @@ pub fn table_bars(
     )
 }
 
-/// A disclosure: a heading that shows or hides its content (hidden at first).
+/// A disclosure: a heading that shows or hides its content (`open`, which the caller keeps).
 pub fn disclosure(
     heading_text: impl IntoReactive<SharedString>,
     id: &'static str,
+    open: Signal<bool>,
     content: impl Fn() -> View + 'static,
 ) -> View {
-    let open = signal(false);
     let h = heading_text.into_reactive();
     let a11y = h.clone();
     section("")
@@ -761,11 +793,16 @@ pub fn disclosure(
                 .self_start()
                 .rounded(px(4.0))
                 .focus_visible(ring)
-                .child(
-                    text(move || SharedString::from(if open.get() { "▾" } else { "▸" }))
-                        .text_size(px(metrics().body))
-                        .text_color(move || theme().muted_foreground),
-                )
+                .child(dynamic(move || {
+                    let icon = if open.get() {
+                        crate::ui::icons::Icon::ChevronDown
+                    } else {
+                        crate::ui::icons::Icon::ChevronRight
+                    };
+                    untracked(|| {
+                        crate::ui::icons::icon(icon, 14.0, Some(|| theme().muted_foreground))
+                    })
+                }))
                 .child(heading(h)),
         )
         .child(dynamic(move || {
@@ -802,10 +839,11 @@ pub fn pressable_table_bars(
         .map(|c| crate::ui::i18n::tr(c.heading).to_owned())
         .collect();
     let head = view()
+        .role(AccessibilityRole::Row)
         .flex_row()
         .items_center()
         .gap_3()
-        .py(px(if in_terminal() { 0.0 } else { 5.0 }))
+        .py(px(if in_terminal() { 0.0 } else { 4.0 }))
         .children(
             cols.iter()
                 .zip(heads)
@@ -813,41 +851,39 @@ pub fn pressable_table_bars(
                 .map(|(i, (c, t))| table_cell(*c, i == 0, t, true, None)),
         );
     let mut bars = bars.into_iter();
-    scroll()
-        .horizontal()
-        .min_w(px(0.0))
-        .child(
-            view()
-                .min_w(px(total))
-                .child(head)
-                .children(rows.into_iter().enumerate().map(|(i, r)| {
-                    let on_row = on_row.clone();
-                    let selected = selected.clone();
-                    let label = r.join(", ");
-                    let rb = bars.next().unwrap_or_default();
-                    button()
-                        .on_press(move || on_row(i))
-                        .accessibility_label(label)
-                        .test_id(&format!("{id}-{i}"))
-                        .flex_row()
-                        .items_center()
-                        .gap_3()
-                        .py(px(if in_terminal() { 0.0 } else { 5.0 }))
-                        .border_t(px(1.0))
-                        .border_color(move || theme().border)
-                        .rounded(px(3.0))
-                        .bg(move || {
-                            if selected() == Some(i) {
-                                theme().muted
-                            } else {
-                                transparent_black().into()
-                            }
-                        })
-                        .hover(|s| s.bg(move || theme().muted))
-                        .focus_visible(ring)
-                        .children(cols.iter().zip(r).enumerate().map(|(k, (c, t))| {
-                            table_cell(*c, k == 0, t, false, rb.get(k).copied().flatten())
-                        }))
-                })),
-        )
+    scroll().horizontal().min_w(px(0.0)).child(
+        view()
+            .role(AccessibilityRole::Table)
+            .min_w(px(total))
+            .child(head)
+            .children(rows.into_iter().enumerate().map(|(i, r)| {
+                let on_row = on_row.clone();
+                let selected = selected.clone();
+                let label = r.join(", ");
+                let rb = bars.next().unwrap_or_default();
+                button()
+                    .on_press(move || on_row(i))
+                    .accessibility_label(label)
+                    .test_id(&format!("{id}-{i}"))
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .py(px(if in_terminal() { 0.0 } else { 4.0 }))
+                    .border_t(px(1.0))
+                    .border_color(move || theme().border)
+                    .rounded(px(3.0))
+                    .bg(move || {
+                        if selected() == Some(i) {
+                            theme().muted
+                        } else {
+                            transparent_black().into()
+                        }
+                    })
+                    .hover(|s| s.bg(move || theme().muted))
+                    .focus_visible(ring)
+                    .children(cols.iter().zip(r).enumerate().map(|(k, (c, t))| {
+                        table_cell(*c, k == 0, t, false, rb.get(k).copied().flatten())
+                    }))
+            })),
+    )
 }

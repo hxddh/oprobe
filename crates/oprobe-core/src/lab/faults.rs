@@ -15,6 +15,10 @@
 //!
 //! The runtime state (buckets, the queue's server clocks, the shared byte clock) lives in
 //! [`LimitState`], one per lab server.
+//!
+//! Every request meets the faults of [`REQUEST_FAULTS`] in order (the limits above, resets,
+//! `500`s, latency, the queue, stragglers) before the lab serves it; the faults of one S3
+//! operation are in its handler (`super::s3`).
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -224,6 +228,124 @@ impl LimitState {
         *c = Some(done);
         done.saturating_duration_since(now)
     }
+}
+
+/// What a request fault does to the request it applies to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Effect {
+    /// Answer `503 SlowDown` (or `429`) at once.
+    Throttle,
+    /// Answer `500 InternalError` at once.
+    InternalError,
+    /// Drop the connection without a response.
+    Reset,
+    /// Wait this long, then go on.
+    Wait(Duration),
+    /// Wait in the M/M/c queue, then go on.
+    Queue(QueueFault),
+    /// Hold the response this long after it is ready (time to first byte).
+    Straggle(Duration),
+}
+
+/// A request as the request faults see it.
+pub(crate) struct Arrival<'a> {
+    /// The request's sequence number (1-based, every request counted).
+    pub seq: u64,
+    /// Requests in flight at the server, this one included.
+    pub inflight: usize,
+    /// The request's path (`/bucket/key`).
+    pub path: &'a str,
+}
+
+/// One row of [`REQUEST_FAULTS`].
+pub(crate) struct RequestFault {
+    /// Cleanup (the run's cleaner, the abort of a multipart upload) is spared this fault, so
+    /// teardown and its verification stay clean.
+    pub spares_cleanup: bool,
+    /// What the fault does to a request under `faults`, if anything.
+    pub apply: fn(&super::LabConfig, &LimitState, &Arrival<'_>) -> Option<Effect>,
+}
+
+/// The faults every request meets before the lab serves it, in order: the first that answers
+/// the request (or drops it) ends it; a wait or a straggle lets it go on. Faults of one API
+/// (a slow list page, a stalled GET, a failing part, a slow multipart create or complete) are
+/// in its handler.
+pub(crate) const REQUEST_FAULTS: &[RequestFault] = &[
+    // Above a concurrency, every n-th request, a token bucket, one per key, random 5xx.
+    RequestFault {
+        spares_cleanup: true,
+        apply: limits,
+    },
+    // Resets fall one request before the errors' multiples, so the two never land on the same
+    // request: `error_every_n: 25` is 4 % errors whatever the resets (K4).
+    RequestFault {
+        spares_cleanup: true,
+        apply: |f, _, a| every(f.reset_every_n, a.seq, 1).then_some(Effect::Reset),
+    },
+    RequestFault {
+        spares_cleanup: true,
+        apply: |f, _, a| every(f.error_every_n, a.seq, 0).then_some(Effect::InternalError),
+    },
+    // The service's latency (cleanup too).
+    RequestFault {
+        spares_cleanup: false,
+        apply: |f, _, _| (!f.base_ttfb_delay.is_zero()).then_some(Effect::Wait(f.base_ttfb_delay)),
+    },
+    // An M/M/c queue: wait for a server, then the service time (the server is free again at
+    // its deadline, before the body streams).
+    RequestFault {
+        spares_cleanup: true,
+        apply: |f, _, _| f.queue.map(Effect::Queue),
+    },
+    RequestFault {
+        spares_cleanup: true,
+        apply: |f, _, a| {
+            (f.straggler_every_n > 0
+                && a.seq.is_multiple_of(f.straggler_every_n as u64)
+                && !f.straggler_delay.is_zero())
+            .then_some(Effect::Straggle(f.straggler_delay))
+        },
+    },
+];
+
+/// `seq + offset` is a multiple of `n` (none, or 0: never).
+fn every(n: Option<usize>, seq: u64, offset: u64) -> bool {
+    n.filter(|&n| n > 0)
+        .is_some_and(|n| (seq + offset).is_multiple_of(n as u64))
+}
+
+/// The limit faults (design v5 §4): requests in flight above a limit, every n-th request, a
+/// token bucket, one per key, and random 5xx — half of those a `500`, the others throttled.
+/// Every limit is asked of every request (a token is taken even when another limit throttles
+/// it), as a service's limits each count every request.
+fn limits(f: &super::LabConfig, state: &LimitState, a: &Arrival<'_>) -> Option<Effect> {
+    let over_conc = f
+        .max_inflight_before_503
+        .map(|limit| a.inflight > limit)
+        .unwrap_or(false);
+    let periodic_throttle = f
+        .throttle_every_n_requests
+        .filter(|&n| n > 0)
+        .map(|n| a.seq.is_multiple_of(n as u64))
+        .unwrap_or(false);
+    let now = Instant::now();
+    let rate_limited = f
+        .rate_limit
+        .as_ref()
+        .is_some_and(|r| !state.admit_global(r, now));
+    let key_limited = !rate_limited
+        && f.key_rate_limit
+            .as_ref()
+            .is_some_and(|k| !state.admit_key(k, a.path, now));
+    let random_5xx = f
+        .server_error_ratio
+        .filter(|r| *r > 0.0)
+        .is_some_and(|r| state.uniform() < r);
+    if random_5xx && state.uniform() < 0.5 {
+        return Some(Effect::InternalError);
+    }
+    (over_conc || periodic_throttle || rate_limited || key_limited || random_5xx)
+        .then_some(Effect::Throttle)
 }
 
 #[cfg(test)]

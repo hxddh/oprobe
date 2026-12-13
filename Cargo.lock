@@ -4373,7 +4373,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
- "tokio-rustls",
  "tower-layer",
  "tower-service",
  "url",

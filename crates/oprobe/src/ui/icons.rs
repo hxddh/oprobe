@@ -16,6 +16,37 @@ pub enum Icon {
     Stop,
     More,
     Menu,
+    ChevronDown,
+    ChevronRight,
+    Open,
+    Columns,
+    Flask,
+    Copy,
+    Terminal,
+    Folder,
+    Trash,
+}
+
+impl Icon {
+    /// Every icon of the set (the test checks each).
+    #[cfg(test)]
+    pub const ALL: [Icon; 15] = [
+        Icon::Sidebar,
+        Icon::Plus,
+        Icon::Play,
+        Icon::Stop,
+        Icon::More,
+        Icon::Menu,
+        Icon::ChevronDown,
+        Icon::ChevronRight,
+        Icon::Open,
+        Icon::Columns,
+        Icon::Flask,
+        Icon::Copy,
+        Icon::Terminal,
+        Icon::Folder,
+        Icon::Trash,
+    ];
 }
 
 impl Icon {
@@ -26,14 +57,33 @@ impl Icon {
                 r#"<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/>"#
             }
             Icon::Plus => r#"<path d="M5 12h14"/><path d="M12 5v14"/>"#,
-            Icon::Play => r#"<polygon points="6 3 20 12 6 21 6 3" fill="currentColor"/>"#,
-            Icon::Stop => {
-                r#"<rect width="14" height="14" x="5" y="5" rx="2" fill="currentColor"/>"#
-            }
+            Icon::Play => r#"<polygon points="6 3 20 12 6 21 6 3"/>"#,
+            Icon::Stop => r#"<rect width="14" height="14" x="5" y="5" rx="2"/>"#,
             Icon::More => {
                 r#"<circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/>"#
             }
             Icon::Menu => r#"<path d="M4 6h16"/><path d="M4 12h16"/><path d="M4 18h16"/>"#,
+            Icon::ChevronDown => r#"<path d="m6 9 6 6 6-6"/>"#,
+            Icon::ChevronRight => r#"<path d="m9 18 6-6-6-6"/>"#,
+            Icon::Open => {
+                r#"<path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>"#
+            }
+            Icon::Columns => {
+                r#"<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M12 3v18"/>"#
+            }
+            Icon::Flask => {
+                r#"<path d="M10 2v7.527a2 2 0 0 1-.211.896L4.72 20.55a1 1 0 0 0 .9 1.45h12.76a1 1 0 0 0 .9-1.45l-5.069-10.127A2 2 0 0 1 14 9.527V2"/><path d="M8.5 2h7"/><path d="M7 16h10"/>"#
+            }
+            Icon::Copy => {
+                r#"<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>"#
+            }
+            Icon::Terminal => r#"<path d="m4 17 6-6-6-6"/><path d="M12 19h8"/>"#,
+            Icon::Folder => {
+                r#"<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>"#
+            }
+            Icon::Trash => {
+                r#"<path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/><path d="M10 11v6"/><path d="M14 11v6"/>"#
+            }
         }
     }
 
@@ -46,10 +96,20 @@ impl Icon {
             Icon::Stop => "■",
             Icon::More => "…",
             Icon::Menu => "☰",
+            Icon::ChevronDown => "▾",
+            Icon::ChevronRight => "▸",
+            Icon::Open => "↗",
+            Icon::Columns => "◫",
+            Icon::Flask => "⚗",
+            Icon::Copy => "⧉",
+            Icon::Terminal => "›",
+            Icon::Folder => "▭",
+            Icon::Trash => "✕",
         }
     }
 
-    fn markup(self) -> String {
+    /// Its SVG (a menu item's symbol takes it).
+    pub fn markup(self) -> String {
         format!(
             r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">{}</svg>"#,
             self.shapes()
@@ -82,17 +142,12 @@ mod tests {
 
     #[test]
     fn every_icon_is_one_svg_in_the_text_colour() {
-        for i in [
-            Icon::Sidebar,
-            Icon::Plus,
-            Icon::Play,
-            Icon::Stop,
-            Icon::More,
-            Icon::Menu,
-        ] {
+        for i in Icon::ALL {
             let m = i.markup();
             assert!(m.starts_with("<svg") && m.ends_with("</svg>"), "{i:?}");
             assert!(m.contains("currentColor"));
+            // One style: outlined, as Lucide draws them (10.x filled Play and Stop).
+            assert!(!i.shapes().contains("fill="), "{i:?} is filled");
             assert!(!i.glyph().is_empty());
         }
     }

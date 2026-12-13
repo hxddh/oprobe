@@ -534,6 +534,7 @@ pub async fn measure(req: Request) -> Result<Measured> {
         target_name,
         profile: &session.profile,
         knobs: &knobs,
+        effective: session.effective_knobs(&knobs),
         snapshot: snap,
         trace: session.take_trace().unwrap_or_default(),
         warnings: run_warnings(&session.warnings, &swept.billed, &cleanup),

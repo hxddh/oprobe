@@ -74,8 +74,11 @@
 //!
 //! # Stability
 //!
-//! The items documented here are stable across 9.x: changes are additive, and public structs
-//! and enums are `#[non_exhaustive]`. A trace file is read by the version that wrote it. The
+//! The items documented here are stable within a major version: changes are additive, and
+//! public structs and enums are `#[non_exhaustive]`. [`Snapshot`] is the one aggregate named
+//! here: read its parts through its fields and methods; their own types are not named at the
+//! crate root and are not part of the API. A trace file is read by the oprobe of the
+//! major that wrote it and of the next one (oprobe 11 reads `oprobe.trace/10`). The
 //! `__internal` feature exists for the oprobe binary only and carries no semver promise.
 
 // Half of the recorder (operation scopes, the whole-operation sampler, key dimensions, the
@@ -117,20 +120,19 @@ pub mod otel;
 use std::path::Path;
 use std::sync::Arc;
 
-pub use dims::{DimensionStats, HotKeyStats, SliceStats};
 pub use layer::{CacheFetchLayer, CacheObserveLayer, QueueStampLayer};
 pub use net::HttpVersion;
 pub use observe::RetryNotify;
 pub use record::{Api, Protocol, RequestRecord, RequestTiming, ServiceLabels};
 pub use recorder::Exporter;
 pub use rows::{FailureCode, ReqDetail, TcpRow, TlsRow};
-pub use snapshot::{
-    ApiStats, ByteStats, CacheStats, ClientStats, ColdStartStats, ConnStats, EffectiveKnobs,
-    IntegrityStats, LatencyHistogram, OpBreakdown, OpenLoopStats, Phase, Quantiles,
-    RequestStageMeans, ResilienceStats, RetryLinking, SelfObservation, SlowOp, Snapshot,
-    StageStats, Summary, TimelinePoint, VerbInterval, VerbStats,
-};
+pub use snapshot::Snapshot;
 
+internal_use!(dims::{DimensionStats, HotKeyStats, SliceStats});
+internal_use!(snapshot::{ApiStats, ByteStats, CacheStats, ClientStats, ColdStartStats, ConnStats,
+    IntegrityStats, LatencyHistogram, OpBreakdown, OpenLoopStats, Phase, Quantiles,
+    RequestStageMeans, ResilienceStats, RetryLinking, SelfObservation, SlowOp, 
+    StageStats, Summary, TimelinePoint, VerbInterval, VerbStats,});
 internal_use!(file::{ServiceRecord, TRACE_FORMAT, TRACE_FORMATS_READ, TraceFile});
 internal_use!(layer::{EnqueuedAt, InProcessObserveLayer, TraceContextLayer});
 internal_use!(observe::{Linker, OperationObserveLayer, error_class, private_key});

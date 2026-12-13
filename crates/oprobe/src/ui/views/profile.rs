@@ -17,7 +17,7 @@ use std::rc::Rc;
 use nsh_base::{button, theme};
 use nsh_core::prelude::*;
 
-use super::shell::{fill, page};
+use super::shell::{Pane, fill, idle, page, veiled};
 use crate::report::view::{OpLine, ReqLine, ThroughputChart};
 use crate::ui::chart::{TimeLink, chart, linked_chart};
 use crate::ui::data::{self, FindingRow, ProfileModel, RangeModel, VerbRow, Waterfall};
@@ -33,12 +33,24 @@ use crate::ui::store::{Store, store};
 
 pub fn profile() -> impl IntoElement {
     let s = store();
+    let pane = computed(move || {
+        Pane::of(
+            s.current.with(|c| c.is_some()),
+            s.loading.get(),
+            s.veil.get(),
+        )
+    });
+    let open = Opened::new();
     dynamic(move || {
-        let (cur, loading) = (s.current.get(), s.loading.get());
+        let (cur, pane) = (s.current.get(), pane.get());
         untracked(|| match cur {
-            _ if loading => empty(tr("app.loading"), "").into_element(),
-            None => empty(tr("profile.none"), tr("profile.none_hint")).into_element(),
-            Some(m) => page(content(s, m)).into_element(),
+            Some(m) => {
+                open.follow(&m.id);
+                veiled(s, page(content(s, m, open))).into_element()
+            }
+            None => {
+                idle(pane, || empty(tr("profile.none"), tr("profile.none_hint"))).into_element()
+            }
         })
     })
 }
@@ -59,7 +71,39 @@ struct Ctx {
     verb: Signal<usize>,
 }
 
-fn content(s: Store, m: Rc<ProfileModel>) -> View {
+/// Which of the page's disclosures are open, kept while the page is rebuilt for the same run
+/// (its rows land after its report painted it) and closed for another run.
+#[derive(Clone, Copy)]
+struct Opened {
+    run: Signal<String>,
+    conns: Signal<bool>,
+    details: Signal<bool>,
+    setup: Signal<bool>,
+}
+
+impl Opened {
+    fn new() -> Self {
+        Opened {
+            run: signal(String::new()),
+            conns: signal(false),
+            details: signal(false),
+            setup: signal(false),
+        }
+    }
+
+    fn follow(self, run: &str) {
+        if self.run.with(|r| r != run) {
+            batch(|| {
+                self.run.set(run.to_owned());
+                self.conns.set(false);
+                self.details.set(false);
+                self.setup.set(false);
+            });
+        }
+    }
+}
+
+fn content(s: Store, m: Rc<ProfileModel>, open: Opened) -> View {
     let link = TimeLink::new();
     // A range is recomputed from every row of the run, off the UI thread: the task of a range
     // the drag has moved past ends with the effect run that started it.
@@ -121,9 +165,12 @@ fn content(s: Store, m: Rc<ProfileModel>) -> View {
         .child(if quiet_conns(&m) {
             // A clean run with no failed dial: Connections waits behind a disclosure (9.9 O6).
             let m4 = m.clone();
-            kit::disclosure(tr("profile.connections"), "connections-quiet", move || {
-                conns(&m4, cx)
-            })
+            kit::disclosure(
+                tr("profile.connections"),
+                "connections-quiet",
+                open.conns,
+                move || conns(&m4, cx),
+            )
         } else {
             conns(&m, cx)
         })
@@ -131,11 +178,15 @@ fn content(s: Store, m: Rc<ProfileModel>) -> View {
         .child(kit::disclosure(
             tr("profile.details"),
             "details",
+            open.details,
             move || details(&m2, cx),
         ))
-        .child(kit::disclosure(tr("profile.setup"), "setup", move || {
-            setup(&m3)
-        }))
+        .child(kit::disclosure(
+            tr("profile.setup"),
+            "setup",
+            open.setup,
+            move || setup(&m3),
+        ))
         .child((!m.warnings.is_empty()).then(|| {
             section(tr("profile.warnings"))
                 .children(m.warnings.iter().map(|w| small(w.clone()).selectable(true)))
@@ -283,7 +334,7 @@ fn case_strip(s: Store, m: &ProfileModel) -> Option<View> {
     use crate::app::{CaseState, Held};
     use crate::ui::kit::{Kind, btn};
     let c = m.case.as_ref()?;
-    let pct = |r: f64| format!("{:+.1} %", r * 100.0);
+    let pct = |r: f64| format!("{:+.1}%", r * 100.0);
     let rec = &c.record;
     let line = if let Some(o) = &rec.observed {
         fill(
