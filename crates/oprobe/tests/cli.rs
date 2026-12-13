@@ -1058,7 +1058,9 @@ fn a_budget_breach_keeps_the_partial_prove() {
         let v = json(&o);
         validate("prove", &v);
         assert_eq!(v["budget_exceeded"], true, "{v}");
-        assert!(v["pairs_count"].as_u64().unwrap() <= 1, "{v}");
+        // Stopped before the three pairs asked for. Where it stops varies: a 300 ms trial
+        // made 398 to 600 requests on one CI runner, so 2.5 trials' worth can hold four.
+        assert!(v["pairs_count"].as_u64().unwrap() < 3, "{v}");
         assert_eq!(v["verdict"], "inconclusive", "{v}");
         assert!(
             v["notes"]
