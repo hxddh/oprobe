@@ -256,6 +256,22 @@ pub fn estimate(reqs: &[ReqRow], ops: &[OpRow], window: Window) -> Capacity {
     estimate_with(reqs, ops, window, &FitInputs::default())
 }
 
+/// The estimate of a run's rows, fitted with what its report measured of the client (its CPU,
+/// whether it saturated, its scheduler lag): the report's own capacity, again.
+pub fn estimate_of(run: &crate::model::Run) -> Capacity {
+    let s = &run.report.self_stats;
+    estimate_with(
+        &run.reqs,
+        &run.ops,
+        Window::measured(run.report.run.window_s),
+        &FitInputs {
+            client_cpu_busy_ratio: Some(s.process.cpu_ratio / s.process.cpu_cores.max(1) as f64),
+            client_saturated: s.client_saturated,
+            sched_lag_p99_us: s.sched_lag_p99_ms.map(|ms| ms * 1e3),
+        },
+    )
+}
+
 /// The limit models fitted to the rows of `window` (design v5 §4), the selected one first.
 pub(crate) fn fit(
     reqs: &[ReqRow],

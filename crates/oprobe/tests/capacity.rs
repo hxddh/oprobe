@@ -6,7 +6,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use oprobe::analysis::capacity::{self, Window};
+use oprobe::analysis::capacity;
 use oprobe::config::{Preset, Profile};
 use oprobe::engine::Cancel;
 use oprobe::engine::measure::{Rails, Request, measure};
@@ -61,8 +61,10 @@ async fn demo_lab_ceiling_brackets_its_limit_and_small_files_fit_twenty_workers(
         "{:?}",
         c.per_op
     );
-    // The report's estimate is the estimate of its rows.
-    let again = capacity::estimate(&run.reqs, &run.ops, Window::measured(r.run.window_s));
+    // The report's estimate is the estimate of its rows, fitted with what the run measured of
+    // its client (`capacity::estimate`, without the scheduler lag, reads bursts in a narrower
+    // window and bracketed this run's ceiling 39–42 where the report said 39–43).
+    let again = capacity::estimate_of(&run);
     assert_eq!(again.inflight_ceiling, c.inflight_ceiling);
     // The spec replays the same workload and target.
     assert_eq!(r.spec.operator_ref, "lab://demo");
