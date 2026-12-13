@@ -19,6 +19,18 @@ All notable changes to this project are documented here. The format follows
   trace written by oprobe-trace 10.1 (`docs/embedding.md` said a file was read only by the
   version that wrote it).
 
+### Removed
+
+- **Breaking (oprobe-trace): a smaller public API before its first publish.** The crate root
+  names `layer`, `Config`, `Handle`, `TraceLayer`, `Exporter` and its record types, and
+  `Snapshot`; the ~30 types of a snapshot's parts (`Summary`, `ApiStats`, `VerbStats`,
+  `RetryLinking`, `DimensionStats`, …) are reached through `Snapshot`'s fields and are no
+  longer named or promised. `EffectiveKnobs` and `Snapshot::effective_knobs` left the crate:
+  what OpenDAL did with the run's write chunk is oprobe's own (the report's `effective_write`,
+  unchanged), and trace files no longer carry it. The lab's TLS acceptor moved from
+  oprobe-trace's `__internal` into oprobe's lab, and oprobe-trace no longer depends on
+  `tokio-rustls`.
+
 ## v10.1.0 — 2026-12-10
 
 ### Added

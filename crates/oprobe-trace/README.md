@@ -51,7 +51,8 @@ handle.save("prod.oprobe")?; // then: oprobe show prod.oprobe
 - **Cheap:** `cargo bench -p oprobe-trace --bench overhead` compares the same operations with
   and without the layer; the budget is 2 µs per operation.
 - **Stable:** the documented API is stable within a major version; public structs and enums
-  are `#[non_exhaustive]`. A trace file is read by the oprobe of the major that wrote it and of
+  are `#[non_exhaustive]`. `Snapshot` is read through its fields; the types of its parts are
+  not named at the crate root and not part of the API. A trace file is read by the oprobe of the major that wrote it and of
   the next one (oprobe 11 reads `oprobe.trace/10`).
 - **Requires:** OpenDAL 0.60, Tokio, Rust 1.95 (OpenDAL 0.60's own minimum).
 

@@ -17,9 +17,34 @@ use crate::analysis::diagnosis::{Bottleneck, Severity};
 use crate::engine::CleanupSummary;
 use crate::model::TraceInfo;
 use crate::trace::{
-    ApiStats, ByteStats, CacheStats, ConnStats, EffectiveKnobs, IntegrityStats, LatencyHistogram,
-    OpBreakdown, OpenLoopStats, Quantiles, ResilienceStats, Summary, TimelinePoint, VerbStats,
+    ApiStats, ByteStats, CacheStats, ConnStats, IntegrityStats, LatencyHistogram, OpBreakdown,
+    OpenLoopStats, Quantiles, ResilienceStats, Summary, TimelinePoint, VerbStats,
 };
+
+/// Knob values as OpenDAL applies them, which can differ from what was requested.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct EffectiveKnobs {
+    /// The chunk size the workload asked for (bytes).
+    #[serde(rename = "requested_chunk_bytes")]
+    pub requested_chunk_size: u64,
+    /// Chunk (multipart part size) OpenDAL writes with: the requested chunk clamped to the
+    /// service's `write_multi_min_size ..= write_multi_max_size` (reads use it unchanged).
+    #[serde(rename = "write_chunk_bytes")]
+    pub write_chunk_size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "service_min_part_bytes")]
+    pub service_min_part_size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "service_max_part_bytes")]
+    pub service_max_part_size: Option<u64>,
+}
+
+impl EffectiveKnobs {
+    /// OpenDAL changed the requested write chunk.
+    pub fn write_chunk_clamped(&self) -> bool {
+        self.requested_chunk_size != 0 && self.write_chunk_size != self.requested_chunk_size
+    }
+}
 
 /// Schema id of [`Report`].
 pub const REPORT_SCHEMA: &str = "oprobe.report/10";

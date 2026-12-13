@@ -25,8 +25,8 @@ otel = ["dep:opentelemetry"]
 # `schemars::JsonSchema` for the snapshot types.
 schemars = ["dep:schemars"]
 # For the oprobe binary only (no semver promise): exposes the recorder, rows and transport
-# internals, lifts `#[non_exhaustive]`, and adds the lab's TLS acceptor.
-__internal = ["schemars", "dep:tokio-rustls"]
+# internals and lifts `#[non_exhaustive]`.
+__internal = ["schemars"]
 
 [dependencies]
 opendal-core = { workspace = true }
@@ -55,7 +55,6 @@ serde_json.workspace = true
 anyhow.workspace = true
 libc.workspace = true
 schemars = { workspace = true, optional = true }
-tokio-rustls = { workspace = true, optional = true }
 opentelemetry = { version = "0.33", default-features = false, features = ["metrics"], optional = true }
 
 [target."cfg(windows)".dependencies]

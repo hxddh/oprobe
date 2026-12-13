@@ -2209,7 +2209,6 @@ impl Recorder {
                 o
             }),
             interrupted: false,
-            effective_knobs: EffectiveKnobs::default(),
             timeline,
             slow_ops: a.slow.clone(),
             self_obs: None,

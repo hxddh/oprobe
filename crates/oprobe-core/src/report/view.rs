@@ -3404,6 +3404,7 @@ pub fn prove_run(p: &crate::app::prove::ProveOutput) -> Run {
         target_name: None,
         profile: &prof,
         knobs: &crate::config::Knobs::of(&prof),
+        effective: Default::default(),
         snapshot: crate::trace::Snapshot::default(),
         trace: crate::trace::TraceRows::default(),
         cleanup: crate::engine::CleanupSummary::default(),
@@ -4045,7 +4046,7 @@ mod tests {
         let mut r = crate::report::fixture::report();
         assert_eq!(WritePathView::of(&r), None, "a run that wrote nothing");
         r.bytes.logical_write = 96 << 20;
-        r.effective_write = crate::trace::EffectiveKnobs {
+        r.effective_write = crate::model::EffectiveKnobs {
             requested_chunk_size: 4 << 20,
             write_chunk_size: 5 << 20,
             service_min_part_size: Some(5 << 20),

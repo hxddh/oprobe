@@ -33,11 +33,11 @@ pub(crate) mod faults;
 pub(crate) use faults::{KeyRateLimitFault, QueueFault, RateLimitFault};
 
 use crate::config::{DatasetSpec, Preset, Profile};
-use crate::net::tls::build_tls_acceptor;
 
 pub(crate) mod caps;
 pub(crate) use caps::LabLimits;
 mod s3;
+mod tls;
 
 use s3::{S3Store, serve_s3_request};
 
@@ -1001,11 +1001,11 @@ impl LabServer {
         let connections = Arc::new(tokio::sync::Semaphore::new(limits.max_connections.max(1)));
 
         let tls_acceptor = if faults.enable_tls {
-            let tls = lab_tls();
+            let pem = lab_tls();
             Some(if faults.h2_only {
-                crate::net::tls::build_tls_acceptor_alpn(&tls.cert_pem, &tls.key_pem, &[b"h2"])?
+                tls::acceptor_alpn(&pem.cert_pem, &pem.key_pem, &[b"h2"])?
             } else {
-                build_tls_acceptor(&tls.cert_pem, &tls.key_pem, faults.enable_http2)?
+                tls::acceptor(&pem.cert_pem, &pem.key_pem, faults.enable_http2)?
             })
         } else {
             None

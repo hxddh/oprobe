@@ -484,6 +484,12 @@ impl Session {
         self.guard.as_ref()
     }
 
+    /// What OpenDAL does with `knobs` on this session's service: the write chunk clamped to
+    /// its part-size limits.
+    pub fn effective_knobs(&self, knobs: &Knobs) -> crate::model::EffectiveKnobs {
+        super::stack::effective_knobs(&self.capability, knobs)
+    }
+
     /// Run warmup + one measurement window with `knobs` and return the final snapshot.
     pub async fn run(
         &self,
@@ -638,7 +644,6 @@ impl Session {
         snap.self_obs = Some(obs);
         snap.phase = Phase::Done;
         snap.interrupted = self.cancel.is_cancelled();
-        snap.effective_knobs = super::stack::effective_knobs(&self.capability, knobs);
         *self.last_trace.lock().unwrap_or_else(|e| e.into_inner()) = Some(recorder.take_trace());
         if let Some(cb) = &progress {
             cb(Progress::Snapshot(Box::new(snap.clone())));
