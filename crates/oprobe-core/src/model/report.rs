@@ -47,7 +47,11 @@ impl EffectiveKnobs {
 }
 
 /// Schema id of [`Report`].
-pub const REPORT_SCHEMA: &str = "oprobe.report/10";
+pub const REPORT_SCHEMA: &str = "oprobe.report/11";
+
+/// The report schemas this version reads: its own and the major before (they read as this
+/// version's; the fields 11.0 dropped are ignored).
+pub(crate) const REPORT_SCHEMAS_READ: &[&str] = &[REPORT_SCHEMA, "oprobe.report/10"];
 
 /// Unit suffixes a numeric report field name ends with (design §6). Each names its unit:
 /// `_us` / `_ms` / `_s` time; `_bytes`, `_mib`, `_gib` sizes (`_mib`/`_gib` only where the
@@ -257,7 +261,9 @@ impl Report {
         };
         // Say what the file is and which command takes it, not that it is of another version.
         match str_of("schema") {
-            Some(REPORT_SCHEMA) => {}
+            Some(s) if REPORT_SCHEMAS_READ.contains(&s) => {
+                v["schema"] = REPORT_SCHEMA.into();
+            }
             Some(other) if other.starts_with("oprobe.report/") => {
                 return Err(bad(
                     format!(
@@ -369,7 +375,7 @@ pub enum RunSource {
     /// A workload `oprobe run` drove (replayable: `oprobe prove` can A/B it).
     #[default]
     Run,
-    /// A production trace written by the `oprobe-trace` layer (`oprobe.trace/10`): the
+    /// A production trace written by the `oprobe-trace` layer (`oprobe.trace/11`, or `/10`): the
     /// application's own traffic, with no workload to replay.
     Trace,
 }
@@ -1069,6 +1075,24 @@ mod tests {
         // A report of another version still says so.
         let (_, h) = err(serde_json::json!({"schema": "oprobe.report/6"}));
         assert!(h.contains("other oprobe versions"), "{h}");
+        let (m, _) = err(serde_json::json!({"schema": "oprobe.report/9"}));
+        assert!(m.contains("oprobe.report/11"), "{m}");
+    }
+
+    /// 11.0 writes `oprobe.report/11` and reads 10.x reports too: they read as this version's.
+    #[test]
+    fn a_10_x_report_reads_as_this_versions() {
+        assert_eq!(REPORT_SCHEMA, "oprobe.report/11");
+        let run = crate::report::fixture::run();
+        let mut v = serde_json::to_value(&run.report).unwrap();
+        v["schema"] = "oprobe.report/10".into();
+        // A 10.x capacity named its source (`this_run`); 11.0 dropped the field.
+        if let Some(c) = v.get_mut("capacity").and_then(|c| c.as_object_mut()) {
+            c.insert("source".into(), "this_run".into());
+        }
+        let r = Report::from_json_value(v).unwrap();
+        assert_eq!(r.schema, REPORT_SCHEMA);
+        assert_eq!(r.findings, run.report.findings);
     }
 
     /// Every `*_count` field of every registered schema is an integer (design v4 §4).

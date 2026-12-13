@@ -35,7 +35,7 @@
 
 | Crate | Published | Promise |
 |---|---|---|
-| `oprobe-trace` | yes, when the release has `CARGO_REGISTRY_TOKEN` | semver for the documented API; an `oprobe.trace/10` file is read by the version that wrote it, with no promise across versions |
+| `oprobe-trace` | yes, when the release has `CARGO_REGISTRY_TOKEN` | semver for the documented API; an `oprobe.trace/11` file is read by the oprobe of its major and of the next one |
 | `oprobe-core` | no (`publish = false`) | none: internal, documented as such |
 | `oprobe` | no (`publish = false`): release assets, or `cargo install --git` | the CLI and the JSON output are stable across 10.x; `.oprobe` / `.prove.json` files are read by the version that wrote them, with no promise across versions |
 

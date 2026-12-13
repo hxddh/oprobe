@@ -85,11 +85,14 @@ impl ProveOutput {
             v = inner.take();
         }
         match v.get("schema").and_then(|s| s.as_str()) {
-            Some(PROVE_SCHEMA) => serde_json::from_value(v).map_err(|e| e.to_string()),
+            Some(s) if PROVE_SCHEMAS_READ.contains(&s) => {
+                v["schema"] = PROVE_SCHEMA.into();
+                serde_json::from_value(v).map_err(|e| e.to_string())
+            }
             Some(other) => Err(format!(
                 "prove schema `{other}` is not supported; this oprobe reads `{PROVE_SCHEMA}`"
             )),
-            None => Err("not an oprobe v9 prove result (missing `schema`)".into()),
+            None => Err("not an oprobe prove result (missing `schema`)".into()),
         }
     }
 

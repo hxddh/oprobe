@@ -318,18 +318,18 @@ is lost in the noise.
 ## Stability
 
 Within a major version the API documented on docs.rs is stable: changes are additive. A trace
-file is read by the oprobe of the major that wrote it and of the next one: oprobe 11 opens the
-`oprobe.trace/10` files of oprobe-trace 10.x (a checked-in 10.1 trace is tested), and refuses
-older formats with a hint. Public structs and enums are `#[non_exhaustive]`,
+file is read by the oprobe of the major that wrote it and of the next one: oprobe-trace 11 writes
+`oprobe.trace/11`, and oprobe 11 opens those and the `oprobe.trace/10` files of oprobe-trace 10.x
+(a checked-in 10.1 trace is tested), and refuses older formats with a hint. Public structs and enums are `#[non_exhaustive]`,
 so read fields freely but build `Config` with its methods. The `__internal` feature exists for the
 oprobe binary and has no semver promise; do not enable it.
 
 ## The file
 
-`oprobe.trace/10` is one JSON document, readable without oprobe:
+`oprobe.trace/11` is one JSON document, readable without oprobe:
 
 ```text
-{ "format": "oprobe.trace/10", "oprobe_trace_version": "10.1.0", "created_at": "…",
+{ "format": "oprobe.trace/11", "oprobe_trace_version": "11.0.0", "created_at": "…",
   "service": { "scheme": "s3", "name": "my-bucket", "root": "/data/", "http_version": "auto", "keep_alive": true },
   "snapshot": { … }, "rows": { "ops": [ … ], "reqs": [ … ], "info": { … }, "sampling": { … } } }
 ```

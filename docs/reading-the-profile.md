@@ -177,18 +177,18 @@ Each operation's wall time is split exactly; an instant counts once even when re
 ## JSON
 
 `-o json` prints one document on stdout. `run` and `show` print the report
-(`"schema": "oprobe.report/10"`), `prove` the prove result (`"schema": "oprobe.prove/10"`),
+(`"schema": "oprobe.report/11"`), `prove` the prove result (`"schema": "oprobe.prove/11"`),
 `show --list` the run list. Numeric fields carry their unit in the name (`_ms`, `_bytes`,
 `_ratio`, `_count`), enums are `snake_case`, and fields are only ever added within 9.x. Errors are
 `{"type":"error","error":{"code","message","hint","retryable","docs"}}`.
 
 ## Files
 
-A stored run lives in `<data dir>/oprobe/runs/` as one `.oprobe` file (format `oprobe.run/10`: a
+A stored run lives in `<data dir>/oprobe/runs/` as one `.oprobe` file (format `oprobe.run/11`: a
 zstd stream of the header with the operator spec and workload, columnar segments of operation and
-request rows, the per-second timeline, and the report). `oprobe-trace` writes `oprobe.trace/10`
+request rows, the per-second timeline, and the report). `oprobe-trace` writes `oprobe.trace/11`
 files (one JSON document: the aggregates, service posture and sampled rows). `oprobe show FILE`
-and the app open both, as well as standalone `.prove.json` (`oprobe.prove/10`) files.
+and the app open both, as well as standalone `.prove.json` (`oprobe.prove/11`) files.
 
 A run file keeps every row up to `max_requests` rows (`[defaults]`, 1 000 000). Past that the
 rows are thinned, each kept row carrying the operations it stands for; failed and throttled

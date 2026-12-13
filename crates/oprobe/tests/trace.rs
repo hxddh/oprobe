@@ -147,7 +147,7 @@ async fn show_opens_a_production_trace_and_prove_refuses_it() {
     // Keys are hashed (docs/privacy.md): the first path segment, never the key.
     assert!(!text.contains("logs/k1"), "a key is in the file");
     let doc: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(doc["format"], "oprobe.trace/10");
+    assert_eq!(doc["format"], "oprobe.trace/11");
     assert_eq!(doc["service"]["scheme"], "s3");
     assert_eq!(doc["service"]["name"], "app-bucket");
     assert_eq!(doc["service"]["http_version"], "auto");
@@ -298,7 +298,7 @@ async fn show_opens_a_production_trace_and_prove_refuses_it() {
 }
 
 /// Older and later major trace formats are refused cleanly with `usage.invalid_argument` and a
-/// hint (10.0 reads `oprobe.trace/10` only).
+/// hint (11.0 reads `oprobe.trace/11` and `/10`).
 #[tokio::test(flavor = "multi_thread")]
 async fn other_trace_majors_are_refused_with_a_hint() {
     let dir = tempfile::tempdir().unwrap();
@@ -316,7 +316,7 @@ async fn other_trace_majors_are_refused_with_a_hint() {
         "oprobe.trace/7",
         "oprobe.trace/8",
         "oprobe.trace/9",
-        "oprobe.trace/11",
+        "oprobe.trace/12",
     ] {
         let mut d = doc.clone();
         d["format"] = fmt.into();

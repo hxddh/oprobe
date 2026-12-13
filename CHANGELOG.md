@@ -27,6 +27,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- **Formats `/11`, and 10.x files still open.** Runs are `oprobe.run/11`, reports
+  `oprobe.report/11`, prove results `oprobe.prove/11` and traces `oprobe.trace/11`. 11.0 reads its
+  own and 10.x's `/10` files (they read as this version's; the fields 11.0 dropped are ignored),
+  and refuses older ones with a hint. A consumer that checks the schema string accepts `/11`.
 - **Schema `$id`s resolve.** Each is its checked-in file at the version's tag
   (`https://raw.githubusercontent.com/hxddh/oprobe/v<version>/schemas/<name>.json`); 10.x used
   `…/schemas/9/`, a path that never existed.

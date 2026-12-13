@@ -220,13 +220,13 @@ fn run_saves_the_run_and_prints_one_json_document() {
     let run = &v["runs"][0];
     let report = &run["report"];
     validate("report", report);
-    assert_eq!(report["schema"], "oprobe.report/10");
+    assert_eq!(report["schema"], "oprobe.report/11");
     assert_eq!(report["spec"]["operator_ref"], "memory://");
     assert_eq!(report["spec"]["profile"]["operator"]["url"], "memory://");
     assert_eq!(report["workload"]["preset"], "small-files");
     assert!(v["next"].is_array() && v["warnings"].is_array());
     assert_eq!(env.runs().len(), 2);
-    // The run file is oprobe.run/10 and opens with `show`.
+    // The run file is oprobe.run/11 and opens with `show`.
     let id = run["run_id"].as_str().unwrap();
     let o = env.run(&["show", id, "-o", "json"]);
     assert_eq!(code(&o), 0, "{}", stderr(&o));
@@ -1962,7 +1962,7 @@ fn show_compares_multiple_runs_and_prove_saves_when_improved() {
     let pv = wv;
     assert_eq!(code(&last_p), 0, "{}", stderr(&last_p));
     assert_eq!(json(&last_p)["prove_id"], pv["prove_id"]);
-    assert_eq!(json(&last_p)["schema"], "oprobe.prove/10");
+    assert_eq!(json(&last_p)["schema"], "oprobe.prove/11");
     // Run-only flags on a prove result are refused cleanly instead of silently ignored.
     for extra in [
         &["--by", "stage"][..],

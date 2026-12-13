@@ -27,7 +27,7 @@
 //! - [`layer`] returns the [`TraceLayer`] to add to an operator and a [`Handle`] to read it.
 //! - [`Handle::snapshot`] returns the aggregates so far ([`Snapshot`]): per API and stage, per
 //!   verb, connections, bytes and a timeline.
-//! - [`Handle::save`] and [`Snapshot::save`] write a `.oprobe` file (format `oprobe.trace/10`).
+//! - [`Handle::save`] and [`Snapshot::save`] write a `.oprobe` file (format `oprobe.trace/11`).
 //! - [`Exporter`] receives every request, operation and cache lookup as it completes; with the
 //!   `otel` feature, [`otel::OtelExporter`] records every HTTP request once into the
 //!   OpenTelemetry histogram `http.client.request.duration` and its stages into
@@ -78,7 +78,7 @@
 //! public structs and enums are `#[non_exhaustive]`. [`Snapshot`] is the one aggregate named
 //! here: read its parts through its fields and methods; their own types are not named at the
 //! crate root and are not part of the API. A trace file is read by the oprobe of the
-//! major that wrote it and of the next one (oprobe 11 reads `oprobe.trace/10`). The
+//! major that wrote it and of the next one (oprobe 11 reads `oprobe.trace/11` and `/10`). The
 //! `__internal` feature exists for the oprobe binary only and carries no semver promise.
 
 // Half of the recorder (operation scopes, the whole-operation sampler, key dimensions, the

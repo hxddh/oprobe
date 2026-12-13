@@ -1849,3 +1849,19 @@ async fn fitted_sizing_tests_the_fit_and_one_step_above() {
     assert_eq!(lab.0[0], 12, "the fitted value is not measured twice");
     assert_eq!(lab.0.iter().filter(|x| **x == 12).count(), 1);
 }
+
+/// 11.0 writes `oprobe.prove/11` and reads 10.x prove results too: they read as this
+/// version's (`/9` and older do not).
+#[test]
+fn a_10_x_prove_result_reads_as_this_versions() {
+    assert_eq!(PROVE_SCHEMA, "oprobe.prove/11");
+    let out = output(12, ProveVerdict::Improved);
+    let mut v = serde_json::to_value(&out).unwrap();
+    v["schema"] = "oprobe.prove/10".into();
+    let back = ProveOutput::from_json_slice(&serde_json::to_vec(&v).unwrap()).unwrap();
+    assert_eq!(back.schema, PROVE_SCHEMA);
+    assert_eq!(back.verdict, out.verdict);
+    v["schema"] = "oprobe.prove/9".into();
+    let e = ProveOutput::from_json_slice(&serde_json::to_vec(&v).unwrap()).unwrap_err();
+    assert!(e.contains("oprobe.prove/9"), "{e}");
+}

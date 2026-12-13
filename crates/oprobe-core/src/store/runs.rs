@@ -855,7 +855,7 @@ fn json_document(path: &Path) -> Option<(Vec<u8>, String)> {
     Some((bytes, format.unwrap_or_default()))
 }
 
-/// Load a run file, a production trace written by `oprobe-trace` (`oprobe.trace/10`; whatever
+/// Load a run file, a production trace written by `oprobe-trace` (`oprobe.trace/11` or `/10`; whatever
 /// its extension: recognised by its content), or a report `.json` (without trace rows).
 pub(crate) fn load_path(path: &Path) -> Result<Run> {
     let doc = json_document(path);

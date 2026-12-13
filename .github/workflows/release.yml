@@ -249,7 +249,7 @@ jobs:
             "$bin" run memory:// -d 1s -q -o json > run.json
             # `run -o json` is the brief; the report of the run it stored carries the format.
             "$bin" show last -o json > smoke.json
-            grep -q '"oprobe.report/10"' smoke.json
+            grep -q '"oprobe.report/11"' smoke.json
             "$bin" show --list -o json > list.json
           done
 
@@ -292,7 +292,7 @@ jobs:
             # `run -o json` is the brief; the report of the run it stored carries the format.
             & $bin show last -o json | Out-File -Encoding utf8 smoke.json
             if ($LASTEXITCODE -ne 0) { throw "$name show last: exit $LASTEXITCODE" }
-            if (-not (Select-String -Path smoke.json -Pattern '"oprobe.report/10"' -Quiet)) { throw "$name show last: no report" }
+            if (-not (Select-String -Path smoke.json -Pattern '"oprobe.report/11"' -Quiet)) { throw "$name show last: no report" }
             & $bin show --list -o json | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "$name show: exit $LASTEXITCODE" }
           }

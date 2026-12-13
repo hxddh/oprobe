@@ -60,7 +60,10 @@ pub use self::plan::ProofEstimate;
 use self::{ab::*, output::*, plan::*, save::*, size::*, trials::*};
 
 /// Schema id of [`ProveOutput`].
-pub const PROVE_SCHEMA: &str = "oprobe.prove/10";
+pub const PROVE_SCHEMA: &str = "oprobe.prove/11";
+
+/// The prove schemas this version reads: its own and the major before.
+pub(crate) const PROVE_SCHEMAS_READ: &[&str] = &[PROVE_SCHEMA, "oprobe.prove/10"];
 
 /// A value within this share of the best objective is as good: the knee is the smallest one.
 pub(crate) const KNEE_RATIO: f64 = 0.03;

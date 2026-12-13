@@ -40,8 +40,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
-    OpBreakdownUs, OpRow, RUN_FORMAT, Report, ReqDetail, ReqRow, Run, RunSpec, TcpRow, TlsRow,
-    WireProtocol,
+    OpBreakdownUs, OpRow, RUN_FORMAT, RUN_FORMATS_READ, Report, ReqDetail, ReqRow, Run, RunSpec,
+    TcpRow, TlsRow, WireProtocol,
 };
 use crate::trace::rows::FailureCode;
 
@@ -1319,9 +1319,11 @@ impl<R: Read> RunFileReader<R> {
                         "corrupt run file: a report of {values} values (at most {MAX_REPORT_VALUES})"
                     );
                 }
-                let report: Report =
+                let mut report: Report =
                     serde_json::from_slice(payload).map_err(|e| bad("report", e))?;
-                if report.schema != crate::model::REPORT_SCHEMA {
+                if crate::model::REPORT_SCHEMAS_READ.contains(&report.schema.as_str()) {
+                    report.schema = crate::model::REPORT_SCHEMA.to_owned();
+                } else {
                     bail!(
                         "report schema `{}` is not supported; this oprobe reads `{}`",
                         report.schema,
@@ -1957,7 +1959,7 @@ fn read_blocks<R: Read>(
             }
             Some(kind) => match rd.parse(kind)? {
                 Block::Header(h) => {
-                    if h.format != RUN_FORMAT {
+                    if !RUN_FORMATS_READ.contains(&h.format.as_str()) {
                         bail!(
                             "run file format `{}` is not supported; this oprobe reads `{RUN_FORMAT}`",
                             h.format
@@ -2876,6 +2878,28 @@ mod tests {
             "{}",
             b.message
         );
+        // A 10.x run file (`oprobe.run/10`, its report `oprobe.report/10`) reads as this
+        // version's.
+        assert_eq!(RUN_FORMAT, "oprobe.run/11");
+        let mut h: serde_json::Value = serde_json::from_slice(&header).unwrap();
+        h["format"] = "oprobe.run/10".into();
+        let header10 = serde_json::to_vec(&h).unwrap();
+        report["schema"] = "oprobe.report/10".into();
+        let report10 = serde_json::to_vec(&report).unwrap();
+        let bytes = stream(&[
+            (KIND_HEADER, header10.len() as u32, &header10[..]),
+            (KIND_REPORT, report10.len() as u32, &report10[..]),
+        ]);
+        let r = read_run(&bytes[..]).unwrap().report;
+        assert_eq!(r.schema, crate::model::REPORT_SCHEMA);
+        assert_eq!(r.findings, run.report.findings);
+        h["format"] = "oprobe.run/9".into();
+        let header9 = serde_json::to_vec(&h).unwrap();
+        let bytes = stream(&[
+            (KIND_HEADER, header9.len() as u32, &header9[..]),
+            (KIND_REPORT, good.len() as u32, &good[..]),
+        ]);
+        assert!(refused(&bytes).message.contains("`oprobe.run/9`"));
     }
 
     /// A segment's times are its base plus a `u32`: a base no run has is a damaged file, not

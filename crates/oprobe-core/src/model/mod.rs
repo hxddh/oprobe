@@ -25,7 +25,10 @@ pub(crate) use trace::{OpBreakdownUs, TcpRow, TlsRow, TraceInfo, WireProtocol};
 pub use trace::{OpRow, ReqDetail, ReqRow};
 
 /// Format id of a run file (design §4).
-pub(crate) const RUN_FORMAT: &str = "oprobe.run/10";
+pub(crate) const RUN_FORMAT: &str = "oprobe.run/11";
+
+/// The run file formats this version reads: its own and the major before.
+pub(crate) const RUN_FORMATS_READ: &[&str] = &[RUN_FORMAT, "oprobe.run/10"];
 
 /// One complete run: its report and trace rows (what a `.oprobe` file holds).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
