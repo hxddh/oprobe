@@ -487,30 +487,6 @@ async fn report_roundtrips_through_json() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn kept_data_is_swept_by_cleanup() {
-    let lab = lab(LabConfig::default()).await;
-    let mut p = lab.profile("bkt");
-    small(&mut p, Preset::SmallFiles);
-    p.workload.cleanup = false;
-    let (_, c, prof) = run_once(p, 300).await;
-    assert!(!c.enabled);
-    assert!(lab.stored_object_count() > 0);
-    let t = prof.operator.target().unwrap();
-    let base = oprobe::engine::operator::base_operator(&t).unwrap();
-    let admin = oprobe::engine::operator::admin_operator(&base, &t).unwrap();
-    let dry = oprobe::engine::cleanup::sweep(&admin, Duration::ZERO, false, true)
-        .await
-        .unwrap();
-    assert_eq!(dry.len(), 1);
-    assert!(lab.stored_object_count() > 0, "dry run deletes nothing");
-    let done = oprobe::engine::cleanup::sweep(&admin, Duration::ZERO, false, false)
-        .await
-        .unwrap();
-    assert!(done[0].deleted);
-    assert_eq!(lab.stored_object_count(), 0);
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn http1_requests_are_attributed_stage_by_stage() {
     http1_requests_are_attributed_stage_by_stage_with().await;
 }

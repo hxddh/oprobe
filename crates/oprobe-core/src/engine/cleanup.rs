@@ -1,15 +1,13 @@
-//! Remote test-data cleanup: per-run teardown with verification, and a sweeper for
-//! leftovers of interrupted runs (the next run's sweep).
+//! Remote test-data cleanup: per-run teardown with verification.
 
-use std::time::{Duration, Instant, SystemTime};
+use std::time::Instant;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use futures::TryStreamExt;
 use opendal::{EntryMode, Operator};
 use serde::{Deserialize, Serialize};
 
 pub(crate) const RUN_PREFIX: &str = "oprobe-run-";
-pub(crate) const DATASET_PREFIX: &str = "oprobe-dataset/";
 
 /// Delete `prefix` of `profile`'s target through a fresh cleanup operator (outside any run's
 /// gate): what a command that outlives its sessions left there (one prove's shared dataset).
@@ -44,16 +42,6 @@ pub struct CleanupSummary {
 /// `oprobe-run-<run id>/` for a fresh run id.
 pub(crate) fn new_run_prefix() -> String {
     crate::model::RunId::new().run_prefix()
-}
-
-/// Start time encoded in a run prefix (`oprobe-run-<run id>/` or the 2.x
-/// `oprobe-run-<compact utc>-<tag>/`).
-fn prefix_started_at(prefix: &str) -> Option<SystemTime> {
-    let rest = prefix.strip_prefix(RUN_PREFIX)?;
-    rest.get(..20)
-        .and_then(crate::model::RunId::parse)
-        .and_then(|id| id.started_at())
-        .or_else(|| rest.get(..16).and_then(crate::util::parse_compact_utc))
 }
 
 async fn list_files(op: &Operator, prefix: &str) -> Result<Vec<String>> {
@@ -106,59 +94,4 @@ pub(crate) async fn delete_prefix(op: &Operator, prefix: &str) -> CleanupSummary
     }
     s.duration_ms = t0.elapsed().as_secs_f64() * 1000.0;
     s
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct SweepEntry {
-    pub prefix: String,
-    pub age_s: Option<u64>,
-    #[serde(rename = "objects_count")]
-    pub objects: u64,
-    pub deleted: bool,
-}
-
-/// Find (and unless `dry_run`, delete) leftover `oprobe-run-*` prefixes older than `older_than`.
-pub async fn sweep(
-    op: &Operator,
-    older_than: Duration,
-    include_datasets: bool,
-    dry_run: bool,
-) -> Result<Vec<SweepEntry>> {
-    let mut lister = op
-        .lister("")
-        .await
-        .context("cannot list the storage root")?;
-    let mut candidates = Vec::new();
-    while let Some(e) = lister.try_next().await? {
-        let p = e.path().to_owned();
-        if p.starts_with(RUN_PREFIX) || (include_datasets && p == DATASET_PREFIX) {
-            candidates.push(p);
-        }
-    }
-    let now = SystemTime::now();
-    let mut out = Vec::new();
-    for prefix in candidates {
-        let age = prefix_started_at(&prefix).and_then(|t| now.duration_since(t).ok());
-        if let Some(a) = age
-            && a < older_than
-        {
-            continue;
-        }
-        let objects = list_files(op, &prefix)
-            .await
-            .map(|v| v.len() as u64)
-            .unwrap_or(0);
-        let mut deleted = false;
-        if !dry_run {
-            let s = delete_prefix(op, &prefix).await;
-            deleted = s.verified;
-        }
-        out.push(SweepEntry {
-            prefix,
-            age_s: age.map(|a| a.as_secs()),
-            objects,
-            deleted,
-        });
-    }
-    Ok(out)
 }
