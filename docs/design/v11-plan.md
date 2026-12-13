@@ -355,8 +355,8 @@ M1–M8 are in. Short of the plan, each stated where it is not met:
   overlay on the tail.
 - **Native (M6):** nsh 0.9 has no Bring All to Front, Help search, system accent or contrast API,
   and its destructive style is iOS-only (§9.6).
-- **Convergence (M7):** `http.version` and `layers.throttle.bandwidth` cannot converge on the lab;
-  their remedies are tested as plans, not proofs.
+- **Convergence (M7):** `http.version` and `layers.throttle.bandwidth` have no convergence test:
+  the lab has no fault that either remedy fixes measurably.
 - **Quantile marks (D5):** a per-verb distribution read from heatmap rows, or one on the histogram
   while the table reads exact rows, anchors its marks to the table only when the value lies in
   the bin that reaches its rank.
