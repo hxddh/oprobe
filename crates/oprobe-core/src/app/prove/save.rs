@@ -1,0 +1,199 @@
+//! Step 5 of a prove: the result, stored with its trials, and `--save`.
+
+use super::*;
+
+/// `oprobe run` of the run's workload (its preset, `-c`, `-d`, `--existing`, …) on the operator
+/// with `sets` applied: the command that profiles the proven operator as the run did.
+pub(super) fn profile_command(spec: &crate::model::RunSpec, sets: &[(String, String)]) -> String {
+    // The run's own command, then the change as `--set` pairs (the last value of a path wins;
+    // a secret value given as an environment variable of its name, as `next` always did).
+    let mut args = spec.args();
+    for (k, v) in sets {
+        let e = crate::operator::redacted_edit(k, v);
+        let e = match e.split_once('=') {
+            Some((k, crate::model::spec::REDACTED)) => {
+                let var = k.rsplit('.').next().unwrap_or(k).to_ascii_uppercase();
+                format!("{k}=${{{var}}}")
+            }
+            _ => e,
+        };
+        args.push("--set".into());
+        args.push(e);
+    }
+    crate::model::spec::command_line(&args)
+}
+
+/// What steps 2 to 4 of a prove measured and decided.
+pub(super) struct Measured {
+    pub(super) finding: Option<String>,
+    pub(super) sets: Vec<(String, String)>,
+    pub(super) sizing: Option<Sizing>,
+    pub(super) obj: ProveObjective,
+    pub(super) decided: Decided,
+    pub(super) pairs: u64,
+    pub(super) max_pairs: usize,
+    pub(super) max_throttle: f64,
+    pub(super) trials: Vec<ProveTrial>,
+    pub(super) budget_exceeded: bool,
+    pub(super) notes: Vec<String>,
+}
+
+/// Step 5 of a prove: the result, stored as `<id>.prove.json` (its trials then belong to it,
+/// and `orphans` is disarmed), then the operator saved when `--save` asked and the verdict is
+/// `improved`.
+pub(super) fn save_step(
+    ctx: &Ctx,
+    run: &Run,
+    req: &ProveRequest,
+    prove_id: &str,
+    m: Measured,
+    orphans: &mut OrphanTrials,
+) -> Result<ProveOutput> {
+    let Measured {
+        finding,
+        sets,
+        sizing,
+        obj,
+        decided:
+            Decided {
+                verdict,
+                delta,
+                floor,
+                secondary,
+            },
+        pairs,
+        max_pairs,
+        max_throttle,
+        trials,
+        budget_exceeded,
+        mut notes,
+    } = m;
+    let base_spec: &OperatorSpec = &run.report.spec.profile.operator;
+    // What the result shows and stores: the operator as its file gives it (a relative
+    // `http.ca_cert` stays relative, not this machine's absolute path).
+    let shown_base = base_spec.as_given(&run.report.spec.operator_ref);
+    let mut changed = shown_base.clone();
+    changed
+        .apply_edits(&sets)
+        .context("apply the proven change")?;
+    let diff = crate::operator::diff::diff(&shown_base, &changed);
+    let r = &run.report;
+    let environment = if r.spec.operator_ref.starts_with("lab://") {
+        format!("{} (local lab)", r.spec.operator_ref)
+    } else {
+        match &r.target.endpoint {
+            Some(e) => format!("{} at {e}", r.target.display),
+            None => r.target.display.clone(),
+        }
+    };
+    let raw_edits: Vec<String> = sets.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    let save_now = req
+        .save
+        .as_ref()
+        .filter(|_| verdict == ProveVerdict::Improved);
+    if let Some(dest) = &req.save
+        && save_now.is_none()
+    {
+        let v_label = verdict.label();
+        notes.push(format!(
+            "--save `{dest}` skipped: verdict is {v_label}, not improved"
+        ));
+    }
+    if verdict == ProveVerdict::Inconclusive && pairs > 0 && !budget_exceeded {
+        notes.push(inconclusive_takeaway(&delta, pairs, max_pairs as u64));
+    }
+    let run_command = Some(profile_command(&r.spec, &sets));
+    let mut out = ProveOutput {
+        detail: false,
+        schema: PROVE_SCHEMA.to_owned(),
+        prove_id: prove_id.to_owned(),
+        run_id: run.id().to_owned(),
+        operator_ref: r.spec.operator_ref.clone(),
+        operator: changed.redacted(),
+        environment,
+        finding,
+        // Secret option values are redacted (the result is printed and stored).
+        change: sets
+            .iter()
+            .map(|(k, v)| crate::operator::redacted_edit(k, v))
+            .collect(),
+        sizing,
+        objective: obj,
+        verdict,
+        objective_delta: delta,
+        noise_floor_ratio: floor,
+        pairs_count: pairs,
+        pairs_max_count: max_pairs as u64,
+        max_throttle_ratio: max_throttle,
+        secondary,
+        trials,
+        diff,
+        budget_exceeded,
+        saved_to: None,
+        run_command,
+        notes: Vec::new(),
+        lead: String::new(),
+        settings: Vec::new(),
+    };
+    for note in notes {
+        out.add_note(note);
+    }
+    out.settings = Setting::of(&out.change);
+    out.lead = out.lead_sentence();
+    // The proof first: a `--save` that fails after it must not lose it.
+    let store_prove = |out: &ProveOutput| -> Result<bool> {
+        match ctx
+            .store()
+            .save_prove(prove_id, &serde_json::to_value(out)?)
+        {
+            Ok(_) => Ok(true),
+            Err(e) => {
+                ctx.out.warn(format!("cannot save the prove result: {e:#}"));
+                Ok(false)
+            }
+        }
+    };
+    // Once stored, its trials belong to the prove (`show --rm PROVE` removes them).
+    if store_prove(&out)? {
+        orphans.armed = false;
+    }
+    if let Some(dest) = save_now {
+        match ctx
+            .app()
+            .save_operator(dest, base_spec, &run.report.spec.operator_ref, &raw_edits)
+        {
+            Ok(saved) => {
+                // The next run is of the saved operator itself, not of the change as `--set`
+                // pairs (9.7: `next` still said `--set`).
+                if let Some(op) = saved.operator_ref.clone() {
+                    let mut spec = r.spec.clone();
+                    spec.operator_ref = op;
+                    // The saved operator is what runs: only what it does not say is repeated
+                    // (9.8: the change came again as `--set` pairs after the file holding it).
+                    spec.profile.operator = saved.operator.clone();
+                    out.run_command = Some(crate::model::spec::command_line(
+                        &spec.args_on(&saved.operator),
+                    ));
+                }
+                if let Err(e) = crate::app::case::saved(
+                    ctx.app(),
+                    &run.report.run.id,
+                    &saved.to,
+                    saved.operator_ref.as_deref(),
+                ) {
+                    ctx.out.warn(format!("cannot record the save: {e:#}"));
+                }
+                out.saved_to = Some(saved.to);
+            }
+            Err(e) => {
+                ctx.out.warn(format!("--save `{dest}` failed: {e:#}"));
+                out.add_note(format!("--save `{dest}` failed: {e:#}; the proof is kept"));
+            }
+        }
+        // Stored now, if not before: the trials belong to it.
+        if store_prove(&out)? {
+            orphans.armed = false;
+        }
+    }
+    Ok(out)
+}
