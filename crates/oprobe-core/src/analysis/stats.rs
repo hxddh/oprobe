@@ -62,15 +62,6 @@ pub(crate) fn weighted_quantile_us_ms(v: &mut [(u64, f64)], q: f64) -> f64 {
     weighted_value(v, total, q).map_or(0.0, |us| us as f64 / 1000.0)
 }
 
-/// Nearest-rank quantile of `v`; 0 when empty. Reorders `v`.
-pub(crate) fn quantile_f64(v: &mut [f64], q: f64) -> f64 {
-    if v.is_empty() {
-        return 0.0;
-    }
-    v.sort_by(f64::total_cmp);
-    v[rank_index(v.len(), q)]
-}
-
 /// The latency distribution of `us` (µs samples) with the one percentile estimator of
 /// reports, findings and compare (design v4 §4): nearest rank over the exact samples. `None`
 /// for no samples. Reorders `us`.
@@ -162,7 +153,6 @@ mod tests {
             );
         }
         assert_eq!(weighted_value(&[], 0.0, 0.5), None);
-        assert_eq!(quantile_f64(&mut [3.0, 1.0, 2.0], 0.5), 2.0);
     }
 
     #[test]

@@ -312,14 +312,6 @@
     "Capacity": {
       "description": "How much load the target takes (design v4 §3); `report.capacity`.",
       "properties": {
-        "calibration_bias_ratio": {
-          "description": "Measured / predicted throughput of earlier verifications of this target and workload\n([`calibrate`]); [`Capacity::predict`] scales its throughput by it.",
-          "format": "double",
-          "type": [
-            "number",
-            "null"
-          ]
-        },
         "confidence": {
           "$ref": "#/$defs/Confidence"
         },
@@ -359,9 +351,6 @@
             "number",
             "null"
           ]
-        },
-        "source": {
-          "$ref": "#/$defs/CapacitySource"
         }
       },
       "required": [
@@ -369,30 +358,9 @@
         "observed",
         "confidence",
         "confidence_reason",
-        "source",
         "hypotheses"
       ],
       "type": "object"
-    },
-    "CapacitySource": {
-      "description": "Where a capacity estimate comes from.",
-      "oneOf": [
-        {
-          "const": "this_run",
-          "description": "Estimated from this run's rows.",
-          "type": "string"
-        },
-        {
-          "const": "tune",
-          "description": "From a tuner search (oprobe 5 and earlier).",
-          "type": "string"
-        },
-        {
-          "const": "history",
-          "description": "Loaded from `<data>/capacity.toml` (an earlier run of the same target and workload).",
-          "type": "string"
-        }
-      ]
     },
     "Ceiling": {
       "description": "The in-flight level the service accepts before it throttles.",
@@ -4160,8 +4128,7 @@
           "peak_inflight_per_op_count": 0,
           "requests_per_op_mean": 0.0,
           "sequential_ratio": 0.0
-        },
-        "source": "this_run"
+        }
       },
       "description": "How much load the target takes: the in-flight ceiling and the per-op request shape."
     },

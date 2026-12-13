@@ -155,19 +155,6 @@ pub enum Confidence {
     High,
 }
 
-/// Where a capacity estimate comes from.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum CapacitySource {
-    /// Estimated from this run's rows.
-    #[default]
-    ThisRun,
-    /// From a tuner search (oprobe 5 and earlier).
-    Tune,
-    /// Loaded from `<data>/capacity.toml` (an earlier run of the same target and workload).
-    History,
-}
-
 /// How much load the target takes (design v4 §3); `report.capacity`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Capacity {
@@ -184,11 +171,6 @@ pub struct Capacity {
     pub confidence: Confidence,
     /// Why the confidence is what it is.
     pub confidence_reason: String,
-    pub source: CapacitySource,
-    /// Measured / predicted throughput of earlier verifications of this target and workload
-    /// ([`calibrate`]); [`Capacity::predict`] scales its throughput by it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub calibration_bias_ratio: Option<f64>,
     /// Competing limit models, the selected one first (design v5 §4).
     #[serde(default)]
     pub hypotheses: Vec<super::hypothesis::Hypothesis>,
@@ -410,7 +392,6 @@ fn estimate_ceiling(all: &[ReqRow], ops: &[OpRow], window: Window, inputs: &FitI
             })
             .collect(),
     };
-    cap.rate_ceiling_requests_per_s = rate_ceiling(&reqs);
     if throttled == 0 {
         cap.confidence = if reqs.len() >= 1000 {
             Confidence::Medium
@@ -635,35 +616,7 @@ fn find_ceiling(levels: &BTreeMap<u64, (u64, u64)>) -> Option<(Ceiling, u64)> {
     ))
 }
 
-/// Median accepted requests per second over the seconds with throttling.
-fn rate_ceiling(reqs: &[&ReqRow]) -> Option<f64> {
-    let mut per: BTreeMap<i64, (u64, u64)> = BTreeMap::new();
-    for q in reqs {
-        let e = per.entry(q.t_us.div_euclid(1_000_000)).or_default();
-        if q.is_throttle() {
-            e.0 += 1;
-        } else {
-            e.1 += 1;
-        }
-    }
-    let mut rates: Vec<f64> = per
-        .values()
-        .filter(|e| e.0 > 0)
-        .map(|e| e.1 as f64)
-        .collect();
-    (!rates.is_empty()).then(|| super::stats::quantile_f64(&mut rates, 0.5))
-}
-
 impl Capacity {
-    /// The estimate with its hypotheses filled in (from the 4.x fields when the fit left
-    /// none).
-    pub(crate) fn finished(mut self) -> Capacity {
-        if self.hypotheses.is_empty() {
-            self.hypotheses = super::hypothesis::from_capacity(&self);
-        }
-        self
-    }
-
     /// The selected limit model.
     pub(crate) fn selected(&self) -> Option<&Hypothesis> {
         super::hypothesis::selected(&self.hypotheses)

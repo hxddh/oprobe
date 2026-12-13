@@ -522,8 +522,7 @@ pub fn build_run(i: ReportInput<'_>) -> Run {
                 .and_then(|o| o.sched_lag_p99_ms)
                 .map(|ms| ms * 1e3),
         },
-    )
-    .finished();
+    );
     let partial = interrupted.then_some(PartialInfo {
         reason: PartialReason::Interrupted,
         measured_s: snapshot.elapsed_s,

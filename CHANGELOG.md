@@ -14,6 +14,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Removed
 
+- **Dead report fields:** `capacity.source` (only ever `this_run`; `tune` and `history` were
+  never built) and `capacity.calibration_bias_ratio` (never set). The 4.x fallbacks that rebuilt
+  hypotheses from the ceiling, and the throttled-seconds rate that `reconcile` always
+  overwrote, are gone with them.
 - **`schemas/events.json` and the `oprobe.events` format.** No command prints events; they are
   the in-process bus the app draws from, and the schema described a stream that did not exist.
 
