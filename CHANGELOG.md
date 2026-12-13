@@ -44,6 +44,51 @@ All notable changes to this project are documented here. The format follows
   it passes. Opening a run reads the store's proves once, not twice, and each prove file is
   parsed once per version.
 
+- **The app tells you when a job ends, and the notification opens it.** The first run or prove
+  asks the system for leave to notify (on macOS notifications never showed: nothing asked). A
+  job that ends while the window is in the background notifies, badges the app's icon with the
+  jobs that ended unseen (cleared when the window comes back) and opens its run when clicked.
+
+- **A slow read keeps the page.** A run or comparison that takes longer than 150 ms to read
+  dims the page you were on and shows a progress indicator, on Profile, Operator and Compare
+  alike; Profile and Compare no longer blank, and Operator no longer shows the old run with no
+  sign.
+
+- **Screen readers hear the app.** The sidebar reads the row under the cursor as ↑/↓ move it;
+  the operators' names and the sections are headings with a level, the toolbar is a toolbar,
+  the comparison and the per-operation numbers are tables, and meters and the job's status are
+  progress bars.
+
+- **The keyboard reaches everything and comes back.** Shift+F10 and the Menu key open a run's
+  menu; F10 opens the main menu and F1 the documentation in the window on Windows and Linux;
+  type-select takes any character; the keyboard returns to the run list after a menu, an alert or
+  a dialog closes.
+
+- **The window's title names the run** and its operator (or the runs compared), and the app
+  restores the run selected last and, on Linux, the window's size and whether it was maximized.
+
+- **A delete selects the run beside it and undoes with mod+Z** (Edit ▸ Undo Delete).
+
+- **macOS menus are the system's.** Window is the system's Window menu (File was taken for it),
+  File ▸ Close Window is ⌘W, View ▸ Enter / Exit Full Screen follows the window, and sidebar rows
+  and buttons do not light up under the pointer.
+
+- **Dialogs dim the window with black** (none on macOS); dark mode used to lighten it.
+
+- **New Run names workloads** (Small files, Large objects, …), gives Concurrency its own row and
+  wraps its labels at a large text size. Push buttons are 32 pt high on Windows and 34 pt on
+  Linux, the page inset is 20 pt and spacing is on the 4 pt grid.
+
+- **One set of outlined icons** (Run Again's ▶ was filled), a real chevron on pop-ups and
+  disclosures, and symbols in the context menus.
+
+- **Copy.** Percentages have no space before % ("12.3%"); Chinese says 复制 off macOS and 拷贝
+  on it, and Operator one way; a hint names only this platform's modifier key; "Running"; the
+  empty Profile no longer names a Runs page that is gone.
+
+- **Traditional Chinese falls back to English.** zh-Hant, zh-TW, zh-HK and zh-MO no longer get the
+  Simplified catalog; the app takes the next language the system prefers, else English.
+
 ### Removed
 
 - **Dead report fields:** `capacity.source` (only ever `this_run`; `tune` and `history` were
@@ -54,6 +99,13 @@ All notable changes to this project are documented here. The format follows
   the in-process bus the app draws from, and the schema described a stream that did not exist.
 
 ### Fixed
+
+- **Secondary text on the macOS selection reads.** It was white at 70 % on the accent (3.3:1);
+  it is now at full strength (5.2:1 light, 4.7:1 dark).
+
+- **Dropped files.** A file promised by the source (a mail attachment) opens, kept under
+  `<data>/received/`; a Windows share (`file://server/share/…`) opens as `\\server\share\…`
+  instead of a relative path.
 
 - **The proof a run offers is its first finding worth one.** `run --prove` and the run's
   `next` keep the finding rank and put low-confidence leads last (10.1 proved a
