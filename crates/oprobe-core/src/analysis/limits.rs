@@ -128,6 +128,29 @@ impl Burst {
     }
 }
 
+/// The requests in flight over time: one sweep gives each arrival's level, the peak and the
+/// time-weighted mean, so no request arrives above the peak (11.0 D5: capacity swept the
+/// stamps a second time for its peak and mean, and read a peak below an arrival's level).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Inflight {
+    /// Requests in flight when each request arrived, itself included (in the order given).
+    pub levels: Vec<u32>,
+    /// The most requests in flight at once, carried ones included.
+    pub peak: u64,
+    /// The in-flight count integrated over time (request·µs) from `from_us` to `to_us`.
+    pub area: f64,
+    /// The first start and the last end of the sweep (µs).
+    pub from_us: i64,
+    pub to_us: i64,
+}
+
+impl Inflight {
+    /// Time-weighted mean of requests in flight over the sweep.
+    pub(crate) fn mean(&self) -> f64 {
+        self.area / (self.to_us - self.from_us).max(1) as f64
+    }
+}
+
 /// Requests in flight when each request of `reqs` arrived, itself included: the one level
 /// kernel of capacity and limits. `iv` are their [`server_interval`]s; `carried` the
 /// intervals of requests issued before them that still ran (in flight, not arrivals: 9.7 A1).
@@ -145,7 +168,7 @@ pub(crate) fn arrival_levels(
     iv: &[(i64, i64)],
     carried: &[(i64, i64)],
     burst: Burst,
-) -> Vec<u32> {
+) -> Inflight {
     let mut order: Vec<usize> = (0..iv.len()).collect();
     order.sort_unstable_by_key(|&i| iv[i].0);
     let mut key = vec![0i64; iv.len()];
@@ -197,15 +220,120 @@ pub(crate) fn arrival_levels(
         };
         (e.0, e.1, own, throttled, at)
     });
-    let mut level = vec![1u32; iv.len()];
-    let mut cur = 0i64;
-    for (_, d, i) in ev {
+    let mut out = Inflight {
+        levels: vec![1u32; iv.len()],
+        from_us: ev.first().map_or(0, |e| e.0),
+        ..Default::default()
+    };
+    let (mut cur, mut last) = (0i64, out.from_us);
+    for (t, d, i) in ev {
+        out.area += cur as f64 * (t - last) as f64;
+        last = t;
         cur += i64::from(d);
+        out.peak = out.peak.max(cur.max(0) as u64);
         if d > 0 && i != usize::MAX {
-            level[i] = cur.max(1) as u32;
+            out.levels[i] = cur.max(1) as u32;
         }
     }
-    level
+    out.to_us = last;
+    out
+}
+
+/// Arrivals per in-flight level: `(level, clean, throttled)` for every level an arrival was
+/// seen at, ascending; one pass over the arrivals (10.1 scanned them once per level).
+pub(crate) fn level_table(arrivals: impl IntoIterator<Item = (u32, bool)>) -> Vec<(u64, u64, u64)> {
+    let mut dense: Vec<(u64, u64)> = Vec::new();
+    for (l, thr) in arrivals {
+        let l = l as usize;
+        if dense.len() <= l {
+            dense.resize(l + 1, (0, 0));
+        }
+        dense[l].0 += 1;
+        dense[l].1 += u64::from(thr);
+    }
+    dense
+        .iter()
+        .enumerate()
+        .filter(|(_, (n, _))| *n > 0)
+        .map(|(l, (n, t))| (l as u64, n - t, *t))
+        .collect()
+}
+
+/// The split of `lv` (`(level, clean, throttled)`, ascending) at each of its levels: the
+/// arrivals at or below it predicted clean, those above throttled.
+pub(crate) fn level_splits(lv: &[(u64, u64, u64)]) -> impl Iterator<Item = (u64, Split)> + '_ {
+    let n: u64 = lv.iter().map(|x| x.1 + x.2).sum();
+    let k: u64 = lv.iter().map(|x| x.2).sum();
+    let (mut n0, mut k0) = (0u64, 0u64);
+    lv.iter().map(move |(l, c, t)| {
+        n0 += c + t;
+        k0 += t;
+        let s = Split {
+            n0,
+            k0,
+            n1: n - n0,
+            k1: k - k0,
+        };
+        (*l, s)
+    })
+}
+
+/// The in-flight ceiling of `lv` (`(level, clean, throttled)`, ascending), the one kernel of
+/// the capacity chart and the in-flight hypothesis (11.0 D5: the chart read the likeliest
+/// split, the hypothesis that split moved past the clean levels above it, and `reconcile`
+/// widened the chart's bracket to hold both). Returns `(split, ceiling, the split at the
+/// ceiling)`:
+/// - `split`: the level `k` that best separates throttled arrivals (above it) from served
+///   ones by likelihood, two throttle shares at their MLE ([`Split::ll`], which scores a
+///   split whose throttled side is the cleaner as no split); the first of equally likely
+///   ones, and 0 when no split beats none;
+/// - `ceiling`: `k` moved up past the levels right above it that were served (almost)
+///   cleanly ([`nudge_past_clean_levels`]): a level or two of client-side timing error
+///   reads a few clean arrivals just above the limit.
+///
+/// `None` without a level above the first split (nothing predicted throttled).
+pub(crate) fn inflight_ceiling(lv: &[(u64, u64, u64)]) -> Option<(u64, u64, Split)> {
+    let k: u64 = lv.iter().map(|x| x.2).sum();
+    let n: u64 = lv.iter().map(|x| x.1 + x.2).sum();
+    let none = Split {
+        n1: n,
+        k1: k,
+        ..Default::default()
+    };
+    let mut best: Option<(u64, Split)> = None;
+    for (l, s) in std::iter::once((0, none)).chain(level_splits(lv)) {
+        if s.n1 == 0 {
+            break;
+        }
+        if best.as_ref().is_none_or(|b| s.ll() > b.1.ll()) {
+            best = Some((l, s));
+        }
+    }
+    let (split, s) = best?;
+    let c = nudge_past_clean_levels(lv, split);
+    let at = if c == split {
+        s
+    } else {
+        level_splits(lv)
+            .find(|(l, _)| *l == c)
+            .map_or(s, |(_, s)| s)
+    };
+    Some((split, c, at))
+}
+
+/// Move the split `k` up past the levels right above it that were served (almost) cleanly:
+/// ≥ 3 arrivals, at most 10 % throttled. `lv` is `(level, clean, throttled)` in level order.
+pub(crate) fn nudge_past_clean_levels(lv: &[(u64, u64, u64)], mut k: u64) -> u64 {
+    let start = k;
+    for (l, c, t) in lv.iter().filter(|x| x.0 > start) {
+        let n = c + t;
+        if *l == k + 1 && n >= 3 && (*t as f64) <= 0.1 * n as f64 {
+            k = *l;
+        } else {
+            break;
+        }
+    }
+    k
 }
 
 fn prefix_of(key: &str) -> &str {
@@ -228,7 +356,7 @@ fn observations(
     let mut pidx: HashMap<&str, u32> = HashMap::new();
     let mut aidx: HashMap<&str, u32> = HashMap::new();
     let iv: Vec<(i64, i64)> = reqs.iter().map(|q| server_interval(q)).collect();
-    let level = arrival_levels(reqs, &iv, carried, burst);
+    let level = arrival_levels(reqs, &iv, carried, burst).levels;
     let mut out: Vec<Obs> = reqs
         .iter()
         .enumerate()
@@ -294,12 +422,12 @@ fn bern_ll(k: u64, n: u64) -> f64 {
 
 /// Counts of a two-class prediction: `(predicted clean, of which throttled, predicted
 /// throttled, of which throttled)`.
-#[derive(Clone, Copy, Debug, Default)]
-struct Split {
-    n0: u64,
-    k0: u64,
-    n1: u64,
-    k1: u64,
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Split {
+    pub n0: u64,
+    pub k0: u64,
+    pub n1: u64,
+    pub k1: u64,
 }
 
 impl Split {
@@ -313,7 +441,7 @@ impl Split {
     }
     /// The log-likelihood with the two rates at their MLE. A model whose "throttled" side is
     /// cleaner than its clean side predicts backwards: it scores as no split.
-    fn ll(&self) -> f64 {
+    pub(crate) fn ll(&self) -> f64 {
         let r0 = self.k0 as f64 / self.n0.max(1) as f64;
         let r1 = self.k1 as f64 / self.n1.max(1) as f64;
         if self.n1 > 0 && r1 < r0 {
@@ -880,33 +1008,9 @@ fn throttle_family(
         )],
     });
     // In-flight: a step at `c`, tolerant of ±1 level of client-side measurement error.
-    if let Some((c, s)) = best_threshold(obs.iter().map(|o| (o.level, o.thr))) {
-        let lv: Vec<(u64, u64, u64)> = (1..=c + 64)
-            .map(|l| {
-                let (n, t) = obs
-                    .iter()
-                    .filter(|o| o.level == l)
-                    .fold((0u64, 0u64), |a, o| (a.0 + 1, a.1 + u64::from(o.thr)));
-                (u64::from(l), n - t, t)
-            })
-            .collect();
-        let c2 = super::capacity::nudge_past_clean_levels(&lv, u64::from(c)) as u32;
-        let s = if c2 == c {
-            s
-        } else {
-            let mut sp = Split::default();
-            for o in obs {
-                if o.level > c2 {
-                    sp.n1 += 1;
-                    sp.k1 += u64::from(o.thr);
-                } else {
-                    sp.n0 += 1;
-                    sp.k0 += u64::from(o.thr);
-                }
-            }
-            sp
-        };
-        let c = c2;
+    let lv = level_table(obs.iter().map(|o| (o.level, o.thr)));
+    if let Some((_, c, s)) = inflight_ceiling(&lv) {
+        let c = c as u32;
         let lo_share = s.k0 as f64 / s.n0.max(1) as f64;
         let hi_share = s.k1 as f64 / s.n1.max(1) as f64;
         step = Some((c, s.ll(), lo_share, hi_share));
@@ -1957,7 +2061,7 @@ pub(crate) mod tests {
         let rows = [&big, &next];
         let iv: Vec<_> = rows.iter().map(|q| server_interval(q)).collect();
         assert_eq!(
-            arrival_levels(&rows, &iv, &[], Burst::for_lag(None)),
+            arrival_levels(&rows, &iv, &[], Burst::for_lag(None)).levels,
             [1, 2],
             "the second arrives while the first's body streams"
         );
@@ -1997,8 +2101,8 @@ pub(crate) mod tests {
         rows[0].status = 503;
         let refs: Vec<&ReqRow> = rows.iter().collect();
         let iv: Vec<_> = refs.iter().map(|q| server_interval(q)).collect();
-        let idle = arrival_levels(&refs, &iv, &[], Burst::for_lag(None));
-        let lagged = arrival_levels(&refs, &iv, &[], Burst::for_lag(Some(1_000.0)));
+        let idle = arrival_levels(&refs, &iv, &[], Burst::for_lag(None)).levels;
+        let lagged = arrival_levels(&refs, &iv, &[], Burst::for_lag(Some(1_000.0))).levels;
         assert_eq!(idle, [1, 2, 3, 4]);
         assert_eq!(lagged, [4, 1, 2, 3]);
     }
