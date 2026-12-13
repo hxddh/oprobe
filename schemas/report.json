@@ -372,7 +372,7 @@
           "type": "integer"
         },
         "inflight_count": {
-          "description": "In-flight requests the service accepts: the estimate (the likeliest split);\n`lo ≤ inflight_count < hi`.",
+          "description": "In-flight requests the service accepts: the in-flight hypothesis's ceiling (the\nlikeliest split, moved past the clean levels just above it); `lo ≤ inflight_count < hi`.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
