@@ -32,6 +32,18 @@ All notable changes to this project are documented here. The format follows
   keys and moving each row once. A 1.27 M-row run file reads in 0.53 s instead of 1.51 s
   (4 cores).
 
+- **The sidebar makes only the rows in view.** The run history is a virtualized list: 200 runs
+  make the rows that show (under 60 instead of 200), and ↑/↓, Home/End and type-select scroll a
+  run out of view into it. The history is re-read off the UI thread when the store changes on
+  disk, and a list that comes back the same costs the window no work.
+
+- **A run opened again shows at once.** The app keeps the last four runs it opened (2 M rows
+  at most) and shows one again without reading its file, while it is unchanged on disk; only
+  its proves and case are read again; Compare uses the same runs. A key held down in the
+  sidebar selects as it goes and shows the run it rests on (100 ms), without reading every run
+  it passes. Opening a run reads the store's proves once, not twice, and each prove file is
+  parsed once per version.
+
 ### Removed
 
 - **Dead report fields:** `capacity.source` (only ever `this_run`; `tune` and `history` were

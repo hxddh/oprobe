@@ -186,6 +186,22 @@ fn wait_long(app: &mut Headless, sel: &str) {
         .unwrap_or_else(|e| panic!("{sel}: {e}\n{:?}", app.screen().texts()));
 }
 
+/// Wait for the first of `sels` to show (an id selector takes no pattern); its index.
+fn wait_any(app: &mut Headless, sels: &[&str]) -> usize {
+    let until = std::time::Instant::now() + LONG;
+    loop {
+        if let Some(i) = sels.iter().position(|s| has(app, s)) {
+            return i;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "none of {sels:?} showed\n{:?}",
+            app.screen().texts()
+        );
+        app.idle(Duration::from_millis(100)).unwrap();
+    }
+}
+
 /// Choose a language in Settings (opened with its shortcut, closed with Done).
 fn choose(app: &mut Headless, lang: &str) {
     app.press_key("ctrl+,").unwrap();
@@ -1047,11 +1063,16 @@ fn findings_apis_and_the_verb_filter_drill_down() {
     cx.launch(Some(id.clone()));
     let mut app = cx.start();
     choose(&mut app, "English");
-    wait_long(&mut app, "id:finding-throttling");
+    // The throttling lab is a request-rate limit: `rate_limit` when its ceiling fits with
+    // confidence, `throttling` otherwise (how close the run came to it under load).
+    let code = ["throttling", "rate_limit"][wait_any(
+        &mut app,
+        &["id:finding-throttling", "id:finding-rate_limit"],
+    )];
     // A finding's examples open on demand, request by request.
     assert!(!app.shows("id:examples"));
     wait_long(&mut app, "text:/^Show \\d+ examples$/");
-    app.press("id:examples-throttling").unwrap();
+    app.press(&format!("id:examples-{code}")).unwrap();
     wait_long(&mut app, "id:examples");
     wait_long(&mut app, "text:Hide examples");
     // An API lists its slowest requests; one of them opens its operation's waterfall.
@@ -1724,11 +1745,12 @@ fn a_trace_reproduces_its_workload_from_operator() {
 }
 
 /// 11.0 speed budget: a store that changed on disk is re-read off the UI thread, and a list
-/// that comes back the same mounts nothing (the sidebar rebuilt a row per run each time).
+/// that comes back the same costs the window no work (10.x rebuilt a row per run each time).
 #[test]
 fn an_unchanged_store_rebuilds_nothing() {
     let cx = Ctx::new();
     let id = cx.seed("memory://");
+    copies(&cx, &id, 19);
     cx.launch(Some(id.clone()));
     let mut app = cx.start();
     choose(&mut app, "English");
@@ -1745,12 +1767,106 @@ fn an_unchanged_store_rebuilds_nothing() {
         .join(format!("{id}.json"));
     std::thread::sleep(Duration::from_millis(20));
     std::fs::write(&side, std::fs::read(&side).unwrap()).unwrap();
-    // The store is looked at every second.
-    std::thread::sleep(Duration::from_millis(2500));
-    app.idle(Duration::from_millis(500)).unwrap();
+    // The store is looked at every second, and read off the app's thread.
+    let until = std::time::Instant::now() + Duration::from_millis(3000);
+    while std::time::Instant::now() < until {
+        app.idle(Duration::from_millis(200)).unwrap();
+    }
     let after = app.work_counts().unwrap();
-    assert!(
-        after.mount_items - before.mount_items < 20,
+    // Nothing at all: a changed run costs a commit (its row's text), an unchanged one none.
+    assert_eq!(
+        (
+            after.commits,
+            after.mount_items,
+            after.layouts,
+            after.text_measures
+        ),
+        (
+            before.commits,
+            before.mount_items,
+            before.layouts,
+            before.text_measures
+        ),
         "{before:?} → {after:?}"
     );
+}
+
+/// 11.0 speed budget: a long history makes only the rows near the viewport (the sidebar made
+/// every run's row), and the keyboard still reaches a run far out of view.
+#[test]
+fn a_long_history_makes_only_the_rows_in_view() {
+    let cx = Ctx::new();
+    let id = cx.seed("memory://");
+    let oldest = copies(&cx, &id, 199)[0].clone();
+    cx.launch(Some(id.clone()));
+    let mut app = cx.start();
+    choose(&mut app, "English");
+    wait_long(&mut app, &format!("id:run-{id}"));
+    let made = app.screen().count("role:option").unwrap();
+    assert!(made < 60, "{made} of 200 rows made");
+    assert!(!has(&app, &format!("id:run-{oldest}")));
+    // End goes to the oldest run, which scrolls into view.
+    app.press(&format!("id:run-{id}")).unwrap();
+    app.press_key("end").unwrap();
+    wait_long(&mut app, &format!("id:run-{oldest}"));
+    assert!(
+        app.screen()
+            .accessibility_state(&format!("id:run-{oldest}"))
+            .unwrap()
+            .selected
+    );
+}
+
+/// `n` older copies of stored run `id` (ids `<day>-000000-0000` up), oldest first: the store
+/// lists runs by id, newest first.
+fn copies(cx: &Ctx, id: &str, n: u32) -> Vec<String> {
+    let runs = cx.dir.path().join("data").join("runs");
+    let side = std::fs::read_to_string(runs.join(format!("{id}.json"))).unwrap();
+    let file = std::fs::read(runs.join(format!("{id}.oprobe"))).unwrap();
+    (0..n)
+        .map(|n| {
+            let other = format!("{}-000000-{n:04x}", &id[..8]);
+            std::fs::write(runs.join(format!("{other}.oprobe")), &file).unwrap();
+            std::fs::write(runs.join(format!("{other}.json")), side.replace(id, &other)).unwrap();
+            other
+        })
+        .collect()
+}
+
+/// 11.0 speed budget: a run opened again, unchanged on disk, is not read again (its model and
+/// rows are kept); only its proves and case are.
+#[test]
+fn a_run_opened_again_is_not_read_again() {
+    let cx = Ctx::new();
+    let a = cx.seed("memory://");
+    let b = cx.seed("memory://");
+    let mut app = cx.start();
+    choose(&mut app, "English");
+    let open = |app: &mut Headless, id: &str| {
+        app.press(&format!("id:run-{id}")).unwrap();
+        wait_long(app, "id:profile");
+        app.idle(Duration::from_millis(300)).unwrap();
+        assert!(!has(app, "id:rows-pending"), "{id} has its rows");
+        assert!(!has(app, "id:notice"), "{id} opens");
+    };
+    wait_long(&mut app, &format!("id:run-{a}"));
+    open(&mut app, &a);
+    open(&mut app, &b);
+    // Run a's file, made unreadable with its length and modification time kept: only a read
+    // of it would notice.
+    let path = cx
+        .dir
+        .path()
+        .join("data")
+        .join("runs")
+        .join(format!("{a}.oprobe"));
+    let meta = std::fs::metadata(&path).unwrap();
+    std::fs::write(&path, vec![0u8; meta.len() as usize]).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(meta.modified().unwrap())
+        .unwrap();
+    open(&mut app, &a);
 }

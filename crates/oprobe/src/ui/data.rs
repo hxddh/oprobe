@@ -356,6 +356,14 @@ pub fn range_of(run: &Run, t0: f64, t1: f64) -> RangeModel {
 
 /// A stored run, ready to show (`App::show`).
 pub fn profile(app: &App, id: &str) -> Result<ProfileModel> {
+    let mut m = profile_rows(app, id)?;
+    with_proves_and_case(app, id, &mut m);
+    Ok(m)
+}
+
+/// A stored run and its rows, without its proves and case ([`proves_and_case`]): what the app
+/// reads second, after the report, and keeps for the next time the run is opened.
+pub fn profile_rows(app: &App, id: &str) -> Result<ProfileModel> {
     let p = app.show(RunRef::from(id))?;
     let run = match p.full {
         Some(run) => *run,
@@ -365,9 +373,7 @@ pub fn profile(app: &App, id: &str) -> Result<ProfileModel> {
             reqs: Vec::new(),
         },
     };
-    let mut m = of_rows(Arc::new(run), true);
-    with_proves_and_case(app, id, &mut m);
-    Ok(m)
+    Ok(of_rows(Arc::new(run), true))
 }
 
 /// The model of stored run `id` from its report alone, without decoding its rows: what the app
@@ -384,13 +390,27 @@ pub fn profile_report(app: &App, id: &str) -> Result<ProfileModel> {
 }
 
 fn with_proves_and_case(app: &App, id: &str, m: &mut ProfileModel) {
-    if let Ok(docs) = app.store().proves() {
-        m.proves = view::proves_of_run(docs, &m.id)
+    let (proves, case) = proves_and_case(app, id, &m.id);
+    if let Some(proves) = proves {
+        m.proves = proves;
+    }
+    m.case = case;
+}
+
+/// The stored proves of run `run_id` (`None`: the store's proves did not read) and the case of
+/// run `id`: what changes of a run after it was stored.
+pub fn proves_and_case(
+    app: &App,
+    id: &str,
+    run_id: &str,
+) -> (Option<Vec<super::jobs::Proved>>, Option<crate::app::Case>) {
+    let proves = app.store().proves().ok().map(|docs| {
+        view::proves_of_run(docs, run_id)
             .into_iter()
             .map(|p| super::jobs::Proved::from_output(p.clone()).with_tails(app, &p))
-            .collect();
-    }
-    m.case = app.case(&RunRef::from(id)).ok().flatten();
+            .collect()
+    });
+    (proves, app.case(&RunRef::from(id)).ok().flatten())
 }
 
 /// A `.prove.json` whose run is not in the local store (a prove shared by a teammate), shown

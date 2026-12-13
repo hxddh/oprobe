@@ -238,7 +238,24 @@ pub struct Store {
     load_seq: Stored<u64>,
     /// The latest run-history read ([`Store::refresh`]).
     refresh_seq: Stored<u64>,
+    /// The runs opened last, with their rows, newest first ([`Store::cached_model`]).
+    models: Stored<Vec<Cached>>,
 }
+
+/// A run opened before: its model (rows included) and its file's look when it was read.
+struct Cached {
+    id: String,
+    print: FilePrint,
+    model: Rc<data::ProfileModel>,
+}
+
+/// At most this many runs are kept opened, and at most this many rows (operations and
+/// requests) in all: a 637k-operation run is about 1.3 M rows.
+const CACHED_RUNS: usize = 4;
+
+/// How long the keyboard rests on a run before it is shown ([`Store::move_cursor`]).
+const SETTLE: Duration = Duration::from_millis(100);
+const CACHED_ROWS: u64 = 2_000_000;
 
 /// The store of the running app.
 pub fn store() -> Store {
@@ -339,6 +356,7 @@ impl Store {
             stop_grace: stored(l.stop_grace.unwrap_or(crate::app::STOP_GRACE)),
             load_seq: stored(0),
             refresh_seq: stored(0),
+            models: stored(Vec::new()),
         };
         s.store_print.replace(Some(s.store_print_now()));
         // Read at once: the newest run is selected from it next, and the sidebar shows it
@@ -860,6 +878,11 @@ impl Store {
     /// Change the selection as a press on run `id` with `how` does, then show it: one run in
     /// Profile or Operator, two or more in Compare.
     pub fn select(&self, id: &str, how: Select) {
+        self.select_with(id, how, false);
+    }
+
+    /// [`Self::select`]; `settle`: from the keyboard, shown once it rests.
+    fn select_with(&self, id: &str, how: Select, settle: bool) {
         let before = self.selection.get_untracked();
         let ids: Vec<String> = untracked(|| self.ordered())
             .into_iter()
@@ -901,7 +924,27 @@ impl Store {
         if next == before {
             return;
         }
-        self.show_selection(next);
+        if settle {
+            self.show_selection_settled(next);
+        } else {
+            self.show_selection(next);
+        }
+    }
+
+    /// Select `ids` at once, and show them once the keyboard has rested for [`SETTLE`]: a key
+    /// held down walks the list without reading every run it passes.
+    fn show_selection_settled(&self, ids: Vec<String>) {
+        self.selection.set(ids.clone());
+        // Drops what is loading for the selection before (its result is no longer wanted).
+        let seq = self.next_load_seq();
+        let s = *self;
+        self.root.run(|| {
+            set_timeout(SETTLE, move || {
+                if s.load_seq.with(|g| *g) == seq {
+                    s.show_selection(ids);
+                }
+            });
+        });
     }
 
     /// Move the keyboard's place in the sidebar (`extend`: Shift held, the range from the
@@ -928,7 +971,7 @@ impl Store {
             (Move::Next, None) => 0,
         };
         let how = if extend { Select::Extend } else { Select::Only };
-        self.select(&ids[i].clone(), how);
+        self.select_with(&ids[i].clone(), how, true);
     }
 
     /// Type-select: the next run (after the keyboard's place) whose short id, operator or
@@ -965,7 +1008,7 @@ impl Store {
                 .any(|t| t.to_lowercase().starts_with(&typed))
         });
         if let Some(r) = hit {
-            self.select(&r.id.clone(), Select::Only);
+            self.select_with(&r.id.clone(), Select::Only, true);
         }
     }
 
@@ -1005,6 +1048,30 @@ impl Store {
         let seq = self.next_load_seq();
         let (app, id, s) = (self.app(), id.to_owned(), *self);
         self.loading.set(true);
+        // Opened before and unchanged on disk: its rows are not read again, only what changes
+        // of a stored run (its proves and case).
+        if let Some(model) = self.cached_model(&id) {
+            self.root.run(|| {
+                spawn(async move {
+                    let run_id = model.id.clone();
+                    let fresh =
+                        jobs::off_thread(move || data::proves_and_case(&app, &id, &run_id)).await;
+                    if s.load_seq.with(|g| *g) != seq {
+                        return;
+                    }
+                    let mut m = (*model).clone();
+                    if let Some((proves, case)) = fresh {
+                        if let Some(proves) = proves {
+                            m.proves = proves;
+                        }
+                        m.case = case;
+                    }
+                    s.loading.set(false);
+                    s.show_run(m, preferred_prove);
+                })
+            });
+            return;
+        }
         self.root.run(|| {
             spawn(async move {
                 // The report first: it paints at once, and the rows fill in behind.
@@ -1020,21 +1087,43 @@ impl Store {
                 if let Some(Ok(m)) = first {
                     s.show_run(m, preferred_prove.clone());
                 }
-                let res = jobs::off_thread(move || {
-                    data::profile(&app, &id).map_err(|e| format!("{e:#}"))
+                // Its file's look before its rows are read: a run rewritten meanwhile is not
+                // kept under the old look.
+                let print = file_print(&s.run_file(&id));
+                let shown = s.current.with_untracked(|c| {
+                    c.as_ref()
+                        .filter(|_| painted)
+                        .map(|m| (m.proves.clone(), m.case.clone()))
+                });
+                let read_case = shown.is_none();
+                let res = jobs::off_thread({
+                    let id = id.clone();
+                    move || {
+                        // The proves and case the report's model read already.
+                        let mut m = data::profile_rows(&app, &id)?;
+                        if read_case {
+                            let (proves, case) = data::proves_and_case(&app, &id, &m.id);
+                            m.proves = proves.unwrap_or_default();
+                            m.case = case;
+                        }
+                        anyhow::Ok(m)
+                    }
                 })
-                .await;
+                .await
+                .map(|r| r.map_err(|e| format!("{e:#}")));
                 if s.load_seq.with(|g| *g) != seq {
                     return;
                 }
                 s.loading.set(false);
+                if let (Some(Ok(m)), Some(print)) = (&res, print) {
+                    s.keep_model(&id, print, m);
+                }
                 match res {
                     // The rows of the run already shown: the same choices, now with its rows.
-                    Some(Ok(mut m)) if painted => {
-                        if let Some(p) = preferred_prove
-                            && !m.proves.iter().any(|x| x.prove_id == p.prove_id)
-                        {
-                            m.proves.insert(0, p);
+                    Some(Ok(mut m)) if !read_case => {
+                        if let Some((proves, case)) = shown {
+                            m.proves = proves;
+                            m.case = case;
                         }
                         s.current.set(Some(Rc::new(m)));
                     }
@@ -1044,6 +1133,46 @@ impl Store {
                 }
             })
         });
+    }
+
+    /// The model of run `id` as it was last opened, when its file has not changed since.
+    fn cached_model(&self, id: &str) -> Option<Rc<data::ProfileModel>> {
+        let print = file_print(&self.run_file(id))?;
+        self.models.with(|c| {
+            c.iter()
+                .find(|c| c.id == id && c.print == print)
+                .map(|c| c.model.clone())
+        })
+    }
+
+    /// Keep the model of run `id` (its file's look `print`) for the next time it is opened,
+    /// newest first, dropping the oldest beyond [`CACHED_RUNS`] runs or [`CACHED_ROWS`] rows.
+    fn keep_model(&self, id: &str, print: FilePrint, m: &data::ProfileModel) {
+        let mut c = self.models.with(|c| {
+            c.iter()
+                .filter(|c| c.id != id)
+                .map(|c| Cached {
+                    id: c.id.clone(),
+                    print: c.print,
+                    model: c.model.clone(),
+                })
+                .collect::<Vec<_>>()
+        });
+        c.insert(
+            0,
+            Cached {
+                id: id.to_owned(),
+                print,
+                model: Rc::new(m.clone()),
+            },
+        );
+        let mut rows = 0;
+        c.retain(|c| {
+            rows += c.model.ops_count + c.model.requests_count;
+            rows <= CACHED_ROWS
+        });
+        c.truncate(CACHED_RUNS);
+        self.models.replace(c);
     }
 
     /// Show the model of a newly selected run, with the prove and objective it starts with.
@@ -1555,14 +1684,42 @@ impl Store {
         let seq = self.next_load_seq();
         let (app, s) = (self.app(), *self);
         self.loading.set(true);
+        // Each run as it was last opened, when unchanged on disk; the look of the others' files
+        // before they are read (to keep them under).
+        let runs: Vec<(String, Option<ProfileModel>, Option<FilePrint>)> = ids
+            .into_iter()
+            .map(|id| {
+                let cached = self.cached_model(&id).map(|m| (*m).clone());
+                let print = file_print(&self.run_file(&id));
+                (id, cached, print)
+            })
+            .collect();
         self.root.run(|| {
             spawn(async move {
-                // Each run reads on a thread of its own (10.x read them one after another).
+                // Each run reads on a thread of its own (10.x read them one after another); a
+                // kept one reads its proves and case again only.
                 let res = jobs::off_thread(move || {
                     std::thread::scope(|sc| {
-                        let loads: Vec<_> = ids
-                            .iter()
-                            .map(|id| sc.spawn(|| data::profile(&app, id)))
+                        let loads: Vec<_> = runs
+                            .into_iter()
+                            .map(|(id, cached, print)| {
+                                let app = &app;
+                                sc.spawn(move || {
+                                    let (m, read) = match cached {
+                                        Some(mut m) => {
+                                            let (proves, case) =
+                                                data::proves_and_case(app, &id, &m.id.clone());
+                                            if let Some(proves) = proves {
+                                                m.proves = proves;
+                                            }
+                                            m.case = case;
+                                            (m, false)
+                                        }
+                                        None => (data::profile(app, &id)?, true),
+                                    };
+                                    anyhow::Ok((id, m, print.filter(|_| read)))
+                                })
+                            })
                             .collect();
                         loads
                             .into_iter()
@@ -1576,6 +1733,19 @@ impl Store {
                     return;
                 }
                 s.loading.set(false);
+                let res = res.map(|r| {
+                    r.map(|loaded| {
+                        loaded
+                            .into_iter()
+                            .map(|(id, m, print)| {
+                                if let Some(print) = print {
+                                    s.keep_model(&id, print, &m);
+                                }
+                                m
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                });
                 match res {
                     Some(Ok(mut ms)) => {
                         // By time, oldest first, whatever the selection's order: the first is
@@ -2067,6 +2237,15 @@ fn percent_decode(p: &str) -> String {
     } else {
         s
     }
+}
+
+/// A file's modification time and length.
+type FilePrint = (std::time::SystemTime, u64);
+
+/// A file's modification time and length (`None`: it is not there).
+fn file_print(path: &std::path::Path) -> Option<FilePrint> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.modified().ok()?, m.len()))
 }
 
 #[cfg(test)]

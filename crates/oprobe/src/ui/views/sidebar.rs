@@ -9,10 +9,12 @@
 //! with its progress.
 
 use nsh_base::{HandleEdge, resize_handle, theme};
-use nsh_core::element::os;
+use nsh_core::element::{ListLayout, ViewableItems, os};
+use nsh_core::geometry::Percentage;
 use nsh_core::keymap::When;
 use nsh_core::platform::Os;
 use nsh_core::prelude::*;
+use nsh_core::{ListViewport, Viewability};
 
 use super::shell::{bar_h, fill};
 use crate::ui::data::RunRow;
@@ -250,36 +252,120 @@ fn live(s: Store) -> impl IntoElement {
     })
 }
 
-/// The runs grouped under their operator, newest group first.
+/// One row of the sidebar's list: an operator's heading, or a run (its place among the runs).
+#[derive(Clone, PartialEq)]
+enum Item {
+    Group(String),
+    Run(RunRow, usize),
+}
+
+impl Item {
+    fn key(&self) -> (&str, bool) {
+        match self {
+            Item::Group(op) => (op, false),
+            Item::Run(r, _) => (&r.id, true),
+        }
+    }
+}
+
+/// The runs grouped under their operator, newest group first: a virtualized list, so only the
+/// rows near the viewport are made however long the history is. The cursor's row is brought
+/// into view, once, when it is not wholly there.
 fn list(s: Store, list_ref: ElementRef, focused: Signal<bool>) -> impl IntoElement {
-    dynamic(move || {
+    let items = computed(move || {
         let runs = s.runs.get();
-        untracked(|| {
-            if runs.is_empty() {
-                return empty_state(s).into_element();
+        let mut groups: Vec<(String, Vec<RunRow>)> = Vec::new();
+        for r in crate::ui::data::sidebar_order(&runs) {
+            match groups.iter_mut().find(|g| g.0 == r.operator) {
+                Some(g) => g.1.push(r),
+                None => groups.push((r.operator.clone(), vec![r])),
             }
-            let mut groups: Vec<(String, Vec<RunRow>)> = Vec::new();
-            for r in crate::ui::data::sidebar_order(&runs) {
-                match groups.iter_mut().find(|g| g.0 == r.operator) {
-                    Some(g) => g.1.push(r),
-                    None => groups.push((r.operator.clone(), vec![r])),
+        }
+        let mut items = Vec::with_capacity(runs.len() + groups.len());
+        let mut n = 0;
+        for (op, rows) in groups {
+            items.push(Item::Group(op));
+            for r in rows {
+                n += 1;
+                items.push(Item::Run(r, n));
+            }
+        }
+        std::rc::Rc::new(items)
+    });
+    let rows = element_ref();
+    let visible = stored(None::<(usize, usize)>);
+    let pending = stored(None::<usize>);
+    let scroll_to = move |at: usize, (first, last): (usize, usize)| {
+        if !(first..=last).contains(&at) {
+            let to = if at < first { 0.0 } else { 1.0 };
+            rows.scroll_to_index(at as u32, Percentage(to), px(0.0), false);
+        }
+    };
+    effect(move || {
+        let Some(id) = s.cursor.get() else { return };
+        let at = items.with(|v| {
+            v.iter()
+                .position(|i| matches!(i, Item::Run(r, _) if r.id == id))
+        });
+        untracked(|| {
+            if let Some(at) = at {
+                match visible.with(|v| *v) {
+                    Some(v) => scroll_to(at, v),
+                    None => {
+                        pending.replace(Some(at));
+                    }
                 }
             }
-            let total = runs.len();
-            let mut n = 0;
-            view()
-                .children(groups.into_iter().map(|(op, rows)| {
-                    view().child(group_header(op)).children(
-                        rows.into_iter()
-                            .map(|r| {
-                                n += 1;
-                                row(s, r, n, total, list_ref, focused)
-                            })
-                            .collect::<Vec<_>>(),
-                    )
-                }))
-                .into_element()
+        });
+    });
+    let empty = computed(move || s.runs.with(|r| r.is_empty()));
+    dynamic(move || {
+        if empty.get() {
+            return untracked(|| empty_state(s).into_element());
+        }
+        nsh_core::element::list(
+            move || items.with(|v| v.len()),
+            move |at| {
+                dynamic(move || {
+                    let i = at.index();
+                    let (item, total) = items.with(|v| {
+                        let total = v.iter().filter(|i| matches!(i, Item::Run(..))).count();
+                        (v.get(i).cloned(), total)
+                    });
+                    untracked(|| match item {
+                        Some(Item::Group(op)) => group_header(op).into_element(),
+                        Some(Item::Run(r, n)) => {
+                            row(s, r, n, total, list_ref, focused).into_element()
+                        }
+                        None => view().into_element(),
+                    })
+                })
+            },
+        )
+        .key_at(move |i| {
+            items.with(|v| {
+                v.get(i).map(|i| {
+                    let (k, run) = i.key();
+                    (k.to_owned(), run)
+                })
+            })
         })
+        .viewport(ListViewport::Parent)
+        .estimated_item_size(px(if kit::in_terminal() { 16.0 } else { 40.0 }))
+        .viewability(Viewability {
+            item_visible_threshold: Some(Percentage(0.995)),
+            ..Viewability::default()
+        })
+        .on_viewable_items_change(move |v: &ViewableItems| {
+            visible.replace(v.viewable);
+            if let Some(v) = v.viewable
+                && let Some(at) = pending.replace(None)
+            {
+                scroll_to(at, v);
+            }
+        })
+        .element_ref(&rows)
+        .into_element()
     })
 }
 
@@ -312,13 +398,7 @@ fn row(
     focused: Signal<bool>,
 ) -> View {
     let id = r.id.clone();
-    let (sel_id, ctx_id, menu_id, cur_id) = (id.clone(), id.clone(), id.clone(), id.clone());
-    let row_ref = element_ref();
-    effect(move || {
-        if s.cursor.get().as_deref() == Some(cur_id.as_str()) {
-            row_ref.reveal(nsh_core::RevealOptions::default());
-        }
-    });
+    let (sel_id, ctx_id, menu_id) = (id.clone(), id.clone(), id.clone());
     let a11y = format!("{} ({n}/{total})", fill("runs.open", &[&id]));
     let selected = computed(move || s.selection.with(|v| v.contains(&sel_id)));
     let marked = computed(move || {
@@ -353,7 +433,6 @@ fn row(
             ..Default::default()
         })
         .test_id(&format!("run-{}", r.id))
-        .element_ref(&row_ref)
         .flex_row()
         .items_center()
         .gap(px(8.0))
