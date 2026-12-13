@@ -156,7 +156,8 @@ impl SelfProbe {
             }
             _ => None,
         };
-        let lag_p99_ms = (!lag.is_empty()).then(|| lag.value_at_quantile(0.99) as f64 / 1000.0);
+        let lag_p99_ms = (!lag.is_empty())
+            .then(|| crate::trace::quantile::of_histogram(&lag, 0.99) as f64 / 1000.0);
         let current = current_rss_bytes();
         let peak = peak_rss_bytes()
             .into_iter()
