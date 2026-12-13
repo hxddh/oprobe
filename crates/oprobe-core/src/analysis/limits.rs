@@ -1437,6 +1437,45 @@ pub(crate) fn ttfb_growth(reqs: &[ReqRow], window: (i64, i64)) -> Option<TtfbGro
     })
 }
 
+/// The typical time to first byte at each level of requests in flight, over the requests that
+/// started in `[from_us, to_us)` and the levels the queueing fit reads (`observations`), so a
+/// chart of it shows what the fit saw: `(level, requests, ms)`, ascending. Typical is the
+/// geometric mean with the mix of APIs taken out, as the fit does (each request's distance in
+/// `ln` from its API's mean, around the mean of all). Answered, unthrottled requests only.
+pub(crate) fn ttfb_by_level(reqs: &[ReqRow], window: (i64, i64)) -> Vec<(u32, u64, f64)> {
+    let rows: Vec<&ReqRow> = reqs
+        .iter()
+        .filter(|q| q.t_us >= window.0 && q.t_us < window.1)
+        .collect();
+    let (obs, _, _) = observations(&rows, &[], &[], Burst::for_lag(None));
+    let pts: Vec<(u32, u32, f64)> = obs
+        .iter()
+        .filter(|o| o.ok && !o.thr && o.ttfb_us > 0)
+        .map(|o| (o.api, o.level, (o.ttfb_us as f64 / 1000.0).ln()))
+        .collect();
+    if pts.is_empty() {
+        return Vec::new();
+    }
+    let mut api: HashMap<u32, (f64, f64)> = HashMap::new();
+    for p in &pts {
+        let e = api.entry(p.0).or_default();
+        e.0 += 1.0;
+        e.1 += p.2;
+    }
+    let all = pts.iter().map(|p| p.2).sum::<f64>() / pts.len() as f64;
+    let mut levels: std::collections::BTreeMap<u32, (u64, f64)> = Default::default();
+    for p in &pts {
+        let (n, sum) = api[&p.0];
+        let e = levels.entry(p.1).or_default();
+        e.0 += 1;
+        e.1 += p.2 - sum / n;
+    }
+    levels
+        .into_iter()
+        .map(|(l, (n, dev))| (l, n, (all + dev / n as f64).exp()))
+        .collect()
+}
+
 /// When `o` moved its body in direction `dir` (µs), and how many bytes.
 fn stream(dir: Direction, o: &Obs) -> ((i64, i64), u64) {
     match dir {
@@ -1871,6 +1910,20 @@ pub(crate) mod tests {
         r.op_id = op_id;
         r.status = status;
         r
+    }
+
+    /// C2: the queueing chart reads the levels the fit reads: time to first byte rising past
+    /// four served at once.
+    #[test]
+    fn the_ttfb_by_level_is_what_the_queueing_fit_reads() {
+        let (reqs, _) = queueing_bursts(|_| 8);
+        let levels = ttfb_by_level(&reqs, (i64::MIN, i64::MAX));
+        assert!(levels.len() >= 6, "{levels:?}");
+        assert!(levels.windows(2).all(|w| w[0].0 < w[1].0));
+        let at = |l: u32| levels.iter().find(|x| x.0 == l).map_or(0.0, |x| x.2);
+        assert!((at(1) - 10.0).abs() < 1.5, "{levels:?}");
+        assert!(at(8) > at(4) * 1.5, "{levels:?}");
+        assert_eq!(levels.iter().map(|x| x.1).sum::<u64>(), 300 * 8);
     }
 
     /// 9.8 A3: a request issued before the window that reached the server after the window's

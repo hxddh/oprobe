@@ -674,32 +674,14 @@ impl ProveOutput {
                 }
             );
         }
-        let sec: Vec<String> = self
-            .secondary
-            .iter()
-            .map(|s| {
-                let label = Self::metric_label(&s.metric);
-                if s.metric.ends_with("_ratio") {
-                    format!(
-                        "{label} {:.2} % → {:.2} %",
-                        s.baseline * 100.0,
-                        s.candidate * 100.0
-                    )
-                } else {
-                    format!(
-                        "{label} {} % [{}, {}]",
-                        pct(s.change.estimate),
-                        pct(s.change.low),
-                        pct(s.change.high)
-                    )
-                }
-            })
-            .collect();
-        if !sec.is_empty() {
-            o += &dim(&format!(
-                "secondary (not decisive; 95 % intervals): {}\n",
-                sec.join(" · ")
-            ));
+        // C1: the forest, one row per metric (the objective decisive, the others not).
+        if let Some(f) = crate::report::charts::Forest::of(self).filter(|f| f.rows.len() > 1) {
+            o += &dim(
+                "change by metric (95 % intervals; ┊ no change, ░ noise; only the objective decides):\n",
+            );
+            for row in f.text_rows(|m| Self::metric_label(m).to_owned(), 32) {
+                o += &dim(&format!("  {row}\n"));
+            }
         }
         for n in &self.notes {
             o += &dim(&format!("note: {n}\n"));
@@ -4965,6 +4947,25 @@ mod tests {
         assert!(detail.starts_with(lead), "{detail}");
         assert!(detail.contains("95 % interval [-81.0, -68.0]"), "{detail}");
         assert!(detail.contains("a note of the method"), "{detail}");
+        // C1: a forest row per metric, the objective first, each `├──●──┤` on one axis.
+        let forest: Vec<&str> = detail
+            .lines()
+            .skip_while(|l| !l.contains("95 % intervals"))
+            .skip(1)
+            .take(2)
+            .collect();
+        assert!(
+            forest[0].contains("p99 (objective)") && forest[0].contains('●'),
+            "{detail}"
+        );
+        assert!(forest[1].contains("goodput") && forest[1].contains("[-6.0 %, +1.0 %]"));
+        // No change is ruled beside an interval that excludes it (on this axis the goodput's
+        // interval is three columns wide: its ends cover zero).
+        assert!(forest[0].contains('┊'), "p99 moved: {detail}");
+        assert!(
+            forest[1].contains('├') && forest[1].contains('┤'),
+            "{detail}"
+        );
 
         // A trade-off names its cost; a worse or inconclusive change keeps the operator.
         o.verdict = ProveVerdict::TradeOff;

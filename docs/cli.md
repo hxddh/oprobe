@@ -113,8 +113,8 @@ operator and the changed one run interleaved until a sequential test decides on 
 the budget ends. One sentence leads, in plain words: the change, the objective from A to B, the
 other metric and how sure ("Set `layers.concurrent_limit.http = 8`: p99 ≥ 252ms → 64.0ms, goodput
 unchanged, high confidence."), or why the operator stays as it is. `--detail` adds the statistics
-after it: the verdict with its 95 % interval, the pairs and the noise, the sizing, the secondary
-metrics and every note (`oprobe show PROVE_ID` prints them too). Then, when the change is proven
+after it: the verdict with its 95 % interval, the pairs and the noise, the sizing, every metric's
+change as a forest row (`├──●──┤` over its interval, `┊` no change, `░` the noise) and every note (`oprobe show PROVE_ID` prints them too). Then, when the change is proven
 (`improved`, `trade_off`), the layer diff (Rust and TOML); otherwise `change not proven: …` and no
 code to paste (the JSON keeps the diff). For agents, the JSON carries the lead as `lead` and the
 change typed as `settings` (`[{"path": "layers.concurrent_limit.http", "value": 8}]`: numbers
@@ -180,9 +180,9 @@ paired log ratios of the objective (B over A, pair by pair):
   pairs therefore needs clearer evidence at its early looks. `pairs_max_count` in the result is
   that plan.
 
-Shares, such as throttled requests, are compared with Newcombe's interval; the secondary
-metrics' intervals are plain 95 % intervals on each metric's own trial-to-trial spread, shown
-and never decisive. Besides the other latency metric, the throttled share and the error share,
+Shares, such as throttled requests, are compared with Newcombe's interval; each other secondary
+metric gets the objective's own sequential test on its pairs (`secondary[].interval`), so its
+row reads like the objective's. They are shown and never decisive. Besides the other latency metric, the throttled share and the error share,
 they show what the change costs: `requests_per_op` (a tail cut or a hedge sends more) and
 `backend_bytes_per_logical_byte` (a cache that fetches whole objects for small ranges moves
 more). After an early stop the estimate overstates the change on average (the

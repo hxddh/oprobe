@@ -40,7 +40,24 @@ pub struct Line {
     pub weak: Vec<bool>,
     /// Drawn dashed in a window (a series close to another: p99.9 beside p99).
     pub dashed: bool,
+    /// Its dash pattern in a window ([`PATTERNS`], 0 solid): one per run of Compare, so runs
+    /// read apart without their colour.
+    pub pattern: usize,
+    /// Dots only: each point's weight, 0–1 (its samples against the most): a dot's area
+    /// grows with it, so a level with five requests does not weigh as much as one with
+    /// thousands. Empty: every dot alike.
+    pub weights: Vec<f64>,
 }
+
+/// The dash patterns of [`Line::pattern`] (points on, off): solid, dashed, dotted, dash-dot,
+/// long dash.
+pub const PATTERNS: [&[f32]; 5] = [
+    &[],
+    &[6.0, 3.0],
+    &[1.5, 2.5],
+    &[8.0, 3.0, 1.5, 3.0],
+    &[14.0, 4.0],
+];
 
 impl Line {
     pub fn step(label: impl Into<String>, token: &'static str, pts: Vec<(f64, f64)>) -> Self {
@@ -52,7 +69,27 @@ impl Line {
             faint: false,
             weak: Vec::new(),
             dashed: false,
+            pattern: 0,
+            weights: Vec::new(),
         }
+    }
+    /// The same dots weighted by sample count (`counts`, scaled to the largest).
+    pub fn weighted(mut self, counts: &[u64]) -> Self {
+        let max = counts.iter().copied().max().unwrap_or(0).max(1) as f64;
+        self.weights = counts.iter().map(|c| *c as f64 / max).collect();
+        self
+    }
+    /// The radius of dot `i`: 2.5 points, or 1.2 to 4 by area for a weighted dot.
+    pub fn dot_radius(&self, i: usize) -> f32 {
+        match self.weights.get(i) {
+            Some(w) => 1.2 + 2.8 * w.clamp(0.0, 1.0).sqrt() as f32,
+            None => 2.5,
+        }
+    }
+    /// The same line drawn in dash pattern `i` ([`PATTERNS`], cycling).
+    pub fn pattern(mut self, i: usize) -> Self {
+        self.pattern = i % PATTERNS.len();
+        self
     }
     /// The same line drawn dashed.
     pub fn dashed(mut self) -> Self {
@@ -69,7 +106,7 @@ impl Line {
         self.weak = weak;
         self
     }
-    fn is_weak(&self, i: usize) -> bool {
+    pub fn is_weak(&self, i: usize) -> bool {
         self.weak.get(i).copied().unwrap_or(false)
     }
     pub fn joined(label: impl Into<String>, token: &'static str, pts: Vec<(f64, f64)>) -> Self {
@@ -98,6 +135,24 @@ pub struct Band {
     /// Each point holds until the next (time buckets), else straight edges.
     pub step: bool,
     pub alpha: f32,
+}
+
+/// A strip along the top of the plot that marks the intervals where something happened
+/// (throttled responses, failures): hatched in a window, a half block on a terminal, its shade
+/// the share of that interval it touched, so a run throttled in every interval still shows
+/// where it was throttled most. It replaces a band over the full height, which hid the series
+/// and became a grid on a terminal.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Strip {
+    pub label: String,
+    pub token: &'static str,
+    /// `(from, to, share 0–1)` along x.
+    pub spans: Vec<(f64, f64, f64)>,
+}
+
+/// A strip's height: a half Cell on a terminal.
+fn strip_h() -> f32 {
+    if kit::in_terminal() { 8.0 } else { 5.0 }
 }
 
 /// A reference rule across the plot.
@@ -214,6 +269,11 @@ pub struct Plot {
     /// value `v` of the left axis reading `v × factor` on the right (throughput on goodput
     /// when every operation moves the same bytes).
     pub y2: Option<(f64, Unit, String)>,
+    /// Strips along the top ([`Strip`]).
+    pub strips: Vec<Strip>,
+    /// The fact the chart shows, for a screen reader (`limit 24 in flight`, `p99 peaks at
+    /// 412 ms at 0:31`): the summary states it after the axes.
+    pub fact: Option<String>,
 }
 
 impl Plot {
@@ -234,6 +294,8 @@ impl Plot {
             rules: Vec::new(),
             notes: Vec::new(),
             y2: None,
+            strips: Vec::new(),
+            fact: None,
         }
     }
 
@@ -262,8 +324,16 @@ impl Plot {
     }
 
     /// What a screen reader says of the chart: `Goodput over 8 s, 1.0k/s–1.1k/s` (a time
-    /// series), else the heading and the range of x.
+    /// series), else the heading and the range of x; then the fact it shows ([`Plot::fact`]).
     pub fn summary(&self, heading: &str) -> String {
+        let axes = self.axes_summary(heading);
+        match &self.fact {
+            Some(f) => format!("{axes}; {f}"),
+            None => axes,
+        }
+    }
+
+    fn axes_summary(&self, heading: &str) -> String {
         let ys: Vec<f64> = self
             .lines
             .iter()
@@ -507,7 +577,37 @@ pub fn paint_plot(plot: &Plot, w: f32, h: f32) -> Painter {
             p = p.close_path().fill();
         }
     }
-    p = p.global_alpha(1.0).restore();
+    p = p.global_alpha(1.0);
+    let bg = paint("background");
+    for (k, s) in plot.strips.iter().enumerate() {
+        let (top, sh) = (y1 + k as f32 * (strip_h() + 1.0), strip_h());
+        let base = paint(s.token);
+        for (a, b, share) in &s.spans {
+            let (l, r) = (sx(*a), sx(*b).max(sx(*a) + 1.0));
+            let mut c = base.mix_oklab(bg, 0.3 + 0.7 * share.clamp(0.0, 1.0) as f32);
+            c.a = 1.0;
+            if term {
+                p = p.fill_color(c).fill_rect(l, top, r - l, sh);
+                continue;
+            }
+            // Hatched: diagonal strokes every 3 points, clipped to the span.
+            p = p
+                .save()
+                .begin_path()
+                .rect(bounds(point(px(l), px(top)), size(px(r - l), px(sh))))
+                .clip()
+                .stroke_color(c)
+                .line_width(1.0)
+                .begin_path();
+            let mut x = l - sh;
+            while x < r {
+                p = p.move_to(x, top + sh).line_to(x + sh, top);
+                x += 3.0;
+            }
+            p = p.stroke().restore();
+        }
+    }
+    p = p.restore();
     p = axes(p, f, w, h, &plot.x, &plot.y, plot.x_fmt.f(), plot.y_fmt.f());
     if let Some((k, unit, _)) = &plot.y2 {
         // The right axis: the left ticks read in the second unit.
@@ -532,10 +632,10 @@ pub fn paint_plot(plot: &Plot, w: f32, h: f32) -> Painter {
         p = p.stroke_color(paint(l.token)).fill_color(paint(l.token));
         match l.mark {
             Mark::Dots => {
-                for (x, y) in &l.pts {
+                for (i, (x, y)) in l.pts.iter().enumerate() {
                     p = p
                         .begin_path()
-                        .arc(sx(*x), sy(*y), 2.5, 0.0, std::f32::consts::TAU)
+                        .arc(sx(*x), sy(*y), l.dot_radius(i), 0.0, std::f32::consts::TAU)
                         .fill();
                 }
             }
@@ -579,11 +679,18 @@ pub fn paint_plot(plot: &Plot, w: f32, h: f32) -> Painter {
                 p = p.global_alpha(1.0).line_dash(&[]);
             }
             Mark::Step | Mark::Line => {
-                let dash = [px(5.0), px(3.0)];
+                let dash: Vec<_> = if l.dashed {
+                    vec![px(5.0), px(3.0)]
+                } else {
+                    PATTERNS[l.pattern % PATTERNS.len()]
+                        .iter()
+                        .map(|v| px(*v))
+                        .collect()
+                };
                 p = p
                     .global_alpha(if l.faint { 0.4 } else { 1.0 })
                     .line_width(if l.faint { 1.0 } else { 1.5 })
-                    .line_dash(if l.dashed && !term { &dash[..] } else { &[] })
+                    .line_dash(if term { &[] } else { &dash[..] })
                     .begin_path();
                 for (i, (x, y)) in l.pts.iter().enumerate() {
                     p = if i == 0 {
@@ -962,6 +1069,7 @@ fn chart_with(
                                 .filter(|b| !b.label.is_empty())
                                 .map(|b| (b.label.clone(), b.token)),
                         )
+                        .chain(p.strips.iter().map(|s| (s.label.clone(), s.token)))
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default()

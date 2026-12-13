@@ -33,6 +33,7 @@ pub fn compare() -> impl IntoElement {
                 page(
                     view()
                         .child(table(&ms))
+                        .child(stage_changes(&ms))
                         .child(overlays(&ms))
                         .child(api_table(&ms)),
                 )
@@ -40,6 +41,87 @@ pub fn compare() -> impl IntoElement {
             }
         })
     })
+}
+
+/// Each run's change by stage against the first (C6), in time per operation: a bar to the
+/// left for less time, to the right for more, all on one scale.
+fn stage_changes(ms: &[Rc<ProfileModel>]) -> Option<View> {
+    use crate::report::charts::stage_changes as changes;
+    let runs: Vec<(String, Vec<crate::report::charts::StageChange>)> = ms[1..]
+        .iter()
+        .map(|m| (m.id.clone(), changes(&ms[0].stage_ms, &m.stage_ms)))
+        .filter(|(_, c)| !c.is_empty())
+        .collect();
+    let max = runs
+        .iter()
+        .flat_map(|(_, c)| c.iter().map(|x| x.change_ms().abs()))
+        .fold(0.0, f64::max);
+    if runs.is_empty() || max <= 0.0 {
+        return None;
+    }
+    let half: f32 = if crate::ui::kit::in_terminal() {
+        96.0
+    } else {
+        120.0
+    };
+    let bar_h = crate::ui::kit::bar_h(8.0);
+    let mut v = section(tr("compare.stage_change")).test_id("compare-stage-change");
+    for (id, c) in runs {
+        let mut block = view()
+            .gap(px(2.0))
+            .role(AccessibilityRole::Image)
+            .label(plots::stage_change_summary(&id, &c))
+            .child(small(id.clone()).number_of_lines(1));
+        for x in c {
+            let d = x.change_ms();
+            let w = ((d.abs() / max) as f32 * half).max(if d == 0.0 { 0.0 } else { 1.0 });
+            let tone = if d < 0.0 { "ok" } else { "warn" };
+            let bar = move || {
+                view()
+                    .w(px(w))
+                    .h(px(bar_h))
+                    .rounded(px(2.0))
+                    .bg(crate::ui::kit::token(tone))
+            };
+            let sign = if d < 0.0 { "−" } else { "+" };
+            block = block.child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        caption(
+                            crate::ui::i18n::tr_dyn(&format!("stage.{}", x.key))
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| x.key.clone()),
+                        )
+                        .w(px(HEAD))
+                        .number_of_lines(1),
+                    )
+                    .child(
+                        view()
+                            .w(px(half))
+                            .flex_row()
+                            .justify_end()
+                            .child((d < 0.0).then(bar)),
+                    )
+                    .child(
+                        view()
+                            .w(px(1.0))
+                            .h(px(bar_h + 4.0))
+                            .bg(move || theme().border),
+                    )
+                    .child(view().w(px(half)).flex_row().child((d > 0.0).then(bar)))
+                    .child(
+                        small(format!("{sign}{}", fmt::dur_ms(d.abs())))
+                            .tabular_nums()
+                            .number_of_lines(1),
+                    ),
+            );
+        }
+        v = v.child(block);
+    }
+    Some(v.child(small(tr("compare.stage_change_note"))))
 }
 
 /// Their goodput, p99 and requests over time and their latency tails, one line per run.

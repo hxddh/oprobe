@@ -6,6 +6,25 @@ All notable changes to this project are documented here. The format follows
 
 ## Unreleased
 
+### Added
+
+- **A prove as a forest plot.** Prove's result shows every metric as a row: its change with a
+  95 % interval, no change ruled and the noise floor shaded, the objective first. The CLI prints
+  the same rows as `├──●──┤`, each on its own sequential interval (`SecondaryMetric.change`).
+- **Every finding shows its evidence.** Queueing: the time to first byte at each in-flight level
+  with the fitted queue. A limit that moved: its change points and each segment's rate, on the
+  evidence and on the timeline's requests and problems charts. A bandwidth cap: the capped
+  direction against the cap. Cold connections: new connections per second with the dial p99.
+  Client-bound: the CPU. Metadata cost and slow multipart: each API's slowest requests by stage.
+  Dots weigh by their requests.
+- **Waterfall detail.** A request's connect stage is split into DNS, TCP, proxy and TLS, and the
+  waterfall has a time axis.
+- **Compare by stage.** Compare draws each run's change per operation by stage as diverging bars.
+- **Did it get what prove promised?** A verified or observed case draws the prove's interval
+  against what the verifying run and production observed.
+- **Whose tail is it?** The whole run's tail plot overlays each verb's tail, and an open-loop
+  run shades where arrivals that never started make the tail a lower bound.
+
 ### Changed
 
 - **Schema `$id`s resolve.** Each is its checked-in file at the version's tag
@@ -47,6 +66,17 @@ All notable changes to this project are documented here. The format follows
   sidebar selects as it goes and shows the run it rests on (100 ms), without reading every run
   it passes. Opening a run reads the store's proves once, not twice, and each prove file is
   parsed once per version.
+
+- **Charts that misled.** Terminal heatmap cells fill at least half a cell and shade by
+  lightness, not transparency. A p99 or p99.9 with too few operations per interval is drawn
+  over merged intervals ("p99 per 2 s") instead of as dots. Throttled and failed intervals are a
+  hatched strip under the plot, not full-height bands. Compare's runs differ by dash pattern
+  too. The palette reads apart under deuteranopia and every series colour is at least 3:1 on
+  its background. Every chart's accessibility summary states its fact (the limit, the p99, the
+  interval), not only its axes.
+- **Throughput against concurrency.** What was served at each in-flight level weighs by the
+  time the run held it, and a numeric sizing sweep is drawn on the value's own axis (the axis
+  of concurrency) instead of in the order tried.
 
 ### Removed
 

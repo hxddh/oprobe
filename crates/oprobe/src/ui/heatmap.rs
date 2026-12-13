@@ -1,6 +1,7 @@
 //! The request heatmap: operations started per time bucket (x) and latency row (y, log), the
-//! count as the cell's opacity, with a colour key from the fewest to the most operations in a
-//! cell. It shares the time cursor and the selected range with the timeline ([`TimeLink`]): a
+//! count as the cell's shade (a lightness ramp from the background to the series colour, opaque,
+//! so a terminal draws a light cell as a light block rather than a sparse wash of dots), with a
+//! colour key from the fewest to the most operations in a cell. It shares the time cursor and the selected range with the timeline ([`TimeLink`]): a
 //! drag across it selects a range, and a click on a cell lists the operations behind it.
 
 use std::rc::Rc;
@@ -59,30 +60,72 @@ fn y_scale(h: &Heat) -> Scale {
     Scale::log(lo, hi.max(lo * 10.0))
 }
 
-/// How far a cell of `n` operations goes from the ground to the series colour when the fullest
-/// cell holds `max` (log scale, from 0.3 so that one operation still shows).
-pub fn cell_ramp(n: u64, max: u64) -> f32 {
+/// A cell's shade for `n` operations when the fullest cell holds `max`, from 0.3 (one
+/// operation: still visible) to 1 (the fullest), on a log scale.
+pub fn cell_alpha(n: u64, max: u64) -> f32 {
     let lmax = (max.max(1) as f32).ln_1p();
     0.3 + 0.7 * ((n as f32).ln_1p() / lmax).min(1.0)
 }
 
-/// The colour of a cell of `n` operations: opaque, its count a lightness (and saturation)
-/// between the `ground` and the series colour `base` (W13, 11.0). A translucent cell is a
-/// sparse wash of dots on a terminal, which a thin row misses.
-pub fn cell_fill(n: u64, max: u64, base: Hsla, ground: Hsla) -> Hsla {
-    let k = cell_ramp(n, max);
-    Hsla {
-        h: base.h,
-        s: ground.s + (base.s - ground.s) * k,
-        l: ground.l + (base.l - ground.l) * k,
-        a: 1.0,
-    }
+/// The colour of a cell of shade `t` ([`cell_alpha`]): the series colour mixed toward the
+/// background in Oklab, opaque. A lightness ramp, not transparency: a terminal draws a fill
+/// under half opacity as a sparse wash of dots, which hid the straggler band (W13).
+fn shade(base: Hsla, bg: Hsla, t: f32) -> Hsla {
+    let mut c = base.mix_oklab(bg, t);
+    c.a = 1.0;
+    c
 }
 
-/// The least a cell is drawn (width, height): half a cell of text on a terminal (a cell is 8
-/// by 16 points there), so a thin row is a half block, not a dot that comes and goes.
-pub fn min_cell(terminal: bool) -> (f32, f32) {
-    if terminal { (4.0, 8.0) } else { (1.0, 1.0) }
+/// The least a cell covers on a terminal: half a Cell (8 × 8 points), which it draws as a
+/// half block.
+const TERM_UNIT: (f32, f32) = (8.0, 8.0);
+
+/// The rectangles a heatmap fills over the plot area `(x0, x1, y0, y1)`: `[x, y, w, h,
+/// shade]`. In a window, one per non-empty cell. On a terminal (`term`), cells are snapped to
+/// a grid of half Cells, each covering at least one, and a half Cell takes the shade of the
+/// busiest cell in it: a column narrower than a Cell, or a row thinner than half of one, still
+/// shows (W13: the straggler band of `lab://demo` drew in the first column only).
+fn heat_rects(h: &Heat, area: (f32, f32, f32, f32), term: bool) -> Vec<[f32; 5]> {
+    let (x, y) = (x_scale(h), y_scale(h));
+    let (x0, x1, y0, y1) = area;
+    let cw = (x1 - x0) * (h.bucket_s / x.max) as f32;
+    let mut out = Vec::new();
+    for (c, col) in h.counts.iter().enumerate() {
+        for (r, n) in col.iter().enumerate() {
+            if *n == 0 {
+                continue;
+            }
+            let lo = h.bounds_ms[r].max(y.min);
+            let hi = h.bounds_ms.get(r + 1).copied().unwrap_or(y.max);
+            let py_lo = y0 - (y.norm(lo) as f32) * (y0 - y1);
+            let py_hi = y0 - (y.norm(hi) as f32) * (y0 - y1);
+            out.push([
+                x0 + c as f32 * cw,
+                py_hi,
+                cw.max(1.0),
+                (py_lo - py_hi).max(1.0),
+                cell_alpha(*n, h.max),
+            ]);
+        }
+    }
+    if !term {
+        return out;
+    }
+    let (uw, uh) = TERM_UNIT;
+    let mut grid: std::collections::BTreeMap<(i32, i32), f32> = Default::default();
+    for [rx, ry, rw, rh, t] in out {
+        let (ca, cb) = ((rx / uw).floor() as i32, ((rx + rw) / uw).ceil() as i32);
+        let (ra, rb) = ((ry / uh).floor() as i32, ((ry + rh) / uh).ceil() as i32);
+        for gx in ca..cb.max(ca + 1) {
+            for gy in ra..rb.max(ra + 1) {
+                let v = grid.entry((gx, gy)).or_insert(0.0);
+                *v = v.max(t);
+            }
+        }
+    }
+    grid.into_iter()
+        .map(|((gx, gy), t)| [gx as f32 * uw, gy as f32 * uh, uw, uh, t])
+        .collect()
 }
 
 fn area(h: &Heat, w: f32, hh: f32) -> (f32, f32, f32, f32) {
@@ -95,31 +138,19 @@ fn paint_heat(h: &Heat, w: f32, hh: f32) -> Painter {
     let y = y_scale(h);
     let f = frame_for(&y, Unit::Ms.f(), hh);
     let (x0, x1, y0, y1) = (f.left, f.x1(w), f.y0(hh), f.top);
-    let base = paint("series-a");
-    let ground = color(theme().background);
-    let (min_w, min_h) = min_cell(kit::in_terminal());
-    let cw = (x1 - x0) * (h.bucket_s / x.max) as f32;
-    let mut p = Painter::new();
-    for (c, col) in h.counts.iter().enumerate() {
-        for (r, n) in col.iter().enumerate() {
-            if *n == 0 {
-                continue;
-            }
-            let lo = h.bounds_ms[r].max(y.min);
-            let hi = h.bounds_ms.get(r + 1).copied().unwrap_or(y.max);
-            let py_lo = y0 - (y.norm(lo) as f32) * (y0 - y1);
-            let py_hi = y0 - (y.norm(hi) as f32) * (y0 - y1);
-            let height = (py_lo - py_hi).max(min_h);
-            p = p.fill_color(cell_fill(*n, h.max, base, ground)).fill_rect(
-                x0 + c as f32 * cw,
-                // A row raised to the least height grows about its middle.
-                (py_hi + py_lo - height) / 2.0,
-                cw.max(min_w),
-                height,
-            );
-        }
+    let (base, bg) = (paint("series-a"), paint("background"));
+    let mut p = Painter::new()
+        .save()
+        .begin_path()
+        .rect(bounds(
+            point(px(x0), px(y1)),
+            size(px(x1 - x0), px(y0 - y1)),
+        ))
+        .clip();
+    for [rx, ry, rw, rh, t] in heat_rects(h, (x0, x1, y0, y1), kit::in_terminal()) {
+        p = p.fill_color(shade(base, bg, t)).fill_rect(rx, ry, rw, rh);
     }
-    axes(p, f, w, hh, &x, &y, Unit::Clock.f(), Unit::Ms.f())
+    axes(p.restore(), f, w, hh, &x, &y, Unit::Clock.f(), Unit::Ms.f())
 }
 
 /// The cell under canvas point `at`.
@@ -209,13 +240,13 @@ fn legend(h: &Heat) -> View {
         .child(
             canvas(move || {
                 let _ = theme();
-                let (base, ground) = (paint("series-a"), color(theme().background));
+                let (base, bg) = (paint("series-a"), paint("background"));
                 let mut p = Painter::new();
                 for i in 0..12 {
                     let n = (lo as f64
                         * ((hi.max(1) as f64 / lo.max(1) as f64).powf(i as f64 / 11.0)))
                     .round() as u64;
-                    p = p.fill_color(cell_fill(n, hi, base, ground)).fill_rect(
+                    p = p.fill_color(shade(base, bg, cell_alpha(n, hi))).fill_rect(
                         i as f32 * 5.0,
                         1.0,
                         5.0,
@@ -421,44 +452,6 @@ pub fn heatmap(
 mod tests {
     use super::*;
 
-    /// W13 (11.0): a cell is opaque, its count a lightness between the ground and the series
-    /// colour. 10.1 drew it translucent, which a terminal draws as a sparse wash of dots that a
-    /// thin row misses: `lab://demo`'s straggler band, the `tail_stragglers` evidence, showed
-    /// in one column only.
-    #[test]
-    fn a_cell_is_opaque_and_its_count_is_a_lightness() {
-        let ground = Hsla {
-            h: 0.0,
-            s: 0.0,
-            l: 1.0,
-            a: 1.0,
-        };
-        let base = Hsla {
-            h: 0.6,
-            s: 0.7,
-            l: 0.45,
-            a: 1.0,
-        };
-        let (one, half, most) = (
-            cell_fill(1, 1000, base, ground),
-            cell_fill(30, 1000, base, ground),
-            cell_fill(1000, 1000, base, ground),
-        );
-        for c in [one, half, most] {
-            assert_eq!(c.a, 1.0, "{c:?}");
-        }
-        assert!(
-            one.l > half.l && half.l > most.l,
-            "{one:?} {half:?} {most:?}"
-        );
-        assert!((most.l - base.l).abs() < 1e-6);
-        // The fewest still stand off the ground.
-        assert!(ground.l - one.l >= 0.15, "{one:?}");
-        // On a terminal a cell is at least half a cell of text, so a thin row is a half block.
-        assert_eq!(min_cell(true), (4.0, 8.0));
-        assert_eq!(min_cell(false), (1.0, 1.0));
-    }
-
     #[test]
     fn a_cell_reads_its_bucket_and_row() {
         let h = Heat {
@@ -469,8 +462,8 @@ mod tests {
             span_s: 2.0,
             fine: false,
         };
-        assert!(cell_ramp(1, 5) < cell_ramp(5, 5));
-        assert!((cell_ramp(5, 5) - 1.0).abs() < 1e-6);
+        assert!(cell_alpha(1, 5) < cell_alpha(5, 5));
+        assert!((cell_alpha(5, 5) - 1.0).abs() < 1e-6);
         let area = (50.0, 390.0, 130.0, 6.0);
         let (x0, x1, y0, y1) = area;
         let y = y_scale(&h);
@@ -486,5 +479,67 @@ mod tests {
         assert_eq!(step_cell(&h, Some((1, 2)), 1, 5), Some((1, 3)));
         assert_eq!(step_cell(&h, Some((1, 2)), -1, -1), Some((0, 1)));
         assert_eq!(cell_at_index(&h, 0, 1).unwrap().count, 3);
+    }
+
+    /// W13: 600 one-second columns across 340 points (half a point each), a busy band at
+    /// 10–20 ms and one straggler a second at 200–500 ms.
+    #[test]
+    fn a_terminal_draws_every_straggler_column_as_at_least_a_half_cell() {
+        let bounds_ms = vec![0.0, 1.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0];
+        let counts: Vec<Vec<u64>> = (0..600)
+            .map(|_| vec![0, 0, 900, 0, 0, 0, 1, 0, 0])
+            .collect();
+        let h = Heat {
+            bucket_s: 1.0,
+            bounds_ms,
+            counts,
+            max: 900,
+            span_s: 600.0,
+            fine: false,
+        };
+        let area = (56.0, 396.0, 144.0, 0.0);
+        let y = y_scale(&h);
+        let py = |ms: f64| area.2 - (y.norm(ms) as f32) * (area.2 - area.3);
+        let (top, bottom) = (py(500.0), py(200.0));
+        let rects = heat_rects(&h, area, true);
+        assert!(
+            rects.iter().all(|r| r[2] >= 8.0 && r[3] >= 8.0),
+            "half cells"
+        );
+        let straggler: Vec<&[f32; 5]> = rects
+            .iter()
+            .filter(|r| r[1] < bottom && r[1] + r[3] > top)
+            .collect();
+        // The band runs the whole width, not one column.
+        let from = straggler.iter().map(|r| r[0]).fold(f32::MAX, f32::min);
+        let to = straggler.iter().map(|r| r[0] + r[2]).fold(0.0, f32::max);
+        assert!(from <= area.0 + 8.0 && to >= area.1 - 8.0, "{from}..{to}");
+        // Light, not missing: the fewest operations' shade.
+        assert!(
+            straggler
+                .iter()
+                .all(|r| (r[4] - cell_alpha(1, 900)).abs() < 1e-6)
+        );
+        // A window keeps one rectangle per cell.
+        assert_eq!(heat_rects(&h, area, false).len(), 1200);
+    }
+
+    #[test]
+    fn a_cell_shade_is_opaque_and_darker_with_more_operations() {
+        let base = Hsla {
+            h: 0.58,
+            s: 0.9,
+            l: 0.43,
+            a: 1.0,
+        };
+        let bg = Hsla {
+            h: 0.0,
+            s: 0.0,
+            l: 1.0,
+            a: 1.0,
+        };
+        let (few, many) = (shade(base, bg, cell_alpha(1, 900)), shade(base, bg, 1.0));
+        assert_eq!((few.a, many.a), (1.0, 1.0));
+        assert!(few.l > many.l, "{few:?} {many:?}");
     }
 }

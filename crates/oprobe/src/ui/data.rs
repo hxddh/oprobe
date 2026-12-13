@@ -111,6 +111,9 @@ pub struct FindingRow {
 pub struct Seg {
     pub stage: &'static str,
     pub us: u64,
+    /// A phase of the stage (`dns`, `tcp`, `proxy`, `tls` of `connect`, C3): drawn in the
+    /// stage's colour, set apart from the phase before it, and named in the readout.
+    pub phase: Option<&'static str>,
 }
 
 /// One request of a waterfall: when it started after the operation, and its stages.
@@ -214,6 +217,9 @@ pub struct ProfileModel {
     pub slowest: Vec<Waterfall>,
     /// The series of the window (every verb).
     pub timeline: view::TimelineView,
+    /// p99 and p99.9 over merged windows where one interval has too few operations for them
+    /// (core's `charts::merged_quantile`, every verb).
+    pub merged: Vec<crate::report::charts::MergedQuantile>,
     /// Which timeline charts carry something of their own (core's `TimelineView::layout`).
     pub layout: view::TimelineLayout,
     /// The limit the run measured, when it found one.
@@ -227,6 +233,17 @@ pub struct ProfileModel {
     pub verbs: Vec<VerbRow>,
     /// The in-flight levels behind a concurrency ceiling (when anything was throttled).
     pub concurrency: Option<view::ConcurrencyView>,
+    /// The evidence of the findings that have no series of the timeline (C2), each computed
+    /// only when a finding of the run needs it: the time to first byte by level with the
+    /// fitted queue, the dials, the capped direction's bytes, each API's slowest requests.
+    pub queueing: Option<crate::report::charts::QueueingView>,
+    pub cold: Option<crate::report::charts::ColdConnectionsView>,
+    pub bandwidth: Option<crate::report::charts::BandwidthView>,
+    pub api_stages: Vec<crate::report::charts::ApiStages>,
+    /// When a time-varying limit moved (C5).
+    pub segments: Option<crate::report::charts::LimitSegments>,
+    /// Each stage's mean time per operation (C6: Compare's change by stage).
+    pub stage_ms: Vec<(String, f64)>,
     pub setup: view::SetupView,
     pub trust: view::TrustView,
     /// The backend's requests by API, busiest first.
@@ -272,6 +289,15 @@ impl ProfileModel {
     pub fn timeline_for(&self, verb: Option<&str>) -> view::TimelineView {
         verb.and_then(|v| view::TimelineView::for_verb(&self.rows.0.report, v))
             .unwrap_or_else(|| self.timeline.clone())
+    }
+
+    /// The quantiles of `t` (the timeline of `verb`) over merged windows: those of every verb
+    /// are kept, a verb's are computed.
+    pub fn merged_for(&self, t: &view::TimelineView) -> Vec<crate::report::charts::MergedQuantile> {
+        if t.verb.is_none() {
+            return self.merged.clone();
+        }
+        merged(t, (!self.rows_pending).then_some(&*self.rows.0))
     }
 
     /// The latency distribution of one verb (`None`, or a verb without rows: every verb).
@@ -446,6 +472,17 @@ fn verb_row(v: view::VerbView) -> VerbRow {
     }
 }
 
+/// p99 and p99.9 of `t` over merged windows (C0), where core finds any.
+fn merged(t: &view::TimelineView, run: Option<&Run>) -> Vec<crate::report::charts::MergedQuantile> {
+    let Some(run) = run else {
+        return Vec::new();
+    };
+    [0.99, 0.999]
+        .into_iter()
+        .filter_map(|q| crate::report::charts::merged_quantile(t, &run.report, Some(run), q))
+        .collect()
+}
+
 /// The model of a run with its trace rows.
 pub fn of_run(run: &Run) -> ProfileModel {
     of_rows(Arc::new(run.clone()), true)
@@ -460,7 +497,27 @@ fn of_rows(rows: Arc<Run>, loaded: bool) -> ProfileModel {
     let time = view::TimeView::of(r, full);
     let timeline = view::TimelineView::of(r);
     let heat = heat_of(view::HeatmapView::of(r, full), &timeline);
+    let merged = merged(&timeline, full);
+    let has = |codes: &[&str]| r.findings.iter().any(|f| codes.contains(&f.code.as_str()));
+    let concurrency = view::ConcurrencyView::of(r, full);
     ProfileModel {
+        merged,
+        queueing: (has(&["throttling"]) && concurrency.is_none())
+            .then(|| full.and_then(crate::report::charts::QueueingView::of))
+            .flatten(),
+        cold: has(&["cold_connections"])
+            .then(|| crate::report::charts::ColdConnectionsView::of(&timeline, run))
+            .flatten(),
+        bandwidth: has(&["bandwidth_cap"])
+            .then(|| crate::report::charts::BandwidthView::of(&timeline, run))
+            .flatten(),
+        api_stages: if has(&["metadata_cost", "slow_multipart"]) {
+            crate::report::charts::stages_by_api(run, 6)
+        } else {
+            Vec::new()
+        },
+        segments: crate::report::charts::LimitSegments::of(r),
+        stage_ms: crate::report::charts::stage_ms_per_op(r, Some(run)),
         id: r.run.id.clone(),
         operator_ref: r.spec.operator_ref.clone(),
         operator_file: crate::operator::resolve::operator_file_path(&r.spec.operator_ref),
@@ -507,7 +564,7 @@ fn of_rows(rows: Arc<Run>, loaded: bool) -> ProfileModel {
         heat,
         cdf: view::LatencyCdf::of(r, full),
         verbs: view::verbs(r).into_iter().map(verb_row).collect(),
-        concurrency: view::ConcurrencyView::of(r, full),
+        concurrency,
         setup: view::SetupView::of(r),
         trust: view::TrustView::of(r),
         apis: view::apis(r),
@@ -583,16 +640,36 @@ fn waterfall_of(w: &view::WaterfallOp) -> Waterfall {
                     // The body waiting for the consumer: client time, not the network's.
                     ("stall", r.stall_us),
                 ];
+                let phases_sum: u64 = r.connect_phases.iter().map(|p| p.1).sum();
                 let mut segs: Vec<Seg> = parts
                     .into_iter()
                     .filter(|(_, us)| *us > 0)
-                    .map(|(stage, us)| Seg { stage, us })
+                    .flat_map(|(stage, us)| {
+                        // C3: connect by its phases, when they are what it was.
+                        if stage == "connect" && phases_sum == us && r.connect_phases.len() > 1 {
+                            r.connect_phases
+                                .iter()
+                                .map(|(p, us)| Seg {
+                                    stage,
+                                    us: *us,
+                                    phase: Some(*p),
+                                })
+                                .collect::<Vec<_>>()
+                        } else {
+                            vec![Seg {
+                                stage,
+                                us,
+                                phase: None,
+                            }]
+                        }
+                    })
                     .collect();
                 let sum: u64 = segs.iter().map(|s| s.us).sum();
                 if r.total_us > sum {
                     segs.push(Seg {
                         stage: "client",
                         us: r.total_us - sum,
+                        phase: None,
                     });
                 }
                 let status = if r.status == 0 {
