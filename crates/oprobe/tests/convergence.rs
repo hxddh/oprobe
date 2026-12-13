@@ -672,6 +672,62 @@ fn a_timeout_shorter_than_the_service_is_named() {
     );
 }
 
+/// An operation timeout shorter than the service: OpenDAL's `TimeoutLayer` bounds a stat by
+/// `layers.timeout.op` (reads, writes and lists by the I/O timeout), so a 15 ms one cuts every
+/// stat of a 20 ms service, and the retries pay their backoff before the stat fails. One stat
+/// in 300 reads keeps the failures under the 1 % a baseline may have, while each failed stat
+/// holds its worker for 0.76 s (four cut attempts, 100 + 200 + 400 ms of backoff): about a
+/// tenth of the goodput. `errors` names `layers.timeout.op`; prove sizes it above the service
+/// and proves it.
+#[test]
+fn an_operation_timeout_shorter_than_the_service_is_raised() {
+    let env = Env::new();
+    let mix = r#"[{"op":"read","weight":300},{"op":"stat","weight":1}]"#;
+    let r = env.run_finding(
+        &[
+            "lab://lossy",
+            "--preset",
+            "small-files",
+            "--objects",
+            "64",
+            "--object-size",
+            "16KiB",
+            "-c",
+            "16",
+            "-d",
+            "3s",
+            "--set",
+            &format!("mix={mix}"),
+            "--set",
+            "layers.retry=on",
+            "--set",
+            "layers.retry.min_delay=100ms",
+            "--set",
+            "layers.timeout.op=15ms",
+        ],
+        "errors",
+    );
+    let f = check_finding(&r, "errors", Some("layers.timeout.op"));
+    let cause = f["cause"].as_str().unwrap();
+    assert!(cause.contains("operation timeout (15ms)"), "{cause}");
+    let p = env.prove(
+        r["run"]["id"].as_str().unwrap(),
+        "errors",
+        &["--trial", "2s"],
+    );
+    let ms = crate::millis(&sized(&p));
+    assert!(ms > 20, "sized {ms} ms: above the service's 20 ms");
+    assert!(
+        p["change"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c.as_str().unwrap().starts_with("layers.timeout.op=")),
+        "{p:#}"
+    );
+    improved(&p);
+}
+
 /// A flaky service (4 % 500, 2 % resets) behind an operator that does not retry, or retries
 /// zero times: the transient failures reach the application. `errors` names the retry
 /// (`layers.retry`, or `layers.retry.max_times`), not "fix credentials, permissions" as 10.0
