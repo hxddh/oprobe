@@ -4,7 +4,25 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## Unreleased
+## v11.0.0 — 2026-12-13
+
+The plan is `docs/design/v11-plan.md`, all of it in one release. 11.0 opens the runs, proves
+and traces of 10.x.
+
+### Upgrading from 10.x
+
+| 10.x | 11.0 |
+|---|---|
+| `oprobe.run/10`, `oprobe.report/10`, `oprobe.prove/10`, `oprobe.trace/10` | `/11` (10.x files still open) |
+| schema `$id` `…/schemas/9/<name>.json` | `…/v11.0.0/schemas/<name>.json` |
+| `--set concurrency=…` (and `duration`, `objects`, `object_size`, `rate`, `seed`, `preset`, `existing`) | the flag (`--concurrency …`) |
+| `--set retries=…`, `tail_cut`, `max_inflight`, `io_concurrency`, `cache`, `endpoint`, … | the operator path (`layers.retry.max_times`, …; the hint names it) |
+| `report.capacity.source`, `capacity.calibration_bias_ratio` | gone |
+| `schemas/events.json`, `oprobe.events` | gone (no command printed events) |
+| oprobe-trace 10.x, versioned with oprobe | oprobe-trace 1.0.0, its own version line |
+| `oprobe_trace::{Summary, ApiStats, VerbStats, RetryLinking, DimensionStats, …}` | reached through `Snapshot`'s fields, not named |
+| `oprobe_trace::EffectiveKnobs`, `Snapshot::effective_knobs` | gone (the report's `effective_write` is unchanged) |
+
 
 ### Added
 
