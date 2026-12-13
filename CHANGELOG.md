@@ -120,10 +120,8 @@ All notable changes to this project are documented here. The format follows
 
 - **Copy.** Percentages have no space before % ("12.3%"); Chinese says 复制 off macOS and 拷贝
   on it, and Operator one way; a hint names only this platform's modifier key; "Running"; the
-  empty Profile no longer names a Runs page that is gone.
-
-- **Traditional Chinese falls back to English.** zh-Hant, zh-TW, zh-HK and zh-MO no longer get the
-  Simplified catalog; the app takes the next language the system prefers, else English.
+  empty Profile no longer names a Runs page that is gone. Chart labels write percentages the
+  same way.
 - **Every lab is documented, and each finds its fault.** `docs/cli.md` and `oprobe lab --help`
   list all 18 scenarios with their faults, default workload and finding (12 were hidden), and an
   unknown scenario's hint names them all. `lab://lossy` now reads 8 × 4 MiB objects whole and

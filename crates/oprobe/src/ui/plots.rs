@@ -1739,9 +1739,9 @@ mod tests {
         assert!(tail(&[("a".into(), &LatencyCdf::default())], None).is_none());
         assert_eq!(Marks::of(&c).p999_ms, 40.0);
         // The axis reads in plain percentages.
-        assert_eq!(crate::ui::chart::tail_share(1e-4), "0.01 %");
-        assert_eq!(crate::ui::chart::tail_share(1.0), "100 %");
-        assert_eq!(crate::ui::chart::tail_share(0.0347), "3.47 %");
+        assert_eq!(crate::ui::chart::tail_share(1e-4), "0.01%");
+        assert_eq!(crate::ui::chart::tail_share(1.0), "100%");
+        assert_eq!(crate::ui::chart::tail_share(0.0347), "3.47%");
     }
 
     #[test]
@@ -1904,7 +1904,7 @@ mod tests {
         assert_eq!(b.pts.last().map(|x| x.0), Some(q.x.max));
         let fact = q.fact.unwrap();
         assert!(
-            fact.contains(&trf("chart.fact_never_started", &[&"3 %"])),
+            fact.contains(&trf("chart.fact_never_started", &[&"3%"])),
             "{fact}"
         );
     }

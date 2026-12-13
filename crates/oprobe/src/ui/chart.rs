@@ -199,20 +199,20 @@ pub enum Unit {
     MibRate,
     /// A share, 0–1, as a percentage.
     Share,
-    /// A signed relative change (`+12.0 %`).
+    /// A signed relative change (`+12.0%`).
     Change,
     /// A whole count (in-flight requests, a pair number).
     Count,
-    /// A small share on a log axis (a tail plot): `100 %`, `1 %`, `0.01 %`, `3.47 %`.
+    /// A small share on a log axis (a tail plot): `100%`, `1%`, `0.01%`, `3.47%`.
     Tail,
 }
 
 /// A share as a percentage with its significant digits and no trailing zeros: `0.0001` →
-/// `0.01 %`, `0.0347` → `3.47 %`, `1` → `100 %`.
+/// `0.01%`, `0.0347` → `3.47%`, `1` → `100%` (no space before %, as the app writes it).
 pub fn tail_share(v: f64) -> String {
     let p = v * 100.0;
     if !p.is_finite() || p <= 0.0 {
-        return "0 %".into();
+        return "0%".into();
     }
     let s = fmt::sig3(p);
     let s = if s.contains('.') {
@@ -220,7 +220,7 @@ pub fn tail_share(v: f64) -> String {
     } else {
         s
     };
-    format!("{s} %")
+    format!("{s}%")
 }
 
 impl Unit {
@@ -231,11 +231,7 @@ impl Unit {
             Unit::Clock => fmt::clock_s,
             Unit::MibRate => |v| format!("{} MiB/s", fmt::sig3(v)),
             Unit::Share => |v| {
-                if v == 0.0 {
-                    "0 %".into()
-                } else {
-                    fmt::ratio(v)
-                }
+                if v == 0.0 { "0%".into() } else { fmt::ratio(v) }
             },
             Unit::Change => fmt::delta,
             Unit::Tail => tail_share,

@@ -2114,8 +2114,8 @@ is the baseline the others are measured against.
 ## Language
 
 The app speaks **简体中文** and **English**. It follows the system locale (a `zh` locale selects
-Simplified Chinese; Traditional Chinese, `zh-Hant`, `zh-TW`, `zh-HK` and `zh-MO`, falls back to the
-next language the system prefers, else English) and a setting in the app overrides it. In Chinese, the headline names the run's findings
+Simplified Chinese, Traditional Chinese locales included: `zh-Hant`, `zh-TW`, `zh-HK` and `zh-MO`
+read the Simplified catalog) and a setting in the app overrides it. In Chinese, the headline names the run's findings
 and each finding says what it means in Chinese before core's cause (whose numbers stay as
 measured). The CLI, the JSON output and the run files are English only.
 

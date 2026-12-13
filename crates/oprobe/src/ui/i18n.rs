@@ -28,14 +28,10 @@ impl Lang {
     pub fn parse(tag: &str) -> Option<Lang> {
         let t = tag.trim().to_ascii_lowercase().replace('_', "-");
         if t.starts_with("zh") {
-            // Traditional Chinese (zh-Hant, and Taiwan's, Hong Kong's and Macau's Chinese
-            // without a script) is not the app's Chinese: the next language the system
-            // prefers, else English, rather than Simplified Chinese (11.0, the owner's call).
-            let parts: Vec<&str> = t.split(['-', '.']).collect();
-            let traditional = !parts.contains(&"hans")
-                && (parts.contains(&"hant")
-                    || parts.iter().any(|p| matches!(*p, "tw" | "hk" | "mo")));
-            (!traditional).then_some(Lang::Zh)
+            // Traditional Chinese too (zh-Hant, zh-TW, zh-HK, zh-MO): the Simplified catalog is
+            // readable and complete, where English is neither the reader's language nor its
+            // script (design v11 §9.5).
+            Some(Lang::Zh)
         } else if t.starts_with("en") {
             Some(Lang::En)
         } else {
@@ -2260,7 +2256,7 @@ mod tests {
         assert_eq!(Lang::parse("zh_CN.UTF-8"), Some(Lang::Zh));
         assert_eq!(Lang::parse("zh-Hans"), Some(Lang::Zh));
         assert_eq!(Lang::parse("en-US"), Some(Lang::En));
-        assert_eq!(Lang::parse("zh-TW"), None);
+        assert_eq!(Lang::parse("zh-TW"), Some(Lang::Zh));
         assert_eq!(Lang::parse("C"), None);
         set(Lang::Zh);
         assert_eq!(trf("runs.history", &[&3]), "历史 · 3 次运行");
@@ -2269,11 +2265,10 @@ mod tests {
         assert_eq!(finding_title("some_new_code"), "some new code");
     }
 
-    /// §5 native 11 (owner's call for 11.0): Traditional Chinese is not the app's Chinese, so
-    /// zh-Hant, zh-TW and zh-HK fall back to the next language the system prefers, else
-    /// English, rather than show Simplified Chinese.
+    /// Design v11 §9.5: Traditional Chinese reads the Simplified catalog (no third catalog),
+    /// not English.
     #[test]
-    fn traditional_chinese_is_not_the_apps_chinese() {
+    fn traditional_chinese_reads_the_simplified_catalog() {
         for t in [
             "zh-Hant",
             "zh-TW",
@@ -2281,10 +2276,6 @@ mod tests {
             "zh-HK",
             "zh-MO",
             "zh-Hant-CN",
-        ] {
-            assert_eq!(Lang::parse(t), None, "{t}");
-        }
-        for t in [
             "zh",
             "zh-CN",
             "zh-Hans",

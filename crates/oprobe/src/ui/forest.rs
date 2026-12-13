@@ -12,7 +12,7 @@ use crate::ui::fmt::{self, Scale};
 use crate::ui::i18n::{tr, trf};
 use crate::ui::kit::{self, caption, paint, small};
 
-/// A row's change as text: `+18.0 %` or `−1.20 pp`.
+/// A row's change as text: `+18.0%` or `−1.20 pp`.
 fn value(r: &ForestRow, v: f64) -> String {
     if r.points {
         fmt::points(v)
@@ -21,7 +21,7 @@ fn value(r: &ForestRow, v: f64) -> String {
     }
 }
 
-/// `+18.0 % [+12.0 %, +25.0 %]`.
+/// `+18.0% [+12.0%, +25.0%]`.
 fn numbers(r: &ForestRow) -> String {
     format!(
         "{} [{}, {}]",
@@ -396,7 +396,7 @@ mod tests {
         assert!(
             s.contains(&trf(
                 "forest.a11y_row_clear",
-                &[&goodput, &"+18.0 % [+12.0 %, +25.0 %]"]
+                &[&goodput, &"+18.0% [+12.0%, +25.0%]"]
             )),
             "{s}"
         );
@@ -436,18 +436,18 @@ mod tests {
             ],
         };
         let s = promise_summary(&p);
-        assert!(s.contains("+18.0 %"), "{s}");
+        assert!(s.contains("+18.0%"), "{s}");
         assert!(
             s.contains(&trf(
                 "promise.a11y_within",
-                &[&tr("promise.verified"), &"+15.0 %"]
+                &[&tr("promise.verified"), &"+15.0%"]
             )),
             "{s}"
         );
         assert!(
             s.contains(&trf(
                 "promise.a11y_outside",
-                &[&tr("promise.production"), &"+4.00 %"]
+                &[&tr("promise.production"), &"+4.00%"]
             )),
             "{s}"
         );
