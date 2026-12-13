@@ -106,34 +106,34 @@ pub fn dur_ms(ms: f64) -> String {
     dur_us(ms * 1000.0)
 }
 
-/// A ratio given as 0–1, as a percentage: `12.3 %`, `<0.01 %`.
+/// A ratio given as 0–1, as a percentage: `12.3%`, `<0.01%`.
 pub fn ratio(r: f64) -> String {
     let p = r * 100.0;
     if !p.is_finite() {
         "—".into()
     } else if p == 0.0 {
-        "0 %".into()
+        "0%".into()
     } else if p.abs() < 0.01 {
-        "<0.01 %".into()
+        "<0.01%".into()
     } else {
-        format!("{} %", sig3(p))
+        format!("{}%", sig3(p))
     }
 }
 
-/// A signed relative change given as a ratio (0.31 → `+31.0 %`, −0.042 → `−4.20 %`).
+/// A signed relative change given as a ratio (0.31 → `+31.0%`, −0.042 → `−4.20%`).
 pub fn delta(r: f64) -> String {
     let p = r * 100.0;
     if !p.is_finite() {
         return "—".into();
     }
     if p.abs() < 0.01 {
-        return "±0 %".into();
+        return "±0%".into();
     }
     let s = sig3(p.abs());
     if p > 0.0 {
-        format!("+{s} %")
+        format!("+{s}%")
     } else {
-        format!("−{s} %")
+        format!("−{s}%")
     }
 }
 
@@ -288,9 +288,11 @@ mod tests {
         assert_eq!(compact(1234.0), "1.23k");
         assert_eq!(dur_ms(0.5), "500 µs");
         assert_eq!(dur_ms(12.34), "12.3 ms");
-        assert_eq!(delta(0.31), "+31.0 %");
-        assert_eq!(delta(-0.042), "−4.20 %");
-        assert_eq!(ratio(0.0), "0 %");
+        // English and Chinese write no space before % (a space is the French or German way).
+        assert_eq!(delta(0.31), "+31.0%");
+        assert_eq!(delta(-0.042), "−4.20%");
+        assert_eq!(ratio(0.0), "0%");
+        assert_eq!(ratio(0.123), "12.3%");
         assert_eq!(short_time("2026-11-20T14:30:05Z"), "11-20 14:30");
         assert_eq!(count(7), "7");
         assert_eq!(count(8863), "8.86k");
