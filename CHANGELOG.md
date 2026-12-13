@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## Unreleased
 
+### Changed
+
+- **Schema `$id`s resolve.** Each is its checked-in file at the version's tag
+  (`https://raw.githubusercontent.com/hxddh/oprobe/v<version>/schemas/<name>.json`); 10.x used
+  `…/schemas/9/`, a path that never existed.
+
 ### Removed
 
 - **`schemas/events.json` and the `oprobe.events` format.** No command prints events; they are

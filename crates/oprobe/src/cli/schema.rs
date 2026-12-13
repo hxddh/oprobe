@@ -9,8 +9,13 @@ use serde_json::Value;
 
 use crate::errors::ErrorBody;
 
-/// Base of every schema `$id`.
-pub const ID_BASE: &str = "https://github.com/hxddh/oprobe/schemas/9/";
+/// Base of every schema `$id`: the checked-in files at this version's tag, so an id resolves
+/// (10.x used `…/schemas/9/`, which never existed).
+pub const ID_BASE: &str = concat!(
+    "https://raw.githubusercontent.com/hxddh/oprobe/v",
+    env!("CARGO_PKG_VERSION"),
+    "/schemas/"
+);
 
 /// The `{"type":"error","error":{…}}` document printed on failures under `-o json`.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]

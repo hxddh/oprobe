@@ -127,6 +127,21 @@ fn validate(name: &str, v: &Value) {
     assert!(errors.is_empty(), "{name}: {errors:#?}\n{v:#}");
 }
 
+/// 10.x schemas had `$id`s under `…/schemas/9/`, a path that never existed. Each now names its
+/// checked-in file at this version's tag, so a validator (or a person) can fetch it.
+#[test]
+fn every_schema_id_is_its_file_at_this_versions_tag() {
+    let base = format!(
+        "https://raw.githubusercontent.com/hxddh/oprobe/v{}/schemas/",
+        env!("CARGO_PKG_VERSION")
+    );
+    for name in oprobe::cli::schema::names() {
+        let file = format!("{name}.json");
+        assert!(root().join("schemas").join(&file).is_file(), "{file}");
+        assert_eq!(oprobe::cli::schema::id_of(name), format!("{base}{file}"));
+    }
+}
+
 #[test]
 fn checked_in_schemas_match_the_code() {
     let dir = root().join("schemas");
@@ -150,10 +165,7 @@ fn checked_in_schemas_match_the_code() {
     );
     for name in &names {
         let v = oprobe::cli::schema::schema(name).unwrap();
-        assert_eq!(
-            v["$id"],
-            format!("https://github.com/hxddh/oprobe/schemas/9/{name}.json")
-        );
+        assert_eq!(v["$id"], oprobe::cli::schema::id_of(name));
         let want = serde_json::to_string_pretty(&v).unwrap() + "\n";
         let path = dir.join(format!("{name}.json"));
         let have = std::fs::read_to_string(&path).unwrap_or_default();

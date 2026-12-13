@@ -17,8 +17,9 @@
    `README.md`, `README.zh-CN.md` and `docs/embedding.md` at the new tag (a docs test checks).
 2. Title and date the section at the top of `CHANGELOG.md` (`## Unreleased` becomes
    `## vX.Y.Z — <date>`): it becomes the release notes.
-3. Refresh generated files if anything changed: `OPROBE_BLESS=1 cargo test --test cli` (schemas)
-   and `OPROBE_BLESS=1 cargo test --test docs` (`llms-full.txt`).
+3. Refresh generated files: `OPROBE_BLESS=1 cargo test --test cli` (schemas: always, since
+   each `$id` names the version's tag) and `OPROBE_BLESS=1 cargo test --test docs`
+   (`llms-full.txt`).
 4. Check locally: `cargo package -p oprobe-trace` and
    `cargo bench -p oprobe-trace --bench overhead -- --quick`.
 5. Merge. The workflow waits for CI's run on the merged commit and stops unless every CI job

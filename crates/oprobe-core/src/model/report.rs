@@ -1,4 +1,4 @@
-//! Report v7 (`oprobe.report/10`, design v3 §6, v4 §1/§3 and v5 §2; the v9 formats): the
+//! The report (`oprobe.report/10`, design v3 §6, v4 §1/§3 and v5 §2; the v9 formats): the
 //! machine-clean result of one run, with the run's replayable spec (`spec`) and the capacity
 //! estimate (`capacity`).
 //!
