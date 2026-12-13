@@ -55,7 +55,7 @@ otel = ["oprobe-core/otel"]
 [dependencies]
 oprobe-core.workspace = true
 futures.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "sync", "time", "macros", "fs", "io-util", "signal", "process"] }
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -90,8 +90,12 @@ These give a user a wrong number, a wrong finding or a wrong code. None needs a 
 
 ### With the major
 
-- **MSRV 1.97 → 1.99.** Cargo 1.99's per-member `default-features` override ends oprobe-trace's
-  private copies of the hyper-util and tokio specs. Latest stable is 1.100.1.
+- **MSRV stays 1.97.** The reason for 1.99 was its per-member `default-features` override, to end
+  oprobe-trace's private copies of the hyper-util and tokio specs. Checked in a scratch
+  workspace: 1.99 accepts a member's `default-features = false` but still adds the workspace
+  entry's `features`, so it would not have ended them. Both crates have no default features, so
+  the workspace entries now pin only the version and each member names its features (11.0,
+  M2); that works on 1.97, and no other 1.98–1.99 feature is used.
 - **Write checksums as workload realism.** AWS SDKs send CRC32 by default since 2025; OpenDAL can
   send CRC64NVME (`WriteChecksum`). A profile of OpenDAL that never checksums understates what a
   checksumming client pays. The lab supports crc32c only (`lab/mod.rs:877-905`). This is a
@@ -278,13 +282,13 @@ lock (`store/runs.rs:261`); the limits fit scans all observations once per level
 ## 8. Plan: everything in 11.0
 
 **Decided 2026-12-12 by the owner: no 10.1.1, no 10.2. All of §2–§7 ships in one release, 11.0.**
-The breaks (formats `/11`, the columnar run file, the pruned oprobe-trace API, MSRV, one spelling
+The breaks (formats `/11`, the columnar run file, the pruned oprobe-trace API, one spelling
 per knob) arrive with the fixes, once. Work lands in order, each milestone green before the next:
 
 | Milestone | Content |
 |---|---|
 | **M1 Right results** | W1–W13, each with a failing test first; the flake root cause (one request interval and one level kernel ending at the body, burst windows scaled by measured scheduler lag, the lab's in-flight header, `tests/capacity.rs:93-97` corrected); the cleanup hazards (`sweep` removed, `delete_prefix` asserts its prefix, `update_case` locked) |
-| **M2 Dependencies and CI** | tokio 1.54.2, rustls 0.23.49 (after W3), `deny.toml`, emulator pins, action bumps, MSRV 1.99 with the per-member `default-features`; release gated on CI's green run of its SHA; the lab group sharded on Linux, macOS and Windows nightly; thin against fat LTO measured; the crates.io job fails visibly without a token |
+| **M2 Dependencies and CI** | tokio 1.54.2, rustls 0.23.49 (after W3), `deny.toml`, emulator pins, action bumps, version-only workspace entries for tokio and hyper-util (MSRV stays 1.97, §3); release gated on CI's green run of its SHA; the lab group sharded on Linux, macOS and Windows nightly; thin against fat LTO measured; the crates.io job fails visibly without a token |
 | **M3 One kernel, one contract** | D1–D5; formats `/11`; schema ids that resolve; workload knobs have one spelling (§9.4) |
 | **M4 Columns and speed** | `oprobe.run/11` by column (D9); open from the report with rows behind; the model cache with cancelled stale loads; ranges off the UI thread over a time-bucket index; Compare parallel and cached; the virtual sidebar; the store index and off-thread listing; `RtlGetVersion`; i18n lookup; the CI speed budget (`WorkCounts`) |
 | **M5 Charts** | C0–C7, with `SecondaryMetric.interval` |

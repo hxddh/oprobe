@@ -75,7 +75,7 @@ opendal = { workspace = true, features = [
 opendal-core = { workspace = true, features = ["services-memory", "reqsign-default-crypto"] }
 await-tree.workspace = true
 hyper.workspace = true
-hyper-util.workspace = true
+hyper-util = { workspace = true, features = ["client-legacy", "server", "server-auto", "http1", "http2", "tokio"] }
 http.workspace = true
 http-body.workspace = true
 http-body-util.workspace = true
@@ -85,7 +85,7 @@ url.workspace = true
 percent-encoding.workspace = true
 bytes.workspace = true
 futures.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "sync", "time", "macros", "fs", "io-util", "signal", "process"] }
 rand.workspace = true
 hdrhistogram.workspace = true
 serde.workspace = true
