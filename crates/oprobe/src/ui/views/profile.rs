@@ -1366,9 +1366,9 @@ fn setup(m: &ProfileModel) -> View {
         .child(prop(
             tr("setup.client"),
             format!(
-                "{} · oprobe {} · CPU {} · lag p99 {}",
+                "{} · {} · CPU {} · lag p99 {}",
                 st.host,
-                st.oprobe_version,
+                st.made_by,
                 t.cpu_ratio.map(fmt::ratio).unwrap_or_else(|| "—".into()),
                 t.sched_lag_p99_ms
                     .map(fmt::dur_ms)

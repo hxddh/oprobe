@@ -218,6 +218,17 @@ impl Report {
         self.run.source == RunSource::Trace
     }
 
+    /// What made the run, with its version: `oprobe 11.0.0`, or for a trace the layer that
+    /// wrote it (`oprobe-trace 1.0.0`, which has its own version line from 1.0).
+    pub fn made_by(&self) -> String {
+        let maker = if self.is_trace() {
+            "oprobe-trace"
+        } else {
+            "oprobe"
+        };
+        format!("{maker} {}", self.run.oprobe_version)
+    }
+
     /// What `oprobe show` takes to open this report again: the run id, or a trace's file (its
     /// `run.label`, the path as it was given).
     pub fn show_ref(&self) -> &str {

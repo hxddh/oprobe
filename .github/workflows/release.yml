@@ -520,7 +520,8 @@ jobs:
         run: |
           # Only the embeddable library is published; the binary and its engine are not
           # (`publish = false`). A version already on crates.io (a re-run) is skipped.
-          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          # oprobe-trace has its own version line (1.0 with oprobe 11.0).
+          version=$(grep -m1 '^version' crates/oprobe-trace/Cargo.toml | cut -d'"' -f2)
           if curl -fsS -A "oprobe-release (github.com/${{ github.repository }})" \
                "https://crates.io/api/v1/crates/oprobe-trace/$version" >/dev/null 2>&1; then
             echo "oprobe-trace $version is already on crates.io"; exit 0

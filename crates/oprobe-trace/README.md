@@ -50,10 +50,11 @@ handle.save("prod.oprobe")?; // then: oprobe show prod.oprobe
   month-long timeline keeps under 2 000 intervals.
 - **Cheap:** `cargo bench -p oprobe-trace --bench overhead` compares the same operations with
   and without the layer; the budget is 2 µs per operation.
-- **Stable:** the documented API is stable within a major version; public structs and enums
+- **Stable:** oprobe-trace has its own version line from 1.0; the documented API is stable
+  within a major version; public structs and enums
   are `#[non_exhaustive]`. `Snapshot` is read through its fields; the types of its parts are
-  not named at the crate root and not part of the API. A trace file is read by the oprobe of the major that wrote it and of
-  the next one (oprobe 11 reads `oprobe.trace/11` and `/10`).
+  not named at the crate root and not part of the API. A trace file names its format, and oprobe reads its own and the one
+  before (oprobe 11 reads `oprobe.trace/11`, which 1.x writes, and `/10`).
 - **Requires:** OpenDAL 0.60, Tokio, Rust 1.95 (OpenDAL 0.60's own minimum).
 
 Features: `otel` (OpenTelemetry metrics), `schemars` (`JsonSchema` for the snapshot types).

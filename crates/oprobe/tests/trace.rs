@@ -371,7 +371,8 @@ fn a_10_1_trace_file_still_opens() {
         "{}",
         r["connections"]
     );
-    // The text view opens it too.
+    // The text view opens it too, and names what wrote it: oprobe-trace has its own version
+    // line from 1.0, so "oprobe 1.0.0" would name a version oprobe never had.
     let o = oprobe(dir.path(), &["show", file.to_str().unwrap()]);
     assert_eq!(
         o.status.code(),
@@ -379,6 +380,9 @@ fn a_10_1_trace_file_still_opens() {
         "{}",
         String::from_utf8_lossy(&o.stderr)
     );
+    let text = String::from_utf8_lossy(&o.stdout);
+    let head = text.lines().next().unwrap();
+    assert!(head.starts_with("oprobe-trace 10.1.0 "), "{head}");
 }
 
 /// One 404 in a production trace (an application checking for a key that is not there) is not

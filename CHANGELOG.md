@@ -154,6 +154,10 @@ All notable changes to this project are documented here. The format follows
   unchanged), and trace files no longer carry it. The lab's TLS acceptor moved from
   oprobe-trace's `__internal` into oprobe's lab, and oprobe-trace no longer depends on
   `tokio-rustls`.
+- **oprobe-trace has its own version line: 1.0.0.** It followed oprobe's version through 10.x
+  (and was never published); from 1.0 its semver tracks its own API, and its first crates.io
+  release is `oprobe-trace = "1"`. A trace file still names its format (`oprobe.trace/11`); a
+  trace's profile now says what wrote it (`oprobe-trace 1.0.0 · run …`), not "oprobe 1.0.0".
 
 ### Fixed
 
@@ -215,6 +219,8 @@ All notable changes to this project are documented here. The format follows
   on the same commit and stops unless every job passed (`.github/scripts/ci-gate.sh`; CI's own
   release builds excepted). It no longer runs its own Linux-only tests: 10.1.0 published while
   CI failed on its commit.
+- **A speed budget in CI**: the headless UI test bounds what opening a run and selecting a range
+  cost the window in nsh's work counts (commits, mount items, layouts, text measures).
 - **The crates.io job fails without `CARGO_REGISTRY_TOKEN`**, after the GitHub release is out,
   instead of showing green with nothing published.
 - **The lab tests run in their own CI job, in three shards**: on Linux for every pull request,

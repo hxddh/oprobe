@@ -433,9 +433,8 @@ fn render_with(r: &Report, run: Option<&Run>, detail: bool) -> String {
     // Identity.
     let _ = writeln!(
         out,
-        "{} {} {}",
-        bold("oprobe"),
-        dim(&r.run.oprobe_version),
+        "{} {}",
+        bold(&r.made_by()),
         dim(&format!("· run {}", r.run.id))
     );
     let _ = writeln!(
@@ -1223,9 +1222,8 @@ pub(crate) fn range_section_with(run: &Run, v: &super::range::RangeView, detail:
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "{} {} {}",
-        bold("oprobe"),
-        dim(&r.run.oprobe_version),
+        "{} {}",
+        bold(&r.made_by()),
         dim(&format!("· run {}", r.run.id))
     );
     let _ = writeln!(

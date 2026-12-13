@@ -2829,7 +2829,8 @@ pub struct SetupView {
     pub seed: u64,
     pub started_at: String,
     pub host: String,
-    pub oprobe_version: String,
+    /// What made the run (`oprobe 11.0.0`, a trace's `oprobe-trace 1.0.0`).
+    pub made_by: String,
     /// An equivalent `oprobe run …` command.
     pub command: String,
     /// An open-loop run's schedule: the rate asked for, the rate achieved and the lag.
@@ -2884,7 +2885,7 @@ impl SetupView {
             seed: w.seed,
             started_at: r.run.started_at.clone(),
             host: format!("{} {} · {} CPUs", h.os, h.arch, h.cpus_count),
-            oprobe_version: r.run.oprobe_version.clone(),
+            made_by: r.made_by(),
             command: r.spec.command(),
             open_loop: OpenLoopView::of(r),
         }

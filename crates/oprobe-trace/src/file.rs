@@ -7,7 +7,7 @@
 //! ```text
 //! {
 //!   "format": "oprobe.trace/11",
-//!   "oprobe_trace_version": "10.1.0",
+//!   "oprobe_trace_version": "1.0.0",
 //!   "created_at": "2026-11-25T10:00:00Z",
 //!   "service": { "scheme": "s3", "name": "my-bucket", "root": "/data/",
 //!                "http_version": "auto", "keep_alive": true },              // optional
