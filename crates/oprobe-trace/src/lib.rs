@@ -271,7 +271,7 @@ impl Config {
     /// The price is what only the client itself can see: DNS, TCP, proxy and TLS time and the
     /// time to send a request body are not split out (they are part of the time to first
     /// byte), and connections (reuse, dials, kernel TCP statistics) are not observed: the
-    /// profile says so ([`ConnStats::observed`]) instead of reporting none dialed and none
+    /// profile says so (`Snapshot::connections.observed`) instead of reporting none dialed and none
     /// reused. The client settings of this `Config`
     /// ([`Config::http_version`], [`Config::keep_alive`], [`Config::proxy`],
     /// [`Config::extra_ca_pem`], [`Config::insecure_skip_verify`], [`Config::tcp_info`]) do

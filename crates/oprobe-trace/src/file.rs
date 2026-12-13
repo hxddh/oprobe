@@ -72,7 +72,7 @@ pub struct ServiceRecord {
     /// Whose HTTP client carried the requests: absent for oprobe's instrumented client;
     /// [`HTTP_TRANSPORT_INSTALLED`] for the transport installed on the operator, observed from
     /// outside. Its connections were not observed then (reuse and dials are unknown, not
-    /// zero: [`crate::ConnStats::observed`]), and a request's time to first byte includes its
+    /// zero: `Snapshot::connections.observed`), and a request's time to first byte includes its
     /// dial and the sending of its body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http_transport: Option<String>,
