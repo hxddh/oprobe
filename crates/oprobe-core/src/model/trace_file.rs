@@ -153,8 +153,8 @@ pub(crate) fn custom_endpoint(r: &Report) -> Option<String> {
 
 /// The run that profiles the service a trace recorded, to prove a remedy on (`oprobe run
 /// s3://bucket/root`, with `--set options.endpoint=…` when the requests went to a custom
-/// endpoint, then [`reproduction`]'s settings: `--preset`, `-c`, `--object-size` and the
-/// other keys as `--set`); `None` when the file does not name the service.
+/// endpoint, then [`reproduction`]'s settings: `--preset`, `-c`, `--object-size`, `--objects`
+/// and the other keys as `--set`); `None` when the file does not name the service.
 pub(crate) fn run_command(r: &Report) -> Option<String> {
     let (url, sets) = reproduction(r)?;
     let mut c = format!("oprobe run {}", super::spec::shell_quote(&url));
@@ -163,6 +163,7 @@ pub(crate) fn run_command(r: &Report) -> Option<String> {
             "preset" => c += &format!(" --preset {value}"),
             "concurrency" => c += &format!(" -c {value}"),
             "object_size" => c += &format!(" --object-size {value}"),
+            "objects" => c += &format!(" --objects {value}"),
             _ => {
                 c += &format!(
                     " --set {}",

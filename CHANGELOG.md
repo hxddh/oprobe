@@ -12,6 +12,12 @@ All notable changes to this project are documented here. The format follows
   (`https://raw.githubusercontent.com/hxddh/oprobe/v<version>/schemas/<name>.json`); 10.x used
   `…/schemas/9/`, a path that never existed.
 
+- **A setting has one spelling.** `--set` refuses the workload keys that have a flag
+  (`concurrency`, `duration`, `objects`, `object_size`, `rate`, `seed`, `preset`, `existing`) and
+  the 5.x short names of operator paths (`retries`, `tail_cut`, `max_inflight`, `io_concurrency`,
+  `cache`, `endpoint`, …), each with a hint naming the flag or the path. A trace's reproduction
+  command passes `--objects` as a flag.
+
 ### Removed
 
 - **Dead report fields:** `capacity.source` (only ever `this_run`; `tune` and `history` were

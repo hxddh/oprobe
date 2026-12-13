@@ -1206,7 +1206,6 @@ mod tests {
                 "partitions=2",
                 "options.endpoint=http://127.0.0.1:9000",
                 "layers.retry.max_times=5",
-                "endpoint=http://127.0.0.1:9000",
             ]
             .map(str::to_owned)
             .to_vec(),
@@ -1243,7 +1242,6 @@ mod tests {
             [
                 "options.endpoint=http://127.0.0.1:9000",
                 "layers.retry.max_times=5",
-                "endpoint=http://127.0.0.1:9000"
             ]
         );
         assert_eq!(
@@ -1255,8 +1253,7 @@ mod tests {
         assert_eq!(
             command,
             "oprobe run s3://bench/x --preset small-files -c 3 -d 5s \
-             --set options.endpoint=http://127.0.0.1:9000 --set layers.retry.max_times=5 \
-             --set endpoint=http://127.0.0.1:9000"
+             --set options.endpoint=http://127.0.0.1:9000 --set layers.retry.max_times=5"
         );
         // An existing prefix is read-only, and the command says what the request does.
         let existing = RunForm {

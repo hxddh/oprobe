@@ -1672,7 +1672,6 @@ fn zero_durations_are_refused() {
         vec!["run", "memory://", "-d", "0s"],
         vec!["run", "memory://", "-d", "0"],
         vec!["run", "memory://", "--max-duration", "0s"],
-        vec!["run", "memory://", "--set", "duration=0s"],
         vec!["prove", "last", "--trial", "0s"],
         vec!["prove", "last", "--max-duration", "0s"],
         vec!["run", "memory://", "-d", "-1s"],
@@ -2165,36 +2164,23 @@ fn an_unset_warmup_fits_a_short_window() {
     assert_eq!(json(&o)["runs"][0]["report"]["workload"]["warmup_s"], 0.0);
 }
 
-/// N2: a flag and a `--set` of the same setting that disagree are refused (9.3.3 ran with
-/// the `--set` value, silently); the same value twice is fine.
+/// One spelling per knob (11.0): a workload setting with a flag is refused by `--set`, with
+/// the flag in the hint (9.3.3 ran `-c 4 --set concurrency=8` with 8, silently; 10.x refused
+/// only the two when they disagreed).
 #[test]
-fn a_flag_and_a_set_that_disagree_are_refused() {
+fn a_workload_setting_with_a_flag_is_refused_by_set() {
     let env = Env::new();
-    let o = env.run(&[
-        "run",
-        "memory://",
-        "-c",
-        "4",
-        "--set",
-        "concurrency=8",
-        "--dry-run",
-    ]);
-    assert_eq!(code(&o), 2, "{}", stderr(&o));
-    assert!(
-        stderr(&o).contains("disagrees with its flag"),
-        "{}",
-        stderr(&o)
-    );
-    let o = env.run(&[
-        "run",
-        "memory://",
-        "-c",
-        "4",
-        "--set",
-        "concurrency=4",
-        "--dry-run",
-    ]);
-    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    for set in ["concurrency=8", "concurrency=4"] {
+        let o = env.run(&["run", "memory://", "-c", "4", "--set", set, "--dry-run"]);
+        assert_eq!(code(&o), 2, "{}", stderr(&o));
+        assert!(stderr(&o).contains("has a flag"), "{}", stderr(&o));
+        let value = set.split_once('=').unwrap().1;
+        assert!(
+            stderr(&o).contains(&format!("-c {value}")),
+            "{}",
+            stderr(&o)
+        );
+    }
 }
 
 /// N3: a run of several operators names each run it made (9.3.3 printed a generic
