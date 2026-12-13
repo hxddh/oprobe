@@ -349,7 +349,8 @@ M1–M8 are in. Short of the plan, each stated where it is not met:
 - **D9, rows in columns in memory:** `oprobe.run/11` is columnar on disk; in memory the rows stay
   `OpRow`/`ReqRow` structs. A big run holds 429 MiB open and 133 MiB closed (10.1: 787/483) against
   the 250 MiB target. Struct-of-arrays rows touch ~320 sites in 27 files; narrowing fields alone
-  saves ~13 % (u32 timings saturate past 71 min). Open for the owner.
+  saves ~13 % (u32 timings saturate past 71 min). Decided 2026-12-13 by the owner: 11.0 ships as
+  it is, and in-memory columns move to 11.x.
 - **Charts (M5):** C3 draws no upload-acked, Server-Timing or Retry-After marks on the bars; C4 has
   no separately fitted throughput curve; C6's per-stage diff needs both runs' rows; C7 has no API
   overlay on the tail.
