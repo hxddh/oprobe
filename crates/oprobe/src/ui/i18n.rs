@@ -26,9 +26,16 @@ impl Lang {
     /// A locale tag or language name: `zh`, `zh-CN`, `zh_CN.UTF-8`, `zh-Hans` → 中文; `en…` →
     /// English; anything else is not one of the app's languages.
     pub fn parse(tag: &str) -> Option<Lang> {
-        let t = tag.trim().to_ascii_lowercase();
+        let t = tag.trim().to_ascii_lowercase().replace('_', "-");
         if t.starts_with("zh") {
-            Some(Lang::Zh)
+            // Traditional Chinese (zh-Hant, and Taiwan's, Hong Kong's and Macau's Chinese
+            // without a script) is not the app's Chinese: the next language the system
+            // prefers, else English, rather than Simplified Chinese (11.0, the owner's call).
+            let parts: Vec<&str> = t.split(['-', '.']).collect();
+            let traditional = !parts.contains(&"hans")
+                && (parts.contains(&"hant")
+                    || parts.iter().any(|p| matches!(*p, "tw" | "hk" | "mo")));
+            (!traditional).then_some(Lang::Zh)
         } else if t.starts_with("en") {
             Some(Lang::En)
         } else {
@@ -54,6 +61,27 @@ pub fn set_global(l: Lang) {
         Ordering::Relaxed,
     );
     OVERRIDE.with(|c| c.set(None));
+}
+
+static MAC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+thread_local! {
+    static MAC_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// Whether the app's words are macOS's (拷贝 for copy, ⌘ for the modifier), process-wide:
+/// set once the app knows its platform.
+pub fn set_global_mac(mac: bool) {
+    MAC.store(mac, Ordering::Relaxed);
+}
+
+/// [`set_global_mac`] on the calling thread only (unit tests).
+pub fn set_mac(mac: bool) {
+    MAC_OVERRIDE.with(|c| c.set(Some(mac)));
+}
+
+fn mac() -> bool {
+    MAC_OVERRIDE.with(|c| c.get().unwrap_or_else(|| MAC.load(Ordering::Relaxed)))
 }
 
 /// Override [`tr`] on the calling thread (used by parallel unit tests and local scopes).
@@ -129,18 +157,49 @@ pub fn finding_title(code: &str) -> String {
 
 fn find(l: Lang, key: &str) -> Option<&'static str> {
     type Index = std::collections::HashMap<&'static str, &'static str>;
-    static INDEX: std::sync::OnceLock<[Index; 2]> = std::sync::OnceLock::new();
+    static INDEX: std::sync::OnceLock<[Index; 4]> = std::sync::OnceLock::new();
     // A page looks up hundreds of strings, and each lookup scanned the ~600 entries (keys are
     // unique: a test checks it).
-    let [en, zh] =
-        INDEX.get_or_init(|| [EN.iter().copied().collect(), ZH.iter().copied().collect()]);
-    match l {
-        Lang::En => en,
-        Lang::Zh => zh,
-    }
-    .get(key)
-    .copied()
+    let [en, zh, en_mac, zh_mac] = INDEX.get_or_init(|| {
+        [
+            EN.iter().copied().collect(),
+            ZH.iter().copied().collect(),
+            EN_MAC.iter().copied().collect(),
+            ZH_MAC.iter().copied().collect(),
+        ]
+    });
+    let (base, on_mac) = match l {
+        Lang::En => (en, en_mac),
+        Lang::Zh => (zh, zh_mac),
+    };
+    mac()
+        .then(|| on_mac.get(key))
+        .flatten()
+        .or_else(|| base.get(key))
+        .copied()
 }
+
+/// What macOS says otherwise, in English: its modifier key.
+static EN_MAC: &[(&str, &str)] = &[(
+    "compare.none_hint",
+    "Hold ⌘ and click runs in the sidebar, or run several operators at once.",
+)];
+
+/// What macOS says otherwise, in Chinese: 拷贝 for copy (elsewhere 复制), its modifier key.
+static ZH_MAC: &[(&str, &str)] = &[
+    ("setup.copy", "拷贝命令"),
+    ("menu.copy_id", "拷贝运行 ID"),
+    ("menu.copy_command", "拷贝命令"),
+    ("menu.copy", "拷贝"),
+    ("operator.copy_rust", "拷贝 Rust"),
+    ("operator.copy_toml", "拷贝 TOML"),
+    ("app.copied", "已拷贝"),
+    ("app.copy_failed", "未能拷贝：剪贴板拒绝了写入。"),
+    (
+        "compare.none_hint",
+        "在边栏中按住 ⌘ 点选运行，或一次运行多个 Operator。",
+    ),
+];
 
 static EN: &[(&str, &str)] = &[
     ("plot.read_written", "read + written"),
@@ -389,7 +448,7 @@ static EN: &[(&str, &str)] = &[
     ("app.failed", "That did not work; see the log"),
     ("app.lang_auto", "System"),
     ("app.loading", "Loading…"),
-    ("app.running", "running"),
+    ("app.running", "Running"),
     ("nav.profile", "Profile"),
     ("nav.operator", "Operator"),
     // Runs
@@ -434,15 +493,15 @@ static EN: &[(&str, &str)] = &[
     ),
     (
         "lab.demo",
-        "2.5 % slow stragglers; throttling above 40 requests in flight.",
+        "2.5% slow stragglers; throttling above 40 requests in flight.",
     ),
     ("lab.throttle", "503 SlowDown above 8 requests in flight."),
     (
         "lab.stragglers",
-        "3 % of requests wait 400 ms before answering.",
+        "3% of requests wait 400 ms before answering.",
     ),
     ("lab.bandwidth", "All responses share 16 MiB/s."),
-    ("lab.flaky", "4 % server errors and 2 % connection resets."),
+    ("lab.flaky", "4% server errors and 2% connection resets."),
     ("lab.ratelimit", "503 SlowDown above 100 requests/s."),
     ("phase.idle", "Idle"),
     ("phase.preparing dataset", "Preparing the dataset"),
@@ -543,7 +602,10 @@ static EN: &[(&str, &str)] = &[
     ("req.client", "client"),
     // Profile
     ("profile.none", "No run open"),
-    ("profile.none_hint", "Open a run from Runs, or start one."),
+    (
+        "profile.none_hint",
+        "Select a run in the sidebar, or start one.",
+    ),
     ("profile.to_operator", "Open in Operator"),
     ("profile.time", "Where the time went"),
     ("profile.findings", "Findings · {}"),
@@ -741,7 +803,7 @@ static EN: &[(&str, &str)] = &[
     ("compare.none", "Select two or more runs"),
     (
         "compare.none_hint",
-        "Hold ⌘ or Ctrl and click runs in the sidebar, or run several operators at once.",
+        "Hold Ctrl and click runs in the sidebar, or run several operators at once.",
     ),
     ("compare.of", "{} runs compared"),
     ("compare.findings", "Findings"),
@@ -768,7 +830,7 @@ static EN: &[(&str, &str)] = &[
     ("plot.convergence", "Change of the objective, pair by pair"),
     ("plot.pair_delta", "each pair"),
     ("plot.estimate", "estimate"),
-    ("plot.interval", "95 % interval"),
+    ("plot.interval", "95% interval"),
     ("plot.noise", "noise floor (A/A)"),
     ("plot.evidence", "Evidence"),
     ("verb.ops", "{} ops"),
@@ -858,7 +920,6 @@ static EN: &[(&str, &str)] = &[
     ("menu.copy", "Copy"),
     ("menu.paste", "Paste"),
     ("menu.select_all", "Select All"),
-    ("menu.full_screen", "Full Screen"),
     ("menu.minimize", "Minimize"),
     ("menu.zoom", "Zoom"),
     ("side.runs", "Runs"),
@@ -888,7 +949,7 @@ static EN: &[(&str, &str)] = &[
     ("hyp.client_bound", "Client-bound"),
     ("hyp.time_varying_limit", "Time-varying limit"),
     ("hyp.no_limit", "No limit"),
-    ("profile.time_tail", "The slowest 1 % of operations"),
+    ("profile.time_tail", "The slowest 1% of operations"),
     ("stage.send", "Send"),
     ("stage.ttfb", "Server (TTFB)"),
     ("stage.body", "Body"),
@@ -1082,6 +1143,17 @@ static EN: &[(&str, &str)] = &[
     ("operator.save_as_toml", "Save as op.toml…"),
     ("operator.compare_trials", "Compare A/B trials"),
     ("operator.stored_proves", "Stored proves · {}"),
+    ("app.toolbar", "Toolbar"),
+    ("compare.title", "Runs compared"),
+    ("menu.undo_delete", "Undo Delete"),
+    ("menu.enter_full_screen", "Enter Full Screen"),
+    ("menu.exit_full_screen", "Exit Full Screen"),
+    ("preset.small-files", "Small files"),
+    ("preset.large-objects", "Large objects"),
+    ("preset.range-reads", "Range reads"),
+    ("preset.list-stat", "Listing and stat"),
+    ("preset.lake", "Lake (Parquet scans)"),
+    ("preset.dataset", "Dataset (epochs)"),
 ];
 
 static ZH: &[(&str, &str)] = &[
@@ -1266,7 +1338,7 @@ static ZH: &[(&str, &str)] = &[
     ("setup.started", "开始时间"),
     ("setup.client", "客户端"),
     ("setup.kept", "保留的行数据"),
-    ("setup.copy", "拷贝命令"),
+    ("setup.copy", "复制命令"),
     ("plot.inflight", "在途请求"),
     ("plot.peak", "每秒峰值"),
     (
@@ -1282,8 +1354,8 @@ static ZH: &[(&str, &str)] = &[
     ("menu.settings", "设置…"),
     ("menu.new_run", "新建运行…"),
     ("menu.open_file", "打开运行文件…"),
-    ("menu.copy_id", "拷贝运行 ID"),
-    ("menu.copy_command", "拷贝命令"),
+    ("menu.copy_id", "复制运行 ID"),
+    ("menu.copy_command", "复制命令"),
     ("menu.reveal_mac", "在访达中显示"),
     ("menu.reveal_windows", "在资源管理器中显示"),
     ("menu.reveal", "在文件管理器中显示"),
@@ -1338,7 +1410,7 @@ static ZH: &[(&str, &str)] = &[
     ),
     (
         "runs.several",
-        "以空格分隔多个 operator，它们会在同一负载上依次运行，并在“对比”中并排打开。",
+        "以空格分隔多个 Operator，它们会在同一负载上依次运行，并在“对比”中并排打开。",
     ),
     ("runs.live", "实时"),
     ("runs.history", "历史 · {} 次运行"),
@@ -1352,14 +1424,14 @@ static ZH: &[(&str, &str)] = &[
     ("runs.delete", "删除 {}"),
     (
         "runs.need_operator",
-        "请先输入 operator：URL、op.toml 文件或 lab://demo",
+        "请先输入 Operator：URL、op.toml 文件或 lab://demo",
     ),
     ("runs.bad_concurrency", "并发须为不小于 1 的整数"),
-    ("lab.demo", "2.5 % 的慢请求；在途请求超过 40 个时限流。"),
+    ("lab.demo", "2.5% 的慢请求；在途请求超过 40 个时限流。"),
     ("lab.throttle", "在途请求超过 8 个时返回 503 SlowDown。"),
-    ("lab.stragglers", "3 % 的请求要等 400 ms 才响应。"),
+    ("lab.stragglers", "3% 的请求要等 400 ms 才响应。"),
     ("lab.bandwidth", "所有响应共享 16 MiB/s。"),
-    ("lab.flaky", "4 % 服务端错误，2 % 连接重置。"),
+    ("lab.flaky", "4% 服务端错误，2% 连接重置。"),
     ("lab.ratelimit", "超过 100 次请求/秒时返回 503 SlowDown。"),
     ("phase.idle", "空闲"),
     ("phase.preparing dataset", "准备数据集"),
@@ -1431,7 +1503,7 @@ static ZH: &[(&str, &str)] = &[
     ),
     (
         "meaning.invalid_run",
-        "没有操作完成、失败超过 1 %，或窗口短于预热：性能类发现被抑制，只保留限流与错误。",
+        "没有操作完成、失败超过 1%，或窗口短于预热：性能类发现被抑制，只保留限流与错误。",
     ),
     ("headline.clean", "没有发现问题：这次运行看起来正常。"),
     ("verdict.ok", "正常"),
@@ -1458,7 +1530,7 @@ static ZH: &[(&str, &str)] = &[
     ("req.retry", "重试退避"),
     ("req.client", "客户端"),
     ("profile.none", "没有打开的运行"),
-    ("profile.none_hint", "在“运行”中打开一次运行，或新建一次。"),
+    ("profile.none_hint", "在边栏中选择一次运行，或新建一次。"),
     ("profile.to_operator", "在 Operator 中打开"),
     ("profile.time", "时间花在哪里"),
     ("profile.findings", "发现 · {}"),
@@ -1529,12 +1601,12 @@ static ZH: &[(&str, &str)] = &[
     ("sig.error", "错误"),
     ("sig_val.hedged", "对冲取消"),
     ("sig_val.incomplete", "未读完"),
-    ("operator.none", "还没有 operator"),
+    ("operator.none", "还没有 Operator"),
     (
         "operator.none_hint",
-        "请先打开一次运行：要修改和验证的就是它的 operator。",
+        "请先打开一次运行：要修改和验证的就是它的 Operator。",
     ),
-    ("operator.of_run", "运行 {} 的 operator"),
+    ("operator.of_run", "运行 {} 的 Operator"),
     ("operator.remedies", "各项发现的改法"),
     ("operator.no_remedies", "这次运行的发现都不涉及层的改动。"),
     ("operator.apply", "证明"),
@@ -1589,7 +1661,7 @@ static ZH: &[(&str, &str)] = &[
     ("case.label", "案例：{}"),
     (
         "case.found_line",
-        "发现项给出了一个算子补救：在“算子”页证明它。",
+        "发现项给出了一个Operator补救：在Operator 页证明它。",
     ),
     ("case.proved_line", "已证明：保存这项改动，然后验证它。"),
     ("case.not_holding_line", "改动未成立：没有证明出收益。"),
@@ -1624,13 +1696,13 @@ static ZH: &[(&str, &str)] = &[
     ("compare.none", "请选择两次或更多运行"),
     (
         "compare.none_hint",
-        "在边栏中按住 ⌘ 或 Ctrl 点选运行，或一次运行多个 operator。",
+        "在边栏中按住 Ctrl 点选运行，或一次运行多个 Operator。",
     ),
     ("compare.of", "对比 {} 次运行"),
     ("compare.findings", "发现"),
-    ("compare.operator", "与第一个的 operator 差异"),
+    ("compare.operator", "与第一个的 Operator 差异"),
     ("compare.baseline", "（第一个）"),
-    ("compare.same", "operator 相同"),
+    ("compare.same", "Operator 相同"),
     ("profile.distribution", "延迟分布"),
     ("profile.verbs", "按操作类型"),
     ("plot.tail", "慢于该延迟的操作占比"),
@@ -1648,7 +1720,7 @@ static ZH: &[(&str, &str)] = &[
     ("plot.convergence", "目标指标的变化（逐对）"),
     ("plot.pair_delta", "每一对"),
     ("plot.estimate", "估计"),
-    ("plot.interval", "95 % 区间"),
+    ("plot.interval", "95% 区间"),
     ("plot.noise", "噪声底线（A/A）"),
     ("plot.evidence", "证据"),
     ("verb.ops", "{} 次"),
@@ -1716,10 +1788,9 @@ static ZH: &[(&str, &str)] = &[
     ("menu.undo", "撤销"),
     ("menu.redo", "重做"),
     ("menu.cut", "剪切"),
-    ("menu.copy", "拷贝"),
+    ("menu.copy", "复制"),
     ("menu.paste", "粘贴"),
     ("menu.select_all", "全选"),
-    ("menu.full_screen", "全屏"),
     ("menu.minimize", "最小化"),
     ("menu.zoom", "缩放"),
     ("side.runs", "运行"),
@@ -1779,7 +1850,7 @@ static ZH: &[(&str, &str)] = &[
         "交替运行基线与改动的试验，直到差异明确",
     ),
     ("operator.prove_stop_hint", "停止证明并删除其试验数据"),
-    ("operator.save_toml_hint", "把已证明的改动写入算子文件"),
+    ("operator.save_toml_hint", "把已证明的改动写入Operator文件"),
     ("runs.start_hint", "对实验室开始运行"),
     ("runs.plan_hint", "开始前先显示这次运行将写入什么"),
     ("app.copy_failed", "未能复制：剪贴板拒绝了写入。"),
@@ -1806,7 +1877,7 @@ static ZH: &[(&str, &str)] = &[
     ("settings.config", "配置文件"),
     (
         "settings.config_hint",
-        "已配置的 operator（[operators.NAME]）和默认值从配置文件读取。",
+        "已配置的 Operator（[operators.NAME]）和默认值从配置文件读取。",
     ),
     ("settings.storage", "你的存储"),
     (
@@ -1819,7 +1890,7 @@ static ZH: &[(&str, &str)] = &[
     ("about.version", "版本 {}"),
     (
         "about.tagline",
-        "OpenDAL operator 的性能分析器：分析、解释、证明。",
+        "OpenDAL Operator 的性能分析器：分析、解释、证明。",
     ),
     ("about.website", "网站"),
     ("about.license", "Apache License 2.0"),
@@ -1904,6 +1975,17 @@ static ZH: &[(&str, &str)] = &[
     ("operator.save_as_toml", "另存为 op.toml…"),
     ("operator.compare_trials", "对比 A/B 试验"),
     ("operator.stored_proves", "已保存的证明 · {}"),
+    ("app.toolbar", "工具栏"),
+    ("compare.title", "对比的运行"),
+    ("menu.undo_delete", "撤销删除"),
+    ("menu.enter_full_screen", "进入全屏幕"),
+    ("menu.exit_full_screen", "退出全屏幕"),
+    ("preset.small-files", "小文件"),
+    ("preset.large-objects", "大对象"),
+    ("preset.range-reads", "范围读取"),
+    ("preset.list-stat", "列举与 stat"),
+    ("preset.lake", "数据湖（Parquet 扫描）"),
+    ("preset.dataset", "数据集（按轮次）"),
 ];
 
 #[cfg(test)]
@@ -2038,11 +2120,87 @@ mod tests {
         assert_eq!(Lang::parse("zh_CN.UTF-8"), Some(Lang::Zh));
         assert_eq!(Lang::parse("zh-Hans"), Some(Lang::Zh));
         assert_eq!(Lang::parse("en-US"), Some(Lang::En));
+        assert_eq!(Lang::parse("zh-TW"), None);
         assert_eq!(Lang::parse("C"), None);
         set(Lang::Zh);
         assert_eq!(trf("runs.history", &[&3]), "历史 · 3 次运行");
         assert_eq!(finding_title("throttling"), "限流");
         set(Lang::En);
         assert_eq!(finding_title("some_new_code"), "some new code");
+    }
+
+    /// §5 native 11 (owner's call for 11.0): Traditional Chinese is not the app's Chinese, so
+    /// zh-Hant, zh-TW and zh-HK fall back to the next language the system prefers, else
+    /// English, rather than show Simplified Chinese.
+    #[test]
+    fn traditional_chinese_is_not_the_apps_chinese() {
+        for t in [
+            "zh-Hant",
+            "zh-TW",
+            "zh_TW.UTF-8",
+            "zh-HK",
+            "zh-MO",
+            "zh-Hant-CN",
+        ] {
+            assert_eq!(Lang::parse(t), None, "{t}");
+        }
+        for t in [
+            "zh",
+            "zh-CN",
+            "zh-Hans",
+            "zh-Hans-HK",
+            "zh-SG",
+            "zh_CN.UTF-8",
+        ] {
+            assert_eq!(Lang::parse(t), Some(Lang::Zh), "{t}");
+        }
+    }
+
+    /// Polish (copy): Chinese says 复制 off macOS and 拷贝 on it, as each platform does; one
+    /// spelling of Operator; status words capitalized; a hint names only this platform's
+    /// modifier key; no page that no longer exists.
+    #[test]
+    fn the_copy_follows_the_platform_and_says_one_thing_one_way() {
+        set(Lang::Zh);
+        for (mac, word, not) in [(false, "复制", "拷贝"), (true, "拷贝", "复制")] {
+            set_mac(mac);
+            for k in [
+                "menu.copy_id",
+                "menu.copy_command",
+                "setup.copy",
+                "operator.copy_rust",
+            ] {
+                assert!(
+                    tr(k).contains(word) && !tr(k).contains(not),
+                    "{mac} {k}: {}",
+                    tr(k)
+                );
+            }
+        }
+        for (k, v) in ZH {
+            assert!(!v.contains("算子"), "{k}: {v}");
+            assert!(
+                !v.contains("operator") || v.contains("operators."),
+                "{k}: one spelling, Operator: {v}"
+            );
+        }
+        set(Lang::En);
+        assert!(tr("app.running").starts_with('R'));
+        for (k, v) in EN {
+            assert!(
+                !v.contains("from Runs"),
+                "{k}: names a page that is gone: {v}"
+            );
+        }
+        for lang in [Lang::En, Lang::Zh] {
+            set(lang);
+            set_mac(true);
+            let mac = tr("compare.none_hint");
+            assert!(mac.contains('⌘') && !mac.contains("Ctrl"), "{mac}");
+            set_mac(false);
+            let other = tr("compare.none_hint");
+            assert!(other.contains("Ctrl") && !other.contains('⌘'), "{other}");
+        }
+        set(Lang::En);
     }
 }

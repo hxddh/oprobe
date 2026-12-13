@@ -158,7 +158,7 @@ impl Secondary {
         super::i18n::tr(key).to_owned()
     }
 
-    /// `p99 −12.0 %`, `Throttled +0.500 pp`.
+    /// `p99 −12.0%`, `Throttled +0.500 pp`.
     pub fn text(&self) -> String {
         let v = if self.points {
             super::fmt::points(self.change)
@@ -560,7 +560,7 @@ mod tests {
         // Each test runs on its own thread: the language is per thread.
         super::super::i18n::set(super::super::i18n::Lang::En);
         let en = secondary_line(&s);
-        assert!(en.contains("p99 −12.0 %"), "{en}");
+        assert!(en.contains("p99 −12.0%"), "{en}");
         assert!(en.contains("Throttled +0.500 pp"), "{en}");
         assert!(en.contains("Errors −0.0200 pp"), "{en}");
         assert!(en.contains("percentage points"), "{en}");

@@ -10,7 +10,7 @@ use nsh_base::theme;
 use nsh_core::prelude::*;
 
 use super::profile::{stage_bar, verdict_badge};
-use super::shell::page;
+use super::shell::{Pane, idle, page, veiled};
 
 use crate::ui::chart::chart;
 use crate::ui::data::{self, ProfileModel};
@@ -22,19 +22,27 @@ use crate::ui::store::store;
 
 pub fn compare() -> impl IntoElement {
     let s = store();
+    let pane = computed(move || {
+        Pane::of(
+            s.compared.with(|ms| ms.len() >= 2),
+            s.loading.get(),
+            s.veil.get(),
+        )
+    });
     dynamic(move || {
-        let (ms, loading) = (s.compared.get(), s.loading.get());
+        let (ms, pane) = (s.compared.get(), pane.get());
         untracked(|| {
-            if loading && ms.len() < 2 {
-                empty(tr("app.loading"), "").into_element()
-            } else if ms.len() < 2 {
-                empty(tr("compare.none"), tr("compare.none_hint")).into_element()
+            if ms.len() < 2 {
+                idle(pane, || empty(tr("compare.none"), tr("compare.none_hint"))).into_element()
             } else {
-                page(
-                    view()
-                        .child(table(&ms))
-                        .child(overlays(&ms))
-                        .child(api_table(&ms)),
+                veiled(
+                    s,
+                    page(
+                        view()
+                            .child(table(&ms))
+                            .child(overlays(&ms))
+                            .child(api_table(&ms)),
+                    ),
                 )
                 .into_element()
             }
@@ -79,6 +87,8 @@ fn api_table(ms: &[Rc<ProfileModel>]) -> Option<View> {
         |v: f64, base: f64| -> Option<String> { (base > 0.0).then(|| fmt::delta(v / base - 1.0)) };
     let min_w = HEAD + ms.len() as f32 * (COL + 8.0);
     let mut inner = view()
+        .role(AccessibilityRole::Table)
+        .label(tr("compare.apis"))
         .min_w(px(min_w))
         .child(row("").children(ms.iter().map(|m| cell(strong(m.id.clone())))));
     for a in &apis {
@@ -134,6 +144,7 @@ const HEAD: f32 = 120.0;
 
 fn cell(content: impl IntoElement) -> View {
     view()
+        .role(AccessibilityRole::Cell)
         .w(px(COL))
         .flex_shrink_0()
         .min_w(px(0.0))
@@ -142,6 +153,7 @@ fn cell(content: impl IntoElement) -> View {
 
 fn row(label: impl IntoReactive<SharedString>) -> View {
     view()
+        .role(AccessibilityRole::Row)
         .flex_row()
         .items_center()
         .gap_2()
@@ -189,6 +201,8 @@ fn table(ms: &[Rc<ProfileModel>]) -> View {
     let first = plain[0].operator.clone();
     let min_w = HEAD + ms.len() as f32 * (COL + 8.0);
     let mut inner = view()
+        .role(AccessibilityRole::Table)
+        .label(tr("compare.title"))
         .min_w(px(min_w))
         .child(row("").children(ms.iter().enumerate().map(|(i, m)| {
             let tok = plots::SERIES[i % plots::SERIES.len()];

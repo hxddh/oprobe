@@ -41,7 +41,10 @@ pub fn sidebar(s: Store) -> View {
     let material = on_material();
     let list_ref = element_ref();
     let focused = signal(false);
+    // The cursor's row, which screen readers read as ↑/↓ move it.
+    let active = signal(None::<ElementRef>);
     keys(s, focused);
+    untracked(|| s.list.set(Some(list_ref)));
     view()
         .w(move || {
             px(if term {
@@ -76,9 +79,22 @@ pub fn sidebar(s: Store) -> View {
                             .focusable(true)
                             .element_ref(&list_ref)
                             .test_id("sidebar-list")
-                            .on_focus(move || focused.set(true))
-                            .on_blur(move || focused.set(false))
-                            .child(list(s, list_ref, focused)),
+                            .accessibility_active_descendant(move || active.get())
+                            .on_focus(move || {
+                                focused.set(true);
+                                s.list_focused.set(true);
+                            })
+                            .on_blur(move || {
+                                focused.set(false);
+                                s.list_focused.set(false);
+                            })
+                            // Shift+F10 or the Menu key: the context menu of the cursor's row.
+                            .on_context_menu(move |_: &ContextMenuEvent| {
+                                if let Some(id) = s.cursor.get_untracked() {
+                                    menus::run_context(s, &id);
+                                }
+                            })
+                            .child(list(s, list_ref, focused, active)),
                     ),
             ),
         )
@@ -137,9 +153,19 @@ fn keys(s: Store, focused: Signal<bool>) {
             },
             Box::new(move || s.ask_delete(s.selection.get_untracked())),
         );
-        for c in ('a'..='z').chain('0'..='9') {
-            bind(&c.to_string(), Box::new(move || s.type_select(c)));
-        }
+        // Type-select: whatever a key types (any letter, in either case, digits,
+        // punctuation), as the platforms' lists find their items.
+        on_key_char(
+            KeyOptions {
+                repeat: true,
+                ..Default::default()
+            },
+            move |typed: &str| {
+                for c in typed.chars().flat_map(char::to_lowercase) {
+                    s.type_select(c);
+                }
+            },
+        );
     });
 }
 
@@ -211,14 +237,14 @@ fn live(s: Store) -> impl IntoElement {
                         view()
                             .gap(px(4.0))
                             .px(px(8.0))
-                            .py(px(6.0))
+                            .py(px(8.0))
                             .rounded(px(6.0))
                             .bg(move || theme().accent)
                             .child(
                                 view()
                                     .flex_row()
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .gap(px(8.0))
                                     .child(dot(|| Tone::Ok))
                                     .child(
                                         text(operator.clone())
@@ -238,7 +264,7 @@ fn live(s: Store) -> impl IntoElement {
                                 .tabular_nums()
                                 .number_of_lines(1),
                             )
-                            .child(kit::meter(frac, "series-a").h(px(3.0)))
+                            .child(kit::meter(frac, "series-a").h(px(4.0)))
                             .child((!kit::in_terminal()).then(|| {
                                 crate::ui::chart::sparkline(22.0, move || {
                                     s.run_state.with(|st| {
@@ -271,7 +297,12 @@ impl Item {
 /// The runs grouped under their operator, newest group first: a virtualized list, so only the
 /// rows near the viewport are made however long the history is. The cursor's row is brought
 /// into view, once, when it is not wholly there.
-fn list(s: Store, list_ref: ElementRef, focused: Signal<bool>) -> impl IntoElement {
+fn list(
+    s: Store,
+    list_ref: ElementRef,
+    focused: Signal<bool>,
+    active: Signal<Option<ElementRef>>,
+) -> impl IntoElement {
     let items = computed(move || {
         let runs = s.runs.get();
         let mut groups: Vec<(String, Vec<RunRow>)> = Vec::new();
@@ -335,7 +366,7 @@ fn list(s: Store, list_ref: ElementRef, focused: Signal<bool>) -> impl IntoEleme
                     untracked(|| match item {
                         Some(Item::Group(op)) => group_header(op).into_element(),
                         Some(Item::Run(r, n)) => {
-                            row(s, r, n, total, list_ref, focused).into_element()
+                            row(s, r, n, total, list_ref, focused, active).into_element()
                         }
                         None => view().into_element(),
                     })
@@ -370,11 +401,15 @@ fn list(s: Store, list_ref: ElementRef, focused: Signal<bool>) -> impl IntoEleme
 }
 
 fn group_header(label: impl Into<SharedString>) -> View {
+    let label = label.into();
     view()
+        .role(AccessibilityRole::Header)
+        .accessibility_level(2)
+        .label(label.clone())
         .px(px(8.0))
-        .pt(px(if kit::in_terminal() { 16.0 } else { 14.0 }))
+        .pt(px(if kit::in_terminal() { 16.0 } else { 12.0 }))
         .pb(px(4.0))
-        .child(caption(label.into()).number_of_lines(1))
+        .child(caption(label).number_of_lines(1))
 }
 
 /// How a selected row looks on this platform: macOS fills it with the accent while the list
@@ -388,6 +423,12 @@ enum Look {
     Subtle,
 }
 
+/// How strong a row's secondary text is: 70 % on a plain or subtle row, whole on the accent
+/// (macOS's selection, where 70 % read at 3.3:1, under WCAG's 4.5:1).
+fn secondary_opacity(look: Look) -> f32 {
+    if look == Look::Accent { 1.0 } else { 0.7 }
+}
+
 /// One run: its verdict, short id and preset, when it ran, its goodput and p99.
 fn row(
     s: Store,
@@ -396,8 +437,16 @@ fn row(
     total: usize,
     list_ref: ElementRef,
     focused: Signal<bool>,
+    active: Signal<Option<ElementRef>>,
 ) -> View {
     let id = r.id.clone();
+    let me = element_ref();
+    let cursor_id = id.clone();
+    effect(move || {
+        if s.cursor.with(|c| c.as_deref() == Some(cursor_id.as_str())) {
+            active.set(Some(me));
+        }
+    });
     let (sel_id, ctx_id, menu_id) = (id.clone(), id.clone(), id.clone());
     let a11y = format!("{} ({n}/{total})", fill("runs.open", &[&id]));
     let selected = computed(move || s.selection.with(|v| v.contains(&sel_id)));
@@ -433,11 +482,12 @@ fn row(
             ..Default::default()
         })
         .test_id(&format!("run-{}", r.id))
+        .element_ref(&me)
         .flex_row()
         .items_center()
         .gap(px(8.0))
         .px(px(8.0))
-        .py(px(if term { 0.0 } else { 5.0 }))
+        .py(px(if term { 0.0 } else { 4.0 }))
         .rounded(px(6.0))
         .bg(move || match look() {
             Look::Accent => theme().primary,
@@ -457,11 +507,13 @@ fn row(
                 transparent_black().into()
             }
         })
+        // A row under the pointer is lit on Windows and GNOME; macOS's source lists are not.
         .hover(move |st| {
             st.bg(move || match look() {
                 Look::Accent => theme().primary,
                 Look::Inactive => kit::token("selection-inactive")(),
                 Look::Subtle => kit::token("selection")(),
+                Look::Plain if mac => transparent_black().into(),
                 Look::Plain => theme().secondary,
             })
         })
@@ -502,7 +554,7 @@ fn row(
                 .child(
                     view()
                         .flex_row()
-                        .gap(px(6.0))
+                        .gap(px(8.0))
                         .child(
                             text(short)
                                 .text_size(px(kit::metrics().body))
@@ -514,7 +566,7 @@ fn row(
                             text(r.preset.clone())
                                 .text_size(px(kit::metrics().body))
                                 .number_of_lines(1)
-                                .opacity(0.7)
+                                .opacity(move || secondary_opacity(look()))
                                 .flex_1()
                                 .min_w(px(0.0)),
                         )
@@ -537,7 +589,7 @@ fn row(
                     .text_size(px(kit::metrics().small))
                     .tabular_nums()
                     .number_of_lines(1)
-                    .opacity(0.7)
+                    .opacity(move || secondary_opacity(look()))
                 })),
         )
 }
@@ -577,4 +629,46 @@ fn empty_state(s: Store) -> View {
             || Kind::Primary,
             move || s.dialog.set(Some(Dialog::NewRun)),
         ))
+}
+
+#[cfg(test)]
+mod tests {
+    /// The WCAG contrast of two `#rrggbb` colours.
+    fn contrast(a: [f64; 3], b: [f64; 3]) -> f64 {
+        let lum = |c: [f64; 3]| {
+            let l = |v: f64| {
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * l(c[0]) + 0.7152 * l(c[1]) + 0.0722 * l(c[2])
+        };
+        let (x, y) = (lum(a), lum(b));
+        (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    }
+
+    fn hex(theme: &serde_json::Value, mode: &str, name: &str) -> [f64; 3] {
+        let h = theme["cssVars"][mode][name].as_str().unwrap();
+        let v = |i: usize| f64::from(u8::from_str_radix(&h[i..i + 2], 16).unwrap()) / 255.0;
+        [v(1), v(3), v(5)]
+    }
+
+    /// §5 native 9: the secondary text of a row selected with the accent (macOS's selection)
+    /// reads at 4.5:1 or more in both modes (10.x dimmed it to 70 %: 3.3:1).
+    #[test]
+    fn secondary_text_on_the_accent_selection_reads() {
+        let theme: serde_json::Value = serde_json::from_str(include_str!("../theme.json")).unwrap();
+        for mode in ["light", "dark"] {
+            let (fg, bg) = (
+                hex(&theme, mode, "primary-foreground"),
+                hex(&theme, mode, "primary"),
+            );
+            let a = f64::from(super::secondary_opacity(super::Look::Accent));
+            let blended = [0, 1, 2].map(|i| fg[i] * a + bg[i] * (1.0 - a));
+            let c = contrast(blended, bg);
+            assert!(c >= 4.5, "{mode}: {c:.2}:1");
+        }
+    }
 }
