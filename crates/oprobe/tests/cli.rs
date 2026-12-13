@@ -145,8 +145,7 @@ fn checked_in_schemas_match_the_code() {
             "removed",
             "lab",
             "operator",
-            "error",
-            "events"
+            "error"
         ]
     );
     for name in &names {

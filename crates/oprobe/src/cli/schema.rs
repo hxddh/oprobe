@@ -117,12 +117,6 @@ pub fn entries() -> Vec<Entry> {
             input: false,
             build: gen_for::<ErrorEnvelope>,
         },
-        Entry {
-            name: "events",
-            description: "One event of a running command (oprobe.events/10), as the app receives them",
-            input: false,
-            build: gen_for::<crate::events::Event>,
-        },
     ]
 }
 

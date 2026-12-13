@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## Unreleased
 
+### Removed
+
+- **`schemas/events.json` and the `oprobe.events` format.** No command prints events; they are
+  the in-process bus the app draws from, and the schema described a stream that did not exist.
+
 ### Fixed
 
 - **The proof a run offers is its first finding worth one.** `run --prove` and the run's
