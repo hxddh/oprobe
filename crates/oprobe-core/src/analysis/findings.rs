@@ -1820,6 +1820,7 @@ fn slow_multipart(c: &Ctx) -> Option<Finding> {
                 ("parts_per_op_mean", per_op),
                 ("upload_time_ratio", up / total),
                 ("upload_ms_mean", up / parts.len() as f64 / 1000.0),
+                ("part_ms_mean", total / parts.len() as f64 / 1000.0),
             ]),
             op_ids: slowest_ops(c.run, writes.iter().map(|o| o.op_id)),
             windows: Vec::new(),
@@ -2223,10 +2224,13 @@ fn excess_latency_ms(f: &Finding) -> Option<f64> {
         // one transfer's time cannot have made it (macOS CI: a lag of 5.06 ms, just over the
         // saturation threshold, dropped the cap of transfers that take a quarter second).
         "bandwidth_cap" => v("typical_transfer_ms"),
-        // Uploads one after another spend their time sending: a lag far below one request's
-        // upload cannot have made it (macOS CI: a lag of 5.35 ms at 15 % CPU dropped parts
-        // that take a quarter second to send).
-        "slow_multipart" => v("upload_ms_mean"),
+        // Parts one after another spend their time on the request: a lag far below one part's
+        // request cannot have made it (macOS CI: a lag of 5.35 ms at 15 % CPU dropped parts
+        // that take a quarter second). Not the send time alone: it ends when the socket
+        // buffers take the body, and a slow reader shows the rest of the upload as the wait
+        // for the response (`lab://uplink`: 34–51 ms of send in a 250 ms part, dropped at a
+        // lag of 5.32 ms).
+        "slow_multipart" => v("part_ms_mean"),
         _ => None,
     }
 }
@@ -3640,8 +3644,11 @@ pub(crate) mod tests {
     }
 
     /// Parts uploaded one after another stand beside a saturated client whose lag is far
-    /// below one part's upload (macOS CI: a lag of 5.35 ms at 15 % CPU dropped the finding on
-    /// `lab://uplink`, whose parts take ~250 ms to send).
+    /// below one part's request (macOS CI: a lag of 5.35 ms at 15 % CPU dropped the finding on
+    /// `lab://uplink`, whose parts take ~250 ms to send). The client's send time ends when the
+    /// socket buffers take the body, so a slow reader shows most of the upload as the wait for
+    /// the response (`lab://uplink`: 34–51 ms of send in a 250 ms part; macOS CI dropped the
+    /// finding at a lag of 5.32 ms).
     #[test]
     fn sequential_parts_that_dwarf_the_clients_lag_survive_a_saturated_client() {
         let mut reqs = Vec::new();
@@ -3657,8 +3664,8 @@ pub(crate) mod tests {
                 q.op_id = w + 1;
                 q.api = crate::trace::Api::UploadPart;
                 q.method = std::borrow::Cow::Borrowed("PUT");
-                q.send_us = 240_000;
-                q.ttfb_us = 9_990;
+                q.send_us = 40_000;
+                q.ttfb_us = 209_990;
                 reqs.push(q);
             }
         }
@@ -3669,8 +3676,8 @@ pub(crate) mod tests {
             .into_iter()
             .find(|x| x.code == "slow_multipart")
             .expect("parts uploaded one after another");
-        let upload_ms = excess_latency_ms(&f).expect("an upload time");
-        assert!((upload_ms - 240.0).abs() < 1.0, "{upload_ms}");
+        let upload_ms = excess_latency_ms(&f).expect("a part's time");
+        assert!((upload_ms - 250.0).abs() < 1.0, "{upload_ms}");
         run.report.self_stats.client_saturated = true;
         run.report.self_stats.sched_lag_p99_ms = Some(5.35);
         let f = derive(&run);
