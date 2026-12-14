@@ -235,6 +235,11 @@ and traces of 10.x.
   stall that delayed a dozen responses doubled the sum, and 4 of 10 `lab://throttle` runs on a
   loaded machine (and macOS CI) read `rate_limit`. Each request now counts up to twice the
   median service; a bucket's burst of ordinary requests is unaffected.
+- **Sequential parts stand beside a lagging client by their request time.** `slow_multipart`
+  stood when its mean send time dwarfed the client's scheduling lag, but the send ends when the
+  socket buffers take the body: `lab://uplink` sends for 34–51 ms of a 250 ms part, and a lag
+  of 5.32 ms on macOS CI dropped the finding. It now compares the mean part request
+  (`part_ms_mean`, a new evidence value).
 - **One in-flight sweep and one ceiling.** The capacity chart's peak and mean come from the
   sweep that gives each arrival its level (an arrival could sit above the reported peak), and
   the chart and the in-flight hypothesis read their ceiling from one kernel: the likeliest
