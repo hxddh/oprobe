@@ -675,14 +675,15 @@ fn a_timeout_shorter_than_the_service_is_named() {
 /// An operation timeout shorter than the service: OpenDAL's `TimeoutLayer` bounds a stat by
 /// `layers.timeout.op` (reads, writes and lists by the I/O timeout), so a 15 ms one cuts every
 /// stat of a 20 ms service, and the retries pay their backoff before the stat fails. One stat
-/// in 300 reads keeps the failures under the 1 % a baseline may have, while each failed stat
-/// holds its worker for 0.76 s (four cut attempts, 100 + 200 + 400 ms of backoff): about a
-/// tenth of the goodput. `errors` names `layers.timeout.op`; prove sizes it above the service
-/// and proves it.
+/// in 150 reads keeps the failures under the 1 % a baseline may have (0.6 %), while each failed
+/// stat holds its worker for 0.76 s (four cut attempts, 100 + 200 + 400 ms of backoff): about
+/// 11 % of the goodput. `errors` names `layers.timeout.op`; prove sizes it above the service
+/// and proves it. (11.0: one stat in 300 cost 5 % here and 8 % on macOS CI, whose noise floor
+/// of 14 % left 12 pairs of 2 s trials inconclusive.)
 #[test]
 fn an_operation_timeout_shorter_than_the_service_is_raised() {
     let env = Env::new();
-    let mix = r#"[{"op":"read","weight":300},{"op":"stat","weight":1}]"#;
+    let mix = r#"[{"op":"read","weight":150},{"op":"stat","weight":1}]"#;
     let r = env.run_finding(
         &[
             "lab://lossy",
@@ -713,7 +714,7 @@ fn an_operation_timeout_shorter_than_the_service_is_raised() {
     let p = env.prove(
         r["run"]["id"].as_str().unwrap(),
         "errors",
-        &["--trial", "2s"],
+        &["--trial", "3s"],
     );
     let ms = crate::millis(&sized(&p));
     assert!(ms > 20, "sized {ms} ms: above the service's 20 ms");
