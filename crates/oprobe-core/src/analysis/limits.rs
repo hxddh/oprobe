@@ -955,6 +955,47 @@ fn clean_below(seg: &[Obs], c: u32) -> bool {
     n < 20 || (k as f64) <= 0.03 * n as f64
 }
 
+/// Whether a cap carried the same load `rate × service` (requests in flight, Little's law) on
+/// both sides of a change point: within 2×. A cap admits ≈ `c / S` a second whatever the time,
+/// so its rate changes only as its service time does (a stalled start: slower requests, fewer
+/// of them, the same cap). A rate that dropped at an unchanged service time carries a fraction
+/// of the load after the drop (11.0 CI, `lab://timevarying`: 600/s then 150/s at ≈ 8 ms, 4.6
+/// in flight then 1.2), which no cap restates: below its ceiling a cap throttles nothing.
+fn same_load(a: f64, b: f64) -> bool {
+    a > 0.0 && b > 0.0 && a.max(b) <= 2.0 * a.min(b)
+}
+
+/// The change point of a time-varying fit that explains the throttling better than the step at
+/// `c` (higher likelihood), when the step does not hold on both sides of it: one side throttled
+/// more than [`clean_below`] allows at or below `c`. A cap throttles only what exceeds it, before
+/// and after; a rate that dropped throttles low-concurrency arrivals after the drop. Returns
+/// `(change point s, throttled share at or below c before, after)`.
+fn drifts_across_change(
+    obs: &[Obs],
+    fits: &[Fit],
+    c: u32,
+    step_ll: f64,
+) -> Option<(f64, f64, f64)> {
+    let tv = fits
+        .iter()
+        .find(|f| f.kind == HypothesisKind::TimeVarying && f.ll > step_ll)?;
+    let cp = tv.params.change_points_s.first().copied()?;
+    let t0 = obs.first().map_or(0, |o| o.t);
+    let cut = t0 + (cp * 1e6) as i64;
+    let (a, b): (Vec<Obs>, Vec<Obs>) = obs.iter().partition(|o| o.t < cut);
+    if clean_below(&a, c) && clean_below(&b, c) {
+        return None;
+    }
+    let share = |seg: &[Obs]| {
+        let (n, k) = seg
+            .iter()
+            .filter(|o| o.level <= c)
+            .fold((0u64, 0u64), |x, o| (x.0 + 1, x.1 + u64::from(o.thr)));
+        k as f64 / n.max(1) as f64
+    };
+    Some((cp, share(&a), share(&b)))
+}
+
 fn rate_restatement(obs: &[Obs], fits: &mut [Fit], step: Step) -> Option<(f64, f64)> {
     let (c, step_ll, lo_share, hi_share) = step;
     let cf = f64::from(c);
@@ -978,9 +1019,11 @@ fn rate_restatement(obs: &[Obs], fits: &mut [Fit], step: Step) -> Option<(f64, f
                 let cut = t0 + (cp * 1e6) as i64;
                 let (a, b): (Vec<Obs>, Vec<Obs>) = obs.iter().partition(|o| o.t < cut);
                 let segs = &f.params.segment_requests_per_s;
+                let (sa, sb) = (served_service_s(&a), served_service_s(&b));
                 true && segs.len() == 2
-                    && little_matches(segs[0], served_service_s(&a), cf)
-                    && little_matches(segs[1], served_service_s(&b), cf)
+                    && little_matches(segs[0], sa, cf)
+                    && little_matches(segs[1], sb, cf)
+                    && same_load(segs[0] * sa, segs[1] * sb)
                     && clean_below(&a, c)
                     && clean_below(&b, c)
             }
@@ -1232,8 +1275,29 @@ fn throttle_family(
             }
         }
     }
-    let restated = step
+    // Stationarity (11.1): the step must hold on both sides of a change point that explains the
+    // throttling better. Applied when the step would win on its own (fewer parameters), not only
+    // when it absorbs a rate fit: on `lab://timevarying` with the drop early in the window, a step
+    // that throttled 2.8 % at or below its ceiling over the whole run won by 7 BIC while the side
+    // after the drop was not clean below it.
+    let drifted = step
         .filter(|_| refuted.is_none())
+        .and_then(|(c, step_ll, ..)| drifts_across_change(obs, &fits, c, step_ll).map(|d| (c, d)));
+    if let Some((c, (cp, before, after))) = drifted
+        && let Some(f) = fits
+            .iter_mut()
+            .find(|f| f.kind == HypothesisKind::InflightLimit)
+    {
+        f.ll = bern_ll(k, n);
+        f.explains = 0.0;
+        f.evidence.push(format!(
+            "refuted by the change point: {:.1}% of arrivals at or below {c} in flight were throttled before {cp:.1} s and {:.1}% after; a cap throttles nothing below its ceiling, before and after",
+            before * 100.0,
+            after * 100.0
+        ));
+    }
+    let restated = step
+        .filter(|_| refuted.is_none() && drifted.is_none())
         .and_then(|st| rate_restatement(obs, &mut fits, st));
     if let Some((ll, explains)) = restated
         && let Some(f) = fits
@@ -2893,6 +2957,91 @@ pub(crate) mod tests {
         let at = s.params.change_points_s[0];
         assert!((at - 2.0).abs() < 0.3, "{at}");
         assert!((s.params.requests_per_s.unwrap() - 150.0).abs() < 30.0);
+    }
+
+    /// `lab://timevarying` as a closed loop: 16 workers of ≈5 ms requests against a bucket of
+    /// 600/s that drops to 150/s at `drop_ms` (burst 20), OpenDAL's default retry (≈1 s after
+    /// a 503, no jitter: the throttled workers wake in step), each response seen up to
+    /// `late_ms` late (a loaded runner).
+    fn dropping_bucket(seed: u64, drop_ms: f64, late_ms: f64) -> (Vec<ReqRow>, Vec<OpRow>) {
+        let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut rnd = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let (mut tokens, mut last) = (20.0f64, 0.0f64);
+        let mut next: Vec<f64> = (0..16).map(|w| f64::from(w) * 0.05).collect();
+        let (mut reqs, mut ops) = (Vec::new(), Vec::new());
+        let mut id = 0u64;
+        loop {
+            let (w, a) = next
+                .iter()
+                .copied()
+                .enumerate()
+                .min_by(|p, q| p.1.total_cmp(&q.1))
+                .unwrap();
+            if a >= 3000.0 {
+                break;
+            }
+            let rate = if a < drop_ms { 600.0 } else { 150.0 };
+            tokens = (tokens + (a - last) / 1000.0 * rate).min(20.0);
+            last = a;
+            let thr = tokens < 1.0;
+            if !thr {
+                tokens -= 1.0;
+            }
+            let end = if thr {
+                a + 0.3
+            } else {
+                a + 5.0 * (0.6 + 0.8 * rnd())
+            };
+            let seen = end + rnd() * late_ms;
+            id += 1;
+            reqs.push(req(a, seen - a, if thr { 503 } else { 200 }, id));
+            let key = (rnd() * 64.0) as u64;
+            ops.push(op(id, &format!("p{}/k{key}", key % 4), a));
+            next[w] = seen + 0.05 + rnd() * 0.2 + if thr { 1000.0 + rnd() * 5.0 } else { 0.0 };
+        }
+        (reqs, ops)
+    }
+
+    /// 11.0 CI (Ubuntu PR, Windows nightly): `lab://timevarying` read as an in-flight limit of 4.
+    /// The drop came 0.5 s into the window, so the 600/s side held one or two retry waves, and
+    /// a step at 4 of 16 workers was selected in two ways:
+    /// - outright, by BIC (229 against the change's 236, k 3 against 8), throttling 2.8 % at or
+    ///   below 4 over the whole run while the side after the drop was not clean below it;
+    /// - by restatement: the change "obeyed Little's law" on each side, but the side after the
+    ///   drop carried a quarter of what the side before did at the same service time, and a
+    ///   cap carries the same `c / S` throughout.
+    ///
+    /// A cap holds on both sides of a change point; a rate that dropped does not. The drop is
+    /// placed 0.5 s or more from the window's edges (the lab now drops in the middle of the
+    /// window): closer, one side holds too few throttled responses to fit a change at all, and
+    /// a 600/s bucket under default retry alone is what a cap of 4 at ≈ 6 ms also admits.
+    #[test]
+    fn a_rate_that_drops_early_is_not_an_inflight_limit() {
+        let mut misread = Vec::new();
+        for drop_ms in [545.0, 700.0, 900.0, 1200.0, 1500.0] {
+            for late in [0.3, 1.0, 3.0, 6.0] {
+                for seed in 1..11 {
+                    let (reqs, ops) = dropping_bucket(seed, drop_ms, late);
+                    let hs = fit(&reqs, &ops, (i64::MIN, i64::MAX), &FitInputs::default());
+                    let s = selected(&hs);
+                    if !matches!(
+                        s.kind,
+                        HypothesisKind::RateLimit | HypothesisKind::TimeVarying
+                    ) {
+                        misread.push(format!(
+                            "drop {drop_ms} ms, late {late}, seed {seed}: {:?}",
+                            s.kind
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(misread.is_empty(), "{misread:#?}");
     }
 
     /// A rate with nothing served to cap it is the grid's, which reads high: its confidence
