@@ -112,7 +112,7 @@ pub(super) fn share_gate(
 
 /// A candidate that throttles beyond `--max-throttle`, and more than the current operator,
 /// proves nothing: what it gained on the objective it took from a limit the service enforces
-/// (sized or not). The verdict becomes `inconclusive`, with a note saying why. A candidate
+/// (sized or not). A gain becomes `inconclusive`, with a note saying why ([`gated`]). A candidate
 /// that throttles less than the baseline (a cap on a hot key that the service still limits)
 /// is judged on its objective.
 pub(super) fn throttle_gate(
@@ -130,12 +130,27 @@ pub(super) fn throttle_gate(
         return (verdict, None);
     };
     let note = format!(
-        "the changed operator throttled {:.2} % of its requests (the current one {:.2} %), over --max-throttle {:.2} %: the verdict is inconclusive",
+        "the changed operator throttled {:.2} % of its requests (the current one {:.2} %), over --max-throttle {:.2} %",
         b * 100.0,
         a * 100.0,
         max_throttle * 100.0
     );
-    (ProveVerdict::Inconclusive, Some(note))
+    gated(verdict, note)
+}
+
+/// What a gate that fired makes of `verdict` (C6, 11.1): it takes back a gain — what was
+/// gained came from a limit or from failing — so `improved` and `trade_off` become
+/// `inconclusive`. A proven `worse` stays worse (a too-tight timeout that fails 5 % of the
+/// operations and lowers goodput is a regression, not a question), with the note as a reason.
+fn gated(verdict: ProveVerdict, note: String) -> (ProveVerdict, Option<String>) {
+    if verdict.proven() {
+        (
+            ProveVerdict::Inconclusive,
+            Some(format!("{note}: the verdict is inconclusive")),
+        )
+    } else {
+        (verdict, Some(note))
+    }
 }
 
 /// The other performance metric of an objective, and whether lower is worse for it.
@@ -208,7 +223,7 @@ pub(super) fn trade_off_gate(
 
 /// The same gate on failures (K3-1): a candidate whose operations fail (for reasons other than
 /// throttling) beyond the error ratio the run allows, and more than the current operator's,
-/// proves nothing on any objective. Operations that fail fast lower a p99 — 9.2 called
+/// proves no gain on any objective ([`gated`]). Operations that fail fast lower a p99 — 9.2 called
 /// `layers.timeout.io=200ms` "improved" on p99 for cutting the slow operations off — and what
 /// a goodput keeps is not the workload the run measured.
 pub(super) fn error_gate(
@@ -229,12 +244,12 @@ pub(super) fn error_gate(
         return (verdict, None);
     };
     let note = format!(
-        "the changed operator failed {:.2} % of its operations (the current one {:.2} %), over the {:.2} % of errors the run allows: the verdict is inconclusive",
+        "the changed operator failed {:.2} % of its operations (the current one {:.2} %), over the {:.2} % of errors the run allows",
         b * 100.0,
         a * 100.0,
         max_error * 100.0
     );
-    (ProveVerdict::Inconclusive, Some(note))
+    gated(verdict, note)
 }
 
 /// The note of a p99 proof whose trials' p99 sits on a cliff (K3-9): the latencies around it
