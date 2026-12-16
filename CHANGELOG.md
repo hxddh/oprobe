@@ -4,6 +4,38 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Fixed — the loop closes (11.1 M2)
+
+- A run of a proven `layers.tail_cut` is verified against its proof: the 2 s warm-up the layer
+  forces is no longer a workload of its own, so `demo` → `prove` → the saved operator → "verified:
+  matches the proof" now ends for the demo's own remedy (U1).
+- A verified run proves nothing again: a finding whose remedy the proven change makes says
+  `applied in this run (…): what is left is the service's` and has no `next`, in `run` and in
+  `show`; `show` of a verifying run prints (and `-o json` carries) its `verified` too (U2).
+- Text `prove` ends with `next:` (the changed operator on the run's workload, as the JSON's
+  `next[0]`) and, for an improvement not saved, `save:` (the same proof with `--save op.toml`,
+  also a JSON `next` step) (U3).
+- A proved or saved run's `next` is the run that verifies it, not the same prove again; a
+  verified one's is the two runs side by side (U13).
+- An inconclusive proof at its most pairs names the trial length that would decide it and runs
+  it as `next` (`--trial`), or says the effect is below the noise here (U7).
+- `show --by stage` has a `retry backoff` row, and its shares are of the requests' time and the
+  backoff together, as "where the time goes" is (U6).
+- `prove --help`, `run --prove` and the README say which finding is proved by default: the first
+  with a remedy, the one the run's `next` names (U9).
+- A lab run of its own workload is labelled by it (`read, 8 × 4.0 MiB`), not by the preset it
+  starts from (U10).
+- The README's `small_ranges` row names its second form, a large read in one stream (U11).
+- `show --list` with no runs suggests `oprobe demo` only (U12); a long change is cut in its
+  paths, never its values, and the footer reads "N prove trials hidden" (U15).
+- The progress line leaves out a column that does not fit instead of cutting a number, and
+  writes no colour code under `--color never` (U14).
+- A profile no longer prints the replayed p99 of a remedy (`run` never prints a size); the JSON
+  keeps `replayed_p99_ms`, documented as an estimate (U16).
+- The app's case line names the finding whose remedy is to prove (U17).
+
 ## v11.0.0 — 2026-12-13
 
 The plan is `docs/design/v11-plan.md`, all of it in one release. 11.0 opens the runs, proves

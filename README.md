@@ -36,7 +36,7 @@ and proves that change with an interleaved A/B test on the objective you care ab
 curl -fsSL https://github.com/hxddh/oprobe/releases/latest/download/install.sh | sh
 
 oprobe demo                      # profile a misbehaving S3 lab on your laptop: no account needed
-oprobe prove last                # A/B-test the remedy of the top finding (about a minute)
+oprobe prove last                # A/B-test the remedy the run's next step names (about a minute)
 oprobe run lab://throttle --prove   # or profile and prove in one command
 oprobe                           # the app: runs, profile, operator, compare
 ```
@@ -122,7 +122,7 @@ operators renders as Rust and as TOML. [The reference →](docs/operator.md)
 | `bandwidth_cap` | a bytes-per-second ceiling | `layers.throttle.bandwidth` on a capped uplink (writes); on a capped downlink not a layer |
 | `tail_stragglers` | a few very slow server responses | `layers.tail_cut` |
 | `hung_requests` | requests that never finish | `layers.timeout.io`, plus a short `layers.retry.min_delay` |
-| `small_ranges` | many small range reads | `read.gap` / `read.concurrent` |
+| `small_ranges` | many small range reads, or a large read streamed through one request | `read.gap` / `read.concurrent` |
 | `slow_multipart` | multipart uploads that crawl, or a large write in one PUT | `write.concurrent`; for one PUT `write.chunk` with `write.concurrent` |
 | `repeated_reads` | the same bytes read again and again | `layers.cache` (`CacheLayer`) |
 | `metadata_cost` | listings in small pages, a stat before every read | `list.limit`; skipping the stat is the application's (not a layer) |
