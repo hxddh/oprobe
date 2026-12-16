@@ -813,10 +813,15 @@ fn run_prove_profiles_then_proves_the_remedy() {
         .iter()
         .find(|s| s["path"] == path)
         .unwrap_or_else(|| panic!("{path}: {p:#}"));
-    assert!(
-        !set["value"].is_string() && !set["value"].is_null(),
-        "{set}"
-    );
+    // Typed: a number or a boolean is one, never a string; a word (`http.version = "h2"`, the
+    // remedy of `cold_connections`) stays a string.
+    assert!(!set["value"].is_null(), "{set}");
+    if let Some(s) = set["value"].as_str() {
+        assert!(
+            s.parse::<f64>().is_err() && !["on", "off", "true", "false"].contains(&s),
+            "{set}"
+        );
+    }
     for n in v["next"].as_array().unwrap() {
         let argv: Vec<&str> = n["argv"]
             .as_array()
