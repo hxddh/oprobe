@@ -506,6 +506,12 @@ pub fn build_run(i: ReportInput<'_>) -> Run {
         request_p99: request_p99(&trace.reqs, &op_weights),
     };
     let region = t.options.get("region").cloned();
+    // Saturation is judged against the run's own requests (§2, 11.1): the probe could not.
+    let self_stats = crate::model::SelfStats::from_observation(
+        &snapshot.client,
+        snapshot.self_obs.as_ref(),
+        crate::engine::selfobs::median_request_ms(&trace.reqs, &trace.ops),
+    );
     let capacity = crate::analysis::capacity::estimate_with(
         &trace.reqs,
         &trace.ops,
@@ -514,10 +520,7 @@ pub fn build_run(i: ReportInput<'_>) -> Run {
             client_cpu_busy_ratio: Some(
                 snapshot.client.cpu_ratio / snapshot.client.cpu_cores.max(1) as f64,
             ),
-            client_saturated: snapshot
-                .self_obs
-                .as_ref()
-                .is_some_and(|o| o.client_saturated),
+            client_saturated: self_stats.client_saturated,
             sched_lag_p99_us: snapshot
                 .self_obs
                 .as_ref()
@@ -578,10 +581,7 @@ pub fn build_run(i: ReportInput<'_>) -> Run {
         bytes: snapshot.bytes.clone(),
         cache: snapshot.cache.clone(),
         integrity: snapshot.integrity.clone(),
-        self_stats: crate::model::SelfStats::from_observation(
-            &snapshot.client,
-            snapshot.self_obs.as_ref(),
-        ),
+        self_stats,
         schedule: crate::model::ScheduleStats::from_open_loop(
             snapshot.open_loop.as_ref(),
             snapshot.elapsed_s,

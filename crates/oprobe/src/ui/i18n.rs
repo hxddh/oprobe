@@ -563,7 +563,7 @@ static EN: &[(&str, &str)] = &[
     ),
     (
         "meaning.client_bound",
-        "The load generator is saturated: its numbers understate the service.",
+        "The load generator's CPU or scheduler set the pace, or an open loop fell behind: its numbers understate the service.",
     ),
     (
         "meaning.errors",
@@ -1572,7 +1572,7 @@ static ZH: &[(&str, &str)] = &[
     ),
     (
         "meaning.client_bound",
-        "压测端的 CPU 或调度已饱和，或开环调度落后：延迟和吞吐低估了服务，延迟类发现被丢弃。",
+        "压测端的 CPU 已饱和、其调度滞后超过本次请求中位数的十分之一，或开环调度落后：延迟和吞吐低估了服务。只读计时的发现须远超滞后才保留，计数类发现始终保留；CPU 空闲时的调度滞后只作为其他发现下方的提醒。",
     ),
     (
         "meaning.errors",
