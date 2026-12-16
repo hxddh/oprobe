@@ -2826,7 +2826,7 @@
       "description": "The observer's own cost and the client's health (`report.self`, design v5 §3).",
       "properties": {
         "client_saturated": {
-          "description": "Lag p99 > 5 ms or CPU ≥ 90 % of the cores in use: the server/TTFB stage is unreliable.",
+          "description": "The client was saturated: CPU ≥ 90 % of the cores in use, or a scheduling-lag p99 above\na tenth of the run's median request and above 5 ms. Its timing then includes the\nclient's own wait, and the server/TTFB stage is unreliable.",
           "type": "boolean"
         },
         "cpu_ratio": {

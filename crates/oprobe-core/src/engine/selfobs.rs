@@ -19,10 +19,73 @@ use hdrhistogram::Histogram;
 
 use crate::trace::SelfObservation;
 
-/// Scheduling-lag p99 above which the client counts as saturated.
+/// Scheduling-lag p99 below which the client never counts as saturated: the scheduler's own
+/// noise on a busy machine ([`lag_limit_ms`]).
 pub(crate) const SATURATED_LAG_P99_MS: f64 = 5.0;
+/// The share of the run's median request the scheduling-lag p99 must pass to count as
+/// saturation ([`lag_limit_ms`]).
+pub(crate) const SATURATED_LAG_SHARE_RATIO: f64 = 0.1;
 /// CPU share of the cores in use at or above which the client counts as saturated.
 pub(crate) const SATURATED_CPU_RATIO: f64 = 0.9;
+
+/// The scheduling-lag p99 above which the client counts as saturated: a tenth of the run's
+/// median request, and never below [`SATURATED_LAG_P99_MS`] (§2, 11.1).
+///
+/// The lag is how late a woken task runs: each request's timestamps can be that late, so it
+/// matters next to the requests it would distort, not as a fixed number. A fixed 5 ms made a
+/// busy machine's noise (macOS CI: 5.06–5.38 ms; a 3-core machine with CPU hogs: 4–6 ms)
+/// a saturated client beside parts of 250 ms (`lab://uplink`) and waits of 160 ms
+/// (`lab://queueing -c 64`). At a tenth of the median request the lag moves a typical
+/// request by at most a tenth; below 5 ms it is the scheduler's own noise, whatever the
+/// requests (`lab://clean` serves in about a millisecond).
+pub(crate) fn lag_limit_ms(median_request_ms: Option<f64>) -> f64 {
+    median_request_ms
+        .filter(|m| m.is_finite())
+        .map_or(SATURATED_LAG_P99_MS, |m| {
+            SATURATED_LAG_P99_MS.max(SATURATED_LAG_SHARE_RATIO * m)
+        })
+}
+
+/// Whether the client was saturated (`report.self.client_saturated`): its CPU busy at
+/// [`SATURATED_CPU_RATIO`] of the cores in use, or its scheduling lag p99 past
+/// [`lag_limit_ms`] of the run's median request.
+pub(crate) fn saturated(
+    lag_p99_ms: Option<f64>,
+    cpu_ratio: Option<f64>,
+    median_request_ms: Option<f64>,
+) -> bool {
+    lag_p99_ms.is_some_and(|l| l > lag_limit_ms(median_request_ms))
+        || cpu_ratio.is_some_and(|c| c >= SATURATED_CPU_RATIO)
+}
+
+/// The median time of the window's successful requests (ms), weighted by what each sampled
+/// row stands for. Without request rows (`memory://`, `fs://`), the operations' service time:
+/// an open loop's queue (`breakdown.queue_us`) is the schedule's lateness, which a lagging
+/// client lengthens itself.
+pub(crate) fn median_request_ms(
+    reqs: &[crate::model::ReqRow],
+    ops: &[crate::model::OpRow],
+) -> Option<f64> {
+    use crate::analysis::stats::weighted_quantile_us_ms;
+    let weights: std::collections::HashMap<u64, f64> = ops
+        .iter()
+        .filter(|o| (o.weight - 1.0).abs() > f64::EPSILON)
+        .map(|o| (o.op_id, o.weight))
+        .collect();
+    let mut v: Vec<(u64, f64)> = reqs
+        .iter()
+        .filter(|q| q.t_us >= 0 && !q.is_error())
+        .map(|q| (q.total_us, weights.get(&q.op_id).copied().unwrap_or(1.0)))
+        .collect();
+    if v.is_empty() {
+        v = ops
+            .iter()
+            .filter(|o| o.t_us >= 0 && o.ok)
+            .map(|o| (o.latency_us.saturating_sub(o.breakdown.queue_us), o.weight))
+            .collect();
+    }
+    (!v.is_empty()).then(|| weighted_quantile_us_ms(&mut v, 0.5))
+}
 
 /// Resident memory now (Linux: `/proc/self/statm`; Windows: the working set; elsewhere the
 /// peak, which is all the OS reports cheaply).
@@ -164,8 +227,9 @@ impl SelfProbe {
             .chain(current)
             .chain((peak_sampled > 0).then_some(peak_sampled))
             .max();
-        let saturated = lag_p99_ms.is_some_and(|l| l > SATURATED_LAG_P99_MS)
-            || cpu_ratio.is_some_and(|c| c >= SATURATED_CPU_RATIO);
+        // The probe knows no request: this is the floor alone. The report decides against the
+        // run's median request ([`saturated`], `SelfStats::from_observation`).
+        let saturated = saturated(lag_p99_ms, cpu_ratio, None);
         SelfObservation {
             observer_per_op_us,
             runtime_busy_ratio: busy_ratio,
@@ -233,5 +297,51 @@ mod tests {
         assert!(o.sched_lag_max_ms.unwrap() > SATURATED_LAG_P99_MS, "{o:?}");
         assert!(o.client_saturated, "{o:?}");
         assert!(o.runtime_busy_ratio.unwrap() > 0.5, "{o:?}");
+    }
+
+    /// §2 (11.1): the lag counts against the run's own requests. A fixed 5 ms made macOS CI's
+    /// noise floor (5.06–5.38 ms) a saturated client beside 250 ms parts; it now has to be a
+    /// tenth of the median request, and never less than 5 ms. A busy CPU counts as before.
+    #[test]
+    fn saturation_is_relative_to_the_runs_requests() {
+        // At the floor and past it, for requests of 10 ms.
+        assert!(!saturated(Some(5.0), Some(0.1), Some(10.0)));
+        assert!(saturated(Some(5.01), Some(0.1), Some(10.0)));
+        // `lab://uplink` on 3 cores with hogs: 6 ms against parts of 260 ms.
+        assert!(!saturated(Some(6.0), Some(0.1), Some(260.0)));
+        assert!(saturated(Some(26.5), Some(0.1), Some(260.0)));
+        assert_eq!(lag_limit_ms(Some(260.0)), 26.0);
+        // No request measured: the floor.
+        assert_eq!(lag_limit_ms(None), SATURATED_LAG_P99_MS);
+        assert!(saturated(Some(5.5), None, None));
+        // A busy CPU, whatever the lag.
+        assert!(saturated(Some(0.5), Some(0.95), Some(260.0)));
+        assert!(!saturated(None, None, None));
+    }
+
+    #[test]
+    fn the_median_request_leaves_out_warmup_failures_and_open_loop_queue() {
+        let req = |t_us: i64, total_us: u64, status: u16| {
+            let mut q = crate::analysis::outliers::test_req(t_us, total_us);
+            q.status = status;
+            q
+        };
+        let reqs = vec![
+            req(-5, 900_000, 200),
+            req(1, 10_000, 200),
+            req(2, 20_000, 200),
+            req(3, 30_000, 200),
+            req(4, 1_000, 500),
+        ];
+        assert_eq!(median_request_ms(&reqs, &[]), Some(20.0));
+        // No request rows (`memory://`): the operations' service time.
+        let op = |latency_us: u64, queue_us: u64| {
+            let mut o = crate::analysis::simulate::tests::op(1, 0, latency_us);
+            o.breakdown.queue_us = queue_us;
+            o
+        };
+        let ops = vec![op(110_000, 100_000), op(12_000, 0), op(14_000, 4_000)];
+        assert_eq!(median_request_ms(&[], &ops), Some(10.0));
+        assert_eq!(median_request_ms(&[], &[]), None);
     }
 }

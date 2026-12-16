@@ -223,7 +223,9 @@ pub struct SelfStats {
     pub rss_current_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rss_peak_bytes: Option<u64>,
-    /// Lag p99 > 5 ms or CPU ≥ 90 % of the cores in use: the server/TTFB stage is unreliable.
+    /// The client was saturated: CPU ≥ 90 % of the cores in use, or a scheduling-lag p99 above
+    /// a tenth of the run's median request and above 5 ms. Its timing then includes the
+    /// client's own wait, and the server/TTFB stage is unreliable.
     pub client_saturated: bool,
 }
 
@@ -237,10 +239,13 @@ impl SelfStats {
         }
     }
 
-    /// The process stats plus what the self probe measured over the window.
+    /// The process stats plus what the self probe measured over the window, with saturation
+    /// judged against the run's median request (`median_request_ms`,
+    /// [`crate::engine::selfobs::saturated`]).
     pub(crate) fn from_observation(
         p: &ClientStats,
         o: Option<&crate::trace::SelfObservation>,
+        median_request_ms: Option<f64>,
     ) -> Self {
         let mut s = Self::from_process(p);
         let Some(o) = o else {
@@ -253,7 +258,8 @@ impl SelfStats {
         s.cpu_ratio = o.cpu_ratio;
         s.rss_current_bytes = o.rss_current_bytes;
         s.rss_peak_bytes = o.rss_peak_bytes.or(s.rss_peak_bytes);
-        s.client_saturated = o.client_saturated;
+        s.client_saturated =
+            crate::engine::selfobs::saturated(o.sched_lag_p99_ms, o.cpu_ratio, median_request_ms);
         s
     }
 }

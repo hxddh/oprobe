@@ -763,12 +763,22 @@ fn a_candidate_over_max_throttle_is_inconclusive() {
     let a: Vec<&ProveTrial> = a.iter().collect();
     let over = [b(1000, 40), b(1000, 47)];
     let over: Vec<&ProveTrial> = over.iter().collect();
-    for v in [ProveVerdict::Improved, ProveVerdict::Worse] {
+    // C6 (11.1): the gate takes back a gain; a proven regression stays one, with the note.
+    for (v, gated) in [
+        (ProveVerdict::Improved, ProveVerdict::Inconclusive),
+        (ProveVerdict::TradeOff, ProveVerdict::Inconclusive),
+        (ProveVerdict::Worse, ProveVerdict::Worse),
+    ] {
         let (verdict, note) = throttle_gate(v, &a, &over, 0.001);
-        assert_eq!(verdict, ProveVerdict::Inconclusive);
+        assert_eq!(verdict, gated);
         let note = note.unwrap();
         assert!(
             note.contains("4.35 %") && note.contains("0.30 %") && note.contains("0.10 %"),
+            "{note}"
+        );
+        assert_eq!(
+            note.contains("inconclusive"),
+            gated == ProveVerdict::Inconclusive,
             "{note}"
         );
     }
@@ -1300,10 +1310,13 @@ fn a_candidate_that_fails_its_operations_is_never_improved() {
         test.push(ab_pair(ProveObjective::P99, x, y, i % 2 == 1));
     }
     assert_eq!(test.verdict(), AbVerdict::Improved);
-    // … and the gate does not, whatever the verdict was.
-    for v in [ProveVerdict::Improved, ProveVerdict::Worse] {
+    // … and the gate does not; a proven regression stays one (C6, 11.1).
+    for (v, gated) in [
+        (ProveVerdict::Improved, ProveVerdict::Inconclusive),
+        (ProveVerdict::Worse, ProveVerdict::Worse),
+    ] {
         let (verdict, note) = error_gate(v, &a, &all_fail, 0.01);
-        assert_eq!(verdict, ProveVerdict::Inconclusive);
+        assert_eq!(verdict, gated);
         let note = note.unwrap();
         assert!(
             note.contains("failed 100.00 %") && note.contains("0.20 %") && note.contains("1.00 %"),
@@ -1933,4 +1946,25 @@ fn a_10_x_prove_result_reads_as_this_versions() {
     v["schema"] = "oprobe.prove/9".into();
     let e = ProveOutput::from_json_slice(&serde_json::to_vec(&v).unwrap()).unwrap_err();
     assert!(e.contains("oprobe.prove/9"), "{e}");
+}
+
+/// C11 (11.1): the `rate_limit` start is the fitted rate × the time a request holds the
+/// service, over the measured window: a cold warm-up (handshakes, a cold cache) and the wait
+/// for a connection are not part of it.
+#[test]
+fn the_rate_limit_start_reads_the_measured_window() {
+    let mut run = crate::analysis::simulate::tests::straggler_run();
+    run.reqs.clear();
+    for i in 0..100i64 {
+        let mut q = crate::analysis::outliers::test_req(i * 1000, 20_000);
+        q.queue_us = 5_000;
+        q.total_us = 25_000;
+        run.reqs.push(q);
+    }
+    for i in 0..100i64 {
+        run.reqs
+            .push(crate::analysis::outliers::test_req(-1_000_000 + i, 900_000));
+    }
+    let s = plan::mean_request_s(&run);
+    assert!((s - 0.020).abs() < 1e-9, "{s}");
 }

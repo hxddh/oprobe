@@ -58,17 +58,22 @@ impl std::fmt::Display for ConfigError {
 impl std::error::Error for ConfigError {}
 
 /// `Retry-After` in milliseconds: delay-seconds (RFC 9110 allows only integers; fractions are
-/// accepted) or an HTTP-date, relative to now. Nonsense (negative, non-finite, unparsable)
-/// yields `None`; a date in the past yields 0. Capped at one day.
-pub(crate) fn parse_retry_after(v: &str) -> Option<u64> {
+/// accepted) or an HTTP-date. A date is measured against the same response's `Date` (`date`,
+/// RFC 9110 §10.2.3), so a client clock that differs from the server's does not move it, and
+/// against the local clock when the response has none. Nonsense (negative, non-finite,
+/// unparsable) yields `None`; a date in the past yields 0. Capped at one day.
+pub(crate) fn parse_retry_after(v: &str, date: Option<&str>) -> Option<u64> {
     const DAY_MS: u64 = 86_400_000;
     let v = v.trim();
     if let Ok(s) = v.parse::<f64>() {
         return (s.is_finite() && s >= 0.0).then(|| ((s * 1000.0) as u64).min(DAY_MS));
     }
     let at = httpdate::parse_http_date(v).ok()?;
+    let now = date
+        .and_then(|d| httpdate::parse_http_date(d.trim()).ok())
+        .unwrap_or_else(std::time::SystemTime::now);
     let ms = at
-        .duration_since(std::time::SystemTime::now())
+        .duration_since(now)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
     Some(ms.min(DAY_MS))
@@ -115,16 +120,31 @@ mod tests {
 
     #[test]
     fn retry_after_forms() {
-        assert_eq!(parse_retry_after("2"), Some(2000));
-        assert_eq!(parse_retry_after(" 0.5 "), Some(500));
-        assert_eq!(parse_retry_after("-1"), None);
-        assert_eq!(parse_retry_after("inf"), None);
-        assert_eq!(parse_retry_after("soon"), None);
-        assert_eq!(parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT"), Some(0));
+        assert_eq!(parse_retry_after("2", None), Some(2000));
+        assert_eq!(parse_retry_after(" 0.5 ", None), Some(500));
+        assert_eq!(parse_retry_after("-1", None), None);
+        assert_eq!(parse_retry_after("inf", None), None);
+        assert_eq!(parse_retry_after("soon", None), None);
+        assert_eq!(parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT", None), Some(0));
         let later = httpdate::fmt_http_date(
             std::time::SystemTime::now() + std::time::Duration::from_secs(30),
         );
-        let ms = parse_retry_after(&later).unwrap();
+        let ms = parse_retry_after(&later, None).unwrap();
         assert!((28_000..=30_000).contains(&ms), "{ms}");
+    }
+
+    /// C7 (11.1): an HTTP-date is measured against the response's own `Date` (RFC 9110
+    /// §10.2.3), so a client clock 10 s behind the server's does not read 2 s as 12 s.
+    #[test]
+    fn an_http_date_is_read_against_the_responses_date() {
+        let server_now = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
+        let date = httpdate::fmt_http_date(server_now);
+        let at = httpdate::fmt_http_date(server_now + std::time::Duration::from_secs(2));
+        assert_eq!(parse_retry_after(&at, Some(&date)), Some(2000));
+        // An unparsable `Date` falls back to the local clock.
+        let ms = parse_retry_after(&at, Some("yesterday")).unwrap();
+        assert!((11_000..=12_000).contains(&ms), "{ms}");
+        // Seconds ignore the date.
+        assert_eq!(parse_retry_after("3", Some(&date)), Some(3000));
     }
 }

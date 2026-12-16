@@ -17,6 +17,21 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- **Saturation is relative to the run's requests** (`docs/design/v11.1-plan.md` §2). The
+  client counts as saturated (`report.self.client_saturated`) when its CPU is at 90 % of the
+  cores in use, or when its scheduling-lag p99 passes a tenth of the run's median request and
+  5 ms. 11.0 counted any lag over 5 ms, the noise floor of a busy machine: `client_bound` led
+  `lab://clean`, the demo and `lab://uplink` at 8–31 % CPU. On 3 cores with CPU hogs, uplink's
+  parts (260 ms) and `lab://queueing -c 64` (160 ms) lagged 4–9 ms and are no longer
+  saturated; `lab://clean` (2–3 ms requests at 7–13 ms of lag) still is, and says so.
+- **One rule beside a saturated client.** Counts stand (failures, throttled responses,
+  pages per listing, reused connections, re-read bytes, operations that timed out); a finding
+  that reads timing stands when its delay dwarfs the lag: twice it for a typical request, ten
+  times for one request's extreme. The per-code exceptions are gone.
+- **A lag with the CPU idle is a caveat** (U4, C8, U8): `client_bound` from the lag alone
+  ranks under the other findings at `info` (it leads only alone), says the lag and the limit it
+  passed, and its remedy names no hardware ("rerun on a quieter machine"). `client_bound` has no
+  `next`: its numbers are on the page that shows it.
 - **nsh 0.10.** Among its fixes: the menu shortcuts and F11 work in app windows on Linux.
 - **Run times in the sidebar read in the viewer's time zone**, as the system writes a short date
   and in its 12- or 24-hour time. 11.0 showed the stored UTC time (8 hours off in UTC+8).
@@ -30,6 +45,26 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- An open loop that fell behind with the client idle no longer drops findings: `lab://listing
+  --rate 100` keeps `metadata_cost`, and it leads (C1).
+- The queueing form of `throttling` is not switched off by a scheduler lag it dwarfs (U5).
+- The single-PUT form of `slow_multipart` carries its request time (`put_ms_mean`) and stands
+  beside a lagging client (C2).
+- `hung_requests` no longer calls uploads hung that move at the large uploads' usual rate
+  (C3); raised by timeouts alone, it says so instead of "0 requests … the slowest 0.00ms", and
+  it stands beside a saturated client (C4).
+- `metadata_cost` (a stat before each read) measures the HEAD's share of the operations'
+  service time, not of an open loop's queue (C5).
+- `prove`'s throttle and error gates turn only a gain into `inconclusive`; a proven `worse`
+  stays worse, with the note (C6).
+- oprobe-trace reads an HTTP-date `Retry-After` against the response's `Date`, not the local
+  clock (C7).
+- The download `bandwidth_cap` evidence prints the fitted cap, not the run's read + write
+  rate (C9).
+- Ranges fetched one after another say "fetch each read's ranges concurrently", not "split each
+  large read" (C10).
+- The `rate_limit` prove starts from the time a request of the measured window holds the
+  service, without the warm-up (C11).
 - **`lab://timevarying` is no longer read as an in-flight limit.** The lab's stepping rate now
   counts from the first measured request: the run marks every request outside the measured
   window (probes, the dataset's upload, the warmup) on a local endpoint, and those no longer
@@ -67,7 +102,6 @@ All notable changes to this project are documented here. The format follows
 - A profile no longer prints the replayed p99 of a remedy (`run` never prints a size); the JSON
   keeps `replayed_p99_ms`, documented as an estimate (U16).
 - The app's case line names the finding whose remedy is to prove (U17).
-
 
 ## v11.0.0 — 2026-12-13
 

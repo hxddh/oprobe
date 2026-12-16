@@ -1018,8 +1018,8 @@ fn refused(env: &Env, id: &str, code: &str) -> Value {
 /// `prove` refuses it.
 ///
 /// The finding reads the requests' timing alone, so it is not made of a run whose client
-/// was itself saturated (a machine too loaded to schedule within 5 ms): such a run says
-/// `client_bound`, and this test accepts exactly that.
+/// was itself saturated (a CPU at its limit, or a scheduler that lagged by more than a tenth
+/// of the requests): such a run says `client_bound`, and this test accepts exactly that.
 #[test]
 fn a_service_that_queues_is_found_when_the_load_varies() {
     let env = Env::new();
@@ -1038,12 +1038,7 @@ fn a_service_that_queues_is_found_when_the_load_varies() {
         assert!(finding(r, code).is_none(), "invented `{code}`");
     }
     if r["self"]["client_saturated"] == true {
-        assert_eq!(
-            r["findings"][0]["code"], "client_bound",
-            "{:#}",
-            r["findings"]
-        );
-        assert!(finding(r, "throttling").is_none(), "{:#}", r["findings"]);
+        assert!(finding(r, "client_bound").is_some(), "{:#}", r["findings"]);
         return;
     }
     let f = finding(r, "throttling").unwrap_or_else(|| {
@@ -1114,9 +1109,10 @@ fn a_steady_run_of_a_queueing_service_says_how_to_vary_the_load() {
 /// stragglers' re-issues, on any machine: `lab::DEMO_CONCURRENCY`).
 ///
 /// One request in 40 of the lab is a straggler, by count: every run has them, and they are
-/// the top finding unless the machine running the test is itself saturated — the run then
-/// leads with `client_bound`, says so, and the stragglers (250 ms against a lag of a few) are
-/// kept below it and proved by name.
+/// the top finding unless the client's CPU is itself at its limit — the run then leads with
+/// `client_bound`, says so, and the stragglers (250 ms against a lag of a few) are kept below
+/// it and proved by name. A scheduler that lagged while the CPU had room is a caveat under
+/// them (U4, 11.1).
 #[test]
 fn the_demo_proves_its_top_finding() {
     let env = Env::new();
@@ -1126,7 +1122,8 @@ fn the_demo_proves_its_top_finding() {
         "{:#}",
         r["findings"]
     );
-    let saturated = r["self"]["client_saturated"] == true;
+    let saturated = r["self"]["client_saturated"] == true
+        && r["self"]["cpu_ratio"].as_f64().unwrap_or(0.0) >= CLIENT_BOUND_CPU_RATIO;
     let top = &r["findings"][0];
     assert_eq!(
         top["code"],
@@ -1311,4 +1308,76 @@ fn the_demo_loop_ends_verified_with_nothing_left_to_prove() {
     let done_text = env.text(&["show", &base]);
     assert!(done_text.contains("case: verified"), "{done_text}");
     assert!(!done_text.contains("next: oprobe prove"), "{done_text}");
+}
+
+/// The client's CPU share at which `client_bound` leads (`analysis::limits::CLIENT_BOUND_RATIO`).
+const CLIENT_BOUND_CPU_RATIO: f64 = 0.85;
+
+/// The run's lead is not a lagging scheduler (§2, 11.1): `client_bound` leads only when the
+/// client's CPU is at its limit, and a lag that leads alone has its own remedy, with no
+/// hardware in it and no `next` back to the page that shows it.
+fn not_led_by_a_lag(r: &Value) {
+    let f = r["findings"].as_array().unwrap();
+    let cpu = r["self"]["cpu_ratio"].as_f64().unwrap_or(0.0);
+    for (i, x) in f.iter().enumerate() {
+        let lag = x["cause"]
+            .as_str()
+            .is_some_and(|c| c.contains("fell behind its own clock"));
+        if x["code"] != "client_bound" || !lag || cpu >= CLIENT_BOUND_CPU_RATIO {
+            continue;
+        }
+        assert!(
+            i == f.len() - 1,
+            "a lag leads other findings: {f:#?}\nself {}",
+            r["self"]
+        );
+        let remedy = x["remedy"]["text"].as_str().unwrap();
+        assert!(!remedy.contains("cores"), "{remedy}");
+        assert!(x["remedy"]["next"].is_null(), "{x:#}");
+        if f.len() > 1 {
+            assert_eq!(x["severity"], "info", "{x:#}");
+        }
+    }
+}
+
+/// §2 (11.1): on a busy machine (CI, a laptop building beside the run; measured on 3 cores
+/// with CPU hogs) each lab still names its own fault, and a lag the requests dwarf is no
+/// saturation. 11.0 read a fixed 5 ms of scheduling lag as a saturated client: `client_bound`
+/// led `lab://clean`, the demo and `lab://uplink`, and dropped `metadata_cost` from
+/// `lab://listing --rate 100` (C1).
+#[test]
+fn each_lab_names_its_own_fault_beside_a_lagging_client() {
+    let env = Env::new();
+    // No fault: nothing but, on a machine that held the client's threads, the lag itself.
+    let r = env.json(&["run", "lab://clean", "-d", "2s"])["runs"][0]["report"].clone();
+    for f in r["findings"].as_array().unwrap() {
+        assert_eq!(f["code"], "client_bound", "{:#}", r["findings"]);
+    }
+    not_led_by_a_lag(&r);
+    // The uploads' parts take a quarter second: no lag of a busy machine reaches a tenth.
+    let r = env.run_finding(&["lab://uplink", "-d", "4s"], "slow_multipart");
+    not_led_by_a_lag(&r);
+    // Listings that walk eight pages, from an open loop that fell behind them: the count
+    // leads, whatever the workers did.
+    let r = env.run_finding(
+        &["lab://listing", "-d", "4s", "--rate", "100"],
+        "metadata_cost",
+    );
+    assert_eq!(
+        r["findings"][0]["code"], "metadata_cost",
+        "{:#}",
+        r["findings"]
+    );
+    not_led_by_a_lag(&r);
+    // The queueing lab at its next step's load: 64 workers wait ~120 ms for 4 servers.
+    let r =
+        env.json(&["run", "lab://queueing", "-d", "4s", "-c", "64"])["runs"][0]["report"].clone();
+    assert!(
+        r["self"]["client_saturated"] == false
+            || r["self"]["cpu_ratio"].as_f64().unwrap_or(0.0) >= 0.9,
+        "a lag beside requests of {} ms: {}",
+        r["summary"]["latency"]["p50_ms"],
+        r["self"]
+    );
+    not_led_by_a_lag(&r);
 }

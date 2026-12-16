@@ -92,7 +92,7 @@ const ENTRIES: &[Entry] = &[
         code: "hung_requests",
         title: "Requests hang far beyond the median",
         severity: Severity::Warning,
-        meaning: "Some requests took seconds and twenty times the median request or more, or failed with a timeout: an I/O timeout would retry them instead of waiting.",
+        meaning: "Some requests took seconds and twenty times the median request or more, or operations failed with a timeout: an I/O timeout would retry them instead of waiting. A long body or upload is hung only when it also moved far slower than the others: a large object that moves at the usual rate is slow, not stuck.",
         causes: &[
             "a stalled connection or a lost response",
             "a server that accepts a request and never answers",
@@ -102,7 +102,7 @@ const ENTRIES: &[Entry] = &[
         code: "small_ranges",
         title: "Reads are many small ranges, or one serial stream",
         severity: Severity::Warning,
-        meaning: "Either each read is several small range requests that each pay a round trip (coalesce them with `read.gap`), or each large read streams through one request at one stream's rate (split it with `read.concurrent`).",
+        meaning: "Either each read is several small range requests that each pay a round trip (coalesce them with `read.gap`), each read fetches its ranges one after another (fetch them at once with `read.concurrent`), or each large read streams through one request at one stream's rate (split it with `read.concurrent`).",
         causes: &[
             "columnar formats reading many column chunks (parquet, ORC)",
             "large objects read without a chunked concurrent reader",
@@ -151,11 +151,12 @@ const ENTRIES: &[Entry] = &[
         code: "client_bound",
         title: "The client, not the service, sets the pace",
         severity: Severity::Warning,
-        meaning: "The load generator's CPU or its scheduler is saturated (scheduling lag), or an open-loop schedule fell behind: its latency and throughput understate the service, and latency findings are dropped. When the arrivals queue behind the workers while the CPU has room, the workers (`-c`) are the bound only if the service answered as fast with all of them in flight; a service whose time to first byte grew with them is at its capacity (`throttling`), and a run that cannot tell says so.",
+        meaning: "The load generator's CPU is saturated, its scheduler lagged by more than a tenth of the run's median request (and more than 5 ms), or an open-loop schedule fell behind. A saturated client's latency and throughput understate the service: findings that read the requests' timing stand only when their delay dwarfs the lag (twice it for a typical request, ten times for one request's extreme), and counts (failures, throttled responses, pages, connections) always stand. A lag with the CPU idle is a caveat under the other findings, not their lead: something beside the run held the client's threads. When the arrivals queue behind the workers while the CPU has room, nothing is filtered, and the workers (`-c`) are the bound only if the service answered as fast with all of them in flight; a service whose time to first byte grew with them is at its capacity (`throttling`), and a run that cannot tell says so.",
         causes: &[
             "too few cores for the concurrency",
             "an open-loop `--rate` above what the workers (`-c`) carry, on a service with room",
             "per-operation client work (checksums, decoding)",
+            "another process on the machine, or a blocking call on the client's runtime (the lag with the CPU idle)",
         ],
     },
     Entry {

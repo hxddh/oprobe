@@ -179,8 +179,15 @@ Each operation's wall time is split exactly; an instant counts once even when re
   about 1 000. Each interval also carries the same counters per verb (`verbs`).
 - **The profiler's cost** is measured: `cargo bench -p oprobe-trace --bench overhead` compares
   the same operations with and without the layer (budget 2 µs per operation), and the profile's
-  `self` section reports scheduling lag and CPU during the run. A run where the client was
-  saturated says so, and its verdict is `client_bound` rather than a server limit.
+  `self` section reports scheduling lag and CPU during the run. The client counts as
+  saturated (`self.client_saturated`) when its CPU is at 90 % of the cores in use, or when its
+  scheduling lag p99 passes a tenth of the run's median request and 5 ms: a lag moves each
+  request's timestamps, so it matters next to the requests, not as a fixed number. A busy CPU
+  leads with `client_bound` rather than a server limit. A lag with the CPU idle is a caveat
+  under the other findings (it leads only alone): something beside the run held the client's
+  threads, so rerun on a quieter machine before reading the timing. Beside a saturated client,
+  counts (failures, throttled responses, pages, reused connections) stand, and a finding that
+  reads timing stands when its delay dwarfs the lag.
 
 ## JSON
 
