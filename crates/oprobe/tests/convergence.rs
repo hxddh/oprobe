@@ -960,27 +960,36 @@ fn a_clean_lab_gets_no_invented_limit() {
 /// its fault only when the load varies (`a_service_that_queues_is_found_when_the_load_varies`);
 /// `uplink`'s `slow_multipart` needs a 4 s window to outweigh `client_bound` on a loaded runner
 /// (the `slow_multipart` tests run it so); `clean` has none.
-#[test]
-fn every_labs_default_workload_shows_its_fault() {
-    let env = Env::new();
-    for (lab, code) in [
-        ("demo", "tail_stragglers"),
-        ("throttle", "throttling"),
-        ("stragglers", "tail_stragglers"),
-        ("lossy", "small_ranges"),
-        ("flaky", "errors"),
-        ("parquet", "small_ranges"),
-        ("ratelimit", "rate_limit"),
-        ("hotkey", "key_limit"),
-        ("bandwidth", "bandwidth_cap"),
-        ("timevarying", "rate_limit"),
-        ("noisy", "errors"),
-        ("hang", "hung_requests"),
-        ("dial", "cold_connections"),
-        ("churn", "cold_connections"),
-        ("listing", "metadata_cost"),
-    ] {
-        env.run_finding(&[&format!("lab://{lab}")], code);
+///
+/// One test per lab (`default_workload_shows_its_fault::NAME`; 11.1): a failure names its lab,
+/// CI's lab shards can balance them, and one lab's marginal run no longer hides behind the
+/// others in a 150 s test.
+mod default_workload_shows_its_fault {
+    macro_rules! labs {
+        ($($lab:ident => $code:literal),* $(,)?) => {$(
+            #[test]
+            fn $lab() {
+                super::Env::new().run_finding(&[concat!("lab://", stringify!($lab))], $code);
+            }
+        )*};
+    }
+
+    labs! {
+        demo => "tail_stragglers",
+        throttle => "throttling",
+        stragglers => "tail_stragglers",
+        lossy => "small_ranges",
+        flaky => "errors",
+        parquet => "small_ranges",
+        ratelimit => "rate_limit",
+        hotkey => "key_limit",
+        bandwidth => "bandwidth_cap",
+        timevarying => "rate_limit",
+        noisy => "errors",
+        hang => "hung_requests",
+        dial => "cold_connections",
+        churn => "cold_connections",
+        listing => "metadata_cost",
     }
 }
 
