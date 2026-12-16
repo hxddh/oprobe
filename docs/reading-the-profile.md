@@ -40,7 +40,11 @@ The app's Profile view shows the same sections with charts ([app](app.md)).
   its confidence, and the remedy as an `op.toml` path, with no number: only `prove` sizes a
   change.
 - **Key numbers**: goodput (successful operations per second), throughput, latency percentiles.
-- **Next**: the command that proves the top remedy.
+- **Next**: the command that proves the remedy of the first finding that has one. Once that
+  remedy is proved, the finding's `next` is the run that verifies it (the changed or saved
+  operator on this workload); once a run of the proven operator matches the proof
+  ("verified: matches the proof"), the findings whose remedy it already runs say so
+  (`applied in this run (…): what is left is the service's`) and nothing is proved again.
 
 ## The profile
 
@@ -72,7 +76,11 @@ connection (cold and warm, per remote address). A request belongs to the stage i
 its time in, and the stages have one name everywhere (the groups of `--by stage`, the tail
 split, the waterfalls, the report's fields): `queue`, `connect`, `send`, `ttfb`, `body`,
 `stall`. Up to 9.2 `--by stage` and the waterfalls called the `body` stage `transfer`. `--by stage` also gives each stage's p50/p99
-per API and, when the requests recorded them, the request signals below.
+per API and, when the requests recorded them, the request signals below. Its last row,
+`retry backoff`, is the time operations waited between their attempts, which no request spent
+(its counts read `-`, its latencies are per operation that waited): every share of `--by
+stage` is of the requests' time and that wait together, so a throttled run's backoff shows
+there as it does under "where the time goes".
 
 ### Request signals
 
@@ -175,6 +183,12 @@ Each operation's wall time is split exactly; an instant counts once even when re
   saturated says so, and its verdict is `client_bound` rather than a server limit.
 
 ## JSON
+
+A finding's evidence values in the JSON can hold more than the profile prints:
+`tail_stragglers` carries `replayed_p99_ms`, the p99 its operations would have had with the
+remedy, replayed from their own request rows. It is an estimate of the remedy's size, which a
+profile never prints (only `prove` sizes a change and measures it), so the brief, `show` and the
+app leave it out.
 
 `-o json` prints one document on stdout. `run` and `show` print the report
 (`"schema": "oprobe.report/11"`), `prove` the prove result (`"schema": "oprobe.prove/11"`),

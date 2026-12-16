@@ -64,7 +64,7 @@ impl VerdictView {
             } else {
                 r.spec.operator_ref.clone()
             },
-            preset: r.workload_label().to_owned(),
+            preset: r.workload_label().into_owned(),
             window_s: r.run.window_s,
             partial: r
                 .run
@@ -96,9 +96,12 @@ fn ceiling_command(r: &Report) -> Option<String> {
 
 /// Whether a finding's evidence value says something the others do not (9.4): the share of
 /// time a finding costs is not repeated beside the same share in retry backoff, and a count
-/// of operations that ran out of retries is shown only when some did.
+/// of operations that ran out of retries is shown only when some did. A remedy's replayed
+/// p99 is an estimate of its size, which a profile never prints (11.1 U16: "`run` never
+/// prints a size"; `prove` measures it): it is in the JSON only.
 fn shown(values: &std::collections::BTreeMap<String, f64>, key: &str, v: f64) -> bool {
     match key {
+        "replayed_p99_ms" => false,
         crate::analysis::findings::COST_KEY => values
             .get("retry_ratio")
             .is_none_or(|r| (r - v).abs() > 0.005),
@@ -328,6 +331,17 @@ pub struct FindingCard {
 /// be judged, then the most severe), so the text and JSON agree.
 pub fn findings(r: &Report) -> Vec<FindingView> {
     r.findings.iter().map(FindingView::of).collect()
+}
+
+/// The finding a run's case is about: the first whose remedy `prove` would prove (the one the
+/// run's `next` names), which need not be the top finding (11.1 U17: the app said "a finding
+/// names an operator remedy" under a top finding that names none).
+pub fn case_finding(r: &Report) -> Option<String> {
+    crate::analysis::findings::proof_candidates(&r.findings)
+        .first()
+        .copied()
+        .or_else(|| r.findings.iter().find(|f| f.remedy.provable()))
+        .map(|f| f.code.clone())
 }
 
 /// The key numbers.
@@ -4383,6 +4397,12 @@ mod tests {
             .values
             .insert(crate::analysis::findings::COST_KEY.into(), 0.4);
         assert_eq!(FindingView::of(&f).items.len(), 4);
+        // 11.1 U16: a profile prints no size of a remedy ("`run` never prints a size"): the
+        // replayed p99 stays in the JSON, where `prove` and the docs read it as an estimate.
+        f.evidence.values.insert("replayed_p99_ms".into(), 80.9);
+        let v = FindingView::of(&f);
+        assert!(v.items.iter().all(|i| i.key != "replayed_p99_ms"));
+        assert_eq!(v.items.len(), 4);
     }
 
     #[test]

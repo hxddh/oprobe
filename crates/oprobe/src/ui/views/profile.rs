@@ -354,7 +354,13 @@ fn case_strip(s: Store, m: &ProfileModel) -> Option<View> {
         fill("case.saved_line", &[&sv.to])
     } else {
         match c.state {
-            CaseState::Found => tr("case.found_line").to_owned(),
+            CaseState::Found => fill(
+                "case.found_line",
+                &[&m.case_finding
+                    .as_deref()
+                    .map(finding_title)
+                    .unwrap_or_default()],
+            ),
             CaseState::Proved => tr("case.proved_line").to_owned(),
             _ => tr("case.not_holding_line").to_owned(),
         }

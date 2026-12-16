@@ -579,6 +579,7 @@ async fn prove_run(
             trials: std::mem::take(&mut t.out),
             budget_exceeded,
             notes,
+            trial_window,
         },
         &mut orphans,
     )?;

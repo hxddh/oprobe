@@ -265,6 +265,8 @@ pub struct ProfileModel {
     pub proves: Vec<super::jobs::Proved>,
     /// The run's case (`App::case`): its state, where the change was saved, its verification.
     pub case: Option<crate::app::Case>,
+    /// The finding the case is about (core's `view::case_finding`).
+    pub case_finding: Option<String>,
     pub warnings: Vec<String>,
     /// The run and its rows: what a range, a filter or a drill-down is recomputed from.
     pub rows: Rows,
@@ -525,7 +527,7 @@ fn of_rows(rows: Arc<Run>, loaded: bool) -> ProfileModel {
         operator_ref: r.spec.operator_ref.clone(),
         operator_file: crate::operator::resolve::operator_file_path(&r.spec.operator_ref),
         operator: r.spec.profile.operator.clone(),
-        preset: r.workload_label().to_owned(),
+        preset: r.workload_label().into_owned(),
         window_s: r.run.window_s,
         verdict: r.verdict.level,
         headline: r.verdict.headline.clone(),
@@ -580,6 +582,7 @@ fn of_rows(rows: Arc<Run>, loaded: bool) -> ProfileModel {
         list_path: view::ListView::of(r, full),
         proves: Vec::new(),
         case: None,
+        case_finding: view::case_finding(r),
         warnings: r.warnings.clone(),
         rows: Rows(rows.clone()),
         rows_pending: !loaded,

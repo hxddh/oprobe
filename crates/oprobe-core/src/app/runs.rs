@@ -57,11 +57,7 @@ impl CommandOutput for RunList {
 
     fn text(&self) -> String {
         if self.runs.is_empty() {
-            return format!(
-                "no runs yet — try {} or {}\n",
-                bold("oprobe demo"),
-                bold("oprobe run memory://")
-            );
+            return format!("no runs yet — try {}\n", bold("oprobe demo"));
         }
         let now = std::time::SystemTime::now();
         let rows: Vec<Vec<String>> = self
@@ -118,7 +114,7 @@ impl CommandOutput for RunList {
                         ),
                         // The whole change is in `show PROVE`: a long one would pad every
                         // row of the table to its width.
-                        clip(&p.change.join(" "), CHANGE_WIDTH),
+                        clip_change(&p.change, CHANGE_WIDTH),
                     ]
                 })
                 .collect();
@@ -130,7 +126,7 @@ impl CommandOutput for RunList {
         }
         if self.hidden_trials_count > 0 {
             o += &dim(&format!(
-                "{} trials of proves hidden (--all lists them)\n",
+                "{} prove trials hidden (--all lists them)\n",
                 self.hidden_trials_count
             ));
         }
@@ -155,6 +151,50 @@ impl CommandOutput for RunList {
 
 /// The widest a prove's change prints in the list.
 const CHANGE_WIDTH: usize = 48;
+
+/// A change (`PATH=VALUE` pairs) in `width` characters: the paths lose their leading parts
+/// first (`…concurrent_limit.http=1`), the values never (11.1 U15: the sized value was the part
+/// cut); only a change too long even then is cut at its end.
+fn clip_change(change: &[String], width: usize) -> String {
+    let whole = change.join(" ");
+    if whole.chars().count() <= width {
+        return whole;
+    }
+    // Each pair keeps its value and as many trailing path segments as fit, evenly.
+    let shown = |keep: &[usize]| -> String {
+        change
+            .iter()
+            .zip(keep)
+            .map(|(c, &k)| match c.split_once('=') {
+                Some((path, value)) => {
+                    let segs: Vec<&str> = path.split('.').collect();
+                    if k >= segs.len() {
+                        c.clone()
+                    } else {
+                        format!("…{}={value}", segs[segs.len() - k..].join("."))
+                    }
+                }
+                None => c.clone(),
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let mut keep: Vec<usize> = change
+        .iter()
+        .map(|c| c.split_once('=').map_or(1, |(p, _)| p.split('.').count()))
+        .collect();
+    loop {
+        let s = shown(&keep);
+        if s.chars().count() <= width {
+            return s;
+        }
+        // Drop a leading segment from the pair that keeps the most.
+        match keep.iter_mut().filter(|k| **k > 1).max_by_key(|k| **k) {
+            Some(k) => *k -= 1,
+            None => return clip(&s, width),
+        }
+    }
+}
 
 /// `s`, cut to `width` characters with an ellipsis when it is longer.
 fn clip(s: &str, width: usize) -> String {
@@ -258,6 +298,15 @@ pub struct Profile {
     /// The run's case (10.0 P4): found, proved, saved, verified, observed in production.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub case: Option<super::Case>,
+    /// The run used an operator a stored prove proved, on its baseline's workload: where it
+    /// landed against the proof (as `run` said when it ran).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verified: Option<Verification>,
+    /// The case's next step once it is proved (11.1 U13: the verifying run, not the same
+    /// prove again), or verified (the two runs compared); not serialized: it is `next`.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub case_next: Option<crate::output::NextStep>,
 }
 
 /// `show --by`: the request rows grouped (and, by stage, the per-stage latency per API).
@@ -278,9 +327,15 @@ impl ByTable {
         };
         let reqs: Vec<&crate::model::ReqRow> = run.reqs.iter().filter(|q| inside(q.t_us)).collect();
         let weights = run.op_weights();
+        let mut groups = slice::group_weighted(&reqs, by, &weights);
+        if by == slice::By::Stage {
+            let ops: Vec<&crate::model::OpRow> =
+                run.ops.iter().filter(|o| inside(o.t_us)).collect();
+            slice::with_backoff(&mut groups, &reqs, &ops, &weights);
+        }
         Self {
             by,
-            groups: slice::group_weighted(&reqs, by, &weights),
+            groups,
             stages: if by == slice::By::Stage {
                 slice::stage_table_weighted(&reqs, &weights)
             } else {
@@ -294,15 +349,23 @@ impl ByTable {
             .groups
             .iter()
             .map(|g| {
+                // The backoff is no request's: it has no counts to show.
+                let count = |n: u64| {
+                    if g.key == crate::analysis::slice::BACKOFF_STAGE {
+                        "-".to_owned()
+                    } else {
+                        n.to_string()
+                    }
+                };
                 vec![
                     g.key.clone(),
-                    g.requests_count.to_string(),
+                    count(g.requests_count),
                     format!("{:.1}%", g.time_ratio * 100.0),
                     fmt_ms(g.p50_ms),
                     fmt_ms(g.p99_ms),
-                    g.errors_count.to_string(),
-                    g.throttled_count.to_string(),
-                    g.cold_count.to_string(),
+                    count(g.errors_count),
+                    count(g.throttled_count),
+                    count(g.cold_count),
                 ]
             })
             .collect();
@@ -410,7 +473,19 @@ pub struct RunReportOnly {
 
 impl CommandOutput for Profile {
     fn next(&self) -> Vec<crate::output::NextStep> {
-        crate::app::next::after_run(&self.run.report)
+        let mut v = crate::app::next::after_run(&self.run.report);
+        if let Some(step) = &self.case_next {
+            v.insert(0, step.clone());
+        }
+        // A verified run ends the loop, as `run` said (11.1 U2).
+        if self
+            .verified
+            .as_ref()
+            .is_some_and(|x| x.held != Held::Short)
+        {
+            v.retain(|n| !n.cli.starts_with("oprobe prove"));
+        }
+        v
     }
 
     fn text(&self) -> String {
@@ -444,6 +519,17 @@ impl CommandOutput for Profile {
         }
         if let Some(c) = &self.case {
             o += &dim(&format!("case: {}\n", c.line()));
+        }
+        if let Some(v) = &self.verified {
+            let line = v.line();
+            o += &format!(
+                "{}\n",
+                if v.held == Held::Short {
+                    crate::report::style::yellow(&line)
+                } else {
+                    crate::report::style::green(&line)
+                }
+            );
         }
         o
     }
@@ -837,6 +923,10 @@ pub struct Verification {
     /// Short of the interval: how far from its nearer edge (a ratio, as `observed_ratio`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub short_by_ratio: Option<f64>,
+    /// The proven change (`PATH=VALUE`), which this run's operator carries (not serialized).
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub change: Vec<String>,
 }
 
 impl Verification {
@@ -865,12 +955,30 @@ impl Verification {
     }
 }
 
+/// Run `run` measured the workload of `base`, but for the warm-up a layer of its operator
+/// forces (11.1 U1: a proven `tail_cut` is measured after 2 s, its baseline after 500 ms, and
+/// "verified" never fired for the demo's own remedy). The warm-up is not measured.
+fn same_workload(base: &crate::config::Profile, run: &crate::config::Profile) -> bool {
+    let mut a = base.workload.clone();
+    if let Some(need) = run.operator.layer_warmup()
+        && a.warmup.get() < need
+    {
+        a.warmup = crate::util::HumanDuration(need);
+    }
+    match (
+        serde_json::to_value(&a),
+        serde_json::to_value(&run.workload),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 /// The check of `b` against the newest stored prove (improved or a trade-off) whose proven
 /// operator `b` used, on the workload of the prove's baseline run; `None` when there is none.
 pub(crate) fn verification(app: &App, b: &crate::model::Report) -> Option<Verification> {
     use super::prove::{ProveObjective, ProveOutput, ProveVerdict};
     let used = crate::model::spec::redact_operator(&b.spec.profile.operator);
-    let workload = serde_json::to_value(&b.spec.profile.workload).ok()?;
     let store = app.store();
     let proves = store.proves().ok()?;
     for v in proves {
@@ -892,7 +1000,7 @@ pub(crate) fn verification(app: &App, b: &crate::model::Report) -> Option<Verifi
         let Ok(a) = crate::store::runs::load_path(&path).map(|r| r.report) else {
             continue;
         };
-        if serde_json::to_value(&a.spec.profile.workload).ok()? != workload {
+        if !same_workload(&a.spec.profile, &b.spec.profile) {
             continue;
         }
         let (na, nb) = (
@@ -927,6 +1035,7 @@ pub(crate) fn verification(app: &App, b: &crate::model::Report) -> Option<Verifi
             observed_ratio: observed,
             held,
             short_by_ratio,
+            change: p.change.clone(),
         });
     }
     None
@@ -935,7 +1044,29 @@ pub(crate) fn verification(app: &App, b: &crate::model::Report) -> Option<Verifi
 /// The run `r` names, with its rows.
 pub(crate) fn show(app: &App, r: &RunRef) -> Result<Profile> {
     let path = app.store().resolve(&r.0)?;
-    let run = crate::store::runs::load_path(&path)?;
+    let mut run = crate::store::runs::load_path(&path)?;
+    let case = super::case::case(app, r).ok().flatten();
+    let verified = verification(app, &run.report);
+    if let Some(v) = &verified {
+        settle_verified(&mut run.report, v);
+    }
+    let case_next = case
+        .as_ref()
+        .and_then(|c| settle_case(app, c, &mut run.report));
+    // A verified run with nothing left to prove has no case of its own to open.
+    let open = |r: &crate::model::Report| {
+        r.findings.iter().any(|f| {
+            f.remedy
+                .next
+                .as_deref()
+                .is_some_and(|n| n.starts_with("oprobe prove"))
+        })
+    };
+    let case = case.filter(|c| {
+        c.state != super::CaseState::Found
+            || verified.as_ref().is_none_or(|v| v.held == Held::Short)
+            || open(&run.report)
+    });
     Ok(Profile {
         path: path.display().to_string(),
         run: RunReportOnly {
@@ -947,8 +1078,100 @@ pub(crate) fn show(app: &App, r: &RunRef) -> Result<Profile> {
         full: Some(Box::new(run)),
         detail: false,
         range: None,
-        case: super::case::case(app, r).ok().flatten(),
+        case,
+        verified,
+        case_next,
     })
+}
+
+/// The paths a finding's remedy changes (none when it is not a layer).
+fn remedy_paths(f: &crate::model::Finding) -> Vec<&str> {
+    f.remedy
+        .path
+        .iter()
+        .chain(&f.remedy.with)
+        .map(String::as_str)
+        .collect()
+}
+
+/// A change of `change` makes the remedy path `path` (the path itself, a field of it, or the
+/// layer it is a field of).
+fn covers(change: &str, path: &str) -> bool {
+    change == path
+        || path
+            .strip_prefix(change)
+            .is_some_and(|rest| rest.starts_with('.'))
+        || change
+            .strip_prefix(path)
+            .is_some_and(|rest| rest.starts_with('.'))
+}
+
+/// 11.1 U2: a run that holds a proof runs its remedy, so a finding whose remedy the proven
+/// change makes is not proved again (11.0 said `next: oprobe prove … errors` beside "verified:
+/// matches the proof", for the change the run carried). Its remedy says it is applied, and
+/// that what is left is the service's.
+pub(crate) fn settle_verified(report: &mut crate::model::Report, v: &Verification) {
+    if v.held == Held::Short {
+        return;
+    }
+    let changed: Vec<&str> = v
+        .change
+        .iter()
+        .map(|c| c.split_once('=').map_or(c.as_str(), |(k, _)| k))
+        .collect();
+    for f in &mut report.findings {
+        let paths = remedy_paths(f);
+        if !paths.is_empty() && paths.iter().all(|p| changed.iter().any(|c| covers(c, p))) {
+            f.remedy.next = None;
+            f.remedy.text = format!(
+                "applied in this run ({}): what is left is the service's",
+                v.change.join(", ")
+            );
+        }
+    }
+}
+
+/// 11.1 U13: the next step of a run whose case moved past its finding, and the proved
+/// finding's own `next` with it. Proved or saved: the run of the changed (or saved) operator
+/// on this workload, which verifies it (11.0 offered the same prove again). Verified: this
+/// run beside the run that verified it. `None` for any other state.
+fn settle_case(
+    app: &App,
+    c: &super::Case,
+    report: &mut crate::model::Report,
+) -> Option<crate::output::NextStep> {
+    use super::CaseState;
+    let prove_id = match c.state {
+        CaseState::Proved | CaseState::Saved => c.prove_id.clone()?,
+        CaseState::Verified | CaseState::Observed => c.record.verified.as_ref()?.prove_id.clone(),
+        CaseState::Found | CaseState::NotHolding => return None,
+    };
+    let path = app.store().resolve_prove(&prove_id).ok()??;
+    let prove = super::prove::ProveOutput::from_json_slice(&std::fs::read(path).ok()?).ok()?;
+    let step = match c.state {
+        CaseState::Proved | CaseState::Saved => prove
+            .next()
+            .into_iter()
+            .next()
+            .filter(|n| n.cli.starts_with("oprobe run"))?,
+        _ => {
+            let q = crate::model::spec::shell_quote;
+            crate::output::NextStep::new(
+                "this run beside the run that verified its proof",
+                format!(
+                    "oprobe show {} {}",
+                    q(&c.run_id),
+                    q(&c.record.verified.as_ref()?.run_id)
+                ),
+            )
+        }
+    };
+    if let Some(code) = &prove.finding {
+        for f in report.findings.iter_mut().filter(|f| &f.code == code) {
+            f.remedy.next = Some(step.cli.clone());
+        }
+    }
+    Some(step)
 }
 
 /// The report of the run `r` names, without its rows: a run file's report is read from its
@@ -1127,6 +1350,67 @@ fn empty_trash(root: &std::path::Path, keep: std::time::Duration) {
 mod tests {
     use super::*;
 
+    /// 11.1 U1: a run of a proven `tail_cut` is measured after the 2 s warm-up the layer
+    /// forces, and its baseline after 500 ms: the workloads are the same but for that warm-up,
+    /// so the run is checked against the proof. Any other difference still refuses it.
+    #[test]
+    fn the_warmup_a_layer_forces_does_not_make_another_workload() {
+        let base = crate::config::Profile::from_url("lab://demo");
+        assert_eq!(
+            base.workload.warmup.get(),
+            std::time::Duration::from_millis(500)
+        );
+        let mut run = base.clone();
+        run.operator.set("layers.tail_cut", "on").unwrap();
+        run.workload.warmup = crate::util::HumanDuration(crate::operator::TAIL_CUT_WARMUP);
+        assert!(same_workload(&base, &run));
+        // Without the layer, a longer warm-up is a workload of its own.
+        let mut longer = base.clone();
+        longer.workload.warmup = crate::util::HumanDuration(crate::operator::TAIL_CUT_WARMUP);
+        assert!(!same_workload(&base, &longer));
+        let mut other = run.clone();
+        other.workload.concurrency += 1;
+        assert!(!same_workload(&base, &other));
+    }
+
+    /// 11.1 U12: no runs yet points at the demo alone (`memory://` has no wire, connection or
+    /// stage to show), and a list that hides prove trials says so plainly; 11.1 U15: a long
+    /// change is cut in its paths, never in its values.
+    #[test]
+    fn the_list_reads_plainly() {
+        crate::report::style::set(false);
+        let mut list = RunList {
+            runs: Vec::new(),
+            total_count: 0,
+            hidden_trials_count: 0,
+            proves: Vec::new(),
+            proves_total_count: 0,
+        };
+        let empty = list.text();
+        assert!(empty.contains("oprobe demo"), "{empty}");
+        assert!(!empty.contains("memory://"), "{empty}");
+        list.runs.push(RunSummary::from(
+            &crate::store::runs::tests::sample_run("20261120-143005-a1b2", None).report,
+        ));
+        list.hidden_trials_count = 6;
+        assert!(
+            list.text()
+                .contains("6 prove trials hidden (--all lists them)")
+        );
+        let change = [
+            "layers.retry.jitter=on".to_owned(),
+            "layers.concurrent_limit.http=1".to_owned(),
+        ];
+        let cut = clip_change(&change, CHANGE_WIDTH);
+        assert!(cut.chars().count() <= CHANGE_WIDTH, "{cut}");
+        assert!(
+            cut.ends_with("http=1") && cut.contains("jitter=on"),
+            "{cut}"
+        );
+        let short = ["read.gap=2MiB".to_owned()];
+        assert_eq!(clip_change(&short, CHANGE_WIDTH), "read.gap=2MiB");
+    }
+
     #[test]
     fn relative_times() {
         let id = "20261120-143005-a1b2";
@@ -1228,8 +1512,9 @@ mod tests {
         let widest = text.lines().map(|l| l.chars().count()).max().unwrap();
         assert!(widest <= 140, "{widest} columns:\n{text}");
         assert!(text.contains("layers.retry.jitter=true"), "{text}");
+        // The paths are cut first (11.1 U15): the first value is whole.
         assert!(
-            text.contains("options.some_long_option_0=a-rather-long-value-…"),
+            text.contains("…some_long_option_0=a-rather-long-value-0 "),
             "{text}"
         );
         assert_eq!(clip("short", 48), "short");

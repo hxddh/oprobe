@@ -343,6 +343,7 @@
           "type": "integer"
         },
         "key": {
+          "description": "The group. By stage, `retry backoff` is the operations' waits between attempts, which\nno request spent: its counts are 0 and its latencies are per operation that waited.",
           "type": "string"
         },
         "max_ms": {
@@ -450,6 +451,29 @@
         "requests_count",
         "share_ratio",
         "throttle_share_ratio"
+      ],
+      "type": "object"
+    },
+    "Interval": {
+      "description": "An estimate with a confidence interval.",
+      "properties": {
+        "estimate": {
+          "format": "double",
+          "type": "number"
+        },
+        "high": {
+          "format": "double",
+          "type": "number"
+        },
+        "low": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "estimate",
+        "low",
+        "high"
       ],
       "type": "object"
     },
@@ -898,6 +922,50 @@
         "stages"
       ],
       "type": "object"
+    },
+    "Verification": {
+      "description": "`run`: this run used the operator a stored prove proved (improved or a trade-off), on the\nsame workload, so it is checked against the proof (10.0 P2.3: the loop has an end).",
+      "properties": {
+        "baseline_run_id": {
+          "description": "The prove's baseline run, which `observed_ratio` is relative to.",
+          "type": "string"
+        },
+        "expected": {
+          "$ref": "#/$defs/Interval",
+          "description": "The proven change of the objective (as the prove's `objective_delta`)."
+        },
+        "held": {
+          "$ref": "#/$defs/Held"
+        },
+        "objective": {
+          "$ref": "#/$defs/ProveObjective"
+        },
+        "observed_ratio": {
+          "description": "This run's objective against the baseline run's: 0.1 is 10 % higher.",
+          "format": "double",
+          "type": "number"
+        },
+        "prove_id": {
+          "type": "string"
+        },
+        "short_by_ratio": {
+          "description": "Short of the interval: how far from its nearer edge (a ratio, as `observed_ratio`).",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "prove_id",
+        "baseline_run_id",
+        "objective",
+        "expected",
+        "observed_ratio",
+        "held"
+      ],
+      "type": "object"
     }
   },
   "$id": "https://raw.githubusercontent.com/hxddh/oprobe/v11.0.0/schemas/show.json",
@@ -959,6 +1027,17 @@
       "format": "uint64",
       "minimum": 0,
       "type": "integer"
+    },
+    "verified": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Verification"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The run used an operator a stored prove proved, on its baseline's workload: where it\nlanded against the proof (as `run` said when it ran)."
     },
     "warnings": {
       "description": "Warnings of the command (also printed on stderr in text mode).",

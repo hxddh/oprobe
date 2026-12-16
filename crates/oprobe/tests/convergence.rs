@@ -1192,3 +1192,123 @@ fn the_proof_a_run_offers_is_its_labs_fault() {
         );
     }
 }
+
+impl Env {
+    /// `oprobe ARGS` as a person reads it: the text on stdout.
+    fn text(&self, args: &[&str]) -> String {
+        let o: Output = Command::new(env!("CARGO_BIN_EXE_oprobe"))
+            .env("OPROBE_DATA_DIR", self.path("data"))
+            .env("OPROBE_CONFIG", self.path("config.toml"))
+            .env_remove("OPROBE_OUTPUT")
+            .env("COLUMNS", "400")
+            .args(["--color", "never", "-q"])
+            .args(args)
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&o.stdout).into_owned();
+        assert!(
+            o.status.code().is_some_and(|c| c == 0 || c == 3),
+            "oprobe {args:?} failed: {}\n{out}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        out
+    }
+}
+
+/// No `next` of `v` (a command result's JSON) proves anything.
+fn nothing_to_prove(v: &Value) {
+    let next = v["next"].as_array().unwrap();
+    assert!(
+        next.iter()
+            .all(|n| !n["cli"].as_str().unwrap().starts_with("oprobe prove")),
+        "{:#}",
+        v["next"]
+    );
+}
+
+/// 11.1 M2 "the loop closes": demo → prove → `--save op.toml` → the saved operator run on the
+/// demo's workload → "verified: matches the proof" → nothing left to prove, in JSON and in
+/// text. 11.0 never verified the demo's own remedy (U1: the warm-up `tail_cut` forces made it
+/// another workload), the text prove named no next step (U3), a proved run offered the same
+/// prove again (U13), and a verified run still offered to prove the remedy it ran (U2).
+#[test]
+fn the_demo_loop_ends_verified_with_nothing_left_to_prove() {
+    let env = Env::new();
+    let demo = env.json(&["demo"]);
+    let r = &demo["runs"][0]["report"];
+    let base = r["run"]["id"].as_str().unwrap().to_owned();
+    assert!(
+        finding(r, "tail_stragglers").is_some(),
+        "{:#}",
+        r["findings"]
+    );
+    let op = env.path("op.toml");
+    let op_s = op.to_str().unwrap();
+    let p = env.json(&["prove", &base, "tail_stragglers", "--save", op_s]);
+    improved(&p);
+    assert_eq!(p["saved_to"].as_str(), Some(op_s), "{p:#}");
+    // The next step runs the saved operator on the run's workload.
+    let next = &p["next"][0];
+    assert_eq!(next["title"], "profile the saved operator", "{p:#}");
+    let cli = next["cli"].as_str().unwrap().to_owned();
+    assert!(cli.starts_with("oprobe run "), "{cli}");
+    assert!(cli.contains("op.toml"), "{cli}");
+    // U3: the text says it too, as the JSON does.
+    let prove_id = p["prove_id"].as_str().unwrap();
+    let shown = env.text(&["show", prove_id]);
+    assert!(shown.contains(&format!("next: {cli}")), "{shown}");
+    // U13: the proved (and saved) run offers the verifying run, not the same prove again.
+    let proved = env.json(&["show", &base]);
+    assert_eq!(proved["case"]["state"], "saved", "{:#}", proved["case"]);
+    assert_eq!(
+        proved["next"][0]["cli"],
+        cli.as_str(),
+        "{:#}",
+        proved["next"]
+    );
+    nothing_to_prove(&proved);
+    let proved_text = env.text(&["show", &base]);
+    assert!(!proved_text.contains("next: oprobe prove"), "{proved_text}");
+    // The verifying run: the command exactly as printed.
+    let argv: Vec<String> = next["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(argv[..2], ["oprobe", "run"]);
+    let args: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
+    let v = env.json(&args);
+    let run = &v["runs"][0];
+    let ver = &run["verified"];
+    assert_eq!(ver["prove_id"], p["prove_id"], "{:#}", run);
+    assert_eq!(ver["baseline_run_id"], base.as_str(), "{ver:#}");
+    assert!(
+        ["within", "beyond"].contains(&ver["held"].as_str().unwrap()),
+        "the saved operator holds the proof: {ver:#}"
+    );
+    // U2: nothing left to prove, in the brief's findings and in `next`.
+    nothing_to_prove(&v);
+    for f in run["brief"]["findings"].as_array().unwrap() {
+        let cli = f["next"]["cli"].as_str().unwrap_or_default();
+        assert!(
+            !(cli.starts_with("oprobe prove") && f["code"] == "tail_stragglers"),
+            "{f:#}"
+        );
+    }
+    // The verifying run reads the same in `show`, in text and in JSON.
+    let id = run["run_id"].as_str().unwrap();
+    let shown = env.json(&["show", id]);
+    assert_eq!(shown["verified"]["prove_id"], p["prove_id"], "{shown:#}");
+    nothing_to_prove(&shown);
+    let text = env.text(&["show", id]);
+    assert!(text.contains("verified: "), "{text}");
+    assert!(!text.contains("next: oprobe prove"), "{text}");
+    // The baseline's case ends verified, and offers no prove of what it verified.
+    let done = env.json(&["show", &base]);
+    assert_eq!(done["case"]["state"], "verified", "{:#}", done["case"]);
+    nothing_to_prove(&done);
+    let done_text = env.text(&["show", &base]);
+    assert!(done_text.contains("case: verified"), "{done_text}");
+    assert!(!done_text.contains("next: oprobe prove"), "{done_text}");
+}

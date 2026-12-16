@@ -238,13 +238,49 @@ impl Report {
         }
     }
 
-    /// The workload in words: the preset, or `production trace`.
-    pub fn workload_label(&self) -> &str {
+    /// The workload in words: the preset, `production trace`, or a mix of the run's own (a
+    /// lab's: 11.1 U10 called `lab://lossy`'s whole reads of 8 × 4 MiB objects `small-files`)
+    /// by its operations and its dataset, `read, 8 × 4.0 MiB`.
+    pub fn workload_label(&self) -> std::borrow::Cow<'_, str> {
+        use crate::config::OpKind;
         if self.is_trace() {
-            TRACE_WORKLOAD_LABEL
-        } else {
-            &self.workload.preset
+            return TRACE_WORKLOAD_LABEL.into();
         }
+        let w = &self.spec.profile.workload;
+        if w.mix.is_empty() {
+            return self.workload.preset.as_str().into();
+        }
+        let mut ops: Vec<&str> = Vec::new();
+        for m in w.mix.iter().filter(|m| m.weight > 0) {
+            let name = match m.op {
+                OpKind::Read { .. } => "read",
+                OpKind::ParquetScan { .. } => "parquet scan",
+                OpKind::Write { .. } => "write",
+                OpKind::MultipartWrite { .. } => "multipart write",
+                OpKind::Stat => "stat",
+                OpKind::List { .. } => "list",
+                OpKind::Delete { .. } => "delete",
+                OpKind::Copy => "copy",
+                OpKind::PresignedRead => "presigned read",
+                OpKind::ConditionalWrite { .. } => "conditional write",
+                OpKind::MetadataWrite { .. } => "metadata write",
+            };
+            if !ops.contains(&name) {
+                ops.push(name);
+            }
+        }
+        let mut s = ops.join(" + ");
+        if w.mix.iter().any(|m| m.weight > 0 && m.op.needs_dataset()) {
+            let ds = w.effective_dataset();
+            if ds.existing_prefix.is_none() {
+                s += &format!(
+                    ", {} × {}",
+                    ds.objects,
+                    crate::util::fmt_bytes(ds.object_size.0)
+                );
+            }
+        }
+        s.into()
     }
 
     /// The run stopped early (`run.partial`).
@@ -1029,6 +1065,17 @@ pub struct TimeWindow {
 
 #[cfg(test)]
 mod tests {
+    /// 11.1 U10: a run of a lab's own workload is labelled by it, not by the preset it starts
+    /// from (`lab://lossy · small-files` read 8 × 4 MiB objects whole).
+    #[test]
+    fn a_workload_of_its_own_is_labelled_by_it() {
+        let mut r = crate::report::fixture::report();
+        r.spec.profile = crate::config::Profile::from_url("lab://lossy");
+        assert_eq!(r.workload_label(), "read, 8 × 4.0 MiB");
+        r.spec.profile = crate::config::Profile::from_url("lab://demo");
+        assert_eq!(r.workload_label(), r.workload.preset);
+    }
+
     use super::*;
 
     /// A JSON file that is not a run report says what it is and which command takes it, not

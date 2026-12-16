@@ -68,6 +68,19 @@ impl RunOutput {
         }
     }
 
+    /// The run holds a stored proof (`verified`): findings whose remedy it already runs are
+    /// not proved again (11.1 U2; [`super::runs::settle_verified`]).
+    pub(crate) fn settle(&mut self) {
+        let Some(v) = self.verified.clone() else {
+            return;
+        };
+        super::runs::settle_verified(&mut self.report, &v);
+        if let Some(full) = &mut self.full {
+            super::runs::settle_verified(&mut full.report, &v);
+        }
+        self.brief = RunBrief::of(&self.report);
+    }
+
     /// Serialize the full report too (`--detail`).
     pub fn with_detail(&mut self) {
         self.detail = Some(Box::new(self.report.clone()));

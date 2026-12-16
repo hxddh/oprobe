@@ -749,7 +749,7 @@ static EN: &[(&str, &str)] = &[
     ("case.label", "Case: {}"),
     (
         "case.found_line",
-        "A finding names an operator remedy: prove it on the Operator page.",
+        "{} names an operator remedy: prove it on the Operator page.",
     ),
     (
         "case.proved_line",
@@ -1060,7 +1060,7 @@ static EN: &[(&str, &str)] = &[
     ),
     (
         "operator.proves_top",
-        "Proves the top finding's remedy, sized from this run.",
+        "Proves the remedy of the first finding that has one, sized from this run.",
     ),
     // Brush, drill-down and honest charts (6.3 B5–B7, A4)
     ("plot.attempted", "attempted"),
@@ -1738,7 +1738,7 @@ static ZH: &[(&str, &str)] = &[
     ("case.label", "案例：{}"),
     (
         "case.found_line",
-        "发现项给出了一个Operator补救：在Operator 页证明它。",
+        "发现项「{}」给出了一个 Operator 改法：在 Operator 页证明它。",
     ),
     ("case.proved_line", "已证明：保存这项改动，然后验证它。"),
     ("case.not_holding_line", "改动未成立：没有证明出收益。"),
@@ -1978,7 +1978,7 @@ static ZH: &[(&str, &str)] = &[
     ),
     (
         "operator.proves_top",
-        "证明首要发现的改法，取值按这次运行确定。",
+        "证明第一个有改法的发现的改法，取值按这次运行确定。",
     ),
     // 刷选、下钻与如实的图表（6.3 B5–B7、A4）
     ("plot.attempted", "尝试"),
