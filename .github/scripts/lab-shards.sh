@@ -72,7 +72,8 @@ filter() {
 # crate prefix `oprobe::` dropped).
 list() {
   local f="$1"; shift
-  cargo nextest list "$@" --message-format oneline -E "$f" \
+  # Plain text: CI sets CARGO_TERM_COLOR=always, and colored names match nothing.
+  cargo nextest list "$@" --color never --message-format oneline -E "$f" \
     | sed -E 's/^[^:]+::([^ ]+) (.*)$/\1::\2/' | sort
 }
 
