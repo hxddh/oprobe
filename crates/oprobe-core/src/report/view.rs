@@ -616,15 +616,15 @@ impl RequestSignal {
 /// row has; the request id is not one: front ends show it on its own). The edge PoP, cache
 /// age, storage class and encryption headers stay in the rows and the JSON, not here.
 pub(crate) fn request_signals(q: &crate::model::ReqRow) -> Vec<RequestSignal> {
-    let d = q.detail.as_deref();
-    let tcp = q.tcp.as_deref();
+    let d = q.detail();
+    let tcp = q.tcp();
     let nonzero = |v: Option<u64>| v.filter(|v| *v > 0);
     let all: [(&'static str, Option<SignalValue>); 13] = [
         (
             "code",
             d.and_then(|d| d.error_code.clone()).map(SignalValue::Text),
         ),
-        ("retry_after", q.retry_after_ms.map(SignalValue::Ms)),
+        ("retry_after", q.retry_after_ms().map(SignalValue::Ms)),
         (
             "tail_cut",
             d.filter(|d| d.cut)
@@ -698,8 +698,8 @@ pub struct WaterfallOp {
 pub fn slowest(run: &Run, n: usize) -> Vec<WaterfallOp> {
     let ids: Vec<u64> = if run.report.slowest.is_empty() {
         let mut ops: Vec<_> = run.ops.iter().collect();
-        ops.sort_by_key(|o| std::cmp::Reverse(o.latency_us));
-        ops.iter().map(|o| o.op_id).collect()
+        ops.sort_by_key(|o| std::cmp::Reverse(o.latency_us()));
+        ops.iter().map(|o| o.op_id()).collect()
     } else {
         run.report.slowest.clone()
     };
@@ -720,69 +720,73 @@ pub fn waterfall(run: &Run, op_id: u64) -> Option<WaterfallOp> {
     let o = run.op(op_id)?;
     let mut prev_end: Option<i64> = None;
     let rows = run
-        .requests_of(o.op_id)
+        .requests_of(o.op_id())
         .into_iter()
         .map(|q| {
             // A retry waited from the previous attempt's end to its own start.
             let wait_before_us = match prev_end {
-                Some(end) if q.attempt > 1 && q.t_us > end => (q.t_us - end) as u64,
+                Some(end) if q.attempt() > 1 && q.t_us() > end => (q.t_us() - end) as u64,
                 _ => 0,
             };
-            prev_end = Some(prev_end.unwrap_or(i64::MIN).max(q.t_us + q.total_us as i64));
-            let detail = q.detail.as_deref();
+            prev_end = Some(
+                prev_end
+                    .unwrap_or(i64::MIN)
+                    .max(q.t_us() + q.total_us() as i64),
+            );
+            let detail = q.detail();
             WaterfallRow {
                 api: q.api_name().to_owned(),
-                status: q.status,
-                attempt: q.attempt,
-                start_us: q.t_us - o.t_us,
-                queue_us: q.queue_us,
+                status: q.status(),
+                attempt: q.attempt(),
+                start_us: q.t_us() - o.t_us(),
+                queue_us: q.queue_us(),
                 connect_us: q.connect_us(),
                 connect_phases: [
-                    ("dns", q.dns_us),
-                    ("tcp", q.tcp_us),
-                    ("proxy", q.proxy_us),
-                    ("tls", q.tls_us),
+                    ("dns", q.dns_us()),
+                    ("tcp", q.tcp_us()),
+                    ("proxy", q.proxy_us()),
+                    ("tls", q.tls_us()),
                 ]
                 .into_iter()
                 .filter(|p| p.1 > 0)
                 .collect(),
-                send_us: q.send_us,
+                send_us: q.send_us(),
                 upload_acked_us: detail
                     .and_then(|d| d.upload_acked_us)
-                    .filter(|us| *us > 0 && *us <= q.send_us),
-                ttfb_us: q.ttfb_us,
-                body_us: q.body_us,
-                stall_us: q.stall_us,
-                total_us: q.total_us,
-                reused: q.reused,
-                conn_id: (q.protocol != crate::model::WireProtocol::Inproc
+                    .filter(|us| *us > 0 && *us <= q.send_us()),
+                ttfb_us: q.ttfb_us(),
+                body_us: q.body_us(),
+                stall_us: q.stall_us(),
+                total_us: q.total_us(),
+                reused: q.reused(),
+                conn_id: (q.protocol() != crate::model::WireProtocol::Inproc
                     && !q.connection_unobserved())
-                .then_some(q.conn_id),
-                bytes_down: q.bytes_down,
+                .then_some(q.conn_id()),
+                bytes_down: q.bytes_down(),
                 throttled: q.is_throttle(),
-                error: q.error.clone(),
+                error: q.error().map(str::to_owned),
                 wait_before_us,
                 provider_code: detail.and_then(|d| d.error_code.clone()),
-                retry_after_ms: q.retry_after_ms,
-                rtt_us: q.tcp.as_ref().map(|t| t.rtt_us).filter(|v| *v > 0),
-                min_rtt_us: q.tcp.as_ref().map(|t| t.min_rtt_us).filter(|v| *v > 0),
-                retransmits_count: q.tcp.as_ref().map(|t| t.retrans),
+                retry_after_ms: q.retry_after_ms(),
+                rtt_us: q.tcp().map(|t| t.rtt_us).filter(|v| *v > 0),
+                min_rtt_us: q.tcp().map(|t| t.min_rtt_us).filter(|v| *v > 0),
+                retransmits_count: q.tcp().map(|t| t.retrans),
                 server_timing: detail.and_then(|d| d.server_timing.clone()),
-                request_id: q.request_id.clone(),
+                request_id: q.request_id().map(str::to_owned),
                 signals: request_signals(q),
             }
         })
         .collect();
     Some(WaterfallOp {
-        op_id: o.op_id,
-        verb: o.verb.to_string(),
-        key: o.key.clone(),
-        t_us: o.t_us,
-        latency_us: o.latency_us,
-        ok: o.ok,
-        backoff_us: o.breakdown.retry_us,
+        op_id: o.op_id(),
+        verb: o.verb().to_string(),
+        key: o.key().to_owned(),
+        t_us: o.t_us(),
+        latency_us: o.latency_us(),
+        ok: o.ok(),
+        backoff_us: o.breakdown().retry_us,
         rows,
-        await_tree: o.await_tree.clone(),
+        await_tree: o.await_tree().map(str::to_owned),
     })
 }
 
@@ -1260,9 +1264,9 @@ impl TcpView {
 /// row carries the kernel's statistics.
 fn measured_connections(run: &Run) -> Option<(u64, u64, u64)> {
     let mut by: std::collections::BTreeMap<u64, u64> = Default::default();
-    for q in run.reqs.iter().filter(|q| q.conn_id != 0) {
-        if let Some(t) = &q.tcp {
-            let e = by.entry(q.conn_id).or_default();
+    for q in run.reqs.iter().filter(|q| q.conn_id() != 0) {
+        if let Some(t) = q.tcp() {
+            let e = by.entry(q.conn_id()).or_default();
             *e = (*e).max(t.retrans);
         }
     }
@@ -1281,7 +1285,7 @@ fn min_rtt_p50_us(run: &Run) -> Option<u64> {
     let mut v: Vec<u64> = run
         .reqs
         .iter()
-        .filter_map(|q| q.tcp.as_ref().map(|t| t.min_rtt_us))
+        .filter_map(|q| q.tcp().map(|t| t.min_rtt_us))
         .filter(|us| *us > 0)
         .collect();
     if v.is_empty() {
@@ -1425,7 +1429,7 @@ impl ConnectionView {
                 .map_or(0, |run| {
                     run.reqs
                         .iter()
-                        .filter(|q| q.t_us < 0 && !q.reused && q.connect_us() > 0)
+                        .filter(|q| q.t_us() < 0 && !q.reused() && q.connect_us() > 0)
                         .count() as u64
                 })
                 .max(c.cold_start.as_ref().map_or(0, |s| s.connections_count)),
@@ -1608,31 +1612,33 @@ impl WritePathView {
             let c_ms = c.stages.total.mean * c.count as f64;
             (mp_ms > 0.0).then_some(c_ms / mp_ms)
         });
-        let part_skew_ratio =
-            run.and_then(|run| {
-                let mut by_op: std::collections::HashMap<u64, Vec<f64>> = Default::default();
-                for q in run.reqs.iter().filter(|q| {
-                    q.op_id != 0 && q.api == crate::trace::Api::UploadPart && !q.is_error()
-                }) {
-                    by_op.entry(q.op_id).or_default().push(q.total_us as f64);
-                }
-                let mut skews: Vec<f64> = by_op
-                    .into_values()
-                    .filter(|v| v.len() >= 2)
-                    .filter_map(|mut v| {
-                        v.sort_by(f64::total_cmp);
-                        let med = crate::analysis::stats::median(&v);
-                        let max = v.last().copied().unwrap_or(0.0);
-                        (med > 0.0).then_some(max / med)
-                    })
-                    .collect();
-                if skews.is_empty() {
-                    None
-                } else {
-                    skews.sort_by(f64::total_cmp);
-                    Some(crate::analysis::stats::median(&skews))
-                }
-            });
+        let part_skew_ratio = run.and_then(|run| {
+            let mut by_op: std::collections::HashMap<u64, Vec<f64>> = Default::default();
+            for q in run.reqs.iter().filter(|q| {
+                q.op_id() != 0 && q.api() == crate::trace::Api::UploadPart && !q.is_error()
+            }) {
+                by_op
+                    .entry(q.op_id())
+                    .or_default()
+                    .push(q.total_us() as f64);
+            }
+            let mut skews: Vec<f64> = by_op
+                .into_values()
+                .filter(|v| v.len() >= 2)
+                .filter_map(|mut v| {
+                    v.sort_by(f64::total_cmp);
+                    let med = crate::analysis::stats::median(&v);
+                    let max = v.last().copied().unwrap_or(0.0);
+                    (med > 0.0).then_some(max / med)
+                })
+                .collect();
+            if skews.is_empty() {
+                None
+            } else {
+                skews.sort_by(f64::total_cmp);
+                Some(crate::analysis::stats::median(&skews))
+            }
+        });
         Some(Self {
             requested_chunk_bytes: e.requested_chunk_size,
             write_chunk_bytes: e.write_chunk_size,
@@ -1771,11 +1777,11 @@ impl ListView {
         let paginated_ops_ratio = run.and_then(|run| {
             let mut by_op: std::collections::HashMap<u64, u64> = Default::default();
             for q in run.reqs.iter().filter(|q| {
-                q.op_id != 0
-                    && q.api == crate::trace::Api::ListObjects
-                    && (200..300).contains(&q.status)
+                q.op_id() != 0
+                    && q.api() == crate::trace::Api::ListObjects
+                    && (200..300).contains(&q.status())
             }) {
-                *by_op.entry(q.op_id).or_default() += 1;
+                *by_op.entry(q.op_id()).or_default() += 1;
             }
             (!by_op.is_empty()).then(|| {
                 let multi = by_op.values().filter(|c| **c > 1).count() as f64;
@@ -2410,8 +2416,8 @@ impl LatencyCdf {
             .map(|run| {
                 run.ops
                     .iter()
-                    .filter(|o| o.t_us >= 0)
-                    .map(|o| o.latency_us)
+                    .filter(|o| o.t_us() >= 0)
+                    .map(|o| o.latency_us())
                     .collect()
             })
             .unwrap_or_default();
@@ -2516,8 +2522,8 @@ impl LatencyCdf {
         let lat: Vec<(u64, f64)> = run
             .ops
             .iter()
-            .filter(|o| o.verb == verb && o.t_us >= lo && o.t_us < hi)
-            .map(|o| (o.latency_us, w.get(&o.op_id).copied().unwrap_or(1.0)))
+            .filter(|o| o.verb() == verb && o.t_us() >= lo && o.t_us() < hi)
+            .map(|o| (o.latency_us(), w.get(&o.op_id()).copied().unwrap_or(1.0)))
             .collect();
         (!lat.is_empty()).then(|| super::range::Weighted::new(lat).cdf(!sampled))
     }
@@ -2641,7 +2647,7 @@ impl HeatmapView {
     pub fn of(r: &Report, run: Option<&Run>) -> Self {
         let complete = r.sampling.kept_ratio >= 1.0 || r.sampling.seen_ops_count == 0;
         if let Some(run) = run.filter(|_| complete)
-            && run.ops.iter().any(|o| o.t_us >= 0)
+            && run.ops.iter().any(|o| o.t_us() >= 0)
         {
             return Self::fitted(&run.ops, r.run.window_s);
         }
@@ -2665,7 +2671,7 @@ impl HeatmapView {
         let ops: Vec<crate::model::OpRow> = run
             .ops
             .iter()
-            .filter(|o| o.verb == verb && o.t_us >= 0)
+            .filter(|o| o.verb() == verb && o.t_us() >= 0)
             .cloned()
             .collect();
         if ops.is_empty() {
@@ -2842,10 +2848,10 @@ impl ConcurrencyView {
 fn served_by_inflight(run: &Run) -> Vec<(u64, f64, f64)> {
     // (time, +1 start / −1 end, served at the end)
     let mut events: Vec<(i64, i8, bool)> = Vec::with_capacity(run.reqs.len() * 2);
-    for q in run.reqs.iter().filter(|q| q.t_us >= 0) {
-        let served = q.status > 0 && q.status < 400 && !q.is_throttle();
-        events.push((q.t_us, 1, false));
-        events.push((q.t_us + q.total_us as i64, -1, served));
+    for q in run.reqs.iter().filter(|q| q.t_us() >= 0) {
+        let served = q.status() > 0 && q.status() < 400 && !q.is_throttle();
+        events.push((q.t_us(), 1, false));
+        events.push((q.t_us() + q.total_us() as i64, -1, served));
     }
     // Ends before starts at one instant: a request that ends as another starts frees its slot.
     events.sort_by_key(|e| (e.0, e.1));

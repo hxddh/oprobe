@@ -59,14 +59,14 @@ fn share_bars(rows: &[super::view::StageShare]) -> String {
 pub(crate) fn request_line(i: usize, r: &ReqRow, op_t_us: i64, detail: bool) -> String {
     let t = r;
     let ms = |us: u64| fmt_ms(us as f64 / 1000.0);
-    let status = if r.status == 0 {
+    let status = if r.status() == 0 {
         red("ERR")
-    } else if r.status >= 400 {
-        red(&r.status.to_string())
+    } else if r.status() >= 400 {
+        red(&r.status().to_string())
     } else {
-        green(&r.status.to_string())
+        green(&r.status().to_string())
     };
-    let conn = match r.protocol {
+    let conn = match r.protocol() {
         WireProtocol::Inproc => "in-process".to_owned(),
         // The operator's own HTTP client: which connection, warm or cold, nobody observed.
         p if r.connection_unobserved() => {
@@ -79,20 +79,20 @@ pub(crate) fn request_line(i: usize, r: &ReqRow, op_t_us: i64, detail: bool) -> 
         p => format!(
             "{} conn#{} {}",
             if p == WireProtocol::H2 { "h2" } else { "h1" },
-            r.conn_id,
-            if r.reused { "warm" } else { "cold" }
+            r.conn_id(),
+            if r.reused() { "warm" } else { "cold" }
         ),
     };
     let mut parts = Vec::new();
-    if t.queue_us > 0 {
-        parts.push(format!("queue {}", ms(t.queue_us)));
+    if t.queue_us() > 0 {
+        parts.push(format!("queue {}", ms(t.queue_us())));
     }
-    if !r.reused && r.protocol != WireProtocol::Inproc {
+    if !r.reused() && r.protocol() != WireProtocol::Inproc {
         let phases: Vec<String> = [
-            ("dns", t.dns_us),
-            ("tcp", t.tcp_us),
-            ("proxy", t.proxy_us),
-            ("tls", t.tls_us),
+            ("dns", t.dns_us()),
+            ("tcp", t.tcp_us()),
+            ("proxy", t.proxy_us()),
+            ("tls", t.tls_us()),
         ]
         .iter()
         .filter(|(_, us)| *us > 0)
@@ -104,27 +104,27 @@ pub(crate) fn request_line(i: usize, r: &ReqRow, op_t_us: i64, detail: bool) -> 
             phases.join(" ")
         ));
     }
-    if r.protocol != WireProtocol::Inproc {
-        parts.push(format!("send {}", ms(t.send_us)));
-        parts.push(format!("ttfb {}", ms(t.ttfb_us)));
-        parts.push(format!("body {}", ms(t.body_us)));
-        if t.stall_us > 0 {
-            parts.push(format!("stall {}", ms(t.stall_us)));
+    if r.protocol() != WireProtocol::Inproc {
+        parts.push(format!("send {}", ms(t.send_us())));
+        parts.push(format!("ttfb {}", ms(t.ttfb_us())));
+        parts.push(format!("body {}", ms(t.body_us())));
+        if t.stall_us() > 0 {
+            parts.push(format!("stall {}", ms(t.stall_us())));
         }
     } else {
-        parts.push(format!("service {}", ms(t.ttfb_us)));
+        parts.push(format!("service {}", ms(t.ttfb_us())));
     }
     let mut s = format!(
         "    #{:<2} +{:<8} {:<24} {} {}  {}  {}",
         i + 1,
-        fmt_ms((r.t_us - op_t_us).max(0) as f64 / 1000.0),
+        fmt_ms((r.t_us() - op_t_us).max(0) as f64 / 1000.0),
         r.api_name(),
         status,
         dim(&conn),
         parts.join(" · "),
-        dim(&format!("= {}", ms(t.total_us)))
+        dim(&format!("= {}", ms(t.total_us())))
     );
-    if let Some(e) = &r.error {
+    if let Some(e) = r.error() {
         let _ = write!(s, "  {}", red(e));
     }
     let signals: Vec<String> = super::view::request_signals(r)
@@ -135,7 +135,7 @@ pub(crate) fn request_line(i: usize, r: &ReqRow, op_t_us: i64, detail: bool) -> 
     if !signals.is_empty() {
         let _ = write!(s, "  {}", yellow(&signals.join(" · ")));
     }
-    if let Some(id) = &r.request_id {
+    if let Some(id) = r.request_id() {
         let _ = write!(s, "  {}", dim(&format!("req-id {id}")));
     }
     s
@@ -145,32 +145,32 @@ pub(crate) fn request_line(i: usize, r: &ReqRow, op_t_us: i64, detail: bool) -> 
 /// call stack.
 pub(crate) fn slow_op_block(op: &OpRow, requests: &[&ReqRow], detail: bool) -> String {
     let mut out = String::new();
-    let b = &op.breakdown;
+    let b = op.breakdown();
     let ms = |us: u64| fmt_ms(us as f64 / 1000.0);
     let _ = writeln!(
         out,
         "  {} {} at {:.1}s  {}",
-        bold(&op.verb),
-        bold(&ms(op.latency_us)),
-        op.t_us as f64 / 1e6,
+        bold(op.verb()),
+        bold(&ms(op.latency_us())),
+        op.t_us() as f64 / 1e6,
         dim(&format!(
             "queue {} · backend {} · retry {} · client {}{}",
             ms(b.queue_us),
             ms(b.backend_us),
             ms(b.retry_us),
             ms(b.client_us + b.cache_us),
-            if op.attempts > 1 {
-                format!(" · {} retries", op.attempts - 1)
+            if op.attempts() > 1 {
+                format!(" · {} retries", op.attempts() - 1)
             } else {
                 String::new()
             }
         ))
     );
-    if let Some(e) = &op.error {
+    if let Some(e) = op.error() {
         let _ = writeln!(out, "    {}", red(&format!("failed: {e}")));
     }
     for (i, r) in requests.iter().take(12).enumerate() {
-        let _ = writeln!(out, "{}", request_line(i, r, op.t_us, detail));
+        let _ = writeln!(out, "{}", request_line(i, r, op.t_us(), detail));
     }
     if requests.len() > 12 {
         let _ = writeln!(
@@ -179,7 +179,7 @@ pub(crate) fn slow_op_block(op: &OpRow, requests: &[&ReqRow], detail: bool) -> S
             dim(&format!("… {} more requests", requests.len() - 12))
         );
     }
-    if detail && let Some(t) = &op.await_tree {
+    if detail && let Some(t) = op.await_tree() {
         let _ = writeln!(
             out,
             "    {}",
@@ -855,7 +855,7 @@ fn render_with(r: &Report, run: Option<&Run>, detail: bool) -> String {
                 },
             );
             for op in slow {
-                let reqs = run.requests_of(op.op_id);
+                let reqs = run.requests_of(op.op_id());
                 out.push_str(&slow_op_block(op, &reqs, detail));
             }
         }
@@ -1381,7 +1381,7 @@ pub(crate) fn range_section_with(run: &Run, v: &super::range::RangeView, detail:
             super::view::SLOWEST_COUNT
         };
         for op in slow.iter().take(n) {
-            out += &slow_op_block(op, &run.requests_of(op.op_id), detail);
+            out += &slow_op_block(op, &run.requests_of(op.op_id()), detail);
         }
     }
     out

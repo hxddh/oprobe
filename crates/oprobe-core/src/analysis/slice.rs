@@ -39,17 +39,17 @@ impl By {
     }
     fn key(self, r: &ReqRow) -> String {
         match self {
-            Self::Api => r.api.label().to_owned(),
+            Self::Api => r.api().label().to_owned(),
             // A request that never got a connection (reset, refused) has none to group by.
-            Self::Conn if r.conn_id == 0 => NO_CONNECTION.into(),
-            Self::Conn => r.conn_id.to_string(),
+            Self::Conn if r.conn_id() == 0 => NO_CONNECTION.into(),
+            Self::Conn => r.conn_id().to_string(),
             Self::Remote => r
-                .remote
+                .remote()
                 .map(|a| a.ip().to_string())
                 .unwrap_or_else(|| NO_CONNECTION.into()),
             Self::Stage => Stage::dominant(r).name().to_owned(),
-            Self::Second => (r.t_us.div_euclid(1_000_000)).to_string(),
-            Self::Status => r.status.to_string(),
+            Self::Second => (r.t_us().div_euclid(1_000_000)).to_string(),
+            Self::Status => r.status().to_string(),
         }
     }
 }
@@ -75,14 +75,17 @@ pub(crate) fn with_backoff(
     let w = |id: u64| weights.get(&id).copied().unwrap_or(1.0);
     let mut waits: Vec<(u64, f64)> = ops
         .iter()
-        .filter(|o| o.breakdown.retry_us > 0)
-        .map(|o| (o.breakdown.retry_us, w(o.op_id)))
+        .filter(|o| o.breakdown().retry_us > 0)
+        .map(|o| (o.breakdown().retry_us, w(o.op_id())))
         .collect();
     let backoff: f64 = waits.iter().map(|(us, w)| *us as f64 * w).sum();
     if backoff <= 0.0 {
         return;
     }
-    let requests: f64 = reqs.iter().map(|r| r.total_us as f64 * w(r.op_id)).sum();
+    let requests: f64 = reqs
+        .iter()
+        .map(|r| r.total_us() as f64 * w(r.op_id()))
+        .sum();
     let all = requests + backoff;
     for g in groups.iter_mut() {
         g.time_ratio *= requests / all;
@@ -138,30 +141,30 @@ pub(crate) fn group_weighted(
     weights: &crate::util::IdMap<f64>,
 ) -> Vec<GroupRow> {
     use crate::analysis::stats::weighted_quantile_us_ms;
-    let w = |r: &ReqRow| weights.get(&r.op_id).copied().unwrap_or(1.0);
+    let w = |r: &ReqRow| weights.get(&r.op_id()).copied().unwrap_or(1.0);
     let mut m: BTreeMap<String, Vec<&ReqRow>> = BTreeMap::new();
     for r in reqs {
         m.entry(by.key(r)).or_default().push(r);
     }
-    let all: f64 = reqs.iter().map(|r| r.total_us as f64 * w(r)).sum();
+    let all: f64 = reqs.iter().map(|r| r.total_us() as f64 * w(r)).sum();
     let mut rows: Vec<GroupRow> = m
         .into_iter()
         .map(|(key, v)| {
-            let mut t: Vec<(u64, f64)> = v.iter().map(|r| (r.total_us, w(r))).collect();
+            let mut t: Vec<(u64, f64)> = v.iter().map(|r| (r.total_us(), w(r))).collect();
             let n_w: f64 = v.iter().map(|r| w(r)).sum();
-            let sum_w: f64 = v.iter().map(|r| r.total_us as f64 * w(r)).sum();
+            let sum_w: f64 = v.iter().map(|r| r.total_us() as f64 * w(r)).sum();
             let is_err = |r: &ReqRow| {
-                r.is_error() && r.status != 404 && !r.detail.as_ref().is_some_and(|d| d.cut)
+                r.is_error() && r.status() != 404 && !r.detail().is_some_and(|d| d.cut)
             };
             let err_w: f64 = v.iter().filter(|r| is_err(r)).map(|r| w(r)).sum();
             let thr_w: f64 = v.iter().filter(|r| r.is_throttle()).map(|r| w(r)).sum();
             let cold_w: f64 = v
                 .iter()
-                .filter(|r| !r.reused && r.connect_us() > 0)
+                .filter(|r| !r.reused() && r.connect_us() > 0)
                 .map(|r| w(r))
                 .sum();
-            let down_w: f64 = v.iter().map(|r| r.bytes_down as f64 * w(r)).sum();
-            let up_w: f64 = v.iter().map(|r| r.bytes_up as f64 * w(r)).sum();
+            let down_w: f64 = v.iter().map(|r| r.bytes_down() as f64 * w(r)).sum();
+            let up_w: f64 = v.iter().map(|r| r.bytes_up() as f64 * w(r)).sum();
             GroupRow {
                 key,
                 requests_count: n_w.round() as u64,
@@ -172,7 +175,7 @@ pub(crate) fn group_weighted(
                 p50_ms: weighted_quantile_us_ms(&mut t, 0.5),
                 p90_ms: weighted_quantile_us_ms(&mut t, 0.9),
                 p99_ms: weighted_quantile_us_ms(&mut t, 0.99),
-                max_ms: v.iter().map(|r| r.total_us).max().unwrap_or(0) as f64 / 1000.0,
+                max_ms: v.iter().map(|r| r.total_us()).max().unwrap_or(0) as f64 / 1000.0,
                 bytes_down: down_w.round() as u64,
                 bytes_up: up_w.round() as u64,
                 time_ratio: if all > 0.0 { sum_w / all } else { 0.0 },
@@ -242,7 +245,7 @@ impl StageRow {
 
 fn stage_row(api: String, reqs: &[&ReqRow], weights: &crate::util::IdMap<f64>) -> StageRow {
     use crate::analysis::stats::weighted_quantile_us_ms;
-    let w = |r: &ReqRow| weights.get(&r.op_id).copied().unwrap_or(1.0);
+    let w = |r: &ReqRow| weights.get(&r.op_id()).copied().unwrap_or(1.0);
     let q = |f: &dyn Fn(&ReqRow) -> Option<u64>| {
         let mut v: Vec<(u64, f64)> = reqs.iter().filter_map(|r| Some((f(r)?, w(r)))).collect();
         StageQ {
@@ -263,7 +266,7 @@ fn stage_row(api: String, reqs: &[&ReqRow], weights: &crate::util::IdMap<f64>) -
         m.into_iter().map(|(k, c)| (k, c.round() as u64)).collect()
     };
     fn d(r: &ReqRow) -> Option<&crate::model::ReqDetail> {
-        r.detail.as_deref()
+        r.detail()
     }
     let n_w: f64 = reqs.iter().map(|r| w(r)).sum();
     StageRow {
@@ -278,13 +281,13 @@ fn stage_row(api: String, reqs: &[&ReqRow], weights: &crate::util::IdMap<f64>) -
         region_count: count(&|r| d(r).and_then(|d| d.region.clone())),
         api,
         requests_count: n_w.round() as u64,
-        queue: q(&|r| Some(r.queue_us)),
-        connect: q(&|r| (!r.reused && r.connect_us() > 0).then(|| r.connect_us())),
-        send: q(&|r| Some(r.send_us)),
-        ttfb: q(&|r| Some(r.ttfb_us)),
-        body: q(&|r| Some(r.body_us)),
-        stall: q(&|r| Some(r.stall_us)),
-        total: q(&|r| Some(r.total_us)),
+        queue: q(&|r| Some(r.queue_us())),
+        connect: q(&|r| (!r.reused() && r.connect_us() > 0).then(|| r.connect_us())),
+        send: q(&|r| Some(r.send_us())),
+        ttfb: q(&|r| Some(r.ttfb_us())),
+        body: q(&|r| Some(r.body_us())),
+        stall: q(&|r| Some(r.stall_us())),
+        total: q(&|r| Some(r.total_us())),
     }
 }
 
@@ -301,7 +304,7 @@ pub(crate) fn stage_table_weighted(
 ) -> Vec<StageRow> {
     let mut m: BTreeMap<&str, Vec<&ReqRow>> = BTreeMap::new();
     for r in reqs {
-        m.entry(r.api.label()).or_default().push(r);
+        m.entry(r.api().label()).or_default().push(r);
     }
     let mut rows: Vec<StageRow> = m
         .into_iter()

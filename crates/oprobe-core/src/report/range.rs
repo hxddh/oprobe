@@ -194,15 +194,14 @@ fn hot_keys(
     reqs: &[&ReqRow],
     weight: &dyn Fn(u64) -> f64,
 ) -> Vec<crate::model::HotKey> {
-    let key_of: crate::util::IdMap<&str> =
-        ops.iter().map(|(o, _)| (o.op_id, o.key.as_str())).collect();
+    let key_of: crate::util::IdMap<&str> = ops.iter().map(|(o, _)| (o.op_id(), o.key())).collect();
     let mut by: crate::util::StrMap<&str, (f64, f64)> = Default::default();
     let (mut total, mut throttled) = (0.0f64, 0.0f64);
     for q in reqs {
-        let Some(key) = key_of.get(&q.op_id).filter(|k| !k.is_empty()) else {
+        let Some(key) = key_of.get(&q.op_id()).filter(|k| !k.is_empty()) else {
             continue;
         };
-        let w = weight(q.op_id);
+        let w = weight(q.op_id());
         let e = by.entry(key).or_default();
         e.0 += w;
         total += w;
@@ -254,16 +253,20 @@ impl RangeView {
         let weighed: Vec<Weighed> = run
             .ops
             .iter()
-            .filter(|o| inside(o.t_us))
-            .map(|o| (o, weight(o.op_id)))
+            .filter(|o| inside(o.t_us()))
+            .map(|o| (o, weight(o.op_id())))
             .collect();
         let ops: Vec<&OpRow> = weighed.iter().map(|(o, _)| *o).collect();
-        let reqs: Vec<&ReqRow> = run.reqs.iter().filter(|q| inside(q.t_us)).collect();
+        let reqs: Vec<&ReqRow> = run.reqs.iter().filter(|q| inside(q.t_us())).collect();
         let total_w: f64 = weighed.iter().map(|(_, w)| w).sum();
         // An operation counts in the range it started in (docs/cli.md), failed or not: the
         // failures, the goodput and the verbs describe the same operations.
-        let failed_w: f64 = weighed.iter().filter(|(o, _)| !o.ok).map(|(_, w)| w).sum();
-        let bytes_w: f64 = weighed.iter().map(|(o, w)| o.bytes as f64 * w).sum();
+        let failed_w: f64 = weighed
+            .iter()
+            .filter(|(o, _)| !o.ok())
+            .map(|(_, w)| w)
+            .sum();
+        let bytes_w: f64 = weighed.iter().map(|(o, w)| o.bytes() as f64 * w).sum();
         // The arrivals that never started count in the percentiles at their lower bound, as
         // in the whole run's (no coordinated omission).
         let missed = missed_arrivals(run, lo, hi);
@@ -272,11 +275,11 @@ impl RangeView {
         let lat = Weighted::new(
             weighed
                 .iter()
-                .map(|(o, w)| (o.latency_us, *w))
+                .map(|(o, w)| (o.latency_us(), *w))
                 .chain(missed.into_iter().filter(|_| missed_count > 0))
                 .collect(),
         );
-        let req_w = |q: &ReqRow| weight(q.op_id);
+        let req_w = |q: &ReqRow| weight(q.op_id());
         let requests_w: f64 = reqs.iter().map(|q| req_w(q)).sum();
         let throttled_w: f64 = reqs
             .iter()
@@ -285,7 +288,7 @@ impl RangeView {
             .sum();
         let retries_w: f64 = reqs
             .iter()
-            .filter(|q| q.attempt > 1)
+            .filter(|q| q.attempt() > 1)
             .map(|q| req_w(q))
             .sum();
         Self {
@@ -308,7 +311,7 @@ impl RangeView {
             p90_ms: lat.quantile_ms(0.9),
             p99_ms: lat.quantile_ms(0.99),
             p999_ms: lat.quantile_ms(0.999),
-            max_ms: ops.iter().map(|o| o.latency_us).max().unwrap_or(0) as f64 / 1000.0,
+            max_ms: ops.iter().map(|o| o.latency_us()).max().unwrap_or(0) as f64 / 1000.0,
             missed_arrivals_count: missed_count,
             latency_at_least: missed_count > 0,
             requests_count: requests_w.round() as u64,
@@ -324,10 +327,10 @@ impl RangeView {
             apis: apis(&reqs, &weight),
             verbs: verbs(&weighed, span),
             slowest_op_ids: first_n(ops.clone(), Self::SLOWEST, |o| {
-                std::cmp::Reverse(o.latency_us)
+                std::cmp::Reverse(o.latency_us())
             })
             .iter()
-            .map(|o| o.op_id)
+            .map(|o| o.op_id())
             .collect(),
             cdf: lat.cdf(!sampled && missed_count == 0),
         }
@@ -357,7 +360,7 @@ fn stages(ops: &[Weighed]) -> Vec<StageShare> {
         ("client", "client", 0.0),
     ];
     for &(o, w) in ops {
-        let b = &o.breakdown;
+        let b = o.breakdown();
         for (i, us) in [
             b.queue_us,
             b.cache_us,
@@ -388,7 +391,7 @@ fn stages(ops: &[Weighed]) -> Vec<StageShare> {
 fn apis(reqs: &[&ReqRow], weight: &dyn Fn(u64) -> f64) -> Vec<ApiRow> {
     let mut by: BTreeMap<&str, Vec<&ReqRow>> = BTreeMap::new();
     for q in reqs {
-        by.entry(q.api.label()).or_default().push(q);
+        by.entry(q.api().label()).or_default().push(q);
     }
     let mut v: Vec<ApiRow> = by
         .into_iter()
@@ -407,20 +410,19 @@ fn apis(reqs: &[&ReqRow], weight: &dyn Fn(u64) -> f64) -> Vec<ApiRow> {
                 mut down,
             ] = [0.0_f64; 7];
             for q in &qs {
-                let w = weight(q.op_id);
+                let w = weight(q.op_id());
                 let one = |yes: bool| if yes { w } else { 0.0 };
                 n += w;
-                *status.entry(q.status).or_default() += w;
-                ttfb.push((q.ttfb_us, w));
-                total.push((q.total_us, w));
-                errors += one(q.is_error()
-                    && q.status != 404
-                    && !q.detail.as_ref().is_some_and(|d| d.cut));
+                *status.entry(q.status()).or_default() += w;
+                ttfb.push((q.ttfb_us(), w));
+                total.push((q.total_us(), w));
+                errors +=
+                    one(q.is_error() && q.status() != 404 && !q.detail().is_some_and(|d| d.cut));
                 throttled += one(q.is_throttle());
-                reused += one(q.reused);
-                connected += one(q.status != 0 || q.connect_us() > 0);
-                up += q.bytes_up as f64 * w;
-                down += q.bytes_down as f64 * w;
+                reused += one(q.reused());
+                connected += one(q.status() != 0 || q.connect_us() > 0);
+                up += q.bytes_up() as f64 * w;
+                down += q.bytes_down() as f64 * w;
             }
             let mut status: Vec<(u16, u64)> = status
                 .into_iter()
@@ -451,7 +453,7 @@ fn apis(reqs: &[&ReqRow], weight: &dyn Fn(u64) -> f64) -> Vec<ApiRow> {
 fn verbs(ops: &[Weighed], span: f64) -> Vec<VerbView> {
     let mut by: BTreeMap<&str, Vec<Weighed>> = BTreeMap::new();
     for &(o, w) in ops {
-        by.entry(o.verb.as_ref()).or_default().push((o, w));
+        by.entry(o.verb()).or_default().push((o, w));
     }
     let mut v: Vec<VerbView> = by
         .into_iter()
@@ -460,19 +462,22 @@ fn verbs(ops: &[Weighed], span: f64) -> Vec<VerbView> {
             let share = |f: &dyn Fn(&OpRow) -> bool| {
                 ratio(os.iter().filter(|(o, _)| f(o)).map(|(_, w)| w).sum(), n)
             };
-            let lat = Weighted::new(os.iter().map(|(o, w)| (o.latency_us, *w)).collect());
+            let lat = Weighted::new(os.iter().map(|(o, w)| (o.latency_us(), *w)).collect());
             VerbView {
                 verb: verb.to_owned(),
                 ops_count: n.round() as u64,
                 ops_per_s: n / span,
-                mib_per_s: os.iter().map(|(o, w)| o.bytes as f64 * w).sum::<f64>()
+                mib_per_s: os.iter().map(|(o, w)| o.bytes() as f64 * w).sum::<f64>()
                     / span
                     / (1024.0 * 1024.0),
                 p50_ms: lat.quantile_ms(0.5),
                 p99_ms: lat.quantile_ms(0.99),
-                error_ratio: share(&|o| !o.ok),
-                throttled_ratio: share(&|o| o.throttled),
-                requests_per_op: ratio(os.iter().map(|(o, w)| f64::from(o.requests) * w).sum(), n),
+                error_ratio: share(&|o| !o.ok()),
+                throttled_ratio: share(&|o| o.throttled()),
+                requests_per_op: ratio(
+                    os.iter().map(|(o, w)| f64::from(o.requests()) * w).sum(),
+                    n,
+                ),
                 stages: stages(&os),
             }
         })
@@ -501,15 +506,15 @@ pub struct OpLine {
 impl OpLine {
     fn of(run: &Run, o: &OpRow) -> Self {
         Self {
-            op_id: o.op_id,
-            verb: o.verb.to_string(),
-            key: o.key.clone(),
-            t_us: o.t_us,
-            latency_us: o.latency_us,
-            ok: o.ok,
-            status: run.requests_of(o.op_id).last().map_or(0, |q| q.status),
-            attempts: o.attempts,
-            throttled: o.throttled,
+            op_id: o.op_id(),
+            verb: o.verb().to_string(),
+            key: o.key().to_owned(),
+            t_us: o.t_us(),
+            latency_us: o.latency_us(),
+            ok: o.ok(),
+            status: run.requests_of(o.op_id()).last().map_or(0, |q| q.status()),
+            attempts: o.attempts(),
+            throttled: o.throttled(),
         }
     }
 }
@@ -533,11 +538,11 @@ pub fn ops_in(
         .ops
         .iter()
         // The verb the heatmap is filtered to (9.10 B3: a cell listed every verb's).
-        .filter(|o| verb.is_none_or(|v| o.verb == v))
-        .filter(|o| o.t_us >= t0 && o.t_us < t1)
-        .filter(|o| (o.latency_us as f64) >= l0 && (o.latency_us as f64) < l1)
+        .filter(|o| verb.is_none_or(|v| o.verb() == v))
+        .filter(|o| o.t_us() >= t0 && o.t_us() < t1)
+        .filter(|o| (o.latency_us() as f64) >= l0 && (o.latency_us() as f64) < l1)
         .collect();
-    first_n(v, n, |o| std::cmp::Reverse(o.latency_us))
+    first_n(v, n, |o| std::cmp::Reverse(o.latency_us()))
         .into_iter()
         .map(|o| OpLine::of(run, o))
         .collect()
@@ -570,20 +575,23 @@ pub fn slowest_requests(run: &Run, api: &str, range: Option<(f64, f64)>, n: usiz
     let v: Vec<&ReqRow> = run
         .reqs
         .iter()
-        .filter(|q| (q.api.label() == api || q.api_name() == api) && inside(q.t_us))
+        .filter(|q| (q.api().label() == api || q.api_name() == api) && inside(q.t_us()))
         .collect();
-    first_n(v, n, |q| std::cmp::Reverse(q.total_us))
+    first_n(v, n, |q| std::cmp::Reverse(q.total_us()))
         .into_iter()
         .map(|q| ReqLine {
-            op_id: q.op_id,
-            key: run.op(q.op_id).map(|o| o.key.clone()).unwrap_or_default(),
-            api: q.api.label().to_owned(),
-            status: q.status,
-            attempt: q.attempt,
-            t_us: q.t_us,
-            ttfb_us: q.ttfb_us,
-            total_us: q.total_us,
-            provider_code: q.detail.as_ref().and_then(|d| d.error_code.clone()),
+            op_id: q.op_id(),
+            key: run
+                .op(q.op_id())
+                .map(|o| o.key().to_owned())
+                .unwrap_or_default(),
+            api: q.api().label().to_owned(),
+            status: q.status(),
+            attempt: q.attempt(),
+            t_us: q.t_us(),
+            ttfb_us: q.ttfb_us(),
+            total_us: q.total_us(),
+            provider_code: q.detail().and_then(|d| d.error_code.clone()),
         })
         .collect()
 }

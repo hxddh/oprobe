@@ -325,12 +325,13 @@ impl ByTable {
             Some((a, b)) => t >= (a * 1e6) as i64 && t < (b * 1e6) as i64,
             None => true,
         };
-        let reqs: Vec<&crate::model::ReqRow> = run.reqs.iter().filter(|q| inside(q.t_us)).collect();
+        let reqs: Vec<&crate::model::ReqRow> =
+            run.reqs.iter().filter(|q| inside(q.t_us())).collect();
         let weights = run.op_weights();
         let mut groups = slice::group_weighted(&reqs, by, &weights);
         if by == slice::By::Stage {
             let ops: Vec<&crate::model::OpRow> =
-                run.ops.iter().filter(|o| inside(o.t_us)).collect();
+                run.ops.iter().filter(|o| inside(o.t_us())).collect();
             slice::with_backoff(&mut groups, &reqs, &ops, &weights);
         }
         Self {

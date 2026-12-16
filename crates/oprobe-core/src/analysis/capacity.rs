@@ -207,13 +207,13 @@ fn sweep(iv: &[(i64, i64)]) -> (u64, i64, i64) {
 fn op_shape(reqs: &[&ReqRow], ops: &[&OpRow]) -> OpShape {
     // Ordered: the float sums below come out the same on every run (U9).
     let mut by_op: BTreeMap<u64, Vec<(i64, i64)>> = BTreeMap::new();
-    for q in reqs.iter().filter(|q| q.op_id != 0) {
-        by_op.entry(q.op_id).or_default().push(interval(q));
+    for q in reqs.iter().filter(|q| q.op_id() != 0) {
+        by_op.entry(q.op_id()).or_default().push(interval(q));
     }
     if by_op.is_empty() {
         return OpShape::default();
     }
-    let latency: HashMap<u64, u64> = ops.iter().map(|o| (o.op_id, o.latency_us)).collect();
+    let latency: HashMap<u64, u64> = ops.iter().map(|o| (o.op_id(), o.latency_us())).collect();
     let mut peaks = Vec::with_capacity(by_op.len());
     let (mut single_total, mut span_total, mut inflight_total) = (0f64, 0f64, 0f64);
     for (id, iv) in &by_op {
@@ -233,9 +233,9 @@ fn op_shape(reqs: &[&ReqRow], ops: &[&OpRow]) -> OpShape {
     }
     let n = by_op.len() as f64;
     let requests_per_op = if ops.is_empty() {
-        reqs.iter().filter(|q| q.op_id != 0).count() as f64 / n
+        reqs.iter().filter(|q| q.op_id() != 0).count() as f64 / n
     } else {
-        ops.iter().map(|o| o.requests as f64).sum::<f64>() / ops.len() as f64
+        ops.iter().map(|o| o.requests() as f64).sum::<f64>() / ops.len() as f64
     };
     OpShape {
         requests_per_op,
@@ -246,7 +246,7 @@ fn op_shape(reqs: &[&ReqRow], ops: &[&OpRow]) -> OpShape {
         bytes_per_op_mean: if ops.is_empty() {
             0.0
         } else {
-            ops.iter().map(|o| o.bytes as f64).sum::<f64>() / ops.len() as f64
+            ops.iter().map(|o| o.bytes() as f64).sum::<f64>() / ops.len() as f64
         },
     }
 }
@@ -299,8 +299,8 @@ pub(crate) fn estimate_with(
 }
 
 fn estimate_ceiling(all: &[ReqRow], ops: &[OpRow], window: Window, inputs: &FitInputs) -> Capacity {
-    let reqs: Vec<&ReqRow> = all.iter().filter(|q| window.contains(q.t_us)).collect();
-    let ops: Vec<&OpRow> = ops.iter().filter(|o| window.contains(o.t_us)).collect();
+    let reqs: Vec<&ReqRow> = all.iter().filter(|q| window.contains(q.t_us())).collect();
+    let ops: Vec<&OpRow> = ops.iter().filter(|o| window.contains(o.t_us())).collect();
     let mut cap = Capacity {
         per_op: op_shape(&reqs, &ops),
         ..Default::default()
@@ -343,11 +343,11 @@ fn estimate_ceiling(all: &[ReqRow], ops: &[OpRow], window: Window, inputs: &FitI
     };
     let window_s = span_us as f64 / 1e6;
     let throttled: u64 = levels.values().map(|v| v.1).sum();
-    let ok_ops = ops.iter().filter(|o| o.ok).count() as f64;
-    let ops_busy: f64 = ops.iter().map(|o| o.latency_us as f64).sum();
+    let ok_ops = ops.iter().filter(|o| o.ok()).count() as f64;
+    let ops_busy: f64 = ops.iter().map(|o| o.latency_us() as f64).sum();
     let ops_service: f64 = ops
         .iter()
-        .map(|o| o.latency_us.saturating_sub(o.breakdown.retry_us) as f64)
+        .map(|o| o.latency_us().saturating_sub(o.breakdown().retry_us) as f64)
         .sum();
     cap.observed = Observed {
         window_s,

@@ -58,8 +58,8 @@ fn op_p99_ms(lat_us: impl Iterator<Item = u64>) -> f64 {
 
 fn reqs_by_op(reqs: &[ReqRow]) -> HashMap<u64, Vec<&ReqRow>> {
     let mut m: HashMap<u64, Vec<&ReqRow>> = HashMap::new();
-    for r in reqs.iter().filter(|r| r.op_id != 0) {
-        m.entry(r.op_id).or_default().push(r);
+    for r in reqs.iter().filter(|r| r.op_id() != 0) {
+        m.entry(r.op_id()).or_default().push(r);
     }
     m
 }
@@ -116,11 +116,11 @@ pub(crate) fn tail_cut(
     api: crate::trace::Api,
     setup: &TailCutSetup,
 ) -> Option<TailCutReplay> {
-    let rows: Vec<&ReqRow> = run.reqs.iter().filter(|r| r.api == api).collect();
+    let rows: Vec<&ReqRow> = run.reqs.iter().filter(|r| r.api() == api).collect();
     let mut ok: Vec<u64> = rows
         .iter()
         .filter(|r| !r.is_error())
-        .map(|r| r.total_us)
+        .map(|r| r.total_us())
         .collect();
     if ok.len() < 50 {
         return None;
@@ -132,8 +132,8 @@ pub(crate) fn tail_cut(
         .iter()
         .filter(|o| {
             by_op
-                .get(&o.op_id)
-                .is_some_and(|v| v.iter().any(|r| r.api == api))
+                .get(&o.op_id())
+                .is_some_and(|v| v.iter().any(|r| r.api() == api))
         })
         .collect();
     if affected.len() < 20 {
@@ -147,28 +147,28 @@ pub(crate) fn tail_cut(
     for q in &rows {
         let deadline = setup.params.deadline(&hist).map(|d| d.as_micros() as u64);
         match deadline {
-            Some(d) if !q.is_error() && q.total_us > d => {
+            Some(d) if !q.is_error() && q.total_us() > d => {
                 let fast = ok.partition_point(|t| *t <= d);
                 if fast == 0 {
-                    hist.record(Duration::from_micros(q.total_us));
+                    hist.record(Duration::from_micros(q.total_us()));
                     continue;
                 }
                 let redo = ok[rng.index(fast)];
                 cut += 1;
                 hist.record(Duration::from_micros(redo));
-                let s = q.total_us.saturating_sub(d + setup.backoff_us + redo);
-                let e = saving.entry(q.op_id).or_default();
+                let s = q.total_us().saturating_sub(d + setup.backoff_us + redo);
+                let e = saving.entry(q.op_id()).or_default();
                 *e = (*e).max(s);
             }
-            _ if !q.is_error() => hist.record(Duration::from_micros(q.total_us)),
+            _ if !q.is_error() => hist.record(Duration::from_micros(q.total_us())),
             _ => {}
         }
     }
     let deadline_us = setup.params.deadline(&hist).map(|d| d.as_micros() as u64);
-    let before = op_p99_ms(affected.iter().map(|o| o.latency_us));
+    let before = op_p99_ms(affected.iter().map(|o| o.latency_us()));
     let after = op_p99_ms(affected.iter().map(|o| {
-        o.latency_us
-            .saturating_sub(saving.get(&o.op_id).copied().unwrap_or(0))
+        o.latency_us()
+            .saturating_sub(saving.get(&o.op_id()).copied().unwrap_or(0))
     }));
     let d_ms = deadline_us.map_or(0, |d| d / 1000);
     let api_label = api.label();
@@ -208,11 +208,11 @@ pub(crate) fn sized_cache(run: &Run) -> Result<crate::operator::Cache, String> {
     for o in run
         .ops
         .iter()
-        .filter(|o| o.t_us >= 0 && (o.verb.starts_with("read") || o.verb.contains("parquet")))
+        .filter(|o| o.t_us() >= 0 && (o.verb().starts_with("read") || o.verb().contains("parquet")))
     {
-        let e = objects.entry(o.key.as_str()).or_insert((0, 0));
-        e.0 = e.0.max(o.bytes).max(obj_bytes);
-        e.1 = e.1.max(o.bytes);
+        let e = objects.entry(o.key()).or_insert((0, 0));
+        e.0 = e.0.max(o.bytes()).max(obj_bytes);
+        e.1 = e.1.max(o.bytes());
     }
     let seen: std::collections::HashMap<&str, u64> = objects
         .iter()
@@ -244,46 +244,46 @@ pub(crate) fn cache(run: &Run, capacity_bytes: u64) -> Option<Prediction> {
     let mut reads: Vec<&OpRow> = run
         .ops
         .iter()
-        .filter(|o| o.ok && o.verb.starts_with("read") && o.bytes > 0)
+        .filter(|o| o.ok() && o.verb().starts_with("read") && o.bytes() > 0)
         .collect();
     if reads.len() < 50 {
         return None;
     }
-    reads.sort_by_key(|o| o.t_us);
+    reads.sort_by_key(|o| o.t_us());
     let mut lru: VecDeque<(&str, u64)> = VecDeque::new();
     let mut present: HashSet<&str> = HashSet::new();
     let mut used = 0u64;
     let (mut hits, mut saved_reqs) = (0u64, 0u64);
     let mut lat_after = Vec::with_capacity(reads.len());
     for o in &reads {
-        let key = o.key.as_str();
+        let key = o.key();
         if present.contains(key) {
             hits += 1;
-            saved_reqs += o.requests as u64;
+            saved_reqs += o.requests() as u64;
             if let Some(i) = lru.iter().position(|(k, _)| *k == key) {
                 let e = lru.remove(i).expect("present");
                 lru.push_back(e);
             }
-            lat_after.push(o.breakdown.client_us + o.breakdown.cache_us);
+            lat_after.push(o.breakdown().client_us + o.breakdown().cache_us);
             continue;
         }
-        lat_after.push(o.latency_us);
-        if o.bytes > capacity_bytes {
+        lat_after.push(o.latency_us());
+        if o.bytes() > capacity_bytes {
             continue;
         }
-        while used + o.bytes > capacity_bytes {
+        while used + o.bytes() > capacity_bytes {
             let Some((k, b)) = lru.pop_front() else { break };
             present.remove(k);
             used -= b;
         }
-        lru.push_back((key, o.bytes));
+        lru.push_back((key, o.bytes()));
         present.insert(key);
-        used += o.bytes;
+        used += o.bytes();
     }
     if hits == 0 {
         return None;
     }
-    let mut before: Vec<u64> = reads.iter().map(|o| o.latency_us).collect();
+    let mut before: Vec<u64> = reads.iter().map(|o| o.latency_us()).collect();
     Some(Prediction {
         kind: "cache".into(),
         setting: format!("read cache of {}", crate::util::ByteSize(capacity_bytes)),

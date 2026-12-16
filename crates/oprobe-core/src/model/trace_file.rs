@@ -450,12 +450,12 @@ fn parse_rfc3339(s: &str) -> Option<SystemTime> {
 /// writes know there were some. A view, never stored: the report's workload stays empty.
 fn observed_view(run: &Run) -> Run {
     let mut counts: std::collections::BTreeMap<&str, u64> = Default::default();
-    for o in run.ops.iter().filter(|o| o.t_us >= 0) {
-        let op = if o.verb.starts_with("read") {
+    for o in run.ops.iter().filter(|o| o.t_us() >= 0) {
+        let op = if o.verb().starts_with("read") {
             "read"
-        } else if o.verb.starts_with("write.multipart") {
+        } else if o.verb().starts_with("write.multipart") {
             "multipart_write"
-        } else if o.verb.starts_with("write") {
+        } else if o.verb().starts_with("write") {
             "write"
         } else {
             continue;
@@ -482,12 +482,12 @@ fn observed_view(run: &Run) -> Run {
 /// time): what an operator with `concurrent = 1` does.
 fn sequential(run: &Run, api: crate::trace::Api) -> bool {
     let mut by_op: std::collections::HashMap<u64, Vec<(i64, i64)>> = Default::default();
-    for q in run.reqs.iter().filter(|q| q.op_id != 0 && q.api == api) {
-        let start = q.t_us;
+    for q in run.reqs.iter().filter(|q| q.op_id() != 0 && q.api() == api) {
+        let start = q.t_us();
         by_op
-            .entry(q.op_id)
+            .entry(q.op_id())
             .or_default()
-            .push((start, start.saturating_add(q.total_us as i64)));
+            .push((start, start.saturating_add(q.total_us() as i64)));
     }
     by_op.into_values().all(|mut v| {
         v.sort_unstable();
@@ -525,22 +525,27 @@ pub(crate) fn validate(s: &Snapshot, rows: &crate::trace::TraceRows) -> Result<(
     check_value("snapshot", &doc)?;
     for (i, r) in rows.reqs.iter().enumerate() {
         let us = [
-            r.queue_us, r.dns_us, r.tcp_us, r.proxy_us, r.tls_us, r.send_us,
+            r.queue_us(),
+            r.dns_us(),
+            r.tcp_us(),
+            r.proxy_us(),
+            r.tls_us(),
+            r.send_us(),
         ]
         .into_iter()
-        .chain([r.ttfb_us, r.body_us, r.stall_us, r.total_us]);
-        if r.t_us.unsigned_abs() > MAX_ROW_US || us.into_iter().any(|v| v > MAX_ROW_US) {
+        .chain([r.ttfb_us(), r.body_us(), r.stall_us(), r.total_us()]);
+        if r.t_us().unsigned_abs() > MAX_ROW_US || us.into_iter().any(|v| v > MAX_ROW_US) {
             return Err(format!("rows.reqs[{i}]: a time is out of range"));
         }
-        if r.bytes_up > MAX_ROW_BYTES || r.bytes_down > MAX_ROW_BYTES {
+        if r.bytes_up() > MAX_ROW_BYTES || r.bytes_down() > MAX_ROW_BYTES {
             return Err(format!("rows.reqs[{i}]: a byte count is out of range"));
         }
-        if r.retry_after_ms.is_some_and(|v| v > MAX_ROW_US / 1000) {
+        if r.retry_after_ms().is_some_and(|v| v > MAX_ROW_US / 1000) {
             return Err(format!("rows.reqs[{i}].retry_after_ms is out of range"));
         }
     }
     for (i, o) in rows.ops.iter().enumerate() {
-        let b = &o.breakdown;
+        let b = o.breakdown();
         let us = [
             b.queue_us,
             b.cache_us,
@@ -548,13 +553,13 @@ pub(crate) fn validate(s: &Snapshot, rows: &crate::trace::TraceRows) -> Result<(
             b.retry_us,
             b.client_us,
         ];
-        if o.t_us.unsigned_abs() > MAX_ROW_US
-            || o.latency_us > MAX_ROW_US
+        if o.t_us().unsigned_abs() > MAX_ROW_US
+            || o.latency_us() > MAX_ROW_US
             || us.into_iter().any(|v| v > MAX_ROW_US)
         {
             return Err(format!("rows.ops[{i}]: a time is out of range"));
         }
-        if o.bytes > MAX_ROW_BYTES {
+        if o.bytes() > MAX_ROW_BYTES {
             return Err(format!("rows.ops[{i}].bytes is out of range"));
         }
     }

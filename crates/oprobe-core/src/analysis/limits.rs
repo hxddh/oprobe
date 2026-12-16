@@ -94,11 +94,11 @@ struct Obs {
 /// ending at the last byte, it contains the server's interval: the client's level leads.
 /// Rows without a time to first byte end with the request.
 pub(crate) fn server_interval(q: &ReqRow) -> (i64, i64) {
-    let start = q.t_us + (q.queue_us + q.connect_us()) as i64;
-    let end = if q.ttfb_us > 0 {
-        start + (q.send_us + q.ttfb_us + q.body_us) as i64
+    let start = q.t_us() + (q.queue_us() + q.connect_us()) as i64;
+    let end = if q.ttfb_us() > 0 {
+        start + (q.send_us() + q.ttfb_us() + q.body_us()) as i64
     } else {
-        q.t_us + q.total_us as i64
+        q.t_us() + q.total_us() as i64
     };
     (start, end.max(start + 1))
 }
@@ -349,7 +349,7 @@ fn observations(
     carried: &[(i64, i64)],
     burst: Burst,
 ) -> (Vec<Obs>, Vec<String>, Vec<String>) {
-    let key_of: HashMap<u64, &str> = ops.iter().map(|o| (o.op_id, o.key.as_str())).collect();
+    let key_of: HashMap<u64, &str> = ops.iter().map(|o| (o.op_id(), o.key())).collect();
     let mut keys: Vec<String> = Vec::new();
     let mut prefixes: Vec<String> = Vec::new();
     let mut kidx: HashMap<&str, u32> = HashMap::new();
@@ -361,7 +361,7 @@ fn observations(
         .iter()
         .enumerate()
         .map(|(i, q)| {
-            let key = key_of.get(&q.op_id).copied().unwrap_or("");
+            let key = key_of.get(&q.op_id()).copied().unwrap_or("");
             let n = kidx.len() as u32;
             let k = *kidx.entry(key).or_insert_with(|| {
                 keys.push(key.to_owned());
@@ -374,29 +374,29 @@ fn observations(
                 n
             });
             let n = aidx.len() as u32;
-            let api = *aidx.entry(q.api.label()).or_insert(n);
-            let send_start = q.t_us + (q.queue_us + q.connect_us()) as i64;
-            let body_start = send_start + (q.send_us + q.ttfb_us) as i64;
+            let api = *aidx.entry(q.api().label()).or_insert(n);
+            let send_start = q.t_us() + (q.queue_us() + q.connect_us()) as i64;
+            let body_start = send_start + (q.send_us() + q.ttfb_us()) as i64;
             Obs {
                 api,
                 t: iv[i].0,
                 level: level[i],
                 thr: q.is_throttle(),
-                ok: !q.is_error() || q.status == 404,
-                ttfb_us: q.ttfb_us,
+                ok: !q.is_error() || q.status() == 404,
+                ttfb_us: q.ttfb_us(),
                 key: k,
                 prefix: p,
-                body: (body_start, body_start + q.body_us as i64),
-                bytes_down: q.bytes_down,
+                body: (body_start, body_start + q.body_us() as i64),
+                bytes_down: q.bytes_down(),
                 // Until the first response byte: a send ends once the body is in the
                 // socket buffer, and the server reads the rest during what the client
                 // times as the first byte (`lab://uplink`: sends at 73–155 MiB/s, send and
                 // first byte at its 32 MiB/s).
                 upload: (send_start, body_start),
-                bytes_up: q.bytes_up,
+                bytes_up: q.bytes_up(),
                 // Service time ends at the first byte: the body is the transfer's.
-                svc_us: if q.ttfb_us > 0 {
-                    (q.send_us + q.ttfb_us).max(1) as i64
+                svc_us: if q.ttfb_us() > 0 {
+                    (q.send_us() + q.ttfb_us()).max(1) as i64
                 } else {
                     iv[i].1 - iv[i].0
                 },
@@ -1501,7 +1501,7 @@ pub(crate) fn queue_wait(reqs: &[ReqRow], window: (i64, i64), servers: u64) -> O
     let servers = u32::try_from(servers).ok().filter(|s| *s > 0)?;
     let rows: Vec<&ReqRow> = reqs
         .iter()
-        .filter(|q| q.t_us >= window.0 && q.t_us < window.1)
+        .filter(|q| q.t_us() >= window.0 && q.t_us() < window.1)
         .collect();
     let (obs, _, _) = observations(&rows, &[], &[], Burst::for_lag(None));
     let answered = || obs.iter().filter(|o| o.ok && !o.thr && o.ttfb_us > 0);
@@ -1559,7 +1559,7 @@ impl TtfbGrowth {
 pub(crate) fn ttfb_growth(reqs: &[ReqRow], window: (i64, i64)) -> Option<TtfbGrowth> {
     let rows: Vec<&ReqRow> = reqs
         .iter()
-        .filter(|q| q.t_us >= window.0 && q.t_us < window.1)
+        .filter(|q| q.t_us() >= window.0 && q.t_us() < window.1)
         .collect();
     let (obs, _, _) = observations(&rows, &[], &[], Burst::for_lag(None));
     // (API, level, ln level, ln ttfb ms)
@@ -1629,7 +1629,7 @@ pub(crate) fn ttfb_growth(reqs: &[ReqRow], window: (i64, i64)) -> Option<TtfbGro
 pub(crate) fn ttfb_by_level(reqs: &[ReqRow], window: (i64, i64)) -> Vec<(u32, u64, f64)> {
     let rows: Vec<&ReqRow> = reqs
         .iter()
-        .filter(|q| q.t_us >= window.0 && q.t_us < window.1)
+        .filter(|q| q.t_us() >= window.0 && q.t_us() < window.1)
         .collect();
     let (obs, _, _) = observations(&rows, &[], &[], Burst::for_lag(None));
     let pts: Vec<(u32, u32, f64)> = obs
@@ -1723,11 +1723,12 @@ pub(crate) fn download_stream_slope(reqs: &[&ReqRow]) -> Option<f64> {
     let streams: Vec<(bool, (i64, i64), u64)> = reqs
         .iter()
         .map(|q| {
-            let start = q.t_us + (q.queue_us + q.connect_us() + q.send_us + q.ttfb_us) as i64;
+            let start =
+                q.t_us() + (q.queue_us() + q.connect_us() + q.send_us() + q.ttfb_us()) as i64;
             (
                 !q.is_error(),
-                (start, start + q.body_us as i64),
-                q.bytes_down,
+                (start, start + q.body_us() as i64),
+                q.bytes_down(),
             )
         })
         .collect();
@@ -1882,12 +1883,12 @@ pub(crate) fn fit(
 ) -> Vec<Hypothesis> {
     let inw = |t: i64| t >= window.0 && t < window.1;
     let all = reqs;
-    let reqs: Vec<&ReqRow> = all.iter().filter(|q| inw(q.t_us)).collect();
+    let reqs: Vec<&ReqRow> = all.iter().filter(|q| inw(q.t_us())).collect();
     // The operations of the window's requests, whenever they started (9.7 A5: one that started
     // in the warm-up lost its key, and its requests pooled into a pseudo-key `""` that could
     // fit a limit per key on a single-object workload).
-    let ids: std::collections::HashSet<u64> = reqs.iter().map(|q| q.op_id).collect();
-    let ops: Vec<&OpRow> = ops.iter().filter(|o| ids.contains(&o.op_id)).collect();
+    let ids: std::collections::HashSet<u64> = reqs.iter().map(|q| q.op_id()).collect();
+    let ops: Vec<&OpRow> = ops.iter().filter(|o| ids.contains(&o.op_id())).collect();
     let carried = carried_intervals(all, &reqs, inw);
     fit_rows(&reqs, &ops, inputs, &carried)
 }
@@ -1907,7 +1908,7 @@ pub(crate) fn carried_intervals(
         return Vec::new();
     };
     all.iter()
-        .filter(|q| !inw(q.t_us))
+        .filter(|q| !inw(q.t_us()))
         .map(server_interval)
         .filter(|(s, e)| *e > from && *s < to)
         .collect()

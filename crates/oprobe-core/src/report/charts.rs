@@ -96,8 +96,8 @@ pub fn merged_quantile(
                 let mut v: Vec<(i64, u64)> = run
                     .ops
                     .iter()
-                    .filter(|o| o.t_us >= 0 && verb.is_none_or(|v| o.verb == v))
-                    .map(|o| (o.t_us, o.latency_us))
+                    .filter(|o| o.t_us() >= 0 && verb.is_none_or(|v| o.verb() == v))
+                    .map(|o| (o.t_us(), o.latency_us()))
                     .collect();
                 v.sort_unstable();
                 v
@@ -414,8 +414,12 @@ impl ColdConnectionsView {
             return None;
         }
         let mut dials: Vec<Vec<u64>> = vec![Vec::new(); n];
-        for q in run.reqs.iter().filter(|q| !q.reused && q.connect_us() > 0) {
-            if let Some(i) = interval_of(t, q.t_us as f64 / 1e6) {
+        for q in run
+            .reqs
+            .iter()
+            .filter(|q| !q.reused() && q.connect_us() > 0)
+        {
+            if let Some(i) = interval_of(t, q.t_us() as f64 / 1e6) {
                 dials[i].push(q.connect_us());
             }
         }
@@ -498,15 +502,15 @@ impl BandwidthView {
         let mut bytes = vec![0.0f64; n];
         for q in &run.reqs {
             let b = match direction {
-                Direction::Download => q.bytes_down,
-                Direction::Upload => q.bytes_up,
+                Direction::Download => q.bytes_down(),
+                Direction::Upload => q.bytes_up(),
             } as f64;
             if b <= 0.0 {
                 continue;
             }
             let (a, z) = (
-                q.t_us as f64 / 1e6,
-                (q.t_us + q.total_us as i64) as f64 / 1e6,
+                q.t_us() as f64 / 1e6,
+                (q.t_us() + q.total_us() as i64) as f64 / 1e6,
             );
             if z - a <= 1e-6 {
                 if let Some(i) = interval_of(t, a) {
@@ -556,13 +560,13 @@ pub struct ApiStages {
 pub fn stages_by_api(run: &Run, n: usize) -> Vec<ApiStages> {
     let (lo, hi) = window_us(&run.report);
     let mut by: std::collections::BTreeMap<&str, Vec<&crate::model::ReqRow>> = Default::default();
-    for q in run.reqs.iter().filter(|q| q.t_us >= lo && q.t_us < hi) {
+    for q in run.reqs.iter().filter(|q| q.t_us() >= lo && q.t_us() < hi) {
         by.entry(q.api_name()).or_default().push(q);
     }
     let mut out: Vec<ApiStages> = by
         .into_iter()
         .map(|(api, mut qs)| {
-            qs.sort_by_key(|q| q.total_us);
+            qs.sort_by_key(|q| q.total_us());
             let p = rank_index(qs.len(), 0.99);
             let tail = &qs[p..];
             let k = tail.len() as f64;
@@ -570,14 +574,14 @@ pub fn stages_by_api(run: &Run, n: usize) -> Vec<ApiStages> {
                 tail.iter().map(|q| f(q) as f64).sum::<f64>() / k / 1000.0
             };
             let parts: [(&'static str, f64); 6] = [
-                ("queue", mean(&|q| q.queue_us)),
+                ("queue", mean(&|q| q.queue_us())),
                 ("connect", mean(&|q| q.connect_us())),
-                ("send", mean(&|q| q.send_us)),
-                ("ttfb", mean(&|q| q.ttfb_us)),
-                ("body", mean(&|q| q.body_us)),
-                ("stall", mean(&|q| q.stall_us)),
+                ("send", mean(&|q| q.send_us())),
+                ("ttfb", mean(&|q| q.ttfb_us())),
+                ("body", mean(&|q| q.body_us())),
+                ("stall", mean(&|q| q.stall_us())),
             ];
-            let total = mean(&|q| q.total_us);
+            let total = mean(&|q| q.total_us());
             let named: f64 = parts.iter().map(|x| x.1).sum();
             let mut tail_ms: Vec<(&'static str, f64)> =
                 parts.into_iter().filter(|x| x.1 > 0.0).collect();
@@ -587,7 +591,7 @@ pub fn stages_by_api(run: &Run, n: usize) -> Vec<ApiStages> {
             ApiStages {
                 api: api.to_owned(),
                 requests_count: qs.len() as u64,
-                p99_ms: qs[p].total_us as f64 / 1000.0,
+                p99_ms: qs[p].total_us() as f64 / 1000.0,
                 tail_ms,
             }
         })
@@ -625,8 +629,8 @@ pub fn stage_ms_per_op(r: &Report, run: Option<&Run>) -> Vec<(String, f64)> {
         return Vec::new();
     };
     let (w, sum) = run.ops.iter().fold((0.0, 0.0), |(w, s), o| {
-        let k = if o.weight > 0.0 { o.weight } else { 1.0 };
-        (w + k, s + k * o.latency_us as f64 / 1000.0)
+        let k = if o.weight() > 0.0 { o.weight() } else { 1.0 };
+        (w + k, s + k * o.latency_us() as f64 / 1000.0)
     });
     if w <= 0.0 {
         return Vec::new();

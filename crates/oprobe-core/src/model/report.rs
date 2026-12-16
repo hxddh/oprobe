@@ -788,8 +788,8 @@ impl Heatmap {
         let bounds = HEATMAP_LATENCY_BOUNDS_MS;
         let mut counts = vec![vec![0u64; bounds.len()]; n_t];
         for o in ops {
-            let t = (o.t_us.max(0) as f64 / 1e6 / width) as usize;
-            let ms = o.latency_us as f64 / 1000.0;
+            let t = (o.t_us().max(0) as f64 / 1e6 / width) as usize;
+            let ms = o.latency_us() as f64 / 1000.0;
             let l = bounds.partition_point(|b| *b <= ms).saturating_sub(1);
             counts[t.min(n_t - 1)][l] += 1;
         }

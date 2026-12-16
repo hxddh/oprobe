@@ -69,19 +69,29 @@ pub(crate) fn median_request_ms(
     use crate::analysis::stats::weighted_quantile_us_ms;
     let weights: std::collections::HashMap<u64, f64> = ops
         .iter()
-        .filter(|o| (o.weight - 1.0).abs() > f64::EPSILON)
-        .map(|o| (o.op_id, o.weight))
+        .filter(|o| (o.weight() - 1.0).abs() > f64::EPSILON)
+        .map(|o| (o.op_id(), o.weight()))
         .collect();
     let mut v: Vec<(u64, f64)> = reqs
         .iter()
-        .filter(|q| q.t_us >= 0 && !q.is_error())
-        .map(|q| (q.total_us, weights.get(&q.op_id).copied().unwrap_or(1.0)))
+        .filter(|q| q.t_us() >= 0 && !q.is_error())
+        .map(|q| {
+            (
+                q.total_us(),
+                weights.get(&q.op_id()).copied().unwrap_or(1.0),
+            )
+        })
         .collect();
     if v.is_empty() {
         v = ops
             .iter()
-            .filter(|o| o.t_us >= 0 && o.ok)
-            .map(|o| (o.latency_us.saturating_sub(o.breakdown.queue_us), o.weight))
+            .filter(|o| o.t_us() >= 0 && o.ok())
+            .map(|o| {
+                (
+                    o.latency_us().saturating_sub(o.breakdown().queue_us),
+                    o.weight(),
+                )
+            })
             .collect();
     }
     (!v.is_empty()).then(|| weighted_quantile_us_ms(&mut v, 0.5))

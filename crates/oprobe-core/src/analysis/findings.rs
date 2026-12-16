@@ -370,8 +370,8 @@ fn values(kv: &[(&str, f64)]) -> BTreeMap<String, f64> {
 fn windows_where(reqs: &[ReqRow], pred: impl Fn(&ReqRow) -> bool) -> Vec<TimeWindow> {
     let mut secs: Vec<i64> = reqs
         .iter()
-        .filter(|q| q.t_us >= 0 && pred(q))
-        .map(|q| q.t_us / 1_000_000)
+        .filter(|q| q.t_us() >= 0 && pred(q))
+        .map(|q| q.t_us() / 1_000_000)
         .collect();
     secs.sort_unstable();
     secs.dedup();
@@ -393,7 +393,11 @@ fn windows_where(reqs: &[ReqRow], pred: impl Fn(&ReqRow) -> bool) -> Vec<TimeWin
 
 /// The slowest of `ids` (at most 5, slowest first).
 fn slowest_ops(run: &Run, ids: impl IntoIterator<Item = u64>) -> Vec<u64> {
-    let lat: HashMap<u64, u64> = run.ops.iter().map(|o| (o.op_id, o.latency_us)).collect();
+    let lat: HashMap<u64, u64> = run
+        .ops
+        .iter()
+        .map(|o| (o.op_id(), o.latency_us()))
+        .collect();
     let mut v: Vec<(u64, u64)> = ids
         .into_iter()
         .filter(|id| *id != 0)
@@ -415,7 +419,7 @@ fn slowest_ops(run: &Run, ids: impl IntoIterator<Item = u64>) -> Vec<u64> {
 /// summed the request rows instead, which have no row for an operation that waited before its
 /// first request: a run whose time was 97 % queue printed "slowest 1 %: server 99 %".
 pub(crate) fn tail_split(run: &Run) -> Vec<(&'static str, f64)> {
-    tail_split_of(run, run.ops.iter().filter(|o| o.t_us >= 0).collect())
+    tail_split_of(run, run.ops.iter().filter(|o| o.t_us() >= 0).collect())
 }
 
 /// [`tail_split`] of `ops`, operations of `run` (a time range's, 9.9 O1).
@@ -428,29 +432,29 @@ pub(crate) fn tail_split_of(
     }
     // The slowest 1 % (at least 5): selected, not sorted (a big run's sort was most of this).
     let n = (ops.len() / 100).max(5).min(ops.len());
-    let slowest = |o: &&crate::model::OpRow| (std::cmp::Reverse(o.latency_us), o.op_id);
+    let slowest = |o: &&crate::model::OpRow| (std::cmp::Reverse(o.latency_us()), o.op_id());
     if n < ops.len() {
         ops.select_nth_unstable_by_key(n - 1, slowest);
     }
     let slow: crate::util::IdMap<&crate::model::OpRow> =
-        ops[..n].iter().map(|o| (o.op_id, *o)).collect();
+        ops[..n].iter().map(|o| (o.op_id(), *o)).collect();
     // The stages a request is on the network in (the wait before it and the consumer's stall
     // after it are the operation's queue and client time).
     const NETWORK: [Stage; 4] = [Stage::Connect, Stage::Send, Stage::Ttfb, Stage::Body];
     let mut network: crate::util::IdMap<[f64; 4]> = Default::default();
-    for q in run.reqs.iter().filter(|q| slow.contains_key(&q.op_id)) {
-        let e = network.entry(q.op_id).or_default();
+    for q in run.reqs.iter().filter(|q| slow.contains_key(&q.op_id())) {
+        let e = network.entry(q.op_id()).or_default();
         for (sum, stage) in e.iter_mut().zip(NETWORK) {
             *sum += stage.us(q) as f64;
         }
     }
     let mut t: BTreeMap<&'static str, f64> = NETWORK.iter().map(|s| (s.name(), 0.0)).collect();
     for o in slow.values() {
-        let b = &o.breakdown;
+        let b = o.breakdown();
         *t.entry(Stage::Queue.name()).or_default() += b.queue_us as f64;
         *t.entry("backoff").or_default() += b.retry_us as f64;
         *t.entry("client").or_default() += (b.client_us + b.cache_us) as f64;
-        let stages = network.get(&o.op_id).copied().unwrap_or_default();
+        let stages = network.get(&o.op_id()).copied().unwrap_or_default();
         let on_network: f64 = stages.iter().sum();
         if on_network > 0.0 {
             for (sum, stage) in stages.iter().zip(NETWORK) {
@@ -483,7 +487,7 @@ impl Ctx<'_> {
 
     /// Requests in the measurement window.
     fn reqs(&self) -> impl Iterator<Item = &ReqRow> {
-        self.run.reqs.iter().filter(|q| q.t_us >= 0)
+        self.run.reqs.iter().filter(|q| q.t_us() >= 0)
     }
 
     fn reads(&self) -> bool {
@@ -847,9 +851,12 @@ fn errors(c: &Ctx, random_throttle: bool) -> Option<Finding> {
                 ("server_errors_count", (server + random) as f64),
                 ("network_errors_count", network as f64),
             ]),
-            op_ids: slowest_ops(c.run, c.run.ops.iter().filter(|o| !o.ok).map(|o| o.op_id)),
+            op_ids: slowest_ops(
+                c.run,
+                c.run.ops.iter().filter(|o| !o.ok()).map(|o| o.op_id()),
+            ),
             windows: windows_where(&c.run.reqs, |q| {
-                q.is_error() && q.status != 404 && (random_throttle || !q.is_throttle())
+                q.is_error() && q.status() != 404 && (random_throttle || !q.is_throttle())
             }),
         },
         remedy: remedy("errors", variant),
@@ -993,7 +1000,12 @@ fn throttle_family(c: &Ctx) -> (Option<Finding>, bool) {
             format!("{s} (429/503){failed}.")
         }
     };
-    let ids = c.run.ops.iter().filter(|o| o.throttled).map(|o| o.op_id);
+    let ids = c
+        .run
+        .ops
+        .iter()
+        .filter(|o| o.throttled())
+        .map(|o| o.op_id());
     (
         Some(Finding {
             code: code.into(),
@@ -1126,7 +1138,7 @@ fn queueing(c: &Ctx) -> Option<Finding> {
         return None;
     }
     // What the queue costs: the model's wait, as a share of all request time.
-    let total: f64 = c.reqs().map(|q| q.total_us as f64).sum::<f64>().max(1.0);
+    let total: f64 = c.reqs().map(|q| q.total_us() as f64).sum::<f64>().max(1.0);
     let cost = (q.wait_us / total).clamp(0.0, 1.0);
     let mut text = h.evidence.first().cloned().unwrap_or_default();
     text += &format!(
@@ -1161,8 +1173,8 @@ fn queueing(c: &Ctx) -> Option<Finding> {
             op_ids: slowest_ops(
                 c.run,
                 c.reqs()
-                    .filter(|q| !q.is_error() && q.ttfb_us > slow)
-                    .map(|q| q.op_id),
+                    .filter(|q| !q.is_error() && q.ttfb_us() > slow)
+                    .map(|q| q.op_id()),
             ),
             windows: Vec::new(),
         },
@@ -1186,14 +1198,14 @@ fn bandwidth_cap(c: &Ctx) -> Option<(Finding, Direction)> {
     // uploads does nothing for the response bodies that share the cap.
     let moving: f64 = c
         .reqs()
-        .map(|q| if upload { q.send_us } else { q.body_us } as f64)
+        .map(|q| if upload { q.send_us() } else { q.body_us() } as f64)
         .sum();
-    let total: f64 = c.reqs().map(|q| q.total_us as f64).sum::<f64>().max(1.0);
+    let total: f64 = c.reqs().map(|q| q.total_us() as f64).sum::<f64>().max(1.0);
     // What one transfer under the cap takes: the time a saturated client's scheduling lag
     // would have to explain for the cap to be its own doing ([`basis`]).
     let transfers: Vec<f64> = c
         .reqs()
-        .map(|q| if upload { q.send_us } else { q.body_us } as f64)
+        .map(|q| if upload { q.send_us() } else { q.body_us() } as f64)
         .filter(|us| *us > 0.0)
         .collect();
     let typical_transfer_ms = if transfers.is_empty() {
@@ -1209,7 +1221,7 @@ fn bandwidth_cap(c: &Ctx) -> Option<(Finding, Direction)> {
     } else {
         let bytes: u64 = c
             .reqs()
-            .map(|q| if upload { q.bytes_up } else { q.bytes_down })
+            .map(|q| if upload { q.bytes_up() } else { q.bytes_down() })
             .sum();
         bytes as f64 / c.r.run.window_s.max(1e-3)
     };
@@ -1243,7 +1255,7 @@ fn bandwidth_cap(c: &Ctx) -> Option<(Finding, Direction)> {
                 ("explains_ratio", h.explains_ratio),
                 ("typical_transfer_ms", typical_transfer_ms),
             ]),
-            op_ids: slowest_ops(c.run, c.reqs().map(|q| q.op_id)),
+            op_ids: slowest_ops(c.run, c.reqs().map(|q| q.op_id())),
             windows: Vec::new(),
         },
         remedy: remedy("bandwidth_cap", (!upload).then_some("reads")),
@@ -1276,7 +1288,7 @@ pub(crate) const TAIL_CUT_REISSUE_US: u64 = 20_000;
 /// the body are part of the time to first byte: an upload there is not known to wait on the
 /// server, and is neither a straggler nor a hang.
 fn waits_for_first_byte(q: &ReqRow) -> bool {
-    Stage::dominant(q) == Stage::Ttfb && !(q.connection_unobserved() && q.bytes_up > 0)
+    Stage::dominant(q) == Stage::Ttfb && !(q.connection_unobserved() && q.bytes_up() > 0)
 }
 
 fn tail_stragglers(c: &Ctx) -> Option<Finding> {
@@ -1299,8 +1311,8 @@ fn tail_stragglers(c: &Ctx) -> Option<Finding> {
         let mut lat: Vec<(u64, f64)> = run
             .ops
             .iter()
-            .filter(|o| o.t_us >= 0)
-            .map(|o| (o.latency_us, weight(o.op_id)))
+            .filter(|o| o.t_us() >= 0)
+            .map(|o| (o.latency_us(), weight(o.op_id())))
             .collect();
         (
             weighted_quantile_us_ms(&mut lat, 0.5),
@@ -1314,7 +1326,7 @@ fn tail_stragglers(c: &Ctx) -> Option<Finding> {
     // queueing has no stragglers to cut (the replay below only counts TTFB-bound requests).
     // Every API with stragglers the tail cut would remove (largest gain first).
     let affected_with = |setup: &simulate::TailCutSetup| {
-        let mut apis: Vec<crate::trace::Api> = run.reqs.iter().map(|q| q.api).collect();
+        let mut apis: Vec<crate::trace::Api> = run.reqs.iter().map(|q| q.api()).collect();
         apis.sort_by_key(|a| a.label());
         apis.dedup();
         let mut affected: Vec<(
@@ -1333,7 +1345,7 @@ fn tail_stragglers(c: &Ctx) -> Option<Finding> {
             let over: Vec<&ReqRow> = run
                 .reqs
                 .iter()
-                .filter(|q| q.api == api && !q.is_error() && q.total_us > deadline)
+                .filter(|q| q.api() == api && !q.is_error() && q.total_us() > deadline)
                 .collect();
             let ttfb_bound = over.iter().filter(|q| waits_for_first_byte(q)).count();
             if over.len() < 3 || ttfb_bound * 2 < over.len() {
@@ -1369,14 +1381,18 @@ fn tail_stragglers(c: &Ctx) -> Option<Finding> {
             let ok: Vec<&ReqRow> = run
                 .reqs
                 .iter()
-                .filter(|q| q.api == *api && !q.is_error())
+                .filter(|q| q.api() == *api && !q.is_error())
                 .collect();
-            let all_w: f64 = ok.iter().map(|q| weight(q.op_id)).sum();
-            let over_w: f64 = over.iter().map(|q| weight(q.op_id)).sum();
-            let mut ttfb: Vec<(u64, f64)> =
-                over.iter().map(|q| (q.ttfb_us, weight(q.op_id))).collect();
-            let mut typical: Vec<(u64, f64)> =
-                ok.iter().map(|q| (q.ttfb_us, weight(q.op_id))).collect();
+            let all_w: f64 = ok.iter().map(|q| weight(q.op_id())).sum();
+            let over_w: f64 = over.iter().map(|q| weight(q.op_id())).sum();
+            let mut ttfb: Vec<(u64, f64)> = over
+                .iter()
+                .map(|q| (q.ttfb_us(), weight(q.op_id())))
+                .collect();
+            let mut typical: Vec<(u64, f64)> = ok
+                .iter()
+                .map(|q| (q.ttfb_us(), weight(q.op_id())))
+                .collect();
             (
                 api.label(),
                 over.len(),
@@ -1410,19 +1426,19 @@ fn tail_stragglers(c: &Ctx) -> Option<Finding> {
         .reqs
         .iter()
         .filter(|q| !q.is_error())
-        .map(|q| (q.ttfb_us, weight(q.op_id)))
+        .map(|q| (q.ttfb_us(), weight(q.op_id())))
         .collect();
     let typ_all_us = weighted_quantile_us_ms(&mut ttfb_all, 0.5) * 1000.0;
     let excess: f64 = affected
         .iter()
         .flat_map(|a| a.2.iter())
         .filter(|q| waits_for_first_byte(q))
-        .map(|q| (q.total_us as f64 - typ_all_us).max(0.0))
+        .map(|q| (q.total_us() as f64 - typ_all_us).max(0.0))
         .sum();
     let total: f64 = run
         .reqs
         .iter()
-        .map(|q| q.total_us as f64)
+        .map(|q| q.total_us() as f64)
         .sum::<f64>()
         .max(1.0);
     Some(Finding {
@@ -1465,7 +1481,7 @@ fn tail_stragglers(c: &Ctx) -> Option<Finding> {
                 run,
                 affected
                     .iter()
-                    .flat_map(|a| a.2.iter().map(|q| q.op_id))
+                    .flat_map(|a| a.2.iter().map(|q| q.op_id()))
                     .collect::<Vec<_>>(),
             ),
             windows: Vec::new(),
@@ -1501,7 +1517,7 @@ fn hung_requests(c: &Ctx, capped: Option<Direction>) -> Option<Finding> {
     let w = c.run.op_weights();
     let mut totals: Vec<(u64, f64)> = c
         .reqs()
-        .map(|q| (q.total_us, w.get(&q.op_id).copied().unwrap_or(1.0)))
+        .map(|q| (q.total_us(), w.get(&q.op_id()).copied().unwrap_or(1.0)))
         .collect();
     if totals.len() < 20 {
         return None;
@@ -1516,10 +1532,10 @@ fn hung_requests(c: &Ctx, capped: Option<Direction>) -> Option<Finding> {
             .unwrap_or(0);
     // A long body is hung only when it also moved far slower than the bodies of the requests
     // that were not slow: a large object among small requests takes long and is not stuck.
-    let body_rate = |q: &ReqRow| q.bytes_down as f64 / (q.body_us.max(1) as f64 / 1e6);
+    let body_rate = |q: &ReqRow| q.bytes_down() as f64 / (q.body_us().max(1) as f64 / 1e6);
     let rates: Vec<f64> = c
         .reqs()
-        .filter(|q| q.total_us < bound && q.body_us > 0 && q.bytes_down > 0)
+        .filter(|q| q.total_us() < bound && q.body_us() > 0 && q.bytes_down() > 0)
         .map(body_rate)
         .collect();
     let typical_rate = (!rates.is_empty()).then(|| super::stats::median(&rates));
@@ -1528,20 +1544,21 @@ fn hung_requests(c: &Ctx, capped: Option<Direction>) -> Option<Finding> {
     // were called hung, and prove would have tried an I/O timeout of 200 ms on them. Their
     // rate is read against the large uploads' (a small body's rate is the socket buffer's),
     // the slow ones included: uploads that all move alike are slow, not stuck.
-    let send_rate = |q: &ReqRow| q.bytes_up as f64 / (q.send_us.max(1) as f64 / 1e6);
+    let send_rate = |q: &ReqRow| q.bytes_up() as f64 / (q.send_us().max(1) as f64 / 1e6);
     let send_rates: Vec<f64> = c
         .reqs()
-        .filter(|q| q.send_us > 0 && q.bytes_up >= LARGE_SEND_BYTES)
+        .filter(|q| q.send_us() > 0 && q.bytes_up() >= LARGE_SEND_BYTES)
         .map(send_rate)
         .collect();
     let typical_send = (!send_rates.is_empty()).then(|| super::stats::median(&send_rates));
     let stuck_send = |q: &ReqRow| {
-        q.bytes_up < LARGE_SEND_BYTES || typical_send.is_none_or(|r| send_rate(q) * HUNG_FACTOR < r)
+        q.bytes_up() < LARGE_SEND_BYTES
+            || typical_send.is_none_or(|r| send_rate(q) * HUNG_FACTOR < r)
     };
     let hung: Vec<&ReqRow> = c
         .reqs()
         .filter(|q| {
-            q.total_us >= bound
+            q.total_us() >= bound
                 && match Stage::dominant(q) {
                     Stage::Send => capped != Some(Direction::Upload) && stuck_send(q),
                     Stage::Body => capped != Some(Direction::Download) && stuck_body(q),
@@ -1555,7 +1572,7 @@ fn hung_requests(c: &Ctx, capped: Option<Direction>) -> Option<Finding> {
         return None;
     }
     let has_io = c.spec().layers.timeout.is_some();
-    let worst_ms = hung.iter().map(|q| q.total_us).max().unwrap_or(0) as f64 / 1000.0;
+    let worst_ms = hung.iter().map(|q| q.total_us()).max().unwrap_or(0) as f64 / 1000.0;
     let timed_out = if timeouts > 0 {
         format!("{timeouts} operations failed with a timeout")
     } else {
@@ -1617,8 +1634,8 @@ fn hung_requests(c: &Ctx, capped: Option<Direction>) -> Option<Finding> {
         evidence: Evidence {
             text,
             values: values(&vals),
-            op_ids: slowest_ops(c.run, hung.iter().map(|q| q.op_id)),
-            windows: windows_where(&c.run.reqs, |q| q.total_us >= bound),
+            op_ids: slowest_ops(c.run, hung.iter().map(|q| q.op_id())),
+            windows: windows_where(&c.run.reqs, |q| q.total_us() >= bound),
         },
         remedy: remedy("hung_requests", None),
     })
@@ -1638,7 +1655,7 @@ fn small_ranges(c: &Ctx, have_cap: bool) -> Option<Finding> {
     }
     let reads: Vec<&ReqRow> = c
         .reqs()
-        .filter(|q| q.api == crate::trace::Api::GetObject && !q.is_error())
+        .filter(|q| q.api() == crate::trace::Api::GetObject && !q.is_error())
         .collect();
     if reads.len() < 5 {
         return None;
@@ -1648,19 +1665,22 @@ fn small_ranges(c: &Ctx, have_cap: bool) -> Option<Finding> {
         .run
         .ops
         .iter()
-        .filter(|o| o.t_us >= 0 && (o.verb.starts_with("read") || o.verb.contains("parquet")))
+        .filter(|o| o.t_us() >= 0 && (o.verb().starts_with("read") || o.verb().contains("parquet")))
         .count()
         .max(1) as f64;
     let per_op = reads.len() as f64 / read_ops.min(ops).max(1.0);
-    let bytes: f64 = reads.iter().map(|q| q.bytes_down as f64).sum();
+    let bytes: f64 = reads.iter().map(|q| q.bytes_down() as f64).sum();
     let mean = bytes / reads.len() as f64;
     let total: f64 = reads
         .iter()
-        .map(|q| q.total_us as f64)
+        .map(|q| q.total_us() as f64)
         .sum::<f64>()
         .max(1.0);
-    let ttfb: f64 = reads.iter().map(|q| (q.send_us + q.ttfb_us) as f64).sum();
-    let body: f64 = reads.iter().map(|q| q.body_us as f64).sum();
+    let ttfb: f64 = reads
+        .iter()
+        .map(|q| (q.send_us() + q.ttfb_us()) as f64)
+        .sum();
+    let body: f64 = reads.iter().map(|q| q.body_us() as f64).sum();
     let gap_set = c.spec().read.gap.is_some();
     let small_gap = c.spec().read.gap.is_some_and(|g| g.0 < 256 * 1024);
     let concurrent = c.spec().read_concurrent();
@@ -1758,8 +1778,8 @@ fn small_ranges(c: &Ctx, have_cap: bool) -> Option<Finding> {
     if !have_cap && concurrent <= 1 && mean >= 1024.0 * 1024.0 && body / total >= 0.5 {
         let mut rates: Vec<f64> = reads
             .iter()
-            .filter(|q| q.body_us > 0)
-            .map(|q| q.bytes_down as f64 / (q.body_us as f64 / 1e6))
+            .filter(|q| q.body_us() > 0)
+            .map(|q| q.bytes_down() as f64 / (q.body_us() as f64 / 1e6))
             .collect();
         rates.sort_by(f64::total_cmp);
         let per_stream = super::stats::median(&rates);
@@ -1811,22 +1831,27 @@ fn single_put(c: &Ctx) -> Option<Finding> {
     let puts: Vec<&ReqRow> = c
         .reqs()
         .filter(|q| {
-            q.api == crate::trace::Api::PutObject
+            q.api() == crate::trace::Api::PutObject
                 && !q.is_error()
-                && q.op_id != 0
-                && q.bytes_up >= SINGLE_PUT_MIN_BYTES
+                && q.op_id() != 0
+                && q.bytes_up() >= SINGLE_PUT_MIN_BYTES
         })
         .collect();
     if puts.len() < 5 {
         return None;
     }
-    let up: f64 = puts.iter().map(|q| q.send_us as f64).sum();
-    let total: f64 = puts.iter().map(|q| q.total_us as f64).sum::<f64>().max(1.0);
+    let up: f64 = puts.iter().map(|q| q.send_us() as f64).sum();
+    let total: f64 = puts
+        .iter()
+        .map(|q| q.total_us() as f64)
+        .sum::<f64>()
+        .max(1.0);
     if up / total < 0.5 {
         return None;
     }
-    let mean_mib =
-        puts.iter().map(|q| q.bytes_up as f64).sum::<f64>() / puts.len() as f64 / (1 << 20) as f64;
+    let mean_mib = puts.iter().map(|q| q.bytes_up() as f64).sum::<f64>()
+        / puts.len() as f64
+        / (1 << 20) as f64;
     Some(Finding {
         code: "slow_multipart".into(),
         severity: Severity::Warning,
@@ -1846,7 +1871,7 @@ fn single_put(c: &Ctx) -> Option<Finding> {
                 // ([`basis`]), for the reason the parts' is.
                 ("put_ms_mean", total / puts.len() as f64 / 1000.0),
             ]),
-            op_ids: slowest_ops(c.run, puts.iter().map(|q| q.op_id)),
+            op_ids: slowest_ops(c.run, puts.iter().map(|q| q.op_id())),
             windows: Vec::new(),
         },
         remedy: remedy("slow_multipart", Some("single_put")),
@@ -1856,7 +1881,7 @@ fn single_put(c: &Ctx) -> Option<Finding> {
 fn slow_multipart(c: &Ctx) -> Option<Finding> {
     let parts: Vec<&ReqRow> = c
         .reqs()
-        .filter(|q| q.api == crate::trace::Api::UploadPart && !q.is_error())
+        .filter(|q| q.api() == crate::trace::Api::UploadPart && !q.is_error())
         .collect();
     if parts.len() < 10 {
         return single_put(c);
@@ -1866,17 +1891,17 @@ fn slow_multipart(c: &Ctx) -> Option<Finding> {
     }
     let part_ops: std::collections::HashSet<u64> = parts
         .iter()
-        .filter(|q| q.op_id != 0)
-        .map(|q| q.op_id)
+        .filter(|q| q.op_id() != 0)
+        .map(|q| q.op_id())
         .collect();
     let writes: Vec<&crate::model::OpRow> = c
         .run
         .ops
         .iter()
         .filter(|o| {
-            o.t_us >= 0
-                && (o.verb.contains("multipart")
-                    || (o.verb.starts_with("write") && part_ops.contains(&o.op_id)))
+            o.t_us() >= 0
+                && (o.verb().contains("multipart")
+                    || (o.verb().starts_with("write") && part_ops.contains(&o.op_id())))
         })
         .collect();
     if writes.is_empty() {
@@ -1886,10 +1911,10 @@ fn slow_multipart(c: &Ctx) -> Option<Finding> {
     if per_op < 2.0 {
         return None;
     }
-    let up: f64 = parts.iter().map(|q| q.send_us as f64).sum();
+    let up: f64 = parts.iter().map(|q| q.send_us() as f64).sum();
     let total: f64 = parts
         .iter()
-        .map(|q| q.total_us as f64)
+        .map(|q| q.total_us() as f64)
         .sum::<f64>()
         .max(1.0);
     Some(Finding {
@@ -1908,7 +1933,7 @@ fn slow_multipart(c: &Ctx) -> Option<Finding> {
                 ("upload_ms_mean", up / parts.len() as f64 / 1000.0),
                 ("part_ms_mean", total / parts.len() as f64 / 1000.0),
             ]),
-            op_ids: slowest_ops(c.run, writes.iter().map(|o| o.op_id)),
+            op_ids: slowest_ops(c.run, writes.iter().map(|o| o.op_id())),
             windows: Vec::new(),
         },
         remedy: remedy("slow_multipart", None),
@@ -1929,9 +1954,9 @@ fn ops_with<'a>(c: &Ctx<'a>, api: crate::trace::Api) -> HashMap<u64, Vec<&'a Req
         .run
         .reqs
         .iter()
-        .filter(|q| q.t_us >= 0 && q.op_id != 0 && q.api == api)
+        .filter(|q| q.t_us() >= 0 && q.op_id() != 0 && q.api() == api)
     {
-        m.entry(q.op_id).or_default().push(q);
+        m.entry(q.op_id()).or_default().push(q);
     }
     m
 }
@@ -1943,12 +1968,12 @@ fn list_pages(c: &Ctx) -> Option<Finding> {
         .run
         .ops
         .iter()
-        .filter(|o| o.t_us >= 0 && o.ok && pages.contains_key(&o.op_id))
+        .filter(|o| o.t_us() >= 0 && o.ok() && pages.contains_key(&o.op_id()))
         .collect();
     if lists.len() < 10 {
         return None;
     }
-    let n: usize = lists.iter().map(|o| pages[&o.op_id].len()).sum();
+    let n: usize = lists.iter().map(|o| pages[&o.op_id()].len()).sum();
     let per_op = n as f64 / lists.len() as f64;
     if per_op < 2.0 {
         return None;
@@ -1964,7 +1989,7 @@ fn list_pages(c: &Ctx) -> Option<Finding> {
                 ("pages_per_list_mean", per_op),
                 ("list_limit_count", limit as f64),
             ]),
-            op_ids: slowest_ops(c.run, lists.iter().map(|o| o.op_id)),
+            op_ids: slowest_ops(c.run, lists.iter().map(|o| o.op_id())),
             windows: Vec::new(),
         },
         remedy: remedy("metadata_cost", Some("list")),
@@ -1982,7 +2007,10 @@ fn stat_before_read(c: &Ctx) -> Option<Finding> {
         .ops
         .iter()
         .filter(|o| {
-            o.t_us >= 0 && o.ok && heads.contains_key(&o.op_id) && gets.contains_key(&o.op_id)
+            o.t_us() >= 0
+                && o.ok()
+                && heads.contains_key(&o.op_id())
+                && gets.contains_key(&o.op_id())
         })
         .collect();
     if reads.len() < 20 {
@@ -1990,14 +2018,14 @@ fn stat_before_read(c: &Ctx) -> Option<Finding> {
     }
     let head_us: f64 = reads
         .iter()
-        .flat_map(|o| heads[&o.op_id].iter())
-        .map(|q| q.total_us as f64)
+        .flat_map(|o| heads[&o.op_id()].iter())
+        .map(|q| q.total_us() as f64)
         .sum();
     // The operations' service time: an open loop's latency also counts how late each started
     // (`breakdown.queue_us`), which shrank a 50 % share to 4.5 % (C5, 11.1).
     let op_us: f64 = reads
         .iter()
-        .map(|o| o.latency_us.saturating_sub(o.breakdown.queue_us) as f64)
+        .map(|o| o.latency_us().saturating_sub(o.breakdown().queue_us) as f64)
         .sum::<f64>()
         .max(1.0);
     let share = head_us / op_us;
@@ -2019,7 +2047,7 @@ fn stat_before_read(c: &Ctx) -> Option<Finding> {
                 ("stat_reads_count", reads.len() as f64),
                 ("stat_time_ratio", share),
             ]),
-            op_ids: slowest_ops(c.run, reads.iter().map(|o| o.op_id)),
+            op_ids: slowest_ops(c.run, reads.iter().map(|o| o.op_id())),
             windows: Vec::new(),
         },
         remedy: remedy("metadata_cost", Some("stat")),
@@ -2097,7 +2125,7 @@ fn cold_connections(c: &Ctx) -> Option<Finding> {
     let reqs = &c.run.reqs;
     let cold: Vec<&ReqRow> = reqs
         .iter()
-        .filter(|q| !q.reused && q.connect_us() > 0)
+        .filter(|q| !q.reused() && q.connect_us() > 0)
         .collect();
     if reqs.len() < 20 || cold.is_empty() {
         return None;
@@ -2105,13 +2133,13 @@ fn cold_connections(c: &Ctx) -> Option<Finding> {
     // Weighted by what each sampled row stands for (warmup rows are never sampled).
     let w = c.run.op_weights();
     let weight = |q: &ReqRow| {
-        if q.t_us < 0 {
+        if q.t_us() < 0 {
             1.0
         } else {
-            w.get(&q.op_id).copied().unwrap_or(1.0)
+            w.get(&q.op_id()).copied().unwrap_or(1.0)
         }
     };
-    let total: f64 = reqs.iter().map(|q| q.total_us as f64 * weight(q)).sum();
+    let total: f64 = reqs.iter().map(|q| q.total_us() as f64 * weight(q)).sum();
     let connect: f64 = cold.iter().map(|q| q.connect_us() as f64 * weight(q)).sum();
     let share = connect * 100.0 / total.max(1.0);
     let reuse = (reqs.len() - cold.len()) as f64 * 100.0 / reqs.len() as f64;
@@ -2136,7 +2164,11 @@ fn cold_connections(c: &Ctx) -> Option<Finding> {
             .collect();
         weighted_quantile_us_ms(&mut v, 0.5)
     };
-    let (dns, tcp, tls) = (p50(&|q| q.dns_us), p50(&|q| q.tcp_us), p50(&|q| q.tls_us));
+    let (dns, tcp, tls) = (
+        p50(&|q| q.dns_us()),
+        p50(&|q| q.tcp_us()),
+        p50(&|q| q.tls_us()),
+    );
     Some(Finding {
         code: "cold_connections".into(),
         severity: if share >= 10.0 {
@@ -2169,8 +2201,8 @@ fn cold_connections(c: &Ctx) -> Option<Finding> {
                 ("tcp_p50_ms", tcp),
                 ("tls_p50_ms", tls),
             ]),
-            op_ids: slowest_ops(c.run, cold.iter().map(|q| q.op_id)),
-            windows: windows_where(reqs, |q| !q.reused && q.connect_us() > 0),
+            op_ids: slowest_ops(c.run, cold.iter().map(|q| q.op_id())),
+            windows: windows_where(reqs, |q| !q.reused() && q.connect_us() > 0),
         },
         remedy: remedy("cold_connections", Some(variant)),
     })
