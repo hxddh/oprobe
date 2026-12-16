@@ -4,10 +4,16 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## Unreleased
+## v11.1.0 — 2026-12-16
+
+The plan is `docs/design/v11.1-plan.md`. 11.1 is additive: no format, schema or CLI removals.
+Run files, proves and traces of 11.0 open unchanged.
 
 ### Added
 
+- **oprobe-trace 1.1.0: field accessors on `ReqRow` and `OpRow`** (one getter per field). The
+  workbench reads rows through them, a first step towards rows in columns in memory (D9);
+  the fields themselves are unchanged.
 - **The app follows the system's accent colour** (nsh 0.10): the selection, the focus ring and
   the default button take the colour chosen in the system's settings, and the theme's primary
   where the system names none (the terminal).
