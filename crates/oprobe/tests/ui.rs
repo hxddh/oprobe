@@ -2443,3 +2443,16 @@ fn context_menus_have_symbols() {
         .count();
     assert!(with_icon >= 4, "{items:?}");
 }
+
+/// C3 (11.1): a throttled request's bar marks where the wait the service asked for
+/// (`Retry-After`) ends, after the bar.
+#[test]
+fn a_throttled_requests_bar_marks_the_wait_it_was_asked_for() {
+    let cx = Ctx::new();
+    let id = seed_long(&cx, "lab://throttle");
+    cx.launch(Some(id));
+    let mut app = cx.start();
+    choose(&mut app, "English");
+    wait_long(&mut app, "id:profile");
+    wait_long(&mut app, "id:slowest >> id:mark-retry-after");
+}

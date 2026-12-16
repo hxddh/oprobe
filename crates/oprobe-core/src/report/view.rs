@@ -490,6 +490,56 @@ pub struct WaterfallRow {
     pub signals: Vec<RequestSignal>,
 }
 
+/// A moment on a request's bar (C3), in µs from the request's start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestMark {
+    /// The kernel saw the request body acknowledged: the upload's end.
+    UploadAcked(u64),
+    /// Where the service's own time began, by its `Server-Timing` (the longest `dur` it
+    /// reported, back from the first byte).
+    ServerStart(u64),
+    /// Where the wait the service asked for (`Retry-After`) ends, after the request.
+    RetryAfter(u64),
+}
+
+/// The marks of a request's bar: the upload acknowledged, the service's own time
+/// (`Server-Timing`), and the end of the wait it asked for (`Retry-After`). A mark the request
+/// did not record is left out; one outside the request's time is clamped to it (a clock or a
+/// header can disagree with the client's timing), except `Retry-After`, which is after it.
+pub fn request_marks(r: &WaterfallRow) -> Vec<RequestMark> {
+    let mut out = Vec::new();
+    let sent_from = r.queue_us + r.connect_us;
+    if let Some(acked) = r.upload_acked_us {
+        out.push(RequestMark::UploadAcked(
+            (sent_from + acked.min(r.send_us)).min(r.total_us),
+        ));
+    }
+    let first_byte = sent_from + r.send_us + r.ttfb_us;
+    if let Some(dur_us) = r.server_timing.as_deref().and_then(server_timing_us) {
+        let at = first_byte
+            .saturating_sub(dur_us)
+            .max(sent_from)
+            .min(r.total_us);
+        out.push(RequestMark::ServerStart(at));
+    }
+    if let Some(ms) = r.retry_after_ms {
+        out.push(RequestMark::RetryAfter(r.total_us + ms * 1000));
+    }
+    out
+}
+
+/// The longest `dur` (ms) of a `Server-Timing` header, in µs (`db;dur=53, app;dur=47.2`).
+fn server_timing_us(header: &str) -> Option<u64> {
+    header
+        .split(',')
+        .flat_map(|metric| metric.split(';'))
+        .filter_map(|p| p.trim().strip_prefix("dur="))
+        .filter_map(|v| v.trim_matches('"').parse::<f64>().ok())
+        .filter(|ms| ms.is_finite() && *ms > 0.0)
+        .map(|ms| (ms * 1000.0).round() as u64)
+        .max()
+}
+
 /// The value of a [`RequestSignal`]: a front end formats it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SignalValue {
@@ -3520,6 +3570,67 @@ pub fn prove_run(p: &crate::app::prove::ProveOutput) -> Run {
 
 #[cfg(test)]
 mod tests {
+    /// C3 (11.1): the marks of a request's bar, from what it recorded.
+    #[test]
+    fn a_requests_marks_are_where_its_moments_were() {
+        let row = WaterfallRow {
+            api: "PutObject".into(),
+            status: 503,
+            attempt: 1,
+            start_us: 0,
+            queue_us: 100,
+            connect_us: 900,
+            connect_phases: Vec::new(),
+            send_us: 40_000,
+            upload_acked_us: Some(30_000),
+            ttfb_us: 10_000,
+            body_us: 0,
+            stall_us: 0,
+            total_us: 51_000,
+            reused: true,
+            conn_id: None,
+            bytes_down: 0,
+            throttled: true,
+            error: None,
+            wait_before_us: 0,
+            provider_code: None,
+            retry_after_ms: Some(2),
+            rtt_us: None,
+            min_rtt_us: None,
+            retransmits_count: None,
+            server_timing: Some("db;dur=2.5, total;desc=\"all\";dur=6".into()),
+            request_id: None,
+            signals: Vec::new(),
+        };
+        assert_eq!(
+            super::request_marks(&row),
+            vec![
+                // 1 ms of queue and connect, then 30 ms into the send.
+                super::RequestMark::UploadAcked(31_000),
+                // The first byte at 51 ms, 6 ms of the service's own before it.
+                super::RequestMark::ServerStart(45_000),
+                super::RequestMark::RetryAfter(53_000),
+            ]
+        );
+        // A Server-Timing longer than the request's own time marks where the request was sent,
+        // never before it; a header with no duration marks nothing.
+        let long = WaterfallRow {
+            server_timing: Some("total;dur=900".into()),
+            upload_acked_us: None,
+            retry_after_ms: None,
+            ..row.clone()
+        };
+        assert_eq!(
+            super::request_marks(&long),
+            vec![super::RequestMark::ServerStart(1_000)]
+        );
+        let none = WaterfallRow {
+            server_timing: Some("cache;desc=hit".into()),
+            ..long
+        };
+        assert!(super::request_marks(&none).is_empty());
+    }
+
     use super::*;
 
     /// A retried or throttled ListObjects request returned no page: ten single-page lists with

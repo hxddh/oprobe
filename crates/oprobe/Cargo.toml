@@ -36,6 +36,7 @@ app = [
   "dep:ratatui-core",
   "dep:ratatui-crossterm",
   "dep:crossterm",
+  "dep:jiff",
 ]
 # Native windows for the app (AppKit / Win32 / GTK 4; Linux builds need libgtk-4-dev). Only a
 # window draws the icons' SVG (a terminal shows glyphs), so the SVG renderer (resvg and its
@@ -69,6 +70,8 @@ nsh-platform-tui = { version = "0.10", default-features = false, features = ["ru
 ratatui-core = { version = "0.1", optional = true }
 ratatui-crossterm = { version = "0.1", optional = true }
 crossterm = { version = "0.29", optional = true }
+# Run times in the viewer's time zone (the sidebar).
+jiff = { version = "1", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nsh-platform-linux = { version = "0.10", default-features = false, optional = true }

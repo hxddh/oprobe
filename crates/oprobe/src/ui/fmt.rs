@@ -157,6 +157,113 @@ pub fn short_time(rfc3339: &str) -> String {
     )
 }
 
+/// A run's start in the viewer's time zone (`zone`, an IANA name; UTC when it names none),
+/// written the way the system writes a short date (`pattern`, an ICU pattern such as `M/d/yy`
+/// or `y-MM-dd`) without its year, since the sidebar lists recent runs, then the time in 12- or
+/// 24-hour form. 11.0 printed the stored UTC time, 8 hours off for a viewer in UTC+8.
+pub fn local_time(rfc3339: &str, zone: &str, pattern: &str, twelve_hour: bool) -> String {
+    let Ok(ts) = rfc3339.parse::<jiff::Timestamp>() else {
+        return short_time(rfc3339).trim().to_owned();
+    };
+    let tz = jiff::tz::TimeZone::get(zone).unwrap_or(jiff::tz::TimeZone::UTC);
+    let t = ts.to_zoned_datetime(tz);
+    let time = if twelve_hour {
+        let h = match t.hour() % 12 {
+            0 => 12,
+            h => h,
+        };
+        let half = if t.hour() < 12 { "AM" } else { "PM" };
+        format!("{h}:{:02} {half}", t.minute())
+    } else {
+        format!("{:02}:{:02}", t.hour(), t.minute())
+    };
+    format!(
+        "{} {time}",
+        short_date(pattern, t.month() as u32, t.day() as u32)
+    )
+}
+
+/// `month` and `day` by an ICU date pattern, its year and the separator next to it left out
+/// (`M/d/yy` → `12/16`, `y-MM-dd` → `12-16`, `dd.MM.yy` → `16.12`, `y/M/d` → `12/16`, `y年M月d日`
+/// → `12月16日`). Fields it does not know (eras, weekdays, text months) write the month and
+/// day as numbers.
+fn short_date(pattern: &str, month: u32, day: u32) -> String {
+    #[derive(PartialEq)]
+    enum Part {
+        Field(char, usize),
+        Lit(String),
+    }
+    let mut parts: Vec<Part> = Vec::new();
+    let mut chars = pattern.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\'' {
+            let mut lit = String::new();
+            for q in chars.by_ref() {
+                if q == '\'' {
+                    break;
+                }
+                lit.push(q);
+            }
+            parts.push(Part::Lit(lit));
+        } else if c.is_ascii_alphabetic() {
+            let mut n = 1;
+            while chars.peek() == Some(&c) {
+                chars.next();
+                n += 1;
+            }
+            parts.push(Part::Field(c, n));
+        } else {
+            match parts.last_mut() {
+                Some(Part::Lit(l)) => l.push(c),
+                _ => parts.push(Part::Lit(c.to_string())),
+            }
+        }
+    }
+    // The year, with the separator after it when it leads, else the one before it.
+    while let Some(i) = parts
+        .iter()
+        .position(|p| matches!(p, Part::Field('y' | 'Y' | 'u' | 'G', _)))
+    {
+        parts.remove(i);
+        if i == 0 {
+            if matches!(parts.first(), Some(Part::Lit(_))) {
+                parts.remove(0);
+            }
+        } else if matches!(parts.get(i - 1), Some(Part::Lit(_))) {
+            parts.remove(i - 1);
+        }
+    }
+    let mut out = String::new();
+    let mut wrote = false;
+    for p in &parts {
+        match p {
+            Part::Lit(l) => out.push_str(l),
+            Part::Field('M' | 'L', n) => {
+                wrote = true;
+                if *n >= 2 {
+                    out.push_str(&format!("{month:02}"));
+                } else {
+                    out.push_str(&month.to_string());
+                }
+            }
+            Part::Field('d', n) => {
+                wrote = true;
+                if *n >= 2 {
+                    out.push_str(&format!("{day:02}"));
+                } else {
+                    out.push_str(&day.to_string());
+                }
+            }
+            Part::Field(..) => {}
+        }
+    }
+    if wrote {
+        out.trim().to_owned()
+    } else {
+        format!("{month:02}-{day:02}")
+    }
+}
+
 /// A mapping from data values to 0–1 along an axis.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Scale {
@@ -294,6 +401,33 @@ mod tests {
         assert_eq!(ratio(0.0), "0%");
         assert_eq!(ratio(0.123), "12.3%");
         assert_eq!(short_time("2026-11-20T14:30:05Z"), "11-20 14:30");
+        // N1 (11.1): the viewer's zone and the system's short date, without the year.
+        let at = "2026-12-16T16:30:05Z";
+        assert_eq!(
+            local_time(at, "Asia/Shanghai", "y/M/d", false),
+            "12/17 00:30"
+        );
+        assert_eq!(local_time(at, "UTC", "M/d/yy", true), "12/16 4:30 PM");
+        assert_eq!(
+            local_time(at, "Europe/Berlin", "dd.MM.yy", false),
+            "16.12 17:30"
+        );
+        assert_eq!(local_time(at, "UTC", "y-MM-dd", false), "12-16 16:30");
+        assert_eq!(local_time(at, "UTC", "y年M月d日", false), "12月16日 16:30");
+        assert_eq!(
+            local_time(at, "UTC", "d 'de' MMMM 'de' y", false),
+            "16 de 12 16:30"
+        );
+        assert_eq!(
+            local_time("2026-12-16T00:05:00Z", "UTC", "M/d/yy", true),
+            "12/16 12:05 AM"
+        );
+        // An unknown zone is UTC; an unparsable time is written as stored.
+        assert_eq!(
+            local_time(at, "Nowhere/City", "y-MM-dd", false),
+            "12-16 16:30"
+        );
+        assert_eq!(local_time("garbage", "UTC", "y-MM-dd", false), "garbage");
         assert_eq!(count(7), "7");
         assert_eq!(count(8863), "8.86k");
         assert_eq!(bytes(512), "512 B");

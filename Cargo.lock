@@ -4275,6 +4275,7 @@ dependencies = [
  "crossterm",
  "futures",
  "http",
+ "jiff",
  "jsonschema",
  "libc",
  "nsh-base",

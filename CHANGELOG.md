@@ -4,6 +4,23 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Added
+
+- **The app follows the system's accent colour** (nsh 0.10): the selection, the focus ring and
+  the default button take the colour chosen in the system's settings, and the theme's primary
+  where the system names none (the terminal).
+- **A Dock menu on macOS** with New Run… and Stop.
+- **Marks on a request's waterfall bar**: where the upload was acknowledged, where the service's
+  own time began (`Server-Timing`), and where the wait it asked for (`Retry-After`) ends.
+
+### Changed
+
+- **nsh 0.10.** Among its fixes: the menu shortcuts and F11 work in app windows on Linux.
+- **Run times in the sidebar read in the viewer's time zone**, as the system writes a short date
+  and in its 12- or 24-hour time. 11.0 showed the stored UTC time (8 hours off in UTC+8).
+
 ## v11.0.0 — 2026-12-13
 
 The plan is `docs/design/v11-plan.md`, all of it in one release. 11.0 opens the runs, proves

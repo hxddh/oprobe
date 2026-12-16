@@ -490,7 +490,7 @@ fn row(
         .py(px(if term { 0.0 } else { 4.0 }))
         .rounded(px(6.0))
         .bg(move || match look() {
-            Look::Accent => theme().primary,
+            Look::Accent => kit::accent(),
             Look::Inactive => kit::token("selection-inactive")(),
             Look::Subtle => kit::token("selection")(),
             Look::Plain => transparent_black().into(),
@@ -502,7 +502,7 @@ fn row(
         .outline(px(if term { 0.0 } else { 2.0 }))
         .outline_color(move || {
             if marked.get() {
-                theme().primary
+                kit::accent()
             } else {
                 transparent_black().into()
             }
@@ -510,7 +510,7 @@ fn row(
         // A row under the pointer is lit on Windows and GNOME; macOS's source lists are not.
         .hover(move |st| {
             st.bg(move || match look() {
-                Look::Accent => theme().primary,
+                Look::Accent => kit::accent(),
                 Look::Inactive => kit::token("selection-inactive")(),
                 Look::Subtle => kit::token("selection")(),
                 Look::Plain if mac => transparent_black().into(),
@@ -540,7 +540,7 @@ fn row(
                 .rounded_full()
                 .bg(move || {
                     if look() == Look::Subtle {
-                        theme().primary
+                        kit::accent()
                     } else {
                         transparent_black().into()
                     }
@@ -579,9 +579,15 @@ fn row(
                         })),
                 )
                 .child((!term).then(|| {
+                    let locale = nsh_core::prelude::locale_settings();
                     text(format!(
                         "{} · {}/s · {}{}",
-                        fmt::short_time(&r.started_at),
+                        fmt::local_time(
+                            &r.started_at,
+                            locale.time_zone.as_str(),
+                            locale.short_date_pattern.as_str(),
+                            locale.hour_cycle.twelve_hour()
+                        ),
                         fmt::compact(r.ops_per_s),
                         fmt::dur_ms(r.p99_ms),
                         if r.partial { " · *" } else { "" }

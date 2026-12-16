@@ -133,6 +133,9 @@ pub struct Bar {
     pub request_id: Option<String>,
     /// Transport or client error string when no HTTP provider code explained the failure.
     pub error: Option<String>,
+    /// Moments on the bar (C3): `(upload-acked|server|retry-after, µs from the request's
+    /// start)`, core's [`view::request_marks`]; `retry-after` falls after the bar.
+    pub marks: Vec<(&'static str, u64)>,
 }
 
 /// One operation with its requests.
@@ -690,7 +693,16 @@ fn waterfall_of(w: &view::WaterfallOp) -> Waterfall {
                         (s.key, v)
                     })
                     .collect();
+                let marks = view::request_marks(r)
+                    .into_iter()
+                    .map(|m| match m {
+                        view::RequestMark::UploadAcked(us) => ("upload-acked", us),
+                        view::RequestMark::ServerStart(us) => ("server", us),
+                        view::RequestMark::RetryAfter(us) => ("retry-after", us),
+                    })
+                    .collect();
                 Bar {
+                    marks,
                     backoff_us: r.wait_before_us,
                     label: {
                         let mut l = if r.attempt > 1 {
