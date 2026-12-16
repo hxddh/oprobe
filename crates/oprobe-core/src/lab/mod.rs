@@ -322,7 +322,9 @@ pub enum Scenario {
     Bandwidth,
     /// An M/M/4 queue (10 ms mean service): latency grows with the requests in flight.
     Queueing,
-    /// A rate limit that drops from 600 to 150 requests/s 1.5 s after the first request.
+    /// A rate limit that drops from 600 to 150 requests/s 1.5 s after the first measured
+    /// request: half way through the default 3 s window (the upload and the warmup do not
+    /// count, see `faults::LimitState::elapsed`).
     TimeVarying,
     /// 5% random 5xx unrelated to the load (half 503 SlowDown, half 500 InternalError).
     Noisy,
@@ -425,7 +427,7 @@ impl Scenario {
             }
             Scenario::TimeVarying => {
                 "5 ms latency, 503 SlowDown above 600 requests/s, dropping to 150 requests/s \
-                 1.5 s after the first request; default workload: reads of 64 × 16 KiB, 16 workers"
+                 1.5 s into the measured window; default workload: reads of 64 × 16 KiB, 16 workers"
             }
             Scenario::Noisy => {
                 "5 ms latency, 5% random 5xx (half 503 SlowDown, half 500) unrelated to the load; \
@@ -540,6 +542,7 @@ impl Scenario {
                 rate_limit: Some(RateLimitFault {
                     requests_per_s: 600.0,
                     burst: 20,
+                    // Half the default window (from its first request).
                     after: Some((ms(1500), 150.0)),
                 }),
                 ..base
