@@ -43,6 +43,19 @@
 The crates-io job publishes `oprobe-trace` only; a version already on crates.io is skipped, so a
 re-run is safe. CI runs `cargo package -p oprobe-trace` on every pull request.
 
+### Minimum supported Rust version
+
+- **`oprobe-trace`: Rust 1.95**, OpenDAL 0.60's floor: the library builds wherever the OpenDAL it
+  instruments builds. It follows OpenDAL's MSRV, and raising it is a minor version bump of
+  `oprobe-trace`, named in the changelog.
+- **The workbench (`oprobe`, `oprobe-core`): Rust 1.97.** It may require any stable Rust released
+  in the last six months; raising it needs no version bump beyond the release that does it.
+
+Both are the `rust-version` of the crates' `Cargo.toml` (the workspace's, and `oprobe-trace`'s
+own), and CI checks both (`msrv`, `msrv-trace`: `oprobe-trace` alone, as an embedder builds it,
+with and without its features). Raise one by changing `rust-version` and the matching CI job's
+toolchain together.
+
 ## Secrets
 
 | Secret | Job | What it needs |
