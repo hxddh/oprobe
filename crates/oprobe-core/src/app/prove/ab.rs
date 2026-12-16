@@ -457,18 +457,66 @@ pub(super) fn secondary(
 
 /// What an inconclusive prove means (9.10): a change that moves the objective by less than
 /// 5 % either way neither helps nor hurts it at this load, and is decided on its cost; a wider
-/// interval is one more pairs or longer trials would narrow.
-pub(super) fn inconclusive_takeaway(d: &Interval, pairs: u64, max_pairs: u64) -> String {
+/// interval is one more pairs or longer trials would narrow. At the most pairs (11.1 U7: the
+/// note said "--trial" with no value, and `next` offered only the trials), the trial that
+/// would decide it is named and returned: the interval narrows with the square root of a
+/// trial's length, so trials (half-width / estimate)² × 1.5 as long (the margin covers the
+/// sequential boundary) would exclude no change if the estimate holds. When no trial the run
+/// allows (`cap`, its own window) is that long, the effect is below the noise here.
+pub(super) fn inconclusive_takeaway(
+    d: &Interval,
+    pairs: u64,
+    max_pairs: u64,
+    trial: Duration,
+    cap: Duration,
+) -> (String, Option<Duration>) {
     if d.low.abs().max(d.high.abs()) <= 0.05 {
-        "takeaway: the change moves the objective by less than 5 % either way at this load: it neither helps nor hurts here; decide on its cost (the secondary metrics)".to_owned()
-    } else if pairs >= max_pairs {
-        format!(
-            "takeaway: {pairs} pairs could not tell the change from noise (the interval spans {:.0} points): longer trials (--trial) or more pairs (--pairs, at most 12) can decide it",
-            (d.high - d.low).abs() * 100.0
-        )
+        return ("takeaway: the change moves the objective by less than 5 % either way at this load: it neither helps nor hurts here; decide on its cost (the secondary metrics)".to_owned(), None);
+    }
+    if pairs < max_pairs {
+        return (
+            "takeaway: the prove stopped before it could decide: more pairs (--pairs) can decide it"
+                .to_owned(),
+            None,
+        );
+    }
+    let span = (d.high - d.low).abs() * 100.0;
+    let more_pairs = if (max_pairs as usize) < MAX_PAIRS {
+        format!(" or more pairs (--pairs, at most {MAX_PAIRS})")
     } else {
-        "takeaway: the prove stopped before it could decide: more pairs (--pairs) can decide it"
-            .to_owned()
+        String::new()
+    };
+    let half = (d.high - d.low).abs() / 2.0;
+    let effect = d.estimate.abs();
+    let needed = (effect > 1e-3).then(|| trial.as_secs_f64() * (half / effect).powi(2) * 1.5);
+    match needed.filter(|&t| t.ceil() <= cap.as_secs_f64()) {
+        Some(t) => {
+            let longer = Duration::from_secs((t.ceil() as u64).max(trial.as_secs() + 1));
+            (
+                format!(
+                    "takeaway: {pairs} pairs could not tell the change from noise (the interval spans {span:.0} points): trials of {} (--trial {}){more_pairs} can decide it, if the change is as large as its estimate ({:+.1} %)",
+                    crate::util::HumanDuration(longer),
+                    crate::util::HumanDuration(longer),
+                    d.estimate * 100.0
+                ),
+                Some(longer),
+            )
+        }
+        None => (
+            format!(
+                "takeaway: the effect is below the noise here: {pairs} pairs of {} trials could not tell the change from noise (the interval spans {span:.0} points), and no trial within the run's {} window would decide it; {}",
+                crate::util::HumanDuration(trial),
+                crate::util::HumanDuration(cap),
+                if more_pairs.is_empty() {
+                    "keep the current operator".to_owned()
+                } else {
+                    format!(
+                        "more pairs (--pairs, at most {MAX_PAIRS}) may, else keep the current operator"
+                    )
+                }
+            ),
+            None,
+        ),
     }
 }
 

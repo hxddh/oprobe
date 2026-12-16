@@ -36,6 +36,8 @@ pub(super) struct Measured {
     pub(super) trials: Vec<ProveTrial>,
     pub(super) budget_exceeded: bool,
     pub(super) notes: Vec<String>,
+    /// The measurement window of one trial.
+    pub(super) trial_window: Duration,
 }
 
 /// Step 5 of a prove: the result, stored as `<id>.prove.json` (its trials then belong to it,
@@ -67,6 +69,7 @@ pub(super) fn save_step(
         trials,
         budget_exceeded,
         mut notes,
+        trial_window,
     } = m;
     let base_spec: &OperatorSpec = &run.report.spec.profile.operator;
     // What the result shows and stores: the operator as its file gives it (a relative
@@ -105,8 +108,23 @@ pub(super) fn save_step(
             "--save `{dest}` skipped: verdict is {v_label}, not improved"
         ));
     }
+    let mut longer_trials = None;
     if verdict == ProveVerdict::Inconclusive && pairs > 0 && !budget_exceeded {
-        notes.push(inconclusive_takeaway(&delta, pairs, max_pairs as u64));
+        let (note, longer) = inconclusive_takeaway(
+            &delta,
+            pairs,
+            max_pairs as u64,
+            trial_window,
+            run.report.spec.profile.workload.duration.get(),
+        );
+        notes.push(note);
+        longer_trials = longer.map(|t| {
+            format!(
+                "{} --trial {}",
+                prove_command(req, run),
+                crate::util::HumanDuration(t)
+            )
+        });
     }
     let run_command = Some(profile_command(&r.spec, &sets));
     let mut out = ProveOutput {
@@ -141,6 +159,7 @@ pub(super) fn save_step(
         lead: String::new(),
         settings: Vec::new(),
         others,
+        longer_trials,
     };
     for note in notes {
         out.add_note(note);

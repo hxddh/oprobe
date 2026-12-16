@@ -73,6 +73,11 @@ pub struct ProveOutput {
     #[serde(skip)]
     #[schemars(skip)]
     pub others: Vec<(String, String)>,
+    /// After an inconclusive proof at the most pairs: the same prove with the longer trials
+    /// that could decide it (11.1 U7; not serialized: the takeaway note names them).
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub longer_trials: Option<String>,
 }
 
 impl ProveOutput {
@@ -326,6 +331,14 @@ impl ProveOutput {
             // diff (9.7). The JSON keeps the diff. A trade-off is proven, at its cost (its
             // note says which).
             o += &dim(&format!("change not proven: {}\n", self.change.join(" ")));
+            // A proof worth running next: longer trials, or the next finding (11.1 U7).
+            if let Some(n) = self
+                .next()
+                .first()
+                .filter(|n| n.cli.starts_with("oprobe prove"))
+            {
+                o += &dim(&format!("next: {}\n", n.cli));
+            }
             return o;
         }
         o += &self.diff.rust;
@@ -345,8 +358,40 @@ impl ProveOutput {
                     self.run_id
                 ));
             }
+        } else {
+            // 11.1 U3: the text ended at the diff, while the JSON named the next step.
+            let next = self.next();
+            if let Some(n) = next.first() {
+                o += &dim(&format!("next: {}\n", n.cli));
+            }
+            if let Some(save) = self.save_command() {
+                o += &dim(&format!("save: {save}\n"));
+            }
         }
         o
+    }
+
+    /// The same proof again, writing the change to `op.toml` (`--save`), for an improvement
+    /// that was not saved (11.1 U3): `oprobe prove RUN FINDING`, or the change as `--with`
+    /// pairs when no finding named it, with its objective when it is not the default one.
+    pub(crate) fn save_command(&self) -> Option<String> {
+        if self.verdict != ProveVerdict::Improved || self.saved_to.is_some() {
+            return None;
+        }
+        let q = crate::model::spec::shell_quote;
+        let mut c = format!("oprobe prove {}", q(&self.run_id));
+        match &self.finding {
+            Some(f) => c += &format!(" {}", q(f)),
+            None => {
+                for ch in &self.change {
+                    c += &format!(" --with {}", shell_edit(ch));
+                }
+            }
+        }
+        if self.objective != ProveObjective::of_finding(self.finding.as_deref().unwrap_or("")) {
+            c += &format!(" --objective {}", self.objective.label());
+        }
+        Some(c + " --save op.toml")
     }
 }
 
@@ -378,15 +423,16 @@ impl CommandOutput for ProveOutput {
         // A change that was not proven better has no operator worth a profile (9.7: after
         // `worse`, `next` said to profile the worse operator): its trials are what is left.
         if !self.verdict.proven() {
-            // W1 (11.0): the next finding is worth a proof (10.1 offered only the trials).
+            // 11.1 U7: longer trials can decide it (an inconclusive proof at the most pairs).
             let mut v: Vec<NextStep> = self
-                .others
+                .longer_trials
                 .iter()
-                .take(1)
-                .map(|(code, cli)| {
-                    NextStep::new(format!("prove the {code} remedy instead"), cli.clone())
-                })
+                .map(|cli| NextStep::new("prove it again with longer trials", cli.clone()))
                 .collect();
+            // W1 (11.0): the next finding is worth a proof (10.1 offered only the trials).
+            v.extend(self.others.iter().take(1).map(|(code, cli)| {
+                NextStep::new(format!("prove the {code} remedy instead"), cli.clone())
+            }));
             v.push(NextStep::new("its trials", "oprobe show --list --all"));
             return v;
         }
@@ -402,16 +448,18 @@ impl CommandOutput for ProveOutput {
                 crate::model::spec::shell_quote(&self.operator_ref)
             )
         });
-        vec![
-            NextStep::new(
-                if self.saved_to.is_some() {
-                    "profile the saved operator"
-                } else {
-                    "profile the changed operator"
-                },
-                command,
-            ),
-            NextStep::new("its trials", "oprobe show --list --all"),
-        ]
+        let mut v = vec![NextStep::new(
+            if self.saved_to.is_some() {
+                "profile the saved operator"
+            } else {
+                "profile the changed operator"
+            },
+            command,
+        )];
+        if let Some(save) = self.save_command() {
+            v.push(NextStep::new("prove it again and save it to op.toml", save));
+        }
+        v.push(NextStep::new("its trials", "oprobe show --list --all"));
+        v
     }
 }
