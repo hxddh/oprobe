@@ -233,8 +233,7 @@ pub fn mono(t: impl IntoReactive<SharedString>) -> Text {
 /// nothing there), so the keyboard focus is always visible.
 pub fn ring(s: nsh_core::element::StyleRefinement) -> nsh_core::element::StyleRefinement {
     if in_terminal() {
-        s.bg(accent)
-            .text_color(move || theme().primary_foreground)
+        s.bg(accent).text_color(move || theme().primary_foreground)
     } else {
         s.outline(px(2.0)).outline_color(accent)
     }
