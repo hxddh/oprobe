@@ -1204,7 +1204,7 @@ the finding in the last column (a test runs each one). The app offers the first 
 | `parquet` | 8 ms latency, 503 SlowDown above 24 concurrent requests | the parquet preset, 6 workers | `small_ranges` |
 | `hotkey` | 5 ms latency, 503 SlowDown above 40 requests/s per key | zipf(1.2) reads of 64 × 16 KiB, 16 workers | `key_limit` |
 | `queueing` | an M/M/4 queue, 10 ms mean service time | reads of 64 × 16 KiB, 16 workers | none: latency grows with load, no limit to find |
-| `timevarying` | 5 ms latency, 503 SlowDown above 600 requests/s, 150 requests/s from 1.5 s on | reads of 64 × 16 KiB, 16 workers | `rate_limit` |
+| `timevarying` | 5 ms latency, 503 SlowDown above 600 requests/s, 150 requests/s from 1.5 s into the measured window | reads of 64 × 16 KiB, 16 workers | `rate_limit` |
 | `noisy` | 5 ms latency, 5 % random 5xx unrelated to the load | reads of 64 × 16 KiB, 8 workers | `errors` |
 | `hang` | 20 ms latency, one GET in 50 stalls 2.5 s halfway through its body | reads of 64 × 64 KiB, 16 workers | `hung_requests` |
 | `uplink` | 5 ms latency, every upload stream is read at 32 MiB/s | large-objects, 4 workers | `slow_multipart` |

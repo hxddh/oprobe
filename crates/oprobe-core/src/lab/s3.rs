@@ -546,6 +546,9 @@ async fn handle_s3_request<'a>(
         seq,
         inflight: cur_inflight,
         path: uri.path(),
+        unmeasured: req
+            .headers()
+            .contains_key(crate::engine::operator::UNMEASURED_HEADER),
     };
     for fault in faults::REQUEST_FAULTS {
         if is_delete_cleanup && fault.spares_cleanup {

@@ -20,6 +20,27 @@ All notable changes to this project are documented here. The format follows
 - **nsh 0.10.** Among its fixes: the menu shortcuts and F11 work in app windows on Linux.
 - **Run times in the sidebar read in the viewer's time zone**, as the system writes a short date
   and in its 12- or 24-hour time. 11.0 showed the stored UTC time (8 hours off in UTC+8).
+- **CI warns early.** The macOS lab shards run on every pull request into `main`. The lab
+  tests are split by hand into three balanced shards (`.github/scripts/lab-shards.sh`, checked
+  so that every lab test is in exactly one), and the per-lab default-workload test is one test
+  per lab (`default_workload_shows_its_fault::NAME`). The nightly runs every lab test five
+  times and opens or updates a `ci-nightly` issue when anything failed. The release builds
+  start at once; only publishing waits for CI.
+- `docs/releasing.md` states the MSRV policy: oprobe-trace 1.95 (OpenDAL's), the workbench 1.97.
+
+### Fixed
+
+- **`lab://timevarying` is no longer read as an in-flight limit.** The lab's stepping rate now
+  counts from the first measured request: the run marks every request outside the measured
+  window (probes, the dataset's upload, the warmup) on a local endpoint, and those no longer
+  start the clock. The drop from 600 to 150 requests/s falls 1.5 s into every run's window,
+  where it fell anywhere from 0.5 to 1 s in before.
+- **An in-flight limit must hold on both sides of a change point.** A step that throttles
+  arrivals at or below its ceiling on one side of a better-fitting change point is refuted
+  (it was guarded only when it absorbed a rate fit, and won outright by 7 BIC on Windows CI);
+  and a change whose two sides carry loads more than 2× apart at their service times no
+  longer restates a cap.
+
 
 ## v11.0.0 — 2026-12-13
 

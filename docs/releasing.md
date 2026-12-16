@@ -22,10 +22,11 @@
    (`llms-full.txt`).
 4. Check locally: `cargo package -p oprobe-trace` and
    `cargo bench -p oprobe-trace --bench overhead -- --quick`.
-5. Merge. The workflow waits for CI's run on the merged commit and stops unless every CI job
-   passed (`.github/scripts/ci-gate.sh`; CI's own release builds are not waited for). It then
-   builds every platform (the app build and the CLI-only build of each
-   target), writes `latest.json`, attests every asset and publishes the GitHub release; then
+5. Merge. The workflow builds every platform (the app build and the CLI-only build of each
+   target) at once, while its `ci-gate` job waits for CI's run on the merged commit and stops
+   unless every CI job passed (`.github/scripts/ci-gate.sh`; CI's own release builds are not
+   waited for). Only `publish` needs the gate: it writes `latest.json`, attests every asset,
+   tags the commit and publishes the GitHub release once the builds and CI both passed; then
    `oprobe-trace` goes to crates.io when `CARGO_REGISTRY_TOKEN` is set (without it the
    crates-io job fails, after the GitHub release is out, and the run summary says nothing was
    published). No package manager is updated: the release assets and the
@@ -41,6 +42,19 @@
 
 The crates-io job publishes `oprobe-trace` only; a version already on crates.io is skipped, so a
 re-run is safe. CI runs `cargo package -p oprobe-trace` on every pull request.
+
+### Minimum supported Rust version
+
+- **`oprobe-trace`: Rust 1.95**, OpenDAL 0.60's floor: the library builds wherever the OpenDAL it
+  instruments builds. It follows OpenDAL's MSRV, and raising it is a minor version bump of
+  `oprobe-trace`, named in the changelog.
+- **The workbench (`oprobe`, `oprobe-core`): Rust 1.97.** It may require any stable Rust released
+  in the last six months; raising it needs no version bump beyond the release that does it.
+
+Both are the `rust-version` of the crates' `Cargo.toml` (the workspace's, and `oprobe-trace`'s
+own), and CI checks both (`msrv`, `msrv-trace`: `oprobe-trace` alone, as an embedder builds it,
+with and without its features). Raise one by changing `rust-version` and the matching CI job's
+toolchain together.
 
 ## Secrets
 
