@@ -22,10 +22,11 @@
    (`llms-full.txt`).
 4. Check locally: `cargo package -p oprobe-trace` and
    `cargo bench -p oprobe-trace --bench overhead -- --quick`.
-5. Merge. The workflow waits for CI's run on the merged commit and stops unless every CI job
-   passed (`.github/scripts/ci-gate.sh`; CI's own release builds are not waited for). It then
-   builds every platform (the app build and the CLI-only build of each
-   target), writes `latest.json`, attests every asset and publishes the GitHub release; then
+5. Merge. The workflow builds every platform (the app build and the CLI-only build of each
+   target) at once, while its `ci-gate` job waits for CI's run on the merged commit and stops
+   unless every CI job passed (`.github/scripts/ci-gate.sh`; CI's own release builds are not
+   waited for). Only `publish` needs the gate: it writes `latest.json`, attests every asset,
+   tags the commit and publishes the GitHub release once the builds and CI both passed; then
    `oprobe-trace` goes to crates.io when `CARGO_REGISTRY_TOKEN` is set (without it the
    crates-io job fails, after the GitHub release is out, and the run summary says nothing was
    published). No package manager is updated: the release assets and the
