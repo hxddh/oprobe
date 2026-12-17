@@ -426,6 +426,160 @@ impl ReqRow {
     }
 }
 
+/// Field accessors: what readers call, so the rows' storage can change behind them.
+impl ReqRow {
+    /// [`ReqRow::t_us`].
+    #[inline]
+    pub fn t_us(&self) -> i64 {
+        self.t_us
+    }
+    /// [`ReqRow::op_id`].
+    #[inline]
+    pub fn op_id(&self) -> u64 {
+        self.op_id
+    }
+    /// [`ReqRow::attempt`].
+    #[inline]
+    pub fn attempt(&self) -> u32 {
+        self.attempt
+    }
+    /// [`ReqRow::api`].
+    #[inline]
+    pub fn api(&self) -> crate::Api {
+        self.api
+    }
+    /// [`ReqRow::service_op`].
+    #[inline]
+    pub fn service_op(&self) -> Option<&str> {
+        self.service_op.as_deref()
+    }
+    /// [`ReqRow::method`].
+    #[inline]
+    pub fn method(&self) -> &str {
+        &self.method
+    }
+    /// [`ReqRow::status`].
+    #[inline]
+    pub fn status(&self) -> u16 {
+        self.status
+    }
+    /// [`ReqRow::protocol`].
+    #[inline]
+    pub fn protocol(&self) -> WireProtocol {
+        self.protocol
+    }
+    /// [`ReqRow::reused`].
+    #[inline]
+    pub fn reused(&self) -> bool {
+        self.reused
+    }
+    /// [`ReqRow::conn_id`].
+    #[inline]
+    pub fn conn_id(&self) -> u64 {
+        self.conn_id
+    }
+    /// [`ReqRow::remote`].
+    #[inline]
+    pub fn remote(&self) -> Option<SocketAddr> {
+        self.remote
+    }
+    /// [`ReqRow::queue_us`].
+    #[inline]
+    pub fn queue_us(&self) -> u64 {
+        self.queue_us
+    }
+    /// [`ReqRow::dns_us`].
+    #[inline]
+    pub fn dns_us(&self) -> u64 {
+        self.dns_us
+    }
+    /// [`ReqRow::tcp_us`].
+    #[inline]
+    pub fn tcp_us(&self) -> u64 {
+        self.tcp_us
+    }
+    /// [`ReqRow::proxy_us`].
+    #[inline]
+    pub fn proxy_us(&self) -> u64 {
+        self.proxy_us
+    }
+    /// [`ReqRow::tls_us`].
+    #[inline]
+    pub fn tls_us(&self) -> u64 {
+        self.tls_us
+    }
+    /// [`ReqRow::send_us`].
+    #[inline]
+    pub fn send_us(&self) -> u64 {
+        self.send_us
+    }
+    /// [`ReqRow::ttfb_us`].
+    #[inline]
+    pub fn ttfb_us(&self) -> u64 {
+        self.ttfb_us
+    }
+    /// [`ReqRow::body_us`].
+    #[inline]
+    pub fn body_us(&self) -> u64 {
+        self.body_us
+    }
+    /// [`ReqRow::stall_us`].
+    #[inline]
+    pub fn stall_us(&self) -> u64 {
+        self.stall_us
+    }
+    /// [`ReqRow::total_us`].
+    #[inline]
+    pub fn total_us(&self) -> u64 {
+        self.total_us
+    }
+    /// [`ReqRow::bytes_up`].
+    #[inline]
+    pub fn bytes_up(&self) -> u64 {
+        self.bytes_up
+    }
+    /// [`ReqRow::bytes_down`].
+    #[inline]
+    pub fn bytes_down(&self) -> u64 {
+        self.bytes_down
+    }
+    /// [`ReqRow::request_id`].
+    #[inline]
+    pub fn request_id(&self) -> Option<&str> {
+        self.request_id.as_deref()
+    }
+    /// [`ReqRow::retry_after_ms`].
+    #[inline]
+    pub fn retry_after_ms(&self) -> Option<u64> {
+        self.retry_after_ms
+    }
+    /// [`ReqRow::error_code`].
+    #[inline]
+    pub fn error_code(&self) -> Option<FailureCode> {
+        self.error_code
+    }
+    /// [`ReqRow::error`].
+    #[inline]
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+    /// [`ReqRow::tls`].
+    #[inline]
+    pub fn tls(&self) -> Option<&TlsRow> {
+        self.tls.as_deref()
+    }
+    /// [`ReqRow::tcp`].
+    #[inline]
+    pub fn tcp(&self) -> Option<&TcpRow> {
+        self.tcp.as_deref()
+    }
+    /// [`ReqRow::detail`].
+    #[inline]
+    pub fn detail(&self) -> Option<&ReqDetail> {
+        self.detail.as_deref()
+    }
+}
+
 /// Where the wall time of one operation went (µs; the parts sum to `latency_us`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -475,6 +629,85 @@ pub struct OpRow {
     /// unsampled or always-kept).
     #[serde(default = "one_weight", skip_serializing_if = "is_one_weight")]
     pub weight: f64,
+}
+
+/// Field accessors: what readers call, so the rows' storage can change behind them.
+impl OpRow {
+    /// [`OpRow::op_id`].
+    #[inline]
+    pub fn op_id(&self) -> u64 {
+        self.op_id
+    }
+    /// [`OpRow::verb`].
+    #[inline]
+    pub fn verb(&self) -> &str {
+        &self.verb
+    }
+    /// [`OpRow::key`].
+    #[inline]
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+    /// [`OpRow::t_us`].
+    #[inline]
+    pub fn t_us(&self) -> i64 {
+        self.t_us
+    }
+    /// [`OpRow::latency_us`].
+    #[inline]
+    pub fn latency_us(&self) -> u64 {
+        self.latency_us
+    }
+    /// [`OpRow::bytes`].
+    #[inline]
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+    /// [`OpRow::ok`].
+    #[inline]
+    pub fn ok(&self) -> bool {
+        self.ok
+    }
+    /// [`OpRow::error_code`].
+    #[inline]
+    pub fn error_code(&self) -> Option<FailureCode> {
+        self.error_code
+    }
+    /// [`OpRow::error`].
+    #[inline]
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+    /// [`OpRow::throttled`].
+    #[inline]
+    pub fn throttled(&self) -> bool {
+        self.throttled
+    }
+    /// [`OpRow::attempts`].
+    #[inline]
+    pub fn attempts(&self) -> u32 {
+        self.attempts
+    }
+    /// [`OpRow::breakdown`].
+    #[inline]
+    pub fn breakdown(&self) -> OpBreakdownUs {
+        self.breakdown
+    }
+    /// [`OpRow::requests`].
+    #[inline]
+    pub fn requests(&self) -> u32 {
+        self.requests
+    }
+    /// [`OpRow::await_tree`].
+    #[inline]
+    pub fn await_tree(&self) -> Option<&str> {
+        self.await_tree.as_deref()
+    }
+    /// [`OpRow::weight`].
+    #[inline]
+    pub fn weight(&self) -> f64 {
+        self.weight
+    }
 }
 
 /// What the run file's trace rows cover.

@@ -26,7 +26,7 @@ The app's Profile view shows the same sections with charts ([app](app.md)).
         peers, after a short retry backoff (TailCutLayer + RetryLayer::with_min_delay)
       next: oprobe prove 20261123-135409-4b57 tail_stragglers
   1733.6 ops/s · 97.6 MiB/s · p50 9.65ms · p99 261ms · errors 0.00%
-  full profile: oprobe show 20261123-135409-4b57 --detail · terms: https://github.com/hxddh/oprobe/blob/v11.0.0/docs/concepts.md#glossary
+  full profile: oprobe show 20261123-135409-4b57 --detail · terms: https://github.com/hxddh/oprobe/blob/v11.1.0/docs/concepts.md#glossary
 ```
 
 (`oprobe demo`; your numbers differ from run to run.)
@@ -40,7 +40,11 @@ The app's Profile view shows the same sections with charts ([app](app.md)).
   its confidence, and the remedy as an `op.toml` path, with no number: only `prove` sizes a
   change.
 - **Key numbers**: goodput (successful operations per second), throughput, latency percentiles.
-- **Next**: the command that proves the top remedy.
+- **Next**: the command that proves the remedy of the first finding that has one. Once that
+  remedy is proved, the finding's `next` is the run that verifies it (the changed or saved
+  operator on this workload); once a run of the proven operator matches the proof
+  ("verified: matches the proof"), the findings whose remedy it already runs say so
+  (`applied in this run (…): what is left is the service's`) and nothing is proved again.
 
 ## The profile
 
@@ -72,7 +76,11 @@ connection (cold and warm, per remote address). A request belongs to the stage i
 its time in, and the stages have one name everywhere (the groups of `--by stage`, the tail
 split, the waterfalls, the report's fields): `queue`, `connect`, `send`, `ttfb`, `body`,
 `stall`. Up to 9.2 `--by stage` and the waterfalls called the `body` stage `transfer`. `--by stage` also gives each stage's p50/p99
-per API and, when the requests recorded them, the request signals below.
+per API and, when the requests recorded them, the request signals below. Its last row,
+`retry backoff`, is the time operations waited between their attempts, which no request spent
+(its counts read `-`, its latencies are per operation that waited): every share of `--by
+stage` is of the requests' time and that wait together, so a throttled run's backoff shows
+there as it does under "where the time goes".
 
 ### Request signals
 
@@ -171,10 +179,23 @@ Each operation's wall time is split exactly; an instant counts once even when re
   about 1 000. Each interval also carries the same counters per verb (`verbs`).
 - **The profiler's cost** is measured: `cargo bench -p oprobe-trace --bench overhead` compares
   the same operations with and without the layer (budget 2 µs per operation), and the profile's
-  `self` section reports scheduling lag and CPU during the run. A run where the client was
-  saturated says so, and its verdict is `client_bound` rather than a server limit.
+  `self` section reports scheduling lag and CPU during the run. The client counts as
+  saturated (`self.client_saturated`) when its CPU is at 90 % of the cores in use, or when its
+  scheduling lag p99 passes a tenth of the run's median request and 5 ms: a lag moves each
+  request's timestamps, so it matters next to the requests, not as a fixed number. A busy CPU
+  leads with `client_bound` rather than a server limit. A lag with the CPU idle is a caveat
+  under the other findings (it leads only alone): something beside the run held the client's
+  threads, so rerun on a quieter machine before reading the timing. Beside a saturated client,
+  counts (failures, throttled responses, pages, reused connections) stand, and a finding that
+  reads timing stands when its delay dwarfs the lag.
 
 ## JSON
+
+A finding's evidence values in the JSON can hold more than the profile prints:
+`tail_stragglers` carries `replayed_p99_ms`, the p99 its operations would have had with the
+remedy, replayed from their own request rows. It is an estimate of the remedy's size, which a
+profile never prints (only `prove` sizes a change and measures it), so the brief, `show` and the
+app leave it out.
 
 `-o json` prints one document on stdout. `run` and `show` print the report
 (`"schema": "oprobe.report/11"`), `prove` the prove result (`"schema": "oprobe.prove/11"`),

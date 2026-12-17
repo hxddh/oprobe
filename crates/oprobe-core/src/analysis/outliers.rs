@@ -48,12 +48,12 @@ impl Stage {
     /// The time `r` spent in this stage (µs).
     pub(crate) fn us(self, r: &ReqRow) -> u64 {
         match self {
-            Stage::Queue => r.queue_us,
+            Stage::Queue => r.queue_us(),
             Stage::Connect => r.connect_us(),
-            Stage::Send => r.send_us,
-            Stage::Ttfb => r.ttfb_us,
-            Stage::Body => r.body_us,
-            Stage::Stall => r.stall_us,
+            Stage::Send => r.send_us(),
+            Stage::Ttfb => r.ttfb_us(),
+            Stage::Body => r.body_us(),
+            Stage::Stall => r.stall_us(),
         }
     }
 

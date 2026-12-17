@@ -17,7 +17,7 @@ Examples:
   oprobe run s3://a/x r2://b/x --preset range-reads   # several operators, one workload
   oprobe show --list                           # stored runs
   oprobe show last --by stage                  # where the time went
-  oprobe prove last                            # A/B-test the remedy of the top finding
+  oprobe prove last                            # A/B-test the remedy the run's next names
   oprobe lab throttle                          # local S3 with faults
 
 Docs: https://github.com/hxddh/oprobe/tree/v",
@@ -194,7 +194,7 @@ pub struct RunFlags {
     /// --set layers.retry.max_times=5, --set read.gap=1MiB, --set layers.cache=off
     #[arg(long = "set", value_name = "PATH=VALUE", value_parser = parse::key_value)]
     pub set: Vec<String>,
-    /// Then prove the top finding's remedy with an A/B test and print the diff (one operator)
+    /// Then prove the remedy of the first finding that has one (the brief's `next`) with an A/B test and print the diff (one operator)
     #[arg(long)]
     pub prove: bool,
     /// The whole profile instead of the brief (-o json: the full report beside it, `report`)
@@ -235,7 +235,7 @@ pub struct ProveArgs {
     /// The run whose operator to change (id, id prefix, `last`, `last~N`, or a .oprobe file)
     #[arg(value_name = "RUN")]
     pub run: String,
-    /// The finding whose remedy to prove (default: the top finding)
+    /// The finding whose remedy to prove (default: the first finding with a remedy, the one the run's `next` names)
     #[arg(value_name = "FINDING")]
     pub finding: Option<String>,
     /// The change to prove instead of the finding's remedy, repeatable: PATH=VALUE

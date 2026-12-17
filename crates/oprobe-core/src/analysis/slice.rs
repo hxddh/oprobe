@@ -39,17 +39,17 @@ impl By {
     }
     fn key(self, r: &ReqRow) -> String {
         match self {
-            Self::Api => r.api.label().to_owned(),
+            Self::Api => r.api().label().to_owned(),
             // A request that never got a connection (reset, refused) has none to group by.
-            Self::Conn if r.conn_id == 0 => NO_CONNECTION.into(),
-            Self::Conn => r.conn_id.to_string(),
+            Self::Conn if r.conn_id() == 0 => NO_CONNECTION.into(),
+            Self::Conn => r.conn_id().to_string(),
             Self::Remote => r
-                .remote
+                .remote()
                 .map(|a| a.ip().to_string())
                 .unwrap_or_else(|| NO_CONNECTION.into()),
             Self::Stage => Stage::dominant(r).name().to_owned(),
-            Self::Second => (r.t_us.div_euclid(1_000_000)).to_string(),
-            Self::Status => r.status.to_string(),
+            Self::Second => (r.t_us().div_euclid(1_000_000)).to_string(),
+            Self::Status => r.status().to_string(),
         }
     }
 }
@@ -58,9 +58,57 @@ impl By {
 /// reported): `--by conn` and the remotes table count them under this row.
 pub(crate) const NO_CONNECTION: &str = "no connection";
 
+/// The `--by stage` row of the operations' waits between their attempts (11.1 U6: the table
+/// sold as "where the time went" left out a backoff that was 89 % of a throttled run's time).
+pub(crate) const BACKOFF_STAGE: &str = "retry backoff";
+
+/// Add the retry backoff of `ops` to the stage groups of `reqs` (`groups`, from
+/// [`group_weighted`] by stage): a row of its own, and every share of time over the requests'
+/// time and the backoff together. Nothing changes when no operation backed off.
+pub(crate) fn with_backoff(
+    groups: &mut Vec<GroupRow>,
+    reqs: &[&ReqRow],
+    ops: &[&crate::model::OpRow],
+    weights: &crate::util::IdMap<f64>,
+) {
+    use crate::analysis::stats::weighted_quantile_us_ms;
+    let w = |id: u64| weights.get(&id).copied().unwrap_or(1.0);
+    let mut waits: Vec<(u64, f64)> = ops
+        .iter()
+        .filter(|o| o.breakdown().retry_us > 0)
+        .map(|o| (o.breakdown().retry_us, w(o.op_id())))
+        .collect();
+    let backoff: f64 = waits.iter().map(|(us, w)| *us as f64 * w).sum();
+    if backoff <= 0.0 {
+        return;
+    }
+    let requests: f64 = reqs
+        .iter()
+        .map(|r| r.total_us() as f64 * w(r.op_id()))
+        .sum();
+    let all = requests + backoff;
+    for g in groups.iter_mut() {
+        g.time_ratio *= requests / all;
+    }
+    let n: f64 = waits.iter().map(|(_, w)| w).sum();
+    let max = waits.iter().map(|(us, _)| *us).max().unwrap_or(0);
+    groups.push(GroupRow {
+        key: BACKOFF_STAGE.to_owned(),
+        mean_ms: backoff / n.max(1.0) / 1000.0,
+        p50_ms: weighted_quantile_us_ms(&mut waits, 0.5),
+        p90_ms: weighted_quantile_us_ms(&mut waits, 0.9),
+        p99_ms: weighted_quantile_us_ms(&mut waits, 0.99),
+        max_ms: max as f64 / 1000.0,
+        time_ratio: backoff / all,
+        ..GroupRow::default()
+    });
+}
+
 /// One group of a `--by` table.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct GroupRow {
+    /// The group. By stage, `retry backoff` is the operations' waits between attempts, which
+    /// no request spent: its counts are 0 and its latencies are per operation that waited.
     pub key: String,
     pub requests_count: u64,
     pub errors_count: u64,
@@ -93,30 +141,30 @@ pub(crate) fn group_weighted(
     weights: &crate::util::IdMap<f64>,
 ) -> Vec<GroupRow> {
     use crate::analysis::stats::weighted_quantile_us_ms;
-    let w = |r: &ReqRow| weights.get(&r.op_id).copied().unwrap_or(1.0);
+    let w = |r: &ReqRow| weights.get(&r.op_id()).copied().unwrap_or(1.0);
     let mut m: BTreeMap<String, Vec<&ReqRow>> = BTreeMap::new();
     for r in reqs {
         m.entry(by.key(r)).or_default().push(r);
     }
-    let all: f64 = reqs.iter().map(|r| r.total_us as f64 * w(r)).sum();
+    let all: f64 = reqs.iter().map(|r| r.total_us() as f64 * w(r)).sum();
     let mut rows: Vec<GroupRow> = m
         .into_iter()
         .map(|(key, v)| {
-            let mut t: Vec<(u64, f64)> = v.iter().map(|r| (r.total_us, w(r))).collect();
+            let mut t: Vec<(u64, f64)> = v.iter().map(|r| (r.total_us(), w(r))).collect();
             let n_w: f64 = v.iter().map(|r| w(r)).sum();
-            let sum_w: f64 = v.iter().map(|r| r.total_us as f64 * w(r)).sum();
+            let sum_w: f64 = v.iter().map(|r| r.total_us() as f64 * w(r)).sum();
             let is_err = |r: &ReqRow| {
-                r.is_error() && r.status != 404 && !r.detail.as_ref().is_some_and(|d| d.cut)
+                r.is_error() && r.status() != 404 && !r.detail().is_some_and(|d| d.cut)
             };
             let err_w: f64 = v.iter().filter(|r| is_err(r)).map(|r| w(r)).sum();
             let thr_w: f64 = v.iter().filter(|r| r.is_throttle()).map(|r| w(r)).sum();
             let cold_w: f64 = v
                 .iter()
-                .filter(|r| !r.reused && r.connect_us() > 0)
+                .filter(|r| !r.reused() && r.connect_us() > 0)
                 .map(|r| w(r))
                 .sum();
-            let down_w: f64 = v.iter().map(|r| r.bytes_down as f64 * w(r)).sum();
-            let up_w: f64 = v.iter().map(|r| r.bytes_up as f64 * w(r)).sum();
+            let down_w: f64 = v.iter().map(|r| r.bytes_down() as f64 * w(r)).sum();
+            let up_w: f64 = v.iter().map(|r| r.bytes_up() as f64 * w(r)).sum();
             GroupRow {
                 key,
                 requests_count: n_w.round() as u64,
@@ -127,7 +175,7 @@ pub(crate) fn group_weighted(
                 p50_ms: weighted_quantile_us_ms(&mut t, 0.5),
                 p90_ms: weighted_quantile_us_ms(&mut t, 0.9),
                 p99_ms: weighted_quantile_us_ms(&mut t, 0.99),
-                max_ms: v.iter().map(|r| r.total_us).max().unwrap_or(0) as f64 / 1000.0,
+                max_ms: v.iter().map(|r| r.total_us()).max().unwrap_or(0) as f64 / 1000.0,
                 bytes_down: down_w.round() as u64,
                 bytes_up: up_w.round() as u64,
                 time_ratio: if all > 0.0 { sum_w / all } else { 0.0 },
@@ -197,7 +245,7 @@ impl StageRow {
 
 fn stage_row(api: String, reqs: &[&ReqRow], weights: &crate::util::IdMap<f64>) -> StageRow {
     use crate::analysis::stats::weighted_quantile_us_ms;
-    let w = |r: &ReqRow| weights.get(&r.op_id).copied().unwrap_or(1.0);
+    let w = |r: &ReqRow| weights.get(&r.op_id()).copied().unwrap_or(1.0);
     let q = |f: &dyn Fn(&ReqRow) -> Option<u64>| {
         let mut v: Vec<(u64, f64)> = reqs.iter().filter_map(|r| Some((f(r)?, w(r)))).collect();
         StageQ {
@@ -218,7 +266,7 @@ fn stage_row(api: String, reqs: &[&ReqRow], weights: &crate::util::IdMap<f64>) -
         m.into_iter().map(|(k, c)| (k, c.round() as u64)).collect()
     };
     fn d(r: &ReqRow) -> Option<&crate::model::ReqDetail> {
-        r.detail.as_deref()
+        r.detail()
     }
     let n_w: f64 = reqs.iter().map(|r| w(r)).sum();
     StageRow {
@@ -233,13 +281,13 @@ fn stage_row(api: String, reqs: &[&ReqRow], weights: &crate::util::IdMap<f64>) -
         region_count: count(&|r| d(r).and_then(|d| d.region.clone())),
         api,
         requests_count: n_w.round() as u64,
-        queue: q(&|r| Some(r.queue_us)),
-        connect: q(&|r| (!r.reused && r.connect_us() > 0).then(|| r.connect_us())),
-        send: q(&|r| Some(r.send_us)),
-        ttfb: q(&|r| Some(r.ttfb_us)),
-        body: q(&|r| Some(r.body_us)),
-        stall: q(&|r| Some(r.stall_us)),
-        total: q(&|r| Some(r.total_us)),
+        queue: q(&|r| Some(r.queue_us())),
+        connect: q(&|r| (!r.reused() && r.connect_us() > 0).then(|| r.connect_us())),
+        send: q(&|r| Some(r.send_us())),
+        ttfb: q(&|r| Some(r.ttfb_us())),
+        body: q(&|r| Some(r.body_us())),
+        stall: q(&|r| Some(r.stall_us())),
+        total: q(&|r| Some(r.total_us())),
     }
 }
 
@@ -256,7 +304,7 @@ pub(crate) fn stage_table_weighted(
 ) -> Vec<StageRow> {
     let mut m: BTreeMap<&str, Vec<&ReqRow>> = BTreeMap::new();
     for r in reqs {
-        m.entry(r.api.label()).or_default().push(r);
+        m.entry(r.api().label()).or_default().push(r);
     }
     let mut rows: Vec<StageRow> = m
         .into_iter()
@@ -319,6 +367,50 @@ mod tests {
         let t = stage_table(&reqs.iter().collect::<Vec<_>>());
         assert_eq!(t.len(), 3);
         assert_eq!(t.last().unwrap().api, "all");
+    }
+
+    /// 11.1 U6: `--by stage` counts the operations' retry backoff beside the requests' stages,
+    /// so its shares agree with the profile's "where the time goes" (a throttled run waited
+    /// 89 % of its time in backoff, and the table said ttfb 100 %).
+    #[test]
+    fn the_stage_table_counts_the_retry_backoff() {
+        let reqs: Vec<ReqRow> = (0..10).map(|i| test_req(i * 1_000, 1_000)).collect();
+        let refs: Vec<&ReqRow> = reqs.iter().collect();
+        let op = |op_id: u64, retry_us: u64| crate::model::OpRow {
+            op_id,
+            verb: std::borrow::Cow::Borrowed("read"),
+            key: format!("k{op_id}"),
+            t_us: 0,
+            latency_us: 1_000 + retry_us,
+            bytes: 0,
+            ok: true,
+            error_code: None,
+            error: None,
+            throttled: retry_us > 0,
+            attempts: 1 + u32::from(retry_us > 0),
+            breakdown: crate::model::OpBreakdownUs {
+                backend_us: 1_000,
+                retry_us,
+                ..Default::default()
+            },
+            requests: 1,
+            await_tree: None,
+            weight: 1.0,
+        };
+        let ops = [op(1, 90_000), op(2, 0)];
+        let weights = crate::util::IdMap::default();
+        let mut g = group(&refs, By::Stage);
+        with_backoff(&mut g, &refs, &ops.iter().collect::<Vec<_>>(), &weights);
+        let keys: Vec<&str> = g.iter().map(|r| r.key.as_str()).collect();
+        assert_eq!(keys, ["ttfb", BACKOFF_STAGE]);
+        assert!((g[0].time_ratio - 0.1).abs() < 1e-9, "{g:?}");
+        assert!((g[1].time_ratio - 0.9).abs() < 1e-9, "{g:?}");
+        assert_eq!(g[1].requests_count, 0);
+        assert_eq!(g[1].p50_ms, 90.0);
+        // No backoff: the table is the requests' alone.
+        let mut plain = group(&refs, By::Stage);
+        with_backoff(&mut plain, &refs, &[&ops[1]], &weights);
+        assert_eq!(plain, group(&refs, By::Stage));
     }
 
     /// K2-3: `--by stage` groups a request that spent its time receiving its body under

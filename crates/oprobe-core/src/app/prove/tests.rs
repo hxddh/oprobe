@@ -216,7 +216,9 @@ fn a_baseline_that_cannot_reproduce_the_run_says_why() {
 
 /// B2: a sizing that ran no trial is unmeasured, never "no value met --max-throttle".
 /// An inconclusive prove ends in what it means (9.10): within ±5 % it is decided on cost,
-/// else more pairs or longer trials decide it.
+/// else more pairs or longer trials decide it. 11.1 U7: at the most pairs, the trial that
+/// could decide it is named (and run by `next`), or the effect is below the noise this run
+/// allows to measure.
 #[test]
 fn an_inconclusive_prove_says_what_it_means() {
     let iv = |l: f64, h: f64| Interval {
@@ -224,13 +226,28 @@ fn an_inconclusive_prove_says_what_it_means() {
         low: l,
         high: h,
     };
-    assert!(inconclusive_takeaway(&iv(-0.03, 0.04), 6, 6).contains("decide on its cost"));
-    let wide = inconclusive_takeaway(&iv(-0.2, 0.4), 6, 6);
+    let s = Duration::from_secs;
+    let (cost, longer) = inconclusive_takeaway(&iv(-0.03, 0.04), 6, 6, s(1), s(30));
+    assert!(cost.contains("decide on its cost"), "{cost}");
+    assert_eq!(longer, None);
+    // ±30 points around +10 %: trials (3×)² × 1.5 longer decide it, 14 s of a 30 s run.
+    let (wide, longer) = inconclusive_takeaway(&iv(-0.2, 0.4), 12, 12, s(1), s(30));
+    assert_eq!(longer, Some(s(14)), "{wide}");
     assert!(
-        wide.contains("--trial") && wide.contains("60 points"),
+        wide.contains("--trial 14s") && wide.contains("60 points") && !wide.contains("--pairs"),
         "{wide}"
     );
-    assert!(inconclusive_takeaway(&iv(-0.2, 0.4), 3, 6).contains("--pairs"));
+    // The run is too short to hold such a trial: the effect is below the noise here.
+    let (noise, longer) = inconclusive_takeaway(&iv(-0.2, 0.4), 12, 12, s(1), s(8));
+    assert_eq!(longer, None);
+    assert!(noise.contains("below the noise"), "{noise}");
+    assert!(!noise.contains("--trial"), "{noise}");
+    // A plan of fewer pairs than the most: more pairs can decide it too.
+    let (fewer, _) = inconclusive_takeaway(&iv(-0.2, 0.4), 6, 6, s(1), s(30));
+    assert!(fewer.contains("--pairs"), "{fewer}");
+    let (stopped, longer) = inconclusive_takeaway(&iv(-0.2, 0.4), 3, 6, s(1), s(30));
+    assert!(stopped.contains("--pairs"), "{stopped}");
+    assert_eq!(longer, None);
 }
 
 #[test]
@@ -555,6 +572,55 @@ fn a_saved_proof_names_its_next_step() {
     );
 }
 
+/// 11.1 U3: a proof that is not saved names its next step in the text as the JSON does —
+/// the changed operator on the run's workload — and how to keep it (`--save`): the same
+/// proof again, saving the change. A trade-off is not saved (`--save` writes an improvement).
+#[test]
+fn an_unsaved_proof_names_its_next_step_and_save() {
+    crate::report::style::set(false);
+    let mut o = output(4, ProveVerdict::Improved);
+    o.run_command =
+        Some("oprobe run lab://demo -c 16 --set layers.concurrent_limit.http=24".into());
+    let next = o.next();
+    let text = o.render(false);
+    assert!(text.contains(&format!("next: {}", next[0].cli)), "{text}");
+    assert_eq!(
+        next[1].cli,
+        "oprobe prove r throttling --objective goodput --save op.toml"
+    );
+    assert!(text.contains(&format!("save: {}", next[1].cli)), "{text}");
+    assert_eq!(next.last().unwrap().title, "its trials");
+    o.verdict = ProveVerdict::TradeOff;
+    let text = o.render(false);
+    assert!(text.contains("next: oprobe run lab://demo"), "{text}");
+    assert!(!text.contains("--save"), "{text}");
+    assert!(o.next().iter().all(|n| !n.cli.contains("--save")));
+    // `--with` alone: the change is proved again as given.
+    let mut w = output(4, ProveVerdict::Improved);
+    w.finding = None;
+    assert_eq!(
+        w.next()[1].cli,
+        "oprobe prove r --with layers.concurrent_limit.http=24 --save op.toml"
+    );
+}
+
+/// 11.1 U7: an inconclusive proof at the most pairs leads to the same proof with the longer
+/// trials its takeaway names, in the text and in `next`.
+#[test]
+fn an_inconclusive_proof_leads_to_longer_trials() {
+    crate::report::style::set(false);
+    let mut o = output(12, ProveVerdict::Inconclusive);
+    o.longer_trials = Some("oprobe prove r throttling --trial 14s".into());
+    let next = o.next();
+    assert_eq!(next[0].cli, "oprobe prove r throttling --trial 14s");
+    assert!(
+        o.render(false)
+            .contains("next: oprobe prove r throttling --trial 14s"),
+        "{}",
+        o.render(false)
+    );
+}
+
 fn output(pairs: u64, verdict: ProveVerdict) -> ProveOutput {
     let a = OperatorSpec::from_url("s3://b/x");
     let mut b = a.clone();
@@ -562,6 +628,7 @@ fn output(pairs: u64, verdict: ProveVerdict) -> ProveOutput {
     ProveOutput {
         detail: false,
         others: Vec::new(),
+        longer_trials: None,
         schema: PROVE_SCHEMA.to_owned(),
         prove_id: "p".into(),
         run_id: "r".into(),
@@ -696,12 +763,22 @@ fn a_candidate_over_max_throttle_is_inconclusive() {
     let a: Vec<&ProveTrial> = a.iter().collect();
     let over = [b(1000, 40), b(1000, 47)];
     let over: Vec<&ProveTrial> = over.iter().collect();
-    for v in [ProveVerdict::Improved, ProveVerdict::Worse] {
+    // C6 (11.1): the gate takes back a gain; a proven regression stays one, with the note.
+    for (v, gated) in [
+        (ProveVerdict::Improved, ProveVerdict::Inconclusive),
+        (ProveVerdict::TradeOff, ProveVerdict::Inconclusive),
+        (ProveVerdict::Worse, ProveVerdict::Worse),
+    ] {
         let (verdict, note) = throttle_gate(v, &a, &over, 0.001);
-        assert_eq!(verdict, ProveVerdict::Inconclusive);
+        assert_eq!(verdict, gated);
         let note = note.unwrap();
         assert!(
             note.contains("4.35 %") && note.contains("0.30 %") && note.contains("0.10 %"),
+            "{note}"
+        );
+        assert_eq!(
+            note.contains("inconclusive"),
+            gated == ProveVerdict::Inconclusive,
             "{note}"
         );
     }
@@ -1233,10 +1310,13 @@ fn a_candidate_that_fails_its_operations_is_never_improved() {
         test.push(ab_pair(ProveObjective::P99, x, y, i % 2 == 1));
     }
     assert_eq!(test.verdict(), AbVerdict::Improved);
-    // … and the gate does not, whatever the verdict was.
-    for v in [ProveVerdict::Improved, ProveVerdict::Worse] {
+    // … and the gate does not; a proven regression stays one (C6, 11.1).
+    for (v, gated) in [
+        (ProveVerdict::Improved, ProveVerdict::Inconclusive),
+        (ProveVerdict::Worse, ProveVerdict::Worse),
+    ] {
         let (verdict, note) = error_gate(v, &a, &all_fail, 0.01);
-        assert_eq!(verdict, ProveVerdict::Inconclusive);
+        assert_eq!(verdict, gated);
         let note = note.unwrap();
         assert!(
             note.contains("failed 100.00 %") && note.contains("0.20 %") && note.contains("1.00 %"),
@@ -1676,8 +1756,10 @@ fn a_proof_with_no_pair_offers_no_profile_of_the_change() {
     assert_eq!(next.len(), 1);
     assert_eq!(next[0].cli, "oprobe show --list --all");
     let done = output(4, ProveVerdict::Improved).next();
-    assert_eq!(done.len(), 2);
+    // The profile of the change, the proof again saving it (11.1 U3), its trials.
+    assert_eq!(done.len(), 3);
     assert!(done[0].cli.starts_with("oprobe run "), "{}", done[0].cli);
+    assert!(done[1].cli.ends_with("--save op.toml"), "{}", done[1].cli);
 }
 
 /// W1 (11.0): after an inconclusive proof, the run's next provable finding (10.1 offered
@@ -1864,4 +1946,25 @@ fn a_10_x_prove_result_reads_as_this_versions() {
     v["schema"] = "oprobe.prove/9".into();
     let e = ProveOutput::from_json_slice(&serde_json::to_vec(&v).unwrap()).unwrap_err();
     assert!(e.contains("oprobe.prove/9"), "{e}");
+}
+
+/// C11 (11.1): the `rate_limit` start is the fitted rate × the time a request holds the
+/// service, over the measured window: a cold warm-up (handshakes, a cold cache) and the wait
+/// for a connection are not part of it.
+#[test]
+fn the_rate_limit_start_reads_the_measured_window() {
+    let mut run = crate::analysis::simulate::tests::straggler_run();
+    run.reqs.clear();
+    for i in 0..100i64 {
+        let mut q = crate::analysis::outliers::test_req(i * 1000, 20_000);
+        q.queue_us = 5_000;
+        q.total_us = 25_000;
+        run.reqs.push(q);
+    }
+    for i in 0..100i64 {
+        run.reqs
+            .push(crate::analysis::outliers::test_req(-1_000_000 + i, 900_000));
+    }
+    let s = plan::mean_request_s(&run);
+    assert!((s - 0.020).abs() < 1e-9, "{s}");
 }

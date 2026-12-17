@@ -64,7 +64,7 @@ impl VerdictView {
             } else {
                 r.spec.operator_ref.clone()
             },
-            preset: r.workload_label().to_owned(),
+            preset: r.workload_label().into_owned(),
             window_s: r.run.window_s,
             partial: r
                 .run
@@ -96,9 +96,12 @@ fn ceiling_command(r: &Report) -> Option<String> {
 
 /// Whether a finding's evidence value says something the others do not (9.4): the share of
 /// time a finding costs is not repeated beside the same share in retry backoff, and a count
-/// of operations that ran out of retries is shown only when some did.
+/// of operations that ran out of retries is shown only when some did. A remedy's replayed
+/// p99 is an estimate of its size, which a profile never prints (11.1 U16: "`run` never
+/// prints a size"; `prove` measures it): it is in the JSON only.
 fn shown(values: &std::collections::BTreeMap<String, f64>, key: &str, v: f64) -> bool {
     match key {
+        "replayed_p99_ms" => false,
         crate::analysis::findings::COST_KEY => values
             .get("retry_ratio")
             .is_none_or(|r| (r - v).abs() > 0.005),
@@ -330,6 +333,17 @@ pub fn findings(r: &Report) -> Vec<FindingView> {
     r.findings.iter().map(FindingView::of).collect()
 }
 
+/// The finding a run's case is about: the first whose remedy `prove` would prove (the one the
+/// run's `next` names), which need not be the top finding (11.1 U17: the app said "a finding
+/// names an operator remedy" under a top finding that names none).
+pub fn case_finding(r: &Report) -> Option<String> {
+    crate::analysis::findings::proof_candidates(&r.findings)
+        .first()
+        .copied()
+        .or_else(|| r.findings.iter().find(|f| f.remedy.provable()))
+        .map(|f| f.code.clone())
+}
+
 /// The key numbers.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NumbersView {
@@ -490,6 +504,56 @@ pub struct WaterfallRow {
     pub signals: Vec<RequestSignal>,
 }
 
+/// A moment on a request's bar (C3), in µs from the request's start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestMark {
+    /// The kernel saw the request body acknowledged: the upload's end.
+    UploadAcked(u64),
+    /// Where the service's own time began, by its `Server-Timing` (the longest `dur` it
+    /// reported, back from the first byte).
+    ServerStart(u64),
+    /// Where the wait the service asked for (`Retry-After`) ends, after the request.
+    RetryAfter(u64),
+}
+
+/// The marks of a request's bar: the upload acknowledged, the service's own time
+/// (`Server-Timing`), and the end of the wait it asked for (`Retry-After`). A mark the request
+/// did not record is left out; one outside the request's time is clamped to it (a clock or a
+/// header can disagree with the client's timing), except `Retry-After`, which is after it.
+pub fn request_marks(r: &WaterfallRow) -> Vec<RequestMark> {
+    let mut out = Vec::new();
+    let sent_from = r.queue_us + r.connect_us;
+    if let Some(acked) = r.upload_acked_us {
+        out.push(RequestMark::UploadAcked(
+            (sent_from + acked.min(r.send_us)).min(r.total_us),
+        ));
+    }
+    let first_byte = sent_from + r.send_us + r.ttfb_us;
+    if let Some(dur_us) = r.server_timing.as_deref().and_then(server_timing_us) {
+        let at = first_byte
+            .saturating_sub(dur_us)
+            .max(sent_from)
+            .min(r.total_us);
+        out.push(RequestMark::ServerStart(at));
+    }
+    if let Some(ms) = r.retry_after_ms {
+        out.push(RequestMark::RetryAfter(r.total_us + ms * 1000));
+    }
+    out
+}
+
+/// The longest `dur` (ms) of a `Server-Timing` header, in µs (`db;dur=53, app;dur=47.2`).
+fn server_timing_us(header: &str) -> Option<u64> {
+    header
+        .split(',')
+        .flat_map(|metric| metric.split(';'))
+        .filter_map(|p| p.trim().strip_prefix("dur="))
+        .filter_map(|v| v.trim_matches('"').parse::<f64>().ok())
+        .filter(|ms| ms.is_finite() && *ms > 0.0)
+        .map(|ms| (ms * 1000.0).round() as u64)
+        .max()
+}
+
 /// The value of a [`RequestSignal`]: a front end formats it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SignalValue {
@@ -552,15 +616,15 @@ impl RequestSignal {
 /// row has; the request id is not one: front ends show it on its own). The edge PoP, cache
 /// age, storage class and encryption headers stay in the rows and the JSON, not here.
 pub(crate) fn request_signals(q: &crate::model::ReqRow) -> Vec<RequestSignal> {
-    let d = q.detail.as_deref();
-    let tcp = q.tcp.as_deref();
+    let d = q.detail();
+    let tcp = q.tcp();
     let nonzero = |v: Option<u64>| v.filter(|v| *v > 0);
     let all: [(&'static str, Option<SignalValue>); 13] = [
         (
             "code",
             d.and_then(|d| d.error_code.clone()).map(SignalValue::Text),
         ),
-        ("retry_after", q.retry_after_ms.map(SignalValue::Ms)),
+        ("retry_after", q.retry_after_ms().map(SignalValue::Ms)),
         (
             "tail_cut",
             d.filter(|d| d.cut)
@@ -634,8 +698,8 @@ pub struct WaterfallOp {
 pub fn slowest(run: &Run, n: usize) -> Vec<WaterfallOp> {
     let ids: Vec<u64> = if run.report.slowest.is_empty() {
         let mut ops: Vec<_> = run.ops.iter().collect();
-        ops.sort_by_key(|o| std::cmp::Reverse(o.latency_us));
-        ops.iter().map(|o| o.op_id).collect()
+        ops.sort_by_key(|o| std::cmp::Reverse(o.latency_us()));
+        ops.iter().map(|o| o.op_id()).collect()
     } else {
         run.report.slowest.clone()
     };
@@ -656,69 +720,73 @@ pub fn waterfall(run: &Run, op_id: u64) -> Option<WaterfallOp> {
     let o = run.op(op_id)?;
     let mut prev_end: Option<i64> = None;
     let rows = run
-        .requests_of(o.op_id)
+        .requests_of(o.op_id())
         .into_iter()
         .map(|q| {
             // A retry waited from the previous attempt's end to its own start.
             let wait_before_us = match prev_end {
-                Some(end) if q.attempt > 1 && q.t_us > end => (q.t_us - end) as u64,
+                Some(end) if q.attempt() > 1 && q.t_us() > end => (q.t_us() - end) as u64,
                 _ => 0,
             };
-            prev_end = Some(prev_end.unwrap_or(i64::MIN).max(q.t_us + q.total_us as i64));
-            let detail = q.detail.as_deref();
+            prev_end = Some(
+                prev_end
+                    .unwrap_or(i64::MIN)
+                    .max(q.t_us() + q.total_us() as i64),
+            );
+            let detail = q.detail();
             WaterfallRow {
                 api: q.api_name().to_owned(),
-                status: q.status,
-                attempt: q.attempt,
-                start_us: q.t_us - o.t_us,
-                queue_us: q.queue_us,
+                status: q.status(),
+                attempt: q.attempt(),
+                start_us: q.t_us() - o.t_us(),
+                queue_us: q.queue_us(),
                 connect_us: q.connect_us(),
                 connect_phases: [
-                    ("dns", q.dns_us),
-                    ("tcp", q.tcp_us),
-                    ("proxy", q.proxy_us),
-                    ("tls", q.tls_us),
+                    ("dns", q.dns_us()),
+                    ("tcp", q.tcp_us()),
+                    ("proxy", q.proxy_us()),
+                    ("tls", q.tls_us()),
                 ]
                 .into_iter()
                 .filter(|p| p.1 > 0)
                 .collect(),
-                send_us: q.send_us,
+                send_us: q.send_us(),
                 upload_acked_us: detail
                     .and_then(|d| d.upload_acked_us)
-                    .filter(|us| *us > 0 && *us <= q.send_us),
-                ttfb_us: q.ttfb_us,
-                body_us: q.body_us,
-                stall_us: q.stall_us,
-                total_us: q.total_us,
-                reused: q.reused,
-                conn_id: (q.protocol != crate::model::WireProtocol::Inproc
+                    .filter(|us| *us > 0 && *us <= q.send_us()),
+                ttfb_us: q.ttfb_us(),
+                body_us: q.body_us(),
+                stall_us: q.stall_us(),
+                total_us: q.total_us(),
+                reused: q.reused(),
+                conn_id: (q.protocol() != crate::model::WireProtocol::Inproc
                     && !q.connection_unobserved())
-                .then_some(q.conn_id),
-                bytes_down: q.bytes_down,
+                .then_some(q.conn_id()),
+                bytes_down: q.bytes_down(),
                 throttled: q.is_throttle(),
-                error: q.error.clone(),
+                error: q.error().map(str::to_owned),
                 wait_before_us,
                 provider_code: detail.and_then(|d| d.error_code.clone()),
-                retry_after_ms: q.retry_after_ms,
-                rtt_us: q.tcp.as_ref().map(|t| t.rtt_us).filter(|v| *v > 0),
-                min_rtt_us: q.tcp.as_ref().map(|t| t.min_rtt_us).filter(|v| *v > 0),
-                retransmits_count: q.tcp.as_ref().map(|t| t.retrans),
+                retry_after_ms: q.retry_after_ms(),
+                rtt_us: q.tcp().map(|t| t.rtt_us).filter(|v| *v > 0),
+                min_rtt_us: q.tcp().map(|t| t.min_rtt_us).filter(|v| *v > 0),
+                retransmits_count: q.tcp().map(|t| t.retrans),
                 server_timing: detail.and_then(|d| d.server_timing.clone()),
-                request_id: q.request_id.clone(),
+                request_id: q.request_id().map(str::to_owned),
                 signals: request_signals(q),
             }
         })
         .collect();
     Some(WaterfallOp {
-        op_id: o.op_id,
-        verb: o.verb.to_string(),
-        key: o.key.clone(),
-        t_us: o.t_us,
-        latency_us: o.latency_us,
-        ok: o.ok,
-        backoff_us: o.breakdown.retry_us,
+        op_id: o.op_id(),
+        verb: o.verb().to_string(),
+        key: o.key().to_owned(),
+        t_us: o.t_us(),
+        latency_us: o.latency_us(),
+        ok: o.ok(),
+        backoff_us: o.breakdown().retry_us,
         rows,
-        await_tree: o.await_tree.clone(),
+        await_tree: o.await_tree().map(str::to_owned),
     })
 }
 
@@ -1196,9 +1264,9 @@ impl TcpView {
 /// row carries the kernel's statistics.
 fn measured_connections(run: &Run) -> Option<(u64, u64, u64)> {
     let mut by: std::collections::BTreeMap<u64, u64> = Default::default();
-    for q in run.reqs.iter().filter(|q| q.conn_id != 0) {
-        if let Some(t) = &q.tcp {
-            let e = by.entry(q.conn_id).or_default();
+    for q in run.reqs.iter().filter(|q| q.conn_id() != 0) {
+        if let Some(t) = q.tcp() {
+            let e = by.entry(q.conn_id()).or_default();
             *e = (*e).max(t.retrans);
         }
     }
@@ -1217,7 +1285,7 @@ fn min_rtt_p50_us(run: &Run) -> Option<u64> {
     let mut v: Vec<u64> = run
         .reqs
         .iter()
-        .filter_map(|q| q.tcp.as_ref().map(|t| t.min_rtt_us))
+        .filter_map(|q| q.tcp().map(|t| t.min_rtt_us))
         .filter(|us| *us > 0)
         .collect();
     if v.is_empty() {
@@ -1361,7 +1429,7 @@ impl ConnectionView {
                 .map_or(0, |run| {
                     run.reqs
                         .iter()
-                        .filter(|q| q.t_us < 0 && !q.reused && q.connect_us() > 0)
+                        .filter(|q| q.t_us() < 0 && !q.reused() && q.connect_us() > 0)
                         .count() as u64
                 })
                 .max(c.cold_start.as_ref().map_or(0, |s| s.connections_count)),
@@ -1544,31 +1612,33 @@ impl WritePathView {
             let c_ms = c.stages.total.mean * c.count as f64;
             (mp_ms > 0.0).then_some(c_ms / mp_ms)
         });
-        let part_skew_ratio =
-            run.and_then(|run| {
-                let mut by_op: std::collections::HashMap<u64, Vec<f64>> = Default::default();
-                for q in run.reqs.iter().filter(|q| {
-                    q.op_id != 0 && q.api == crate::trace::Api::UploadPart && !q.is_error()
-                }) {
-                    by_op.entry(q.op_id).or_default().push(q.total_us as f64);
-                }
-                let mut skews: Vec<f64> = by_op
-                    .into_values()
-                    .filter(|v| v.len() >= 2)
-                    .filter_map(|mut v| {
-                        v.sort_by(f64::total_cmp);
-                        let med = crate::analysis::stats::median(&v);
-                        let max = v.last().copied().unwrap_or(0.0);
-                        (med > 0.0).then_some(max / med)
-                    })
-                    .collect();
-                if skews.is_empty() {
-                    None
-                } else {
-                    skews.sort_by(f64::total_cmp);
-                    Some(crate::analysis::stats::median(&skews))
-                }
-            });
+        let part_skew_ratio = run.and_then(|run| {
+            let mut by_op: std::collections::HashMap<u64, Vec<f64>> = Default::default();
+            for q in run.reqs.iter().filter(|q| {
+                q.op_id() != 0 && q.api() == crate::trace::Api::UploadPart && !q.is_error()
+            }) {
+                by_op
+                    .entry(q.op_id())
+                    .or_default()
+                    .push(q.total_us() as f64);
+            }
+            let mut skews: Vec<f64> = by_op
+                .into_values()
+                .filter(|v| v.len() >= 2)
+                .filter_map(|mut v| {
+                    v.sort_by(f64::total_cmp);
+                    let med = crate::analysis::stats::median(&v);
+                    let max = v.last().copied().unwrap_or(0.0);
+                    (med > 0.0).then_some(max / med)
+                })
+                .collect();
+            if skews.is_empty() {
+                None
+            } else {
+                skews.sort_by(f64::total_cmp);
+                Some(crate::analysis::stats::median(&skews))
+            }
+        });
         Some(Self {
             requested_chunk_bytes: e.requested_chunk_size,
             write_chunk_bytes: e.write_chunk_size,
@@ -1707,11 +1777,11 @@ impl ListView {
         let paginated_ops_ratio = run.and_then(|run| {
             let mut by_op: std::collections::HashMap<u64, u64> = Default::default();
             for q in run.reqs.iter().filter(|q| {
-                q.op_id != 0
-                    && q.api == crate::trace::Api::ListObjects
-                    && (200..300).contains(&q.status)
+                q.op_id() != 0
+                    && q.api() == crate::trace::Api::ListObjects
+                    && (200..300).contains(&q.status())
             }) {
-                *by_op.entry(q.op_id).or_default() += 1;
+                *by_op.entry(q.op_id()).or_default() += 1;
             }
             (!by_op.is_empty()).then(|| {
                 let multi = by_op.values().filter(|c| **c > 1).count() as f64;
@@ -2346,8 +2416,8 @@ impl LatencyCdf {
             .map(|run| {
                 run.ops
                     .iter()
-                    .filter(|o| o.t_us >= 0)
-                    .map(|o| o.latency_us)
+                    .filter(|o| o.t_us() >= 0)
+                    .map(|o| o.latency_us())
                     .collect()
             })
             .unwrap_or_default();
@@ -2452,8 +2522,8 @@ impl LatencyCdf {
         let lat: Vec<(u64, f64)> = run
             .ops
             .iter()
-            .filter(|o| o.verb == verb && o.t_us >= lo && o.t_us < hi)
-            .map(|o| (o.latency_us, w.get(&o.op_id).copied().unwrap_or(1.0)))
+            .filter(|o| o.verb() == verb && o.t_us() >= lo && o.t_us() < hi)
+            .map(|o| (o.latency_us(), w.get(&o.op_id()).copied().unwrap_or(1.0)))
             .collect();
         (!lat.is_empty()).then(|| super::range::Weighted::new(lat).cdf(!sampled))
     }
@@ -2577,7 +2647,7 @@ impl HeatmapView {
     pub fn of(r: &Report, run: Option<&Run>) -> Self {
         let complete = r.sampling.kept_ratio >= 1.0 || r.sampling.seen_ops_count == 0;
         if let Some(run) = run.filter(|_| complete)
-            && run.ops.iter().any(|o| o.t_us >= 0)
+            && run.ops.iter().any(|o| o.t_us() >= 0)
         {
             return Self::fitted(&run.ops, r.run.window_s);
         }
@@ -2601,7 +2671,7 @@ impl HeatmapView {
         let ops: Vec<crate::model::OpRow> = run
             .ops
             .iter()
-            .filter(|o| o.verb == verb && o.t_us >= 0)
+            .filter(|o| o.verb() == verb && o.t_us() >= 0)
             .cloned()
             .collect();
         if ops.is_empty() {
@@ -2778,10 +2848,10 @@ impl ConcurrencyView {
 fn served_by_inflight(run: &Run) -> Vec<(u64, f64, f64)> {
     // (time, +1 start / −1 end, served at the end)
     let mut events: Vec<(i64, i8, bool)> = Vec::with_capacity(run.reqs.len() * 2);
-    for q in run.reqs.iter().filter(|q| q.t_us >= 0) {
-        let served = q.status > 0 && q.status < 400 && !q.is_throttle();
-        events.push((q.t_us, 1, false));
-        events.push((q.t_us + q.total_us as i64, -1, served));
+    for q in run.reqs.iter().filter(|q| q.t_us() >= 0) {
+        let served = q.status() > 0 && q.status() < 400 && !q.is_throttle();
+        events.push((q.t_us(), 1, false));
+        events.push((q.t_us() + q.total_us() as i64, -1, served));
     }
     // Ends before starts at one instant: a request that ends as another starts frees its slot.
     events.sort_by_key(|e| (e.0, e.1));
@@ -3520,6 +3590,67 @@ pub fn prove_run(p: &crate::app::prove::ProveOutput) -> Run {
 
 #[cfg(test)]
 mod tests {
+    /// C3 (11.1): the marks of a request's bar, from what it recorded.
+    #[test]
+    fn a_requests_marks_are_where_its_moments_were() {
+        let row = WaterfallRow {
+            api: "PutObject".into(),
+            status: 503,
+            attempt: 1,
+            start_us: 0,
+            queue_us: 100,
+            connect_us: 900,
+            connect_phases: Vec::new(),
+            send_us: 40_000,
+            upload_acked_us: Some(30_000),
+            ttfb_us: 10_000,
+            body_us: 0,
+            stall_us: 0,
+            total_us: 51_000,
+            reused: true,
+            conn_id: None,
+            bytes_down: 0,
+            throttled: true,
+            error: None,
+            wait_before_us: 0,
+            provider_code: None,
+            retry_after_ms: Some(2),
+            rtt_us: None,
+            min_rtt_us: None,
+            retransmits_count: None,
+            server_timing: Some("db;dur=2.5, total;desc=\"all\";dur=6".into()),
+            request_id: None,
+            signals: Vec::new(),
+        };
+        assert_eq!(
+            super::request_marks(&row),
+            vec![
+                // 1 ms of queue and connect, then 30 ms into the send.
+                super::RequestMark::UploadAcked(31_000),
+                // The first byte at 51 ms, 6 ms of the service's own before it.
+                super::RequestMark::ServerStart(45_000),
+                super::RequestMark::RetryAfter(53_000),
+            ]
+        );
+        // A Server-Timing longer than the request's own time marks where the request was sent,
+        // never before it; a header with no duration marks nothing.
+        let long = WaterfallRow {
+            server_timing: Some("total;dur=900".into()),
+            upload_acked_us: None,
+            retry_after_ms: None,
+            ..row.clone()
+        };
+        assert_eq!(
+            super::request_marks(&long),
+            vec![super::RequestMark::ServerStart(1_000)]
+        );
+        let none = WaterfallRow {
+            server_timing: Some("cache;desc=hit".into()),
+            ..long
+        };
+        assert!(super::request_marks(&none).is_empty());
+    }
+
     use super::*;
 
     /// A retried or throttled ListObjects request returned no page: ten single-page lists with
@@ -4272,6 +4403,12 @@ mod tests {
             .values
             .insert(crate::analysis::findings::COST_KEY.into(), 0.4);
         assert_eq!(FindingView::of(&f).items.len(), 4);
+        // 11.1 U16: a profile prints no size of a remedy ("`run` never prints a size"): the
+        // replayed p99 stays in the JSON, where `prove` and the docs read it as an estimate.
+        f.evidence.values.insert("replayed_p99_ms".into(), 80.9);
+        let v = FindingView::of(&f);
+        assert!(v.items.iter().all(|i| i.key != "replayed_p99_ms"));
+        assert_eq!(v.items.len(), 4);
     }
 
     #[test]

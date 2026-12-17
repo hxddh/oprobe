@@ -170,6 +170,18 @@ pub(crate) fn remedy(code: &str, variant: Option<&str>) -> Remedy {
             true,
             "bound every I/O call with TimeoutLayer so a hung request is retried at once instead of waited on",
         ),
+        // C10 (11.1): ranges fetched one after another are the same ranges fetched at once;
+        // nothing is split, so no chunk size and no trade-off of more requests.
+        ("small_ranges", Some("sequential")) => Remedy {
+            text: "fetch each read's ranges concurrently instead of one after another".into(),
+            ..r(
+                Some("read.concurrent"),
+                &[],
+                "read_with().concurrent()",
+                true,
+                "",
+            )
+        },
         ("small_ranges", Some("concurrent")) => r(
             Some("read.concurrent"),
             &["read.chunk"],
@@ -261,6 +273,15 @@ pub(crate) fn remedy(code: &str, variant: Option<&str>) -> Remedy {
             false,
             "none in storage yet: vary the load to tell the two apart (`--set shape=ramp:FROM..TO/D`), or lower `--rate` to what the run carried",
         ),
+        // C8 (11.1): a lag with the CPU idle is not the client's work: 11.0 said "more cores"
+        // beside "its CPU had room".
+        ("client_bound", Some("lag")) => r(
+            None,
+            &[],
+            "",
+            false,
+            "none in storage: something beside the run held the client's threads (another process, or a blocking call on its runtime); rerun on a quieter machine before reading the timing",
+        ),
         ("client_bound", _) => r(
             None,
             &[],
@@ -349,8 +370,8 @@ fn values(kv: &[(&str, f64)]) -> BTreeMap<String, f64> {
 fn windows_where(reqs: &[ReqRow], pred: impl Fn(&ReqRow) -> bool) -> Vec<TimeWindow> {
     let mut secs: Vec<i64> = reqs
         .iter()
-        .filter(|q| q.t_us >= 0 && pred(q))
-        .map(|q| q.t_us / 1_000_000)
+        .filter(|q| q.t_us() >= 0 && pred(q))
+        .map(|q| q.t_us() / 1_000_000)
         .collect();
     secs.sort_unstable();
     secs.dedup();
@@ -372,7 +393,11 @@ fn windows_where(reqs: &[ReqRow], pred: impl Fn(&ReqRow) -> bool) -> Vec<TimeWin
 
 /// The slowest of `ids` (at most 5, slowest first).
 fn slowest_ops(run: &Run, ids: impl IntoIterator<Item = u64>) -> Vec<u64> {
-    let lat: HashMap<u64, u64> = run.ops.iter().map(|o| (o.op_id, o.latency_us)).collect();
+    let lat: HashMap<u64, u64> = run
+        .ops
+        .iter()
+        .map(|o| (o.op_id(), o.latency_us()))
+        .collect();
     let mut v: Vec<(u64, u64)> = ids
         .into_iter()
         .filter(|id| *id != 0)
@@ -394,7 +419,7 @@ fn slowest_ops(run: &Run, ids: impl IntoIterator<Item = u64>) -> Vec<u64> {
 /// summed the request rows instead, which have no row for an operation that waited before its
 /// first request: a run whose time was 97 % queue printed "slowest 1 %: server 99 %".
 pub(crate) fn tail_split(run: &Run) -> Vec<(&'static str, f64)> {
-    tail_split_of(run, run.ops.iter().filter(|o| o.t_us >= 0).collect())
+    tail_split_of(run, run.ops.iter().filter(|o| o.t_us() >= 0).collect())
 }
 
 /// [`tail_split`] of `ops`, operations of `run` (a time range's, 9.9 O1).
@@ -407,29 +432,29 @@ pub(crate) fn tail_split_of(
     }
     // The slowest 1 % (at least 5): selected, not sorted (a big run's sort was most of this).
     let n = (ops.len() / 100).max(5).min(ops.len());
-    let slowest = |o: &&crate::model::OpRow| (std::cmp::Reverse(o.latency_us), o.op_id);
+    let slowest = |o: &&crate::model::OpRow| (std::cmp::Reverse(o.latency_us()), o.op_id());
     if n < ops.len() {
         ops.select_nth_unstable_by_key(n - 1, slowest);
     }
     let slow: crate::util::IdMap<&crate::model::OpRow> =
-        ops[..n].iter().map(|o| (o.op_id, *o)).collect();
+        ops[..n].iter().map(|o| (o.op_id(), *o)).collect();
     // The stages a request is on the network in (the wait before it and the consumer's stall
     // after it are the operation's queue and client time).
     const NETWORK: [Stage; 4] = [Stage::Connect, Stage::Send, Stage::Ttfb, Stage::Body];
     let mut network: crate::util::IdMap<[f64; 4]> = Default::default();
-    for q in run.reqs.iter().filter(|q| slow.contains_key(&q.op_id)) {
-        let e = network.entry(q.op_id).or_default();
+    for q in run.reqs.iter().filter(|q| slow.contains_key(&q.op_id())) {
+        let e = network.entry(q.op_id()).or_default();
         for (sum, stage) in e.iter_mut().zip(NETWORK) {
             *sum += stage.us(q) as f64;
         }
     }
     let mut t: BTreeMap<&'static str, f64> = NETWORK.iter().map(|s| (s.name(), 0.0)).collect();
     for o in slow.values() {
-        let b = &o.breakdown;
+        let b = o.breakdown();
         *t.entry(Stage::Queue.name()).or_default() += b.queue_us as f64;
         *t.entry("backoff").or_default() += b.retry_us as f64;
         *t.entry("client").or_default() += (b.client_us + b.cache_us) as f64;
-        let stages = network.get(&o.op_id).copied().unwrap_or_default();
+        let stages = network.get(&o.op_id()).copied().unwrap_or_default();
         let on_network: f64 = stages.iter().sum();
         if on_network > 0.0 {
             for (sum, stage) in stages.iter().zip(NETWORK) {
@@ -462,7 +487,7 @@ impl Ctx<'_> {
 
     /// Requests in the measurement window.
     fn reqs(&self) -> impl Iterator<Item = &ReqRow> {
-        self.run.reqs.iter().filter(|q| q.t_us >= 0)
+        self.run.reqs.iter().filter(|q| q.t_us() >= 0)
     }
 
     fn reads(&self) -> bool {
@@ -826,9 +851,12 @@ fn errors(c: &Ctx, random_throttle: bool) -> Option<Finding> {
                 ("server_errors_count", (server + random) as f64),
                 ("network_errors_count", network as f64),
             ]),
-            op_ids: slowest_ops(c.run, c.run.ops.iter().filter(|o| !o.ok).map(|o| o.op_id)),
+            op_ids: slowest_ops(
+                c.run,
+                c.run.ops.iter().filter(|o| !o.ok()).map(|o| o.op_id()),
+            ),
             windows: windows_where(&c.run.reqs, |q| {
-                q.is_error() && q.status != 404 && (random_throttle || !q.is_throttle())
+                q.is_error() && q.status() != 404 && (random_throttle || !q.is_throttle())
             }),
         },
         remedy: remedy("errors", variant),
@@ -972,7 +1000,12 @@ fn throttle_family(c: &Ctx) -> (Option<Finding>, bool) {
             format!("{s} (429/503){failed}.")
         }
     };
-    let ids = c.run.ops.iter().filter(|o| o.throttled).map(|o| o.op_id);
+    let ids = c
+        .run
+        .ops
+        .iter()
+        .filter(|o| o.throttled())
+        .map(|o| o.op_id());
     (
         Some(Finding {
             code: code.into(),
@@ -1033,17 +1066,33 @@ fn cost_ratio(f: &Finding) -> f64 {
         .unwrap_or(0.0)
 }
 
-/// Most severe first; within one severity, a saturated client first (it makes the others'
-/// timing unreliable), then the costliest (a stable sort: findings that estimate no cost keep
-/// their order).
+/// Most severe first; within one severity, a client whose CPU set the pace first (it makes
+/// the others' timing unreliable), then the costliest (a stable sort: findings that estimate
+/// no cost keep their order). A scheduler that lagged while the CPU had room is a caveat on
+/// the others' timing, not their lead (U4, 11.1): it comes last.
 pub(crate) fn rank(findings: &mut [Finding]) {
-    let client = |f: &Finding| f.code == "client_bound";
+    let busy = |f: &Finding| client_variant(f) == Some(None);
+    let caveat = |f: &Finding| client_variant(f) == Some(Some("lag"));
     findings.sort_by(|a, b| {
-        b.severity
-            .cmp(&a.severity)
-            .then(client(b).cmp(&client(a)))
+        caveat(a)
+            .cmp(&caveat(b))
+            .then(b.severity.cmp(&a.severity))
+            .then(busy(b).cmp(&busy(a)))
             .then(cost_ratio(b).total_cmp(&cost_ratio(a)))
     });
+}
+
+/// Which form of `client_bound` finding `f` is, by its remedy (`None` for other codes):
+/// `Some(None)` a busy client, `Some(Some("lag"))` a lagging scheduler, `workers` or
+/// `undecided` an open loop that fell behind.
+fn client_variant(f: &Finding) -> Option<Option<&'static str>> {
+    if f.code != "client_bound" {
+        return None;
+    }
+    [Some("lag"), Some("workers"), Some("undecided")]
+        .into_iter()
+        .find(|v| remedy("client_bound", *v).text == f.remedy.text)
+        .or(Some(None))
 }
 
 /// How many times the client's scheduling lag (p99) the wait in the service's queue at the
@@ -1089,7 +1138,7 @@ fn queueing(c: &Ctx) -> Option<Finding> {
         return None;
     }
     // What the queue costs: the model's wait, as a share of all request time.
-    let total: f64 = c.reqs().map(|q| q.total_us as f64).sum::<f64>().max(1.0);
+    let total: f64 = c.reqs().map(|q| q.total_us() as f64).sum::<f64>().max(1.0);
     let cost = (q.wait_us / total).clamp(0.0, 1.0);
     let mut text = h.evidence.first().cloned().unwrap_or_default();
     text += &format!(
@@ -1124,8 +1173,8 @@ fn queueing(c: &Ctx) -> Option<Finding> {
             op_ids: slowest_ops(
                 c.run,
                 c.reqs()
-                    .filter(|q| !q.is_error() && q.ttfb_us > slow)
-                    .map(|q| q.op_id),
+                    .filter(|q| !q.is_error() && q.ttfb_us() > slow)
+                    .map(|q| q.op_id()),
             ),
             windows: Vec::new(),
         },
@@ -1149,20 +1198,32 @@ fn bandwidth_cap(c: &Ctx) -> Option<(Finding, Direction)> {
     // uploads does nothing for the response bodies that share the cap.
     let moving: f64 = c
         .reqs()
-        .map(|q| if upload { q.send_us } else { q.body_us } as f64)
+        .map(|q| if upload { q.send_us() } else { q.body_us() } as f64)
         .sum();
-    let total: f64 = c.reqs().map(|q| q.total_us as f64).sum::<f64>().max(1.0);
+    let total: f64 = c.reqs().map(|q| q.total_us() as f64).sum::<f64>().max(1.0);
     // What one transfer under the cap takes: the time a saturated client's scheduling lag
-    // would have to explain for the cap to be its own doing ([`excess_latency_ms`]).
+    // would have to explain for the cap to be its own doing ([`basis`]).
     let transfers: Vec<f64> = c
         .reqs()
-        .map(|q| if upload { q.send_us } else { q.body_us } as f64)
+        .map(|q| if upload { q.send_us() } else { q.body_us() } as f64)
         .filter(|us| *us > 0.0)
         .collect();
     let typical_transfer_ms = if transfers.is_empty() {
         0.0
     } else {
         super::stats::median(&transfers) / 1000.0
+    };
+    // The cap is the fit's (C9, 11.1): 11.0 printed the run's logical read + write rate for
+    // downloads, which a mixed workload or partial reads move away from the response bytes
+    // the cap limits. Without a fitted rate, the bytes moved that way over the window.
+    let cap_bps = if bps > 0.0 {
+        bps
+    } else {
+        let bytes: u64 = c
+            .reqs()
+            .map(|q| if upload { q.bytes_up() } else { q.bytes_down() })
+            .sum();
+        bytes as f64 / c.r.run.window_s.max(1e-3)
     };
     let (cause, stage, key) = if upload {
         (
@@ -1186,11 +1247,7 @@ fn bandwidth_cap(c: &Ctx) -> Option<(Finding, Direction)> {
             text: format!(
                 "{:.0}% of request time is {stage}; a stream's rate falls as more run beside it, the aggregate stays flat at {:.1} MiB/s",
                 moving * 100.0 / total,
-                if upload {
-                    bps / (1024.0 * 1024.0)
-                } else {
-                    c.r.summary.mib_per_s
-                }
+                cap_bps / (1024.0 * 1024.0)
             ),
             values: values(&[
                 (key, moving / total),
@@ -1198,7 +1255,7 @@ fn bandwidth_cap(c: &Ctx) -> Option<(Finding, Direction)> {
                 ("explains_ratio", h.explains_ratio),
                 ("typical_transfer_ms", typical_transfer_ms),
             ]),
-            op_ids: slowest_ops(c.run, c.reqs().map(|q| q.op_id)),
+            op_ids: slowest_ops(c.run, c.reqs().map(|q| q.op_id())),
             windows: Vec::new(),
         },
         remedy: remedy("bandwidth_cap", (!upload).then_some("reads")),
@@ -1231,7 +1288,7 @@ pub(crate) const TAIL_CUT_REISSUE_US: u64 = 20_000;
 /// the body are part of the time to first byte: an upload there is not known to wait on the
 /// server, and is neither a straggler nor a hang.
 fn waits_for_first_byte(q: &ReqRow) -> bool {
-    Stage::dominant(q) == Stage::Ttfb && !(q.connection_unobserved() && q.bytes_up > 0)
+    Stage::dominant(q) == Stage::Ttfb && !(q.connection_unobserved() && q.bytes_up() > 0)
 }
 
 fn tail_stragglers(c: &Ctx) -> Option<Finding> {
@@ -1254,8 +1311,8 @@ fn tail_stragglers(c: &Ctx) -> Option<Finding> {
         let mut lat: Vec<(u64, f64)> = run
             .ops
             .iter()
-            .filter(|o| o.t_us >= 0)
-            .map(|o| (o.latency_us, weight(o.op_id)))
+            .filter(|o| o.t_us() >= 0)
+            .map(|o| (o.latency_us(), weight(o.op_id())))
             .collect();
         (
             weighted_quantile_us_ms(&mut lat, 0.5),
@@ -1269,7 +1326,7 @@ fn tail_stragglers(c: &Ctx) -> Option<Finding> {
     // queueing has no stragglers to cut (the replay below only counts TTFB-bound requests).
     // Every API with stragglers the tail cut would remove (largest gain first).
     let affected_with = |setup: &simulate::TailCutSetup| {
-        let mut apis: Vec<crate::trace::Api> = run.reqs.iter().map(|q| q.api).collect();
+        let mut apis: Vec<crate::trace::Api> = run.reqs.iter().map(|q| q.api()).collect();
         apis.sort_by_key(|a| a.label());
         apis.dedup();
         let mut affected: Vec<(
@@ -1288,7 +1345,7 @@ fn tail_stragglers(c: &Ctx) -> Option<Finding> {
             let over: Vec<&ReqRow> = run
                 .reqs
                 .iter()
-                .filter(|q| q.api == api && !q.is_error() && q.total_us > deadline)
+                .filter(|q| q.api() == api && !q.is_error() && q.total_us() > deadline)
                 .collect();
             let ttfb_bound = over.iter().filter(|q| waits_for_first_byte(q)).count();
             if over.len() < 3 || ttfb_bound * 2 < over.len() {
@@ -1324,14 +1381,18 @@ fn tail_stragglers(c: &Ctx) -> Option<Finding> {
             let ok: Vec<&ReqRow> = run
                 .reqs
                 .iter()
-                .filter(|q| q.api == *api && !q.is_error())
+                .filter(|q| q.api() == *api && !q.is_error())
                 .collect();
-            let all_w: f64 = ok.iter().map(|q| weight(q.op_id)).sum();
-            let over_w: f64 = over.iter().map(|q| weight(q.op_id)).sum();
-            let mut ttfb: Vec<(u64, f64)> =
-                over.iter().map(|q| (q.ttfb_us, weight(q.op_id))).collect();
-            let mut typical: Vec<(u64, f64)> =
-                ok.iter().map(|q| (q.ttfb_us, weight(q.op_id))).collect();
+            let all_w: f64 = ok.iter().map(|q| weight(q.op_id())).sum();
+            let over_w: f64 = over.iter().map(|q| weight(q.op_id())).sum();
+            let mut ttfb: Vec<(u64, f64)> = over
+                .iter()
+                .map(|q| (q.ttfb_us(), weight(q.op_id())))
+                .collect();
+            let mut typical: Vec<(u64, f64)> = ok
+                .iter()
+                .map(|q| (q.ttfb_us(), weight(q.op_id())))
+                .collect();
             (
                 api.label(),
                 over.len(),
@@ -1365,19 +1426,19 @@ fn tail_stragglers(c: &Ctx) -> Option<Finding> {
         .reqs
         .iter()
         .filter(|q| !q.is_error())
-        .map(|q| (q.ttfb_us, weight(q.op_id)))
+        .map(|q| (q.ttfb_us(), weight(q.op_id())))
         .collect();
     let typ_all_us = weighted_quantile_us_ms(&mut ttfb_all, 0.5) * 1000.0;
     let excess: f64 = affected
         .iter()
         .flat_map(|a| a.2.iter())
         .filter(|q| waits_for_first_byte(q))
-        .map(|q| (q.total_us as f64 - typ_all_us).max(0.0))
+        .map(|q| (q.total_us() as f64 - typ_all_us).max(0.0))
         .sum();
     let total: f64 = run
         .reqs
         .iter()
-        .map(|q| q.total_us as f64)
+        .map(|q| q.total_us() as f64)
         .sum::<f64>()
         .max(1.0);
     Some(Finding {
@@ -1420,7 +1481,7 @@ fn tail_stragglers(c: &Ctx) -> Option<Finding> {
                 run,
                 affected
                     .iter()
-                    .flat_map(|a| a.2.iter().map(|q| q.op_id))
+                    .flat_map(|a| a.2.iter().map(|q| q.op_id()))
                     .collect::<Vec<_>>(),
             ),
             windows: Vec::new(),
@@ -1443,6 +1504,9 @@ const HUNG_MIN_US: u64 = 2_000_000;
 /// How many times the median request a hung request takes (and how many times slower than a
 /// typical body a hung body moves).
 const HUNG_FACTOR: f64 = 20.0;
+/// A request body at least this large is sent at the link's rate, not the socket buffer's:
+/// [`hung_requests`] reads a long send against the rate of such sends.
+const LARGE_SEND_BYTES: u64 = 1 << 20;
 
 /// `capped`: the bodies in that direction share a bandwidth cap (`bandwidth_cap`), so a
 /// request that spends its time moving its body that way — sending it on a capped uplink,
@@ -1453,7 +1517,7 @@ fn hung_requests(c: &Ctx, capped: Option<Direction>) -> Option<Finding> {
     let w = c.run.op_weights();
     let mut totals: Vec<(u64, f64)> = c
         .reqs()
-        .map(|q| (q.total_us, w.get(&q.op_id).copied().unwrap_or(1.0)))
+        .map(|q| (q.total_us(), w.get(&q.op_id()).copied().unwrap_or(1.0)))
         .collect();
     if totals.len() < 20 {
         return None;
@@ -1468,20 +1532,35 @@ fn hung_requests(c: &Ctx, capped: Option<Direction>) -> Option<Finding> {
             .unwrap_or(0);
     // A long body is hung only when it also moved far slower than the bodies of the requests
     // that were not slow: a large object among small requests takes long and is not stuck.
-    let body_rate = |q: &ReqRow| q.bytes_down as f64 / (q.body_us.max(1) as f64 / 1e6);
+    let body_rate = |q: &ReqRow| q.bytes_down() as f64 / (q.body_us().max(1) as f64 / 1e6);
     let rates: Vec<f64> = c
         .reqs()
-        .filter(|q| q.total_us < bound && q.body_us > 0 && q.bytes_down > 0)
+        .filter(|q| q.total_us() < bound && q.body_us() > 0 && q.bytes_down() > 0)
         .map(body_rate)
         .collect();
     let typical_rate = (!rates.is_empty()).then(|| super::stats::median(&rates));
     let stuck_body = |q: &ReqRow| typical_rate.is_none_or(|r| body_rate(q) * HUNG_FACTOR < r);
+    // A long send likewise (C3, 11.1): 20 PUTs of 32 MiB moving at 16 MiB/s the whole time
+    // were called hung, and prove would have tried an I/O timeout of 200 ms on them. Their
+    // rate is read against the large uploads' (a small body's rate is the socket buffer's),
+    // the slow ones included: uploads that all move alike are slow, not stuck.
+    let send_rate = |q: &ReqRow| q.bytes_up() as f64 / (q.send_us().max(1) as f64 / 1e6);
+    let send_rates: Vec<f64> = c
+        .reqs()
+        .filter(|q| q.send_us() > 0 && q.bytes_up() >= LARGE_SEND_BYTES)
+        .map(send_rate)
+        .collect();
+    let typical_send = (!send_rates.is_empty()).then(|| super::stats::median(&send_rates));
+    let stuck_send = |q: &ReqRow| {
+        q.bytes_up() < LARGE_SEND_BYTES
+            || typical_send.is_none_or(|r| send_rate(q) * HUNG_FACTOR < r)
+    };
     let hung: Vec<&ReqRow> = c
         .reqs()
         .filter(|q| {
-            q.total_us >= bound
+            q.total_us() >= bound
                 && match Stage::dominant(q) {
-                    Stage::Send => capped != Some(Direction::Upload),
+                    Stage::Send => capped != Some(Direction::Upload) && stuck_send(q),
                     Stage::Body => capped != Some(Direction::Download) && stuck_body(q),
                     Stage::Ttfb => waits_for_first_byte(q),
                     Stage::Stall => true,
@@ -1493,9 +1572,56 @@ fn hung_requests(c: &Ctx, capped: Option<Direction>) -> Option<Finding> {
         return None;
     }
     let has_io = c.spec().layers.timeout.is_some();
-    let mut worst: Vec<u64> = hung.iter().map(|q| q.total_us).collect();
-    let worst_ms = worst.iter().copied().max().unwrap_or(0) as f64 / 1000.0;
-    worst.clear();
+    let worst_ms = hung.iter().map(|q| q.total_us()).max().unwrap_or(0) as f64 / 1000.0;
+    let timed_out = if timeouts > 0 {
+        format!("{timeouts} operations failed with a timeout")
+    } else {
+        String::new()
+    };
+    // C4 (11.1): raised by timeouts alone, it says so: 11.0 printed "0 requests took ≥ 2.00s
+    // (…; the slowest 0.00ms)", and counted requests and operations as one number.
+    let (cause, text) = if hung.is_empty() {
+        (
+            format!("{timed_out}: their requests hung until the timeout cut them."),
+            format!(
+                "{timed_out}; no request of the window took ≥ {} (median request {})",
+                fmt_ms(bound as f64 / 1000.0),
+                fmt_ms(median_ms)
+            ),
+        )
+    } else {
+        (
+            format!(
+                "{} requests hung far beyond the median{}.",
+                hung.len(),
+                if has_io {
+                    " and the I/O timeout did not cut them early"
+                } else {
+                    ""
+                }
+            ),
+            format!(
+                "{} requests took ≥ {} (median request {}; the slowest {}){}",
+                hung.len(),
+                fmt_ms(bound as f64 / 1000.0),
+                fmt_ms(median_ms),
+                fmt_ms(worst_ms),
+                if timeouts > 0 {
+                    format!("; {timed_out}")
+                } else {
+                    String::new()
+                }
+            ),
+        )
+    };
+    let mut vals = vec![
+        ("hung_requests_count", hung.len() as f64),
+        ("median_request_ms", median_ms),
+        ("timeouts_count", timeouts as f64),
+    ];
+    if !hung.is_empty() {
+        vals.push(("slowest_request_ms", worst_ms));
+    }
     Some(Finding {
         code: "hung_requests".into(),
         severity: Severity::Warning,
@@ -1504,36 +1630,12 @@ fn hung_requests(c: &Ctx, capped: Option<Direction>) -> Option<Finding> {
         } else {
             Confidence::Medium
         },
-        cause: format!(
-            "{} requests hung far beyond the median{}.",
-            hung.len().max(timeouts as usize),
-            if has_io {
-                " and the I/O timeout did not cut them early"
-            } else {
-                ""
-            }
-        ),
+        cause,
         evidence: Evidence {
-            text: format!(
-                "{} requests took ≥ {} (median request {}; the slowest {}){}",
-                hung.len(),
-                fmt_ms(bound as f64 / 1000.0),
-                fmt_ms(median_ms),
-                fmt_ms(worst_ms),
-                if timeouts > 0 {
-                    format!("; {timeouts} operations failed with a timeout")
-                } else {
-                    String::new()
-                }
-            ),
-            values: values(&[
-                ("hung_requests_count", hung.len() as f64),
-                ("median_request_ms", median_ms),
-                ("slowest_request_ms", worst_ms),
-                ("timeouts_count", timeouts as f64),
-            ]),
-            op_ids: slowest_ops(c.run, hung.iter().map(|q| q.op_id)),
-            windows: windows_where(&c.run.reqs, |q| q.total_us >= bound),
+            text,
+            values: values(&vals),
+            op_ids: slowest_ops(c.run, hung.iter().map(|q| q.op_id())),
+            windows: windows_where(&c.run.reqs, |q| q.total_us() >= bound),
         },
         remedy: remedy("hung_requests", None),
     })
@@ -1553,7 +1655,7 @@ fn small_ranges(c: &Ctx, have_cap: bool) -> Option<Finding> {
     }
     let reads: Vec<&ReqRow> = c
         .reqs()
-        .filter(|q| q.api == crate::trace::Api::GetObject && !q.is_error())
+        .filter(|q| q.api() == crate::trace::Api::GetObject && !q.is_error())
         .collect();
     if reads.len() < 5 {
         return None;
@@ -1563,19 +1665,22 @@ fn small_ranges(c: &Ctx, have_cap: bool) -> Option<Finding> {
         .run
         .ops
         .iter()
-        .filter(|o| o.t_us >= 0 && (o.verb.starts_with("read") || o.verb.contains("parquet")))
+        .filter(|o| o.t_us() >= 0 && (o.verb().starts_with("read") || o.verb().contains("parquet")))
         .count()
         .max(1) as f64;
     let per_op = reads.len() as f64 / read_ops.min(ops).max(1.0);
-    let bytes: f64 = reads.iter().map(|q| q.bytes_down as f64).sum();
+    let bytes: f64 = reads.iter().map(|q| q.bytes_down() as f64).sum();
     let mean = bytes / reads.len() as f64;
     let total: f64 = reads
         .iter()
-        .map(|q| q.total_us as f64)
+        .map(|q| q.total_us() as f64)
         .sum::<f64>()
         .max(1.0);
-    let ttfb: f64 = reads.iter().map(|q| (q.send_us + q.ttfb_us) as f64).sum();
-    let body: f64 = reads.iter().map(|q| q.body_us as f64).sum();
+    let ttfb: f64 = reads
+        .iter()
+        .map(|q| (q.send_us() + q.ttfb_us()) as f64)
+        .sum();
+    let body: f64 = reads.iter().map(|q| q.body_us() as f64).sum();
     let gap_set = c.spec().read.gap.is_some();
     let small_gap = c.spec().read.gap.is_some_and(|g| g.0 < 256 * 1024);
     let concurrent = c.spec().read_concurrent();
@@ -1616,8 +1721,6 @@ fn small_ranges(c: &Ctx, have_cap: bool) -> Option<Finding> {
     // Several ranges per operation fetched one after another, each waiting for its first
     // byte: fetch them concurrently.
     if reads.len() >= 50 && per_op >= 3.0 && ttfb / total >= 0.5 && concurrent <= 1 {
-        let mut rem = remedy("small_ranges", Some("concurrent"));
-        rem.with.clear();
         return Some(Finding {
             code: "small_ranges".into(),
             severity: Severity::Warning,
@@ -1639,7 +1742,7 @@ fn small_ranges(c: &Ctx, have_cap: bool) -> Option<Finding> {
                 ]),
                 ..Default::default()
             },
-            remedy: rem,
+            remedy: remedy("small_ranges", Some("sequential")),
         });
     }
     // Many small ranges per operation, waiting for the first byte: coalesce.
@@ -1675,8 +1778,8 @@ fn small_ranges(c: &Ctx, have_cap: bool) -> Option<Finding> {
     if !have_cap && concurrent <= 1 && mean >= 1024.0 * 1024.0 && body / total >= 0.5 {
         let mut rates: Vec<f64> = reads
             .iter()
-            .filter(|q| q.body_us > 0)
-            .map(|q| q.bytes_down as f64 / (q.body_us as f64 / 1e6))
+            .filter(|q| q.body_us() > 0)
+            .map(|q| q.bytes_down() as f64 / (q.body_us() as f64 / 1e6))
             .collect();
         rates.sort_by(f64::total_cmp);
         let per_stream = super::stats::median(&rates);
@@ -1728,22 +1831,27 @@ fn single_put(c: &Ctx) -> Option<Finding> {
     let puts: Vec<&ReqRow> = c
         .reqs()
         .filter(|q| {
-            q.api == crate::trace::Api::PutObject
+            q.api() == crate::trace::Api::PutObject
                 && !q.is_error()
-                && q.op_id != 0
-                && q.bytes_up >= SINGLE_PUT_MIN_BYTES
+                && q.op_id() != 0
+                && q.bytes_up() >= SINGLE_PUT_MIN_BYTES
         })
         .collect();
     if puts.len() < 5 {
         return None;
     }
-    let up: f64 = puts.iter().map(|q| q.send_us as f64).sum();
-    let total: f64 = puts.iter().map(|q| q.total_us as f64).sum::<f64>().max(1.0);
+    let up: f64 = puts.iter().map(|q| q.send_us() as f64).sum();
+    let total: f64 = puts
+        .iter()
+        .map(|q| q.total_us() as f64)
+        .sum::<f64>()
+        .max(1.0);
     if up / total < 0.5 {
         return None;
     }
-    let mean_mib =
-        puts.iter().map(|q| q.bytes_up as f64).sum::<f64>() / puts.len() as f64 / (1 << 20) as f64;
+    let mean_mib = puts.iter().map(|q| q.bytes_up() as f64).sum::<f64>()
+        / puts.len() as f64
+        / (1 << 20) as f64;
     Some(Finding {
         code: "slow_multipart".into(),
         severity: Severity::Warning,
@@ -1759,8 +1867,11 @@ fn single_put(c: &Ctx) -> Option<Finding> {
                 ("single_put_mib_mean", mean_mib),
                 ("upload_time_ratio", up / total),
                 ("upload_ms_mean", up / puts.len() as f64 / 1000.0),
+                // The request time (C2, 11.1): what a saturated client's lag must dwarf
+                // ([`basis`]), for the reason the parts' is.
+                ("put_ms_mean", total / puts.len() as f64 / 1000.0),
             ]),
-            op_ids: slowest_ops(c.run, puts.iter().map(|q| q.op_id)),
+            op_ids: slowest_ops(c.run, puts.iter().map(|q| q.op_id())),
             windows: Vec::new(),
         },
         remedy: remedy("slow_multipart", Some("single_put")),
@@ -1770,7 +1881,7 @@ fn single_put(c: &Ctx) -> Option<Finding> {
 fn slow_multipart(c: &Ctx) -> Option<Finding> {
     let parts: Vec<&ReqRow> = c
         .reqs()
-        .filter(|q| q.api == crate::trace::Api::UploadPart && !q.is_error())
+        .filter(|q| q.api() == crate::trace::Api::UploadPart && !q.is_error())
         .collect();
     if parts.len() < 10 {
         return single_put(c);
@@ -1780,17 +1891,17 @@ fn slow_multipart(c: &Ctx) -> Option<Finding> {
     }
     let part_ops: std::collections::HashSet<u64> = parts
         .iter()
-        .filter(|q| q.op_id != 0)
-        .map(|q| q.op_id)
+        .filter(|q| q.op_id() != 0)
+        .map(|q| q.op_id())
         .collect();
     let writes: Vec<&crate::model::OpRow> = c
         .run
         .ops
         .iter()
         .filter(|o| {
-            o.t_us >= 0
-                && (o.verb.contains("multipart")
-                    || (o.verb.starts_with("write") && part_ops.contains(&o.op_id)))
+            o.t_us() >= 0
+                && (o.verb().contains("multipart")
+                    || (o.verb().starts_with("write") && part_ops.contains(&o.op_id())))
         })
         .collect();
     if writes.is_empty() {
@@ -1800,10 +1911,10 @@ fn slow_multipart(c: &Ctx) -> Option<Finding> {
     if per_op < 2.0 {
         return None;
     }
-    let up: f64 = parts.iter().map(|q| q.send_us as f64).sum();
+    let up: f64 = parts.iter().map(|q| q.send_us() as f64).sum();
     let total: f64 = parts
         .iter()
-        .map(|q| q.total_us as f64)
+        .map(|q| q.total_us() as f64)
         .sum::<f64>()
         .max(1.0);
     Some(Finding {
@@ -1822,7 +1933,7 @@ fn slow_multipart(c: &Ctx) -> Option<Finding> {
                 ("upload_ms_mean", up / parts.len() as f64 / 1000.0),
                 ("part_ms_mean", total / parts.len() as f64 / 1000.0),
             ]),
-            op_ids: slowest_ops(c.run, writes.iter().map(|o| o.op_id)),
+            op_ids: slowest_ops(c.run, writes.iter().map(|o| o.op_id())),
             windows: Vec::new(),
         },
         remedy: remedy("slow_multipart", None),
@@ -1843,9 +1954,9 @@ fn ops_with<'a>(c: &Ctx<'a>, api: crate::trace::Api) -> HashMap<u64, Vec<&'a Req
         .run
         .reqs
         .iter()
-        .filter(|q| q.t_us >= 0 && q.op_id != 0 && q.api == api)
+        .filter(|q| q.t_us() >= 0 && q.op_id() != 0 && q.api() == api)
     {
-        m.entry(q.op_id).or_default().push(q);
+        m.entry(q.op_id()).or_default().push(q);
     }
     m
 }
@@ -1857,12 +1968,12 @@ fn list_pages(c: &Ctx) -> Option<Finding> {
         .run
         .ops
         .iter()
-        .filter(|o| o.t_us >= 0 && o.ok && pages.contains_key(&o.op_id))
+        .filter(|o| o.t_us() >= 0 && o.ok() && pages.contains_key(&o.op_id()))
         .collect();
     if lists.len() < 10 {
         return None;
     }
-    let n: usize = lists.iter().map(|o| pages[&o.op_id].len()).sum();
+    let n: usize = lists.iter().map(|o| pages[&o.op_id()].len()).sum();
     let per_op = n as f64 / lists.len() as f64;
     if per_op < 2.0 {
         return None;
@@ -1878,7 +1989,7 @@ fn list_pages(c: &Ctx) -> Option<Finding> {
                 ("pages_per_list_mean", per_op),
                 ("list_limit_count", limit as f64),
             ]),
-            op_ids: slowest_ops(c.run, lists.iter().map(|o| o.op_id)),
+            op_ids: slowest_ops(c.run, lists.iter().map(|o| o.op_id())),
             windows: Vec::new(),
         },
         remedy: remedy("metadata_cost", Some("list")),
@@ -1896,7 +2007,10 @@ fn stat_before_read(c: &Ctx) -> Option<Finding> {
         .ops
         .iter()
         .filter(|o| {
-            o.t_us >= 0 && o.ok && heads.contains_key(&o.op_id) && gets.contains_key(&o.op_id)
+            o.t_us() >= 0
+                && o.ok()
+                && heads.contains_key(&o.op_id())
+                && gets.contains_key(&o.op_id())
         })
         .collect();
     if reads.len() < 20 {
@@ -1904,12 +2018,14 @@ fn stat_before_read(c: &Ctx) -> Option<Finding> {
     }
     let head_us: f64 = reads
         .iter()
-        .flat_map(|o| heads[&o.op_id].iter())
-        .map(|q| q.total_us as f64)
+        .flat_map(|o| heads[&o.op_id()].iter())
+        .map(|q| q.total_us() as f64)
         .sum();
+    // The operations' service time: an open loop's latency also counts how late each started
+    // (`breakdown.queue_us`), which shrank a 50 % share to 4.5 % (C5, 11.1).
     let op_us: f64 = reads
         .iter()
-        .map(|o| o.latency_us as f64)
+        .map(|o| o.latency_us().saturating_sub(o.breakdown().queue_us) as f64)
         .sum::<f64>()
         .max(1.0);
     let share = head_us / op_us;
@@ -1931,7 +2047,7 @@ fn stat_before_read(c: &Ctx) -> Option<Finding> {
                 ("stat_reads_count", reads.len() as f64),
                 ("stat_time_ratio", share),
             ]),
-            op_ids: slowest_ops(c.run, reads.iter().map(|o| o.op_id)),
+            op_ids: slowest_ops(c.run, reads.iter().map(|o| o.op_id())),
             windows: Vec::new(),
         },
         remedy: remedy("metadata_cost", Some("stat")),
@@ -2009,7 +2125,7 @@ fn cold_connections(c: &Ctx) -> Option<Finding> {
     let reqs = &c.run.reqs;
     let cold: Vec<&ReqRow> = reqs
         .iter()
-        .filter(|q| !q.reused && q.connect_us() > 0)
+        .filter(|q| !q.reused() && q.connect_us() > 0)
         .collect();
     if reqs.len() < 20 || cold.is_empty() {
         return None;
@@ -2017,13 +2133,13 @@ fn cold_connections(c: &Ctx) -> Option<Finding> {
     // Weighted by what each sampled row stands for (warmup rows are never sampled).
     let w = c.run.op_weights();
     let weight = |q: &ReqRow| {
-        if q.t_us < 0 {
+        if q.t_us() < 0 {
             1.0
         } else {
-            w.get(&q.op_id).copied().unwrap_or(1.0)
+            w.get(&q.op_id()).copied().unwrap_or(1.0)
         }
     };
-    let total: f64 = reqs.iter().map(|q| q.total_us as f64 * weight(q)).sum();
+    let total: f64 = reqs.iter().map(|q| q.total_us() as f64 * weight(q)).sum();
     let connect: f64 = cold.iter().map(|q| q.connect_us() as f64 * weight(q)).sum();
     let share = connect * 100.0 / total.max(1.0);
     let reuse = (reqs.len() - cold.len()) as f64 * 100.0 / reqs.len() as f64;
@@ -2048,7 +2164,11 @@ fn cold_connections(c: &Ctx) -> Option<Finding> {
             .collect();
         weighted_quantile_us_ms(&mut v, 0.5)
     };
-    let (dns, tcp, tls) = (p50(&|q| q.dns_us), p50(&|q| q.tcp_us), p50(&|q| q.tls_us));
+    let (dns, tcp, tls) = (
+        p50(&|q| q.dns_us()),
+        p50(&|q| q.tcp_us()),
+        p50(&|q| q.tls_us()),
+    );
     Some(Finding {
         code: "cold_connections".into(),
         severity: if share >= 10.0 {
@@ -2081,8 +2201,8 @@ fn cold_connections(c: &Ctx) -> Option<Finding> {
                 ("tcp_p50_ms", tcp),
                 ("tls_p50_ms", tls),
             ]),
-            op_ids: slowest_ops(c.run, cold.iter().map(|q| q.op_id)),
-            windows: windows_where(reqs, |q| !q.reused && q.connect_us() > 0),
+            op_ids: slowest_ops(c.run, cold.iter().map(|q| q.op_id())),
+            windows: windows_where(reqs, |q| !q.reused() && q.connect_us() > 0),
         },
         remedy: remedy("cold_connections", Some(variant)),
     })
@@ -2098,8 +2218,27 @@ fn backlog(r: &Report) -> Option<&crate::trace::OpenLoopStats> {
 }
 
 /// The client's CPU or its scheduler set the pace (A9, T7): its timing is not the service's.
+/// `report.self.client_saturated` already judges the lag against the run's requests (§2,
+/// 11.1: [`crate::engine::selfobs::saturated`]).
 fn client_busy(r: &Report) -> bool {
     client_busy_ratio(r) >= super::limits::CLIENT_BOUND_RATIO || r.self_stats.client_saturated
+}
+
+/// The client counts as saturated for its scheduling lag alone: the lag passed what the run's
+/// requests allow while the CPU had room. Something beside the run held its threads; the
+/// service's timing is still read, against the lag ([`survives_saturated_client`]), and the
+/// finding is a caveat under the others (U4, 11.1).
+fn lag_bound(r: &Report) -> bool {
+    r.self_stats.client_saturated
+        && client_busy_ratio(r) < super::limits::CLIENT_BOUND_RATIO
+        && r.self_stats
+            .sched_lag_p99_ms
+            .is_some_and(|l| l > crate::engine::selfobs::SATURATED_LAG_P99_MS)
+}
+
+/// The client's CPU set the pace: [`client_busy`] for more than its lag.
+fn cpu_bound(r: &Report) -> bool {
+    client_busy(r) && !lag_bound(r)
 }
 
 /// `client_bound`: the client's CPU or its scheduler set the pace (A9, T7), or an open-loop
@@ -2122,6 +2261,9 @@ fn client_bound(c: &Ctx, growth: Option<&TtfbGrowth>) -> Option<Finding> {
     if !busy && backlog.is_none() {
         return None;
     }
+    let lag_limit = crate::engine::selfobs::lag_limit_ms(
+        crate::engine::selfobs::median_request_ms(&c.run.reqs, &c.run.ops),
+    );
     let mut text = format!(
         "client CPU {:.0}% of its cores; scheduling lag p99 {}",
         cpu * 100.0,
@@ -2169,14 +2311,16 @@ fn client_bound(c: &Ctx, growth: Option<&TtfbGrowth>) -> Option<Finding> {
         ),
         // W4 (11.0): the scheduler lagged while the CPU had room. 10.1 said "the client
         // process set the pace" next to "CPU 8 %": something on the client held its threads
-        // (another process, a blocking call), and its timestamps include that wait.
+        // (another process, a blocking call), and its timestamps include that wait. It says
+        // what it measured, against what (§2, 11.1), and names no hardware (C8).
         (None, _) if cpu < super::limits::CLIENT_BOUND_RATIO => (
             format!(
-                "The client's runtime fell behind its own clock (scheduling lag p99 {}) while its CPU had room ({:.0} %): something on the client held its threads, so the latencies include the client's own wait.",
+                "The client's runtime fell behind its own clock (scheduling lag p99 {}, past the {} this run's requests allow) while its CPU had room ({:.0} %): something on the client's machine held its threads, so the latencies include the client's own wait.",
                 fmt_ms(lag),
+                fmt_ms(lag_limit),
                 cpu * 100.0
             ),
-            None,
+            Some("lag"),
         ),
         (None, _) => (
             "The client process, not the service, set the pace: its numbers understate the service."
@@ -2198,6 +2342,7 @@ fn client_bound(c: &Ctx, growth: Option<&TtfbGrowth>) -> Option<Finding> {
             values: values(&[
                 ("client_cpu_ratio", cpu),
                 ("sched_lag_p99_ms", lag),
+                ("sched_lag_limit_ms", lag_limit),
                 (
                     "missed_arrivals_count",
                     backlog.map_or(0.0, |ol| ol.missed as f64),
@@ -2209,66 +2354,96 @@ fn client_bound(c: &Ctx, growth: Option<&TtfbGrowth>) -> Option<Finding> {
     })
 }
 
-/// How many times the client's scheduling lag (p99) a latency finding's excess delay must be
-/// to survive a saturated client.
+/// What a finding rests on, beside a client whose scheduling lag (p99) could add to the
+/// timing it reads.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Basis {
+    /// Counts and rejections — failures, throttled responses, pages per listing, reused
+    /// connections, re-read bytes, a share of time two inflated times keep alike: a busy
+    /// client cannot make them.
+    Count,
+    /// A typical request's time (a mean or a median, ms): the lag adds at most its p99 to it.
+    Typical(f64),
+    /// One request's extreme beyond its peers (ms): the lag's own tail, past its p99, could
+    /// add as much.
+    Tail(f64),
+}
+
+/// How many times the lag (p99) a [`Basis::Typical`] time must be to stand.
+const TYPICAL_LAG_FACTOR: f64 = 2.0;
+/// How many times the lag (p99) a [`Basis::Tail`] excess must be to stand.
 const LAG_DWARF_FACTOR: f64 = 10.0;
 
-/// The delay a timing finding attributes to the service: what a saturated client's scheduling
-/// lag would have to explain. `None` for other findings.
-fn excess_latency_ms(f: &Finding) -> Option<f64> {
+/// What finding `f` rests on ([`Basis`]). A timing finding with a value missing has nothing to
+/// stand on; a code this does not know is timing too.
+fn basis(f: &Finding) -> Basis {
     let v = |k: &str| f.evidence.values.get(k).copied();
+    let or0 = |x: Option<f64>| Basis::Typical(x.unwrap_or(0.0));
     match f.code.as_str() {
-        "tail_stragglers" => Some(v("straggler_ttfb_ms")? - v("typical_ttfb_ms")?),
-        "hung_requests" => Some(v("slowest_request_ms")? - v("median_request_ms")?),
-        // Streams that share a cap spend their time moving bytes: a scheduling lag far below
-        // one transfer's time cannot have made it (macOS CI: a lag of 5.06 ms, just over the
-        // saturation threshold, dropped the cap of transfers that take a quarter second).
-        "bandwidth_cap" => v("typical_transfer_ms"),
-        // Parts one after another spend their time on the request: a lag far below one part's
-        // request cannot have made it (macOS CI: a lag of 5.35 ms at 15 % CPU dropped parts
-        // that take a quarter second). Not the send time alone: it ends when the socket
-        // buffers take the body, and a slow reader shows the rest of the upload as the wait
-        // for the response (`lab://uplink`: 34–51 ms of send in a 250 ms part, dropped at a
-        // lag of 5.32 ms).
-        "slow_multipart" => v("part_ms_mean"),
-        _ => None,
+        "errors" | "throttling" | "rate_limit" | "key_limit" | "repeated_reads"
+        | "metadata_cost" | "client_bound" | "invalid_run" => Basis::Count,
+        // A pool that reused few connections is a count; a share of time spent dialing, when
+        // most were reused, is the dials' time.
+        "cold_connections" if v("reuse_ratio").is_some_and(|r| r < REUSE_FLOOR_RATIO) => {
+            Basis::Count
+        }
+        "cold_connections" => or0(["dns_p50_ms", "tcp_p50_ms", "tls_p50_ms"]
+            .iter()
+            .map(|k| v(k))
+            .sum::<Option<f64>>()),
+        // Operations that failed with a timeout are failures (C4, 11.1).
+        "hung_requests" if v("timeouts_count").is_some_and(|n| n > 0.0) => Basis::Count,
+        "hung_requests" => Basis::Tail(
+            v("slowest_request_ms")
+                .zip(v("median_request_ms"))
+                .map_or(0.0, |(s, m)| s - m),
+        ),
+        "tail_stragglers" => Basis::Tail(
+            v("straggler_ttfb_ms")
+                .zip(v("typical_ttfb_ms"))
+                .map_or(0.0, |(s, t)| s - t),
+        ),
+        // Streams that share a cap spend their time moving bytes (macOS CI: a lag of 5.06 ms
+        // dropped the cap of transfers that take a quarter second).
+        "bandwidth_cap" => or0(v("typical_transfer_ms")),
+        // A part's (or a single PUT's) request, not its send: the send ends when the socket
+        // buffers take the body, and a slow reader shows the rest as the wait for the
+        // response (`lab://uplink`: 34–51 ms of send in a 250 ms part; C2, 11.1: a 2 s PUT
+        // had no value at all, and was dropped at a lag of 6 ms).
+        "slow_multipart" => or0(v("part_ms_mean").or(v("put_ms_mean"))),
+        // Ranges: the round trip each pays (macOS CI: a lag of 5.38 ms dropped first bytes of
+        // ~20 ms); a large read: its body at one stream's rate.
+        "small_ranges" => or0(v("mean_ttfb_ms").or_else(|| {
+            v("mean_request_bytes")
+                .zip(v("stream_bytes_per_s").filter(|r| *r > 0.0))
+                .map(|(b, r)| b / r * 1000.0)
+        })),
+        _ => Basis::Typical(0.0),
+    }
+}
+
+/// The delay a timing finding attributes to the service: what a saturated client's scheduling
+/// lag would have to explain. `None` for a finding that counts.
+#[cfg(test)]
+fn excess_latency_ms(f: &Finding) -> Option<f64> {
+    match basis(f) {
+        Basis::Count => None,
+        Basis::Typical(ms) | Basis::Tail(ms) => Some(ms),
     }
 }
 
 /// Whether finding `f` stands beside a saturated client whose scheduling lag (p99) is
-/// `lag_ms`: rejections and failures do not read timing; a timing finding stands when the
-/// delay it reports dwarfs the lag. `small_ranges` needs only that the first byte take half of
-/// each range request's time: a lag below half the mean time to first byte cannot have made it
-/// (macOS CI: a lag of 5.38 ms at 9 % CPU dropped ranges whose first byte took ~20 ms).
-/// Findings that count stand: a pool that reused few connections, reads a cache would answer.
+/// `lag_ms` — one rule (§2, 11.1; 11.0 had grown an exception per CI failure): a count
+/// stands; a timing finding stands when the delay it reports dwarfs what the lag can add:
+/// [`TYPICAL_LAG_FACTOR`] times for a typical request, [`LAG_DWARF_FACTOR`] times for one
+/// request's extreme (a 300 ms straggler is not a 7 ms poll delay).
 fn survives_saturated_client(f: &Finding, lag_ms: f64) -> bool {
-    if matches!(
-        f.code.as_str(),
-        "errors" | "throttling" | "rate_limit" | "key_limit"
-    ) {
-        return true;
+    let lag = lag_ms.max(1.0);
+    match basis(f) {
+        Basis::Count => true,
+        Basis::Typical(ms) => ms > TYPICAL_LAG_FACTOR * lag,
+        Basis::Tail(ms) => ms > LAG_DWARF_FACTOR * lag,
     }
-    match f.code.as_str() {
-        // Counts, which a busy client cannot inflate: the share of requests that opened a
-        // connection, the reads a cache would have answered.
-        "cold_connections" => {
-            return f
-                .evidence
-                .values
-                .get("reuse_ratio")
-                .is_some_and(|r| *r < REUSE_FLOOR_RATIO);
-        }
-        "repeated_reads" => return true,
-        _ => {}
-    }
-    if f.code == "small_ranges" {
-        return f
-            .evidence
-            .values
-            .get("mean_ttfb_ms")
-            .is_some_and(|ttfb| *ttfb > 2.0 * lag_ms.max(1.0));
-    }
-    excess_latency_ms(f).is_some_and(|ms| ms > LAG_DWARF_FACTOR * lag_ms.max(1.0))
 }
 
 /// All findings of a run, one per code, most severe first, with each remedy's next command.
@@ -2284,12 +2459,14 @@ pub(crate) fn derive(run: &Run) -> Vec<Finding> {
     out.extend(errors(&c, random));
     out.extend(thr);
     // The queueing form of `throttling` reads the requests' timing alone: only when nothing
-    // was rejected (one finding per code), and never on a run whose timing is the client's.
-    let queue = (!client_busy(r) && !out.iter().any(|f| f.code == "throttling"))
+    // was rejected (one finding per code), and never on a run whose CPU set the pace. A lag
+    // alone does not switch it off (U5, 11.1): the wait is judged against it in [`queueing`].
+    let queue = (!cpu_bound(r) && !out.iter().any(|f| f.code == "throttling"))
         .then(|| queueing(&c))
         .flatten();
-    // A service that queues is the bound, not the workers an open loop fell behind.
-    let client = if queue.is_some() {
+    // A service that queues is the bound, not the workers an open loop fell behind; a lag
+    // stays a caveat on its timing.
+    let client = if queue.is_some() && !lag_bound(r) {
         None
     } else {
         let window = (0, (r.run.window_s * 1e6).ceil() as i64);
@@ -2309,17 +2486,26 @@ pub(crate) fn derive(run: &Run) -> Vec<Finding> {
     out.extend(metadata_cost(&c));
     out.extend(cold_connections(&c));
     out.extend(repeated_reads(&c));
-    // A saturated client makes latency findings unreliable (T7): it leads, and the findings
-    // that read the server's timing are dropped — unless the delay they report dwarfs what the
-    // client's own scheduling lag can add (a 300 ms straggler is not a 7 ms poll delay).
-    if let Some(cb) = client {
-        let lag_ms = r.self_stats.sched_lag_p99_ms.unwrap_or(0.0);
-        out.retain(|f| survives_saturated_client(f, lag_ms));
-        out.insert(0, cb);
+    // A saturated client makes latency findings unreliable (T7): the findings that read the
+    // server's timing are dropped unless the delay they report dwarfs what the client's own
+    // scheduling lag can add ([`survives_saturated_client`]). An open loop that only fell
+    // behind its workers, with the client idle, filters nothing (C1, 11.1: `lab://listing
+    // --rate 100` lost `metadata_cost`). A lag alone is a caveat under what else was found.
+    if let Some(mut cb) = client {
+        if client_busy(r) {
+            let lag_ms = r.self_stats.sched_lag_p99_ms.unwrap_or(0.0);
+            out.retain(|f| survives_saturated_client(f, lag_ms));
+        }
+        if lag_bound(r) && !out.is_empty() {
+            cb.severity = Severity::Info;
+        }
+        out.push(cb);
     }
     rank(&mut out);
+    // `client_bound` has nothing to prove and its numbers are on the page that shows it: no
+    // `next` that loops back to it (U8, 11.1); its remedy says what to do.
     for f in &mut out {
-        f.remedy.next = Some(next_command(&r.run.id, f));
+        f.remedy.next = (f.code != "client_bound").then(|| next_command(&r.run.id, f));
     }
     let (kept, _) = validity(r, out);
     kept
@@ -3598,12 +3784,12 @@ pub(crate) mod tests {
             .find(|x| x.code == "bandwidth_cap")
             .expect("the capped link is found");
         let transfer_ms = cap.evidence.values["typical_transfer_ms"];
-        assert!(transfer_ms > LAG_DWARF_FACTOR * 5.06, "{transfer_ms}");
+        assert!(transfer_ms > TYPICAL_LAG_FACTOR * 5.06, "{transfer_ms}");
         run.report.self_stats.client_saturated = true;
         run.report.self_stats.sched_lag_p99_ms = Some(5.06);
         let f = derive(&run);
-        assert_eq!(f[0].code, "client_bound", "{f:#?}");
-        assert!(f.iter().any(|x| x.code == "bandwidth_cap"), "{f:#?}");
+        // A lag with the CPU idle is a caveat under it (U4, 11.1).
+        assert_eq!(codes(&f), ["bandwidth_cap", "client_bound"], "{f:#?}");
         run.report.self_stats.sched_lag_p99_ms = Some(transfer_ms);
         let f = derive(&run);
         assert!(!f.iter().any(|x| x.code == "bandwidth_cap"), "{f:#?}");
@@ -3681,8 +3867,8 @@ pub(crate) mod tests {
         run.report.self_stats.client_saturated = true;
         run.report.self_stats.sched_lag_p99_ms = Some(5.35);
         let f = derive(&run);
-        assert_eq!(f[0].code, "client_bound", "{f:#?}");
-        assert!(f.iter().any(|x| x.code == "slow_multipart"), "{f:#?}");
+        // A lag with the CPU idle is a caveat under it (U4, 11.1).
+        assert_eq!(codes(&f), ["slow_multipart", "client_bound"], "{f:#?}");
         // A lag of the same order as a part's upload could have made it: it goes.
         run.report.self_stats.sched_lag_p99_ms = Some(upload_ms);
         assert!(!derive(&run).iter().any(|x| x.code == "slow_multipart"));
@@ -3700,8 +3886,8 @@ pub(crate) mod tests {
         run.report.self_stats.client_saturated = true;
         run.report.self_stats.sched_lag_p99_ms = Some(excess / (LAG_DWARF_FACTOR * 2.0));
         let f = derive(&run);
-        assert_eq!(f[0].code, "client_bound", "{f:#?}");
-        assert!(f.iter().any(|x| x.code == "tail_stragglers"), "{f:#?}");
+        // A lag with the CPU idle is a caveat under it (U4, 11.1).
+        assert_eq!(codes(&f), ["tail_stragglers", "client_bound"], "{f:#?}");
         // A lag of the same order could: they go.
         run.report.self_stats.sched_lag_p99_ms = Some(excess);
         assert!(!derive(&run).iter().any(|x| x.code == "tail_stragglers"));
@@ -4046,5 +4232,314 @@ pub(crate) mod tests {
                 assert!(!k.ends_with("_count") || v.fract() == 0.0, "{k}={v}");
             }
         }
+    }
+
+    /// `base()` without its stragglers: a run with nothing to find.
+    fn quiet() -> Run {
+        let mut run = base();
+        for q in &mut run.reqs {
+            if q.total_us > 100_000 {
+                (q.total_us, q.ttfb_us) = (10_000, 9_990);
+            }
+        }
+        for o in &mut run.ops {
+            o.latency_us = o.latency_us.min(10_000);
+            o.breakdown.backend_us = o.latency_us;
+        }
+        run
+    }
+
+    /// Each operation of `run` sends a HEAD of `head_us` before its GET (`metadata_cost`'s stat
+    /// form).
+    fn with_heads(mut run: Run, head_us: u64) -> Run {
+        let heads: Vec<ReqRow> = run
+            .reqs
+            .iter()
+            .map(|g| {
+                let mut h = crate::analysis::outliers::test_req(g.t_us, head_us);
+                h.op_id = g.op_id;
+                h.api = crate::trace::Api::HeadObject;
+                h.method = std::borrow::Cow::Borrowed("HEAD");
+                h.bytes_down = 0;
+                h
+            })
+            .collect();
+        run.reqs.extend(heads);
+        for o in &mut run.ops {
+            o.latency_us += head_us;
+            o.requests = 2;
+        }
+        run
+    }
+
+    /// C1 (11.1): `lab://listing --rate 100` lost `metadata_cost` to an open loop that fell
+    /// behind an idle client: a backlog is not a busy client, and filters nothing. Beside a
+    /// lagging scheduler the count still stands, and leads.
+    #[test]
+    fn an_open_loop_behind_an_idle_client_keeps_counted_findings() {
+        let mut run = with_heads(quiet(), 5_000);
+        assert_eq!(codes(&derive(&run)), ["metadata_cost"]);
+        run.report.self_stats.cpu_ratio = Some(0.05);
+        run.report.self_stats.sched_lag_p99_ms = Some(0.2);
+        run.report.open_loop = Some(crate::trace::OpenLoopStats {
+            target_rate: 1000.0,
+            achieved_rate: 400.0,
+            missed: 1800,
+            censored_count: 1800,
+            intended_count: 3000,
+            ..Default::default()
+        });
+        let f = derive(&run);
+        let c = codes(&f);
+        assert!(
+            c.contains(&"metadata_cost") && c.contains(&"client_bound"),
+            "{f:#?}"
+        );
+        // A lagging scheduler with the CPU idle: the count stands, and the lag is a caveat.
+        run.report.open_loop = None;
+        run.report.self_stats.client_saturated = true;
+        run.report.self_stats.sched_lag_p99_ms = Some(6.0);
+        assert_eq!(codes(&derive(&run)), ["metadata_cost", "client_bound"]);
+    }
+
+    fn codes(f: &[Finding]) -> Vec<&str> {
+        f.iter().map(|x| x.code.as_str()).collect()
+    }
+
+    /// U4, C8, U8 (11.1): a scheduler that lagged while the CPU had room is a caveat under
+    /// the findings, not their lead; it says what it measured, names no hardware, and its
+    /// `next` does not point at the page that shows it.
+    #[test]
+    fn a_lagging_scheduler_is_a_caveat_under_the_lead() {
+        let mut run = base();
+        run.report.self_stats.client_saturated = true;
+        run.report.self_stats.sched_lag_p99_ms = Some(5.8);
+        run.report.self_stats.cpu_ratio = Some(0.08);
+        let f = derive(&run);
+        assert_eq!(codes(&f), ["tail_stragglers", "client_bound"], "{f:#?}");
+        let c = &f[1];
+        assert_eq!(c.severity, Severity::Info, "{c:#?}");
+        assert!(c.cause.contains("scheduling lag p99 5.80ms"), "{}", c.cause);
+        assert!(!c.remedy.text.contains("cores"), "{}", c.remedy.text);
+        assert!(
+            c.remedy.text.contains("quieter machine"),
+            "{}",
+            c.remedy.text
+        );
+        assert_eq!(c.remedy.next, None);
+        assert_eq!(c.evidence.values["sched_lag_limit_ms"], 5.0);
+        // Alone, it is what the run found: a warning, still with no next.
+        let mut run = quiet();
+        run.report.self_stats.client_saturated = true;
+        run.report.self_stats.sched_lag_p99_ms = Some(5.8);
+        run.report.self_stats.cpu_ratio = Some(0.08);
+        let f = derive(&run);
+        assert_eq!(codes(&f), ["client_bound"], "{f:#?}");
+        assert_eq!(f[0].severity, Severity::Warning);
+        assert_eq!(f[0].remedy.next, None);
+        // A busy CPU still leads, and its remedy is the client's work.
+        run.report.self_stats.cpu_ratio = Some(0.95);
+        let f = derive(&run);
+        assert!(f[0].remedy.text.contains("per-operation work"), "{f:#?}");
+        assert_eq!(f[0].remedy.next, None);
+    }
+
+    /// U5 (11.1): a scheduler that lagged with the CPU idle does not switch the queueing form
+    /// off; the wait is judged against the lag, as on any run.
+    #[test]
+    fn a_lagging_scheduler_leaves_a_queue_that_dwarfs_it() {
+        let (reqs, ops) = crate::analysis::limits::tests::queueing_bursts(|b| 2 + b % 14);
+        let mut run = with_capacity(base(), reqs, ops);
+        run.report.self_stats.client_saturated = true;
+        run.report.self_stats.cpu_ratio = Some(0.08);
+        run.report.self_stats.sched_lag_p99_ms = Some(5.04);
+        let f = derive(&run);
+        assert!(f.iter().any(|x| x.code == "throttling"), "{f:#?}");
+        assert_ne!(f[0].code, "client_bound", "{f:#?}");
+    }
+
+    /// C2 (11.1): the single-PUT form of `slow_multipart` carries its request time, so a lag
+    /// far below it does not drop it; C3: uploads that move at their usual rate are not hung.
+    #[test]
+    fn large_single_puts_are_slow_writes_not_hung_and_survive_a_lag() {
+        let mut run = quiet();
+        for i in 0..20u64 {
+            let t = i as i64 * 200_000;
+            let mut q = crate::analysis::outliers::test_req(t, 2_010_000);
+            q.op_id = 2000 + i;
+            q.api = crate::trace::Api::PutObject;
+            q.method = std::borrow::Cow::Borrowed("PUT");
+            (q.send_us, q.ttfb_us, q.bytes_up, q.bytes_down) = (2_000_000, 10_000, 32 << 20, 0);
+            run.reqs.push(q);
+            let mut o = crate::analysis::simulate::tests::op(2000 + i, t, 2_010_000);
+            o.verb = std::borrow::Cow::Borrowed("write");
+            run.ops.push(o);
+        }
+        let f = derive(&run);
+        assert_eq!(codes(&f), ["slow_multipart"], "{f:#?}");
+        assert_eq!(f[0].evidence.values["put_ms_mean"], 2010.0);
+        assert_eq!(excess_latency_ms(&f[0]), Some(2010.0));
+        run.report.self_stats.client_saturated = true;
+        run.report.self_stats.sched_lag_p99_ms = Some(6.0);
+        let f = derive(&run);
+        assert!(f.iter().any(|x| x.code == "slow_multipart"), "{f:#?}");
+        // One upload that stalls mid-body is hung.
+        let q = run.reqs.last_mut().unwrap();
+        (q.send_us, q.total_us, q.bytes_up) = (40_000_000, 40_010_000, 1 << 20);
+        run.report.self_stats.client_saturated = false;
+        let f = derive(&run);
+        let h = f.iter().find(|x| x.code == "hung_requests").expect("hung");
+        assert_eq!(h.evidence.values["hung_requests_count"], 1.0);
+    }
+
+    /// C4 (11.1): `hung_requests` raised by timeouts alone says so, not "0 requests took …",
+    /// and stands beside a saturated client: it rests on failures.
+    #[test]
+    fn hung_requests_by_timeouts_alone_say_so_and_stand() {
+        let mut run = quiet();
+        run.report
+            .resilience
+            .error_classes
+            .insert("timeout".into(), 8);
+        let f = derive(&run);
+        let h = f.iter().find(|x| x.code == "hung_requests").expect("hung");
+        assert!(
+            h.cause.starts_with("8 operations failed with a timeout"),
+            "{}",
+            h.cause
+        );
+        assert!(
+            !h.evidence.text.contains("0 requests"),
+            "{}",
+            h.evidence.text
+        );
+        assert!(!h.evidence.text.contains("0.00ms"), "{}", h.evidence.text);
+        assert!(!h.evidence.values.contains_key("slowest_request_ms"));
+        run.report.self_stats.client_saturated = true;
+        run.report.self_stats.sched_lag_p99_ms = Some(6.0);
+        assert!(derive(&run).iter().any(|x| x.code == "hung_requests"));
+    }
+
+    /// C5 (11.1): a HEAD's share is of the operation's service time, not of the time it
+    /// waited in an open loop's queue (a 50 % share read as 4.5 %).
+    #[test]
+    fn the_stat_share_leaves_out_open_loop_queue_time() {
+        let mut run = with_heads(quiet(), 9_000);
+        for o in &mut run.ops {
+            o.latency_us += 100_000;
+            o.breakdown.queue_us = 100_000;
+        }
+        run.report.open_loop = Some(crate::trace::OpenLoopStats {
+            target_rate: 200.0,
+            achieved_rate: 200.0,
+            intended_count: 1000,
+            ..Default::default()
+        });
+        let f = derive(&run);
+        let m = f.iter().find(|x| x.code == "metadata_cost").expect("stat");
+        assert!(m.evidence.values["stat_time_ratio"] > 0.4, "{m:#?}");
+    }
+
+    /// One rule beside a saturated client (11.1): counts stand, a typical request's time must
+    /// be twice the lag, one request's extreme ten times; the per-code exceptions are gone.
+    #[test]
+    fn findings_beside_a_saturated_client_follow_one_rule() {
+        let f = |code: &str, vals: &[(&str, f64)]| Finding {
+            code: code.into(),
+            evidence: Evidence {
+                values: values(vals),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let lag = 6.0;
+        for code in [
+            "errors",
+            "throttling",
+            "rate_limit",
+            "key_limit",
+            "repeated_reads",
+            "metadata_cost",
+        ] {
+            assert!(survives_saturated_client(&f(code, &[]), lag), "{code}");
+        }
+        let hung = |slowest: f64, timeouts: f64| {
+            f(
+                "hung_requests",
+                &[
+                    ("slowest_request_ms", slowest),
+                    ("median_request_ms", 10.0),
+                    ("timeouts_count", timeouts),
+                ],
+            )
+        };
+        assert!(survives_saturated_client(&hung(0.0, 8.0), lag));
+        assert!(survives_saturated_client(&hung(2010.0, 0.0), lag));
+        assert!(!survives_saturated_client(&hung(60.0, 0.0), lag));
+        let ranges = |ttfb: f64| f("small_ranges", &[("mean_ttfb_ms", ttfb)]);
+        assert!(survives_saturated_client(&ranges(13.0), lag));
+        assert!(!survives_saturated_client(&ranges(11.0), lag));
+        let put = f("slow_multipart", &[("put_ms_mean", 2010.0)]);
+        assert!(survives_saturated_client(&put, lag));
+        // A large read's body at its stream's rate: 1 MiB at 8 MiB/s is 125 ms.
+        let split = f(
+            "small_ranges",
+            &[
+                ("mean_request_bytes", (1u64 << 20) as f64),
+                ("stream_bytes_per_s", 8.0 * (1u64 << 20) as f64),
+            ],
+        );
+        assert_eq!(excess_latency_ms(&split), Some(125.0));
+        // A connection's setup, when the pool reused most of them, is a typical time.
+        let setup = f(
+            "cold_connections",
+            &[
+                ("reuse_ratio", 0.95),
+                ("dns_p50_ms", 1.0),
+                ("tcp_p50_ms", 10.0),
+                ("tls_p50_ms", 20.0),
+            ],
+        );
+        assert!(survives_saturated_client(&setup, lag));
+        assert!(!survives_saturated_client(&setup, 20.0));
+    }
+
+    /// C9 (11.1): a capped downlink's evidence prints the fitted cap, not the run's logical
+    /// read + write rate.
+    #[test]
+    fn a_capped_downlink_prints_the_fitted_rate() {
+        let (reqs, ops) = crate::analysis::limits::tests::capped_link(false);
+        let mut run = with_capacity(base(), reqs, ops);
+        run.report.summary.mib_per_s = 99.0;
+        let cap = derive(&run)
+            .into_iter()
+            .find(|x| x.code == "bandwidth_cap")
+            .expect("the capped link is found");
+        let fitted = cap.evidence.values["fitted_bytes_per_s"] / (1024.0 * 1024.0);
+        assert!((7.0..9.0).contains(&fitted), "{fitted}");
+        assert!(
+            cap.evidence
+                .text
+                .ends_with(&format!("flat at {fitted:.1} MiB/s")),
+            "{}",
+            cap.evidence.text
+        );
+    }
+
+    /// C10 (11.1): ranges fetched one after another are fetched concurrently; nothing is
+    /// split.
+    #[test]
+    fn sequential_ranges_say_fetch_them_concurrently() {
+        let r = remedy("small_ranges", Some("sequential"));
+        assert_eq!(r.path.as_deref(), Some("read.concurrent"));
+        assert!(r.with.is_empty(), "{r:#?}");
+        assert!(!r.text.contains("split"), "{}", r.text);
+        assert!(r.text.contains("concurrently"), "{}", r.text);
+        let split = remedy("small_ranges", Some("concurrent"));
+        assert!(
+            split.text.contains("split each large read"),
+            "{}",
+            split.text
+        );
     }
 }

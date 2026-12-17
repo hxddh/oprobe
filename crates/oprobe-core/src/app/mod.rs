@@ -644,6 +644,7 @@ impl App {
             )
             .await?;
             o.verified = runs::verification(self, &o.report);
+            o.settle();
             // The verifying run is stored on the case of the run it verifies (10.0 P4).
             if let Some(v) = &o.verified
                 && let Err(e) = case::verified(self, &o.run_id, v)

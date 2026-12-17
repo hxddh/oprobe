@@ -7,7 +7,9 @@
 //! or an alert is open, the app's own actions wait.
 
 use nsh_core::desktop::{MenuRole, WindowMode};
-use nsh_core::element::desktop::{MenuItem, popup_menu, popup_menu_at, set_application_menu};
+use nsh_core::element::desktop::{
+    MenuItem, popup_menu, popup_menu_at, set_application_menu, set_dock_menu,
+};
 use nsh_core::element::os;
 use nsh_core::geometry::{Point, Points};
 use nsh_core::keymap::When;
@@ -426,7 +428,26 @@ pub fn install(s: Store) {
     effect(move || {
         let shown = shown.get();
         set_application_menu(untracked(|| application(s, shown)));
+        if mac() {
+            set_dock_menu(dock(s, shown));
+        }
     });
+}
+
+/// The Dock icon's menu on macOS (nsh 0.10): New Run… and, while a run or a prove goes, Stop,
+/// as the Run menu's items do. The system adds the windows and Quit.
+fn dock(s: Store, shown: Shown) -> Vec<MenuItem> {
+    vec![
+        MenuItem::new(tr("menu.new_run"))
+            .disabled(shown.modal)
+            .on_select(move || s.dialog.set(Some(Dialog::NewRun))),
+        MenuItem::new(tr("menu.stop"))
+            .disabled(!shown.running && !shown.proving)
+            .on_select(move || {
+                s.stop_run();
+                s.stop_prove();
+            }),
+    ]
 }
 
 /// The primary menu of Windows and Linux (and the terminal's F10): flat, in sections, as

@@ -19,12 +19,12 @@ pub(crate) struct FineHeatmap {
 }
 
 pub(crate) fn fine_heatmap(ops: &[OpRow], window_s: f64, max_columns: usize) -> FineHeatmap {
-    let measured = || ops.iter().filter(|o| o.t_us >= 0);
+    let measured = || ops.iter().filter(|o| o.t_us() >= 0);
     if measured().next().is_none() {
         return FineHeatmap::default();
     }
-    let min_ms = measured().map(|o| o.latency_us).min().unwrap_or(0) as f64 / 1000.0;
-    let max_ms = measured().map(|o| o.latency_us).max().unwrap_or(0) as f64 / 1000.0;
+    let min_ms = measured().map(|o| o.latency_us()).min().unwrap_or(0) as f64 / 1000.0;
+    let max_ms = measured().map(|o| o.latency_us()).max().unwrap_or(0) as f64 / 1000.0;
     // The first row starts at the largest step at or below the fastest operation (rows below
     // it would be empty), then every step up to the slowest.
     let mut bounds = vec![0.0];
@@ -55,8 +55,8 @@ pub(crate) fn fine_heatmap(ops: &[OpRow], window_s: f64, max_columns: usize) -> 
     let n_t = ((window / width).ceil() as usize).max(1);
     let mut counts = vec![vec![0u64; bounds.len()]; n_t];
     for o in measured() {
-        let t = ((o.t_us as f64 / 1e6) / width) as usize;
-        let ms = o.latency_us as f64 / 1000.0;
+        let t = ((o.t_us() as f64 / 1e6) / width) as usize;
+        let ms = o.latency_us() as f64 / 1000.0;
         let l = bounds.partition_point(|b| *b <= ms).saturating_sub(1);
         counts[t.min(n_t - 1)][l] += 1;
     }

@@ -563,7 +563,7 @@ static EN: &[(&str, &str)] = &[
     ),
     (
         "meaning.client_bound",
-        "The load generator is saturated: its numbers understate the service.",
+        "The load generator's CPU or scheduler set the pace, or an open loop fell behind: its numbers understate the service.",
     ),
     (
         "meaning.errors",
@@ -749,7 +749,7 @@ static EN: &[(&str, &str)] = &[
     ("case.label", "Case: {}"),
     (
         "case.found_line",
-        "A finding names an operator remedy: prove it on the Operator page.",
+        "{} names an operator remedy: prove it on the Operator page.",
     ),
     (
         "case.proved_line",
@@ -1060,7 +1060,7 @@ static EN: &[(&str, &str)] = &[
     ),
     (
         "operator.proves_top",
-        "Proves the top finding's remedy, sized from this run.",
+        "Proves the remedy of the first finding that has one, sized from this run.",
     ),
     // Brush, drill-down and honest charts (6.3 B5–B7, A4)
     ("plot.attempted", "attempted"),
@@ -1572,7 +1572,7 @@ static ZH: &[(&str, &str)] = &[
     ),
     (
         "meaning.client_bound",
-        "压测端的 CPU 或调度已饱和，或开环调度落后：延迟和吞吐低估了服务，延迟类发现被丢弃。",
+        "压测端的 CPU 已饱和、其调度滞后超过本次请求中位数的十分之一，或开环调度落后：延迟和吞吐低估了服务。只读计时的发现须远超滞后才保留，计数类发现始终保留；CPU 空闲时的调度滞后只作为其他发现下方的提醒。",
     ),
     (
         "meaning.errors",
@@ -1738,7 +1738,7 @@ static ZH: &[(&str, &str)] = &[
     ("case.label", "案例：{}"),
     (
         "case.found_line",
-        "发现项给出了一个Operator补救：在Operator 页证明它。",
+        "发现项「{}」给出了一个 Operator 改法：在 Operator 页证明它。",
     ),
     ("case.proved_line", "已证明：保存这项改动，然后验证它。"),
     ("case.not_holding_line", "改动未成立：没有证明出收益。"),
@@ -1978,7 +1978,7 @@ static ZH: &[(&str, &str)] = &[
     ),
     (
         "operator.proves_top",
-        "证明首要发现的改法，取值按这次运行确定。",
+        "证明第一个有改法的发现的改法，取值按这次运行确定。",
     ),
     // 刷选、下钻与如实的图表（6.3 B5–B7、A4）
     ("plot.attempted", "尝试"),

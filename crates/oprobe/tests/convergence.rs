@@ -960,27 +960,36 @@ fn a_clean_lab_gets_no_invented_limit() {
 /// its fault only when the load varies (`a_service_that_queues_is_found_when_the_load_varies`);
 /// `uplink`'s `slow_multipart` needs a 4 s window to outweigh `client_bound` on a loaded runner
 /// (the `slow_multipart` tests run it so); `clean` has none.
-#[test]
-fn every_labs_default_workload_shows_its_fault() {
-    let env = Env::new();
-    for (lab, code) in [
-        ("demo", "tail_stragglers"),
-        ("throttle", "throttling"),
-        ("stragglers", "tail_stragglers"),
-        ("lossy", "small_ranges"),
-        ("flaky", "errors"),
-        ("parquet", "small_ranges"),
-        ("ratelimit", "rate_limit"),
-        ("hotkey", "key_limit"),
-        ("bandwidth", "bandwidth_cap"),
-        ("timevarying", "rate_limit"),
-        ("noisy", "errors"),
-        ("hang", "hung_requests"),
-        ("dial", "cold_connections"),
-        ("churn", "cold_connections"),
-        ("listing", "metadata_cost"),
-    ] {
-        env.run_finding(&[&format!("lab://{lab}")], code);
+///
+/// One test per lab (`default_workload_shows_its_fault::NAME`; 11.1): a failure names its lab,
+/// CI's lab shards can balance them, and one lab's marginal run no longer hides behind the
+/// others in a 150 s test.
+mod default_workload_shows_its_fault {
+    macro_rules! labs {
+        ($($lab:ident => $code:literal),* $(,)?) => {$(
+            #[test]
+            fn $lab() {
+                super::Env::new().run_finding(&[concat!("lab://", stringify!($lab))], $code);
+            }
+        )*};
+    }
+
+    labs! {
+        demo => "tail_stragglers",
+        throttle => "throttling",
+        stragglers => "tail_stragglers",
+        lossy => "small_ranges",
+        flaky => "errors",
+        parquet => "small_ranges",
+        ratelimit => "rate_limit",
+        hotkey => "key_limit",
+        bandwidth => "bandwidth_cap",
+        timevarying => "rate_limit",
+        noisy => "errors",
+        hang => "hung_requests",
+        dial => "cold_connections",
+        churn => "cold_connections",
+        listing => "metadata_cost",
     }
 }
 
@@ -1009,8 +1018,8 @@ fn refused(env: &Env, id: &str, code: &str) -> Value {
 /// `prove` refuses it.
 ///
 /// The finding reads the requests' timing alone, so it is not made of a run whose client
-/// was itself saturated (a machine too loaded to schedule within 5 ms): such a run says
-/// `client_bound`, and this test accepts exactly that.
+/// was itself saturated (a CPU at its limit, or a scheduler that lagged by more than a tenth
+/// of the requests): such a run says `client_bound`, and this test accepts exactly that.
 #[test]
 fn a_service_that_queues_is_found_when_the_load_varies() {
     let env = Env::new();
@@ -1029,12 +1038,7 @@ fn a_service_that_queues_is_found_when_the_load_varies() {
         assert!(finding(r, code).is_none(), "invented `{code}`");
     }
     if r["self"]["client_saturated"] == true {
-        assert_eq!(
-            r["findings"][0]["code"], "client_bound",
-            "{:#}",
-            r["findings"]
-        );
-        assert!(finding(r, "throttling").is_none(), "{:#}", r["findings"]);
+        assert!(finding(r, "client_bound").is_some(), "{:#}", r["findings"]);
         return;
     }
     let f = finding(r, "throttling").unwrap_or_else(|| {
@@ -1105,9 +1109,10 @@ fn a_steady_run_of_a_queueing_service_says_how_to_vary_the_load() {
 /// stragglers' re-issues, on any machine: `lab::DEMO_CONCURRENCY`).
 ///
 /// One request in 40 of the lab is a straggler, by count: every run has them, and they are
-/// the top finding unless the machine running the test is itself saturated — the run then
-/// leads with `client_bound`, says so, and the stragglers (250 ms against a lag of a few) are
-/// kept below it and proved by name.
+/// the top finding unless the client's CPU is itself at its limit — the run then leads with
+/// `client_bound`, says so, and the stragglers (250 ms against a lag of a few) are kept below
+/// it and proved by name. A scheduler that lagged while the CPU had room is a caveat under
+/// them (U4, 11.1).
 #[test]
 fn the_demo_proves_its_top_finding() {
     let env = Env::new();
@@ -1117,7 +1122,8 @@ fn the_demo_proves_its_top_finding() {
         "{:#}",
         r["findings"]
     );
-    let saturated = r["self"]["client_saturated"] == true;
+    let saturated = r["self"]["client_saturated"] == true
+        && r["self"]["cpu_ratio"].as_f64().unwrap_or(0.0) >= CLIENT_BOUND_CPU_RATIO;
     let top = &r["findings"][0];
     assert_eq!(
         top["code"],
@@ -1182,4 +1188,196 @@ fn the_proof_a_run_offers_is_its_labs_fault() {
             out["runs"][0]["report"]["findings"]
         );
     }
+}
+
+impl Env {
+    /// `oprobe ARGS` as a person reads it: the text on stdout.
+    fn text(&self, args: &[&str]) -> String {
+        let o: Output = Command::new(env!("CARGO_BIN_EXE_oprobe"))
+            .env("OPROBE_DATA_DIR", self.path("data"))
+            .env("OPROBE_CONFIG", self.path("config.toml"))
+            .env_remove("OPROBE_OUTPUT")
+            .env("COLUMNS", "400")
+            .args(["--color", "never", "-q"])
+            .args(args)
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&o.stdout).into_owned();
+        assert!(
+            o.status.code().is_some_and(|c| c == 0 || c == 3),
+            "oprobe {args:?} failed: {}\n{out}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        out
+    }
+}
+
+/// No `next` of `v` (a command result's JSON) proves anything.
+fn nothing_to_prove(v: &Value) {
+    let next = v["next"].as_array().unwrap();
+    assert!(
+        next.iter()
+            .all(|n| !n["cli"].as_str().unwrap().starts_with("oprobe prove")),
+        "{:#}",
+        v["next"]
+    );
+}
+
+/// 11.1 M2 "the loop closes": demo → prove → `--save op.toml` → the saved operator run on the
+/// demo's workload → "verified: matches the proof" → nothing left to prove, in JSON and in
+/// text. 11.0 never verified the demo's own remedy (U1: the warm-up `tail_cut` forces made it
+/// another workload), the text prove named no next step (U3), a proved run offered the same
+/// prove again (U13), and a verified run still offered to prove the remedy it ran (U2).
+#[test]
+fn the_demo_loop_ends_verified_with_nothing_left_to_prove() {
+    let env = Env::new();
+    let demo = env.json(&["demo"]);
+    let r = &demo["runs"][0]["report"];
+    let base = r["run"]["id"].as_str().unwrap().to_owned();
+    assert!(
+        finding(r, "tail_stragglers").is_some(),
+        "{:#}",
+        r["findings"]
+    );
+    let op = env.path("op.toml");
+    let op_s = op.to_str().unwrap();
+    let p = env.json(&["prove", &base, "tail_stragglers", "--save", op_s]);
+    improved(&p);
+    assert_eq!(p["saved_to"].as_str(), Some(op_s), "{p:#}");
+    // The next step runs the saved operator on the run's workload.
+    let next = &p["next"][0];
+    assert_eq!(next["title"], "profile the saved operator", "{p:#}");
+    let cli = next["cli"].as_str().unwrap().to_owned();
+    assert!(cli.starts_with("oprobe run "), "{cli}");
+    assert!(cli.contains("op.toml"), "{cli}");
+    // U3: the text says it too, as the JSON does.
+    let prove_id = p["prove_id"].as_str().unwrap();
+    let shown = env.text(&["show", prove_id]);
+    assert!(shown.contains(&format!("next: {cli}")), "{shown}");
+    // U13: the proved (and saved) run offers the verifying run, not the same prove again.
+    let proved = env.json(&["show", &base]);
+    assert_eq!(proved["case"]["state"], "saved", "{:#}", proved["case"]);
+    assert_eq!(
+        proved["next"][0]["cli"],
+        cli.as_str(),
+        "{:#}",
+        proved["next"]
+    );
+    nothing_to_prove(&proved);
+    let proved_text = env.text(&["show", &base]);
+    assert!(!proved_text.contains("next: oprobe prove"), "{proved_text}");
+    // The verifying run: the command exactly as printed.
+    let argv: Vec<String> = next["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(argv[..2], ["oprobe", "run"]);
+    let args: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
+    let v = env.json(&args);
+    let run = &v["runs"][0];
+    let ver = &run["verified"];
+    assert_eq!(ver["prove_id"], p["prove_id"], "{:#}", run);
+    assert_eq!(ver["baseline_run_id"], base.as_str(), "{ver:#}");
+    assert!(
+        ["within", "beyond"].contains(&ver["held"].as_str().unwrap()),
+        "the saved operator holds the proof: {ver:#}"
+    );
+    // U2: nothing left to prove, in the brief's findings and in `next`.
+    nothing_to_prove(&v);
+    for f in run["brief"]["findings"].as_array().unwrap() {
+        let cli = f["next"]["cli"].as_str().unwrap_or_default();
+        assert!(
+            !(cli.starts_with("oprobe prove") && f["code"] == "tail_stragglers"),
+            "{f:#}"
+        );
+    }
+    // The verifying run reads the same in `show`, in text and in JSON.
+    let id = run["run_id"].as_str().unwrap();
+    let shown = env.json(&["show", id]);
+    assert_eq!(shown["verified"]["prove_id"], p["prove_id"], "{shown:#}");
+    nothing_to_prove(&shown);
+    let text = env.text(&["show", id]);
+    assert!(text.contains("verified: "), "{text}");
+    assert!(!text.contains("next: oprobe prove"), "{text}");
+    // The baseline's case ends verified, and offers no prove of what it verified.
+    let done = env.json(&["show", &base]);
+    assert_eq!(done["case"]["state"], "verified", "{:#}", done["case"]);
+    nothing_to_prove(&done);
+    let done_text = env.text(&["show", &base]);
+    assert!(done_text.contains("case: verified"), "{done_text}");
+    assert!(!done_text.contains("next: oprobe prove"), "{done_text}");
+}
+
+/// The client's CPU share at which `client_bound` leads (`analysis::limits::CLIENT_BOUND_RATIO`).
+const CLIENT_BOUND_CPU_RATIO: f64 = 0.85;
+
+/// The run's lead is not a lagging scheduler (§2, 11.1): `client_bound` leads only when the
+/// client's CPU is at its limit, and a lag that leads alone has its own remedy, with no
+/// hardware in it and no `next` back to the page that shows it.
+fn not_led_by_a_lag(r: &Value) {
+    let f = r["findings"].as_array().unwrap();
+    let cpu = r["self"]["cpu_ratio"].as_f64().unwrap_or(0.0);
+    for (i, x) in f.iter().enumerate() {
+        let lag = x["cause"]
+            .as_str()
+            .is_some_and(|c| c.contains("fell behind its own clock"));
+        if x["code"] != "client_bound" || !lag || cpu >= CLIENT_BOUND_CPU_RATIO {
+            continue;
+        }
+        assert!(
+            i == f.len() - 1,
+            "a lag leads other findings: {f:#?}\nself {}",
+            r["self"]
+        );
+        let remedy = x["remedy"]["text"].as_str().unwrap();
+        assert!(!remedy.contains("cores"), "{remedy}");
+        assert!(x["remedy"]["next"].is_null(), "{x:#}");
+        if f.len() > 1 {
+            assert_eq!(x["severity"], "info", "{x:#}");
+        }
+    }
+}
+
+/// §2 (11.1): on a busy machine (CI, a laptop building beside the run; measured on 3 cores
+/// with CPU hogs) each lab still names its own fault, and a lag the requests dwarf is no
+/// saturation. 11.0 read a fixed 5 ms of scheduling lag as a saturated client: `client_bound`
+/// led `lab://clean`, the demo and `lab://uplink`, and dropped `metadata_cost` from
+/// `lab://listing --rate 100` (C1).
+#[test]
+fn each_lab_names_its_own_fault_beside_a_lagging_client() {
+    let env = Env::new();
+    // No fault: nothing but, on a machine that held the client's threads, the lag itself.
+    let r = env.json(&["run", "lab://clean", "-d", "2s"])["runs"][0]["report"].clone();
+    for f in r["findings"].as_array().unwrap() {
+        assert_eq!(f["code"], "client_bound", "{:#}", r["findings"]);
+    }
+    not_led_by_a_lag(&r);
+    // The uploads' parts take a quarter second: no lag of a busy machine reaches a tenth.
+    let r = env.run_finding(&["lab://uplink", "-d", "4s"], "slow_multipart");
+    not_led_by_a_lag(&r);
+    // Listings that walk eight pages, from an open loop that fell behind them: the count
+    // leads, whatever the workers did.
+    let r = env.run_finding(
+        &["lab://listing", "-d", "4s", "--rate", "100"],
+        "metadata_cost",
+    );
+    assert_eq!(
+        r["findings"][0]["code"], "metadata_cost",
+        "{:#}",
+        r["findings"]
+    );
+    not_led_by_a_lag(&r);
+    // The queueing lab at its next step's load: 64 workers wait ~120 ms for 4 servers.
+    let r =
+        env.json(&["run", "lab://queueing", "-d", "4s", "-c", "64"])["runs"][0]["report"].clone();
+    assert!(
+        r["self"]["client_saturated"] == false
+            || r["self"]["cpu_ratio"].as_f64().unwrap_or(0.0) >= 0.9,
+        "a lag beside requests of {} ms: {}",
+        r["summary"]["latency"]["p50_ms"],
+        r["self"]
+    );
+    not_led_by_a_lag(&r);
 }

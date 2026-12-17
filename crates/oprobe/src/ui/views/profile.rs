@@ -354,7 +354,13 @@ fn case_strip(s: Store, m: &ProfileModel) -> Option<View> {
         fill("case.saved_line", &[&sv.to])
     } else {
         match c.state {
-            CaseState::Found => tr("case.found_line").to_owned(),
+            CaseState::Found => fill(
+                "case.found_line",
+                &[&m.case_finding
+                    .as_deref()
+                    .map(finding_title)
+                    .unwrap_or_default()],
+            ),
             CaseState::Proved => tr("case.proved_line").to_owned(),
             _ => tr("case.not_holding_line").to_owned(),
         }
@@ -2500,6 +2506,35 @@ fn waterfall(w: &Waterfall, span: f64, hover: Signal<Option<String>>) -> View {
                                                 .bg(move || theme().background)
                                         }))
                                 })),
+                        )
+                        // C3: the bar's moments, as ticks over the track: the upload
+                        // acknowledged and the service's own time (Server-Timing) on the bar,
+                        // the end of the wait the service asked for (Retry-After) after it.
+                        .children(
+                            (!kit::in_terminal())
+                                .then(|| {
+                                    b.marks
+                                        .iter()
+                                        .map(|(kind, at)| {
+                                            let x =
+                                                ((b.start_us + at) as f64 / span).min(1.0) as f32;
+                                            let kind = *kind;
+                                            view()
+                                                .absolute()
+                                                .top(px(0.0))
+                                                .bottom(px(0.0))
+                                                .left(relative(x))
+                                                .w(px(2.0))
+                                                .bg(move || match kind {
+                                                    "retry-after" => token("stage-retry")(),
+                                                    _ => theme().foreground,
+                                                })
+                                                .test_id(&format!("mark-{kind}"))
+                                        })
+                                        .collect::<Vec<_>>()
+                                })
+                                .into_iter()
+                                .flatten(),
                         ),
                 )
                 .child(

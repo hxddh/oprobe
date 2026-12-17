@@ -1419,6 +1419,15 @@ fn the_terminal_pages_the_content_and_draws_its_bars() {
 fn the_profile_shows_capacity_the_tail_split_traffic_and_whole_run_labels() {
     let cx = Ctx::new();
     let id = seed_long(&cx, "lab://throttle");
+    // The CPU chart below is drawn only for a saturated client, and whether the seeded run's
+    // client saturated depends on the machine (11.0 CI: a run at load ≈ 5 on 4 cores drew it).
+    // The stored run is pinned to an unsaturated client, so the rule is checked on every machine.
+    let shown = App::new(cx.paths())
+        .show(oprobe::app::RunRef::from(id.as_str()))
+        .unwrap();
+    let mut run = *shown.full.unwrap();
+    run.report.self_stats.client_saturated = false;
+    oprobe::store::runs::write_run_file(std::path::Path::new(&shown.path), &run).unwrap();
     cx.launch(Some(id.clone()));
     let mut app = cx.start();
     choose(&mut app, "English");
@@ -1435,7 +1444,7 @@ fn the_profile_shows_capacity_the_tail_split_traffic_and_whole_run_labels() {
     wait_long(&mut app, "id:retries");
     wait_long(&mut app, "id:capacity");
     wait_long(&mut app, "text:Reused connections");
-    // The CPU is drawn only when the client was saturated.
+    // The CPU is drawn only when the client was saturated, and it was not.
     assert!(!has(&app, "id:chart-cpu"));
     // A range: the time breakdown and its slowest 1 % are the range's; retries, connections
     // and traffic say they are the whole run's.
@@ -2442,4 +2451,17 @@ fn context_menus_have_symbols() {
         .filter(|i| matches!(i, nsh_core::desktop::MenuItem::Action(a) if a.icon.is_some()))
         .count();
     assert!(with_icon >= 4, "{items:?}");
+}
+
+/// C3 (11.1): a throttled request's bar marks where the wait the service asked for
+/// (`Retry-After`) ends, after the bar.
+#[test]
+fn a_throttled_requests_bar_marks_the_wait_it_was_asked_for() {
+    let cx = Ctx::new();
+    let id = seed_long(&cx, "lab://throttle");
+    cx.launch(Some(id));
+    let mut app = cx.start();
+    choose(&mut app, "English");
+    wait_long(&mut app, "id:profile");
+    wait_long(&mut app, "id:slowest >> id:mark-retry-after");
 }

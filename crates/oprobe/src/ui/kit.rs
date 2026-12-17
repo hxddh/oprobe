@@ -16,6 +16,13 @@ pub fn token(name: &'static str) -> impl Fn() -> AdaptiveColor + Copy + 'static 
     move || theme().color(name).unwrap_or(theme().destructive)
 }
 
+/// The accent: the colour the user chose in the system's settings (macOS, Windows, GNOME;
+/// nsh 0.10), else the theme's primary (the terminal, or a system that names none). The
+/// selection, the focus ring and the default button follow it, as native apps' do.
+pub fn accent() -> AdaptiveColor {
+    accent_color().unwrap_or(theme().primary)
+}
+
 /// The resolved colour of a token now (canvas paint).
 pub fn paint(name: &'static str) -> Hsla {
     color(token(name)())
@@ -226,10 +233,9 @@ pub fn mono(t: impl IntoReactive<SharedString>) -> Text {
 /// nothing there), so the keyboard focus is always visible.
 pub fn ring(s: nsh_core::element::StyleRefinement) -> nsh_core::element::StyleRefinement {
     if in_terminal() {
-        s.bg(move || theme().primary)
-            .text_color(move || theme().primary_foreground)
+        s.bg(accent).text_color(move || theme().primary_foreground)
     } else {
-        s.outline(px(2.0)).outline_color(move || theme().ring)
+        s.outline(px(2.0)).outline_color(accent)
     }
 }
 
@@ -255,7 +261,7 @@ pub fn btn(
     let label = label.into_reactive();
     let a11y = label.clone();
     let bg = move || match kind() {
-        Kind::Primary => theme().primary,
+        Kind::Primary => accent(),
         Kind::Danger => theme().destructive,
         Kind::Plain => theme().background,
         Kind::Ghost => transparent_black().into(),
@@ -355,7 +361,7 @@ pub fn field(
         .on_change(move |t: &str| on_change(t.to_owned()))
         .placeholder(placeholder.into())
         .placeholder_color(|| color(theme().muted_foreground))
-        .caret_color(|| color(theme().primary))
+        .caret_color(|| color(accent()))
         .min_h(px(control_h()))
         .px(px(8.0))
         .text_size(px(metrics().body))
@@ -363,7 +369,7 @@ pub fn field(
         .border_1()
         .border_color(move || theme().input)
         .bg(move || theme().background)
-        .focus(|s| s.border_color(move || theme().ring))
+        .focus(|s| s.border_color(accent))
 }
 
 /// An on/off switch; `label` is its accessible name.
@@ -385,7 +391,7 @@ pub fn switch_on(
                 .p(px(2.0))
                 .rounded_full()
                 .bg(move || theme().input)
-                .checked(|s| s.bg(move || theme().primary))
+                .checked(|s| s.bg(accent))
         })
         .thumb_style(|s| {
             s.size(px(14.0))

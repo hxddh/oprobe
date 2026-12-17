@@ -4,6 +4,111 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## v11.1.0 — 2026-12-16
+
+The plan is `docs/design/v11.1-plan.md`. 11.1 is additive: no format, schema or CLI removals.
+Run files, proves and traces of 11.0 open unchanged.
+
+### Added
+
+- **oprobe-trace 1.1.0: field accessors on `ReqRow` and `OpRow`** (one getter per field). The
+  workbench reads rows through them, a first step towards rows in columns in memory (D9);
+  the fields themselves are unchanged.
+- **The app follows the system's accent colour** (nsh 0.10): the selection, the focus ring and
+  the default button take the colour chosen in the system's settings, and the theme's primary
+  where the system names none (the terminal).
+- **A Dock menu on macOS** with New Run… and Stop.
+- **Marks on a request's waterfall bar**: where the upload was acknowledged, where the service's
+  own time began (`Server-Timing`), and where the wait it asked for (`Retry-After`) ends.
+
+### Changed
+
+- **Saturation is relative to the run's requests** (`docs/design/v11.1-plan.md` §2). The
+  client counts as saturated (`report.self.client_saturated`) when its CPU is at 90 % of the
+  cores in use, or when its scheduling-lag p99 passes a tenth of the run's median request and
+  5 ms. 11.0 counted any lag over 5 ms, the noise floor of a busy machine: `client_bound` led
+  `lab://clean`, the demo and `lab://uplink` at 8–31 % CPU. On 3 cores with CPU hogs, uplink's
+  parts (260 ms) and `lab://queueing -c 64` (160 ms) lagged 4–9 ms and are no longer
+  saturated; `lab://clean` (2–3 ms requests at 7–13 ms of lag) still is, and says so.
+- **One rule beside a saturated client.** Counts stand (failures, throttled responses,
+  pages per listing, reused connections, re-read bytes, operations that timed out); a finding
+  that reads timing stands when its delay dwarfs the lag: twice it for a typical request, ten
+  times for one request's extreme. The per-code exceptions are gone.
+- **A lag with the CPU idle is a caveat** (U4, C8, U8): `client_bound` from the lag alone
+  ranks under the other findings at `info` (it leads only alone), says the lag and the limit it
+  passed, and its remedy names no hardware ("rerun on a quieter machine"). `client_bound` has no
+  `next`: its numbers are on the page that shows it.
+- **nsh 0.10.** Among its fixes: the menu shortcuts and F11 work in app windows on Linux.
+- **Run times in the sidebar read in the viewer's time zone**, as the system writes a short date
+  and in its 12- or 24-hour time. 11.0 showed the stored UTC time (8 hours off in UTC+8).
+- **CI warns early.** The macOS lab shards run on every pull request into `main`. The lab
+  tests are split by hand into three balanced shards (`.github/scripts/lab-shards.sh`, checked
+  so that every lab test is in exactly one), and the per-lab default-workload test is one test
+  per lab (`default_workload_shows_its_fault::NAME`). The nightly runs every lab test five
+  times and opens or updates a `ci-nightly` issue when anything failed. The release builds
+  start at once; only publishing waits for CI.
+- `docs/releasing.md` states the MSRV policy: oprobe-trace 1.95 (OpenDAL's), the workbench 1.97.
+
+### Fixed
+
+- An open loop that fell behind with the client idle no longer drops findings: `lab://listing
+  --rate 100` keeps `metadata_cost`, and it leads (C1).
+- The queueing form of `throttling` is not switched off by a scheduler lag it dwarfs (U5).
+- The single-PUT form of `slow_multipart` carries its request time (`put_ms_mean`) and stands
+  beside a lagging client (C2).
+- `hung_requests` no longer calls uploads hung that move at the large uploads' usual rate
+  (C3); raised by timeouts alone, it says so instead of "0 requests … the slowest 0.00ms", and
+  it stands beside a saturated client (C4).
+- `metadata_cost` (a stat before each read) measures the HEAD's share of the operations'
+  service time, not of an open loop's queue (C5).
+- `prove`'s throttle and error gates turn only a gain into `inconclusive`; a proven `worse`
+  stays worse, with the note (C6).
+- oprobe-trace reads an HTTP-date `Retry-After` against the response's `Date`, not the local
+  clock (C7).
+- The download `bandwidth_cap` evidence prints the fitted cap, not the run's read + write
+  rate (C9).
+- Ranges fetched one after another say "fetch each read's ranges concurrently", not "split each
+  large read" (C10).
+- The `rate_limit` prove starts from the time a request of the measured window holds the
+  service, without the warm-up (C11).
+- **`lab://timevarying` is no longer read as an in-flight limit.** The lab's stepping rate now
+  counts from the first measured request: the run marks every request outside the measured
+  window (probes, the dataset's upload, the warmup) on a local endpoint, and those no longer
+  start the clock. The drop from 600 to 150 requests/s falls 1.5 s into every run's window,
+  where it fell anywhere from 0.5 to 1 s in before.
+- **An in-flight limit must hold on both sides of a change point.** A step that throttles
+  arrivals at or below its ceiling on one side of a better-fitting change point is refuted
+  (it was guarded only when it absorbed a rate fit, and won outright by 7 BIC on Windows CI);
+  and a change whose two sides carry loads more than 2× apart at their service times no
+  longer restates a cap.
+- A run of a proven `layers.tail_cut` is verified against its proof: the 2 s warm-up the layer
+  forces is no longer a workload of its own, so `demo` → `prove` → the saved operator → "verified:
+  matches the proof" now ends for the demo's own remedy (U1).
+- A verified run proves nothing again: a finding whose remedy the proven change makes says
+  `applied in this run (…): what is left is the service's` and has no `next`, in `run` and in
+  `show`; `show` of a verifying run prints (and `-o json` carries) its `verified` too (U2).
+- Text `prove` ends with `next:` (the changed operator on the run's workload, as the JSON's
+  `next[0]`) and, for an improvement not saved, `save:` (the same proof with `--save op.toml`,
+  also a JSON `next` step) (U3).
+- A proved or saved run's `next` is the run that verifies it, not the same prove again; a
+  verified one's is the two runs side by side (U13).
+- An inconclusive proof at its most pairs names the trial length that would decide it and runs
+  it as `next` (`--trial`), or says the effect is below the noise here (U7).
+- `show --by stage` has a `retry backoff` row, and its shares are of the requests' time and the
+  backoff together, as "where the time goes" is (U6).
+- `prove --help`, `run --prove` and the README say which finding is proved by default: the first
+  with a remedy, the one the run's `next` names (U9).
+- A lab run of its own workload is labelled by it (`read, 8 × 4.0 MiB`), not by the preset it
+  starts from (U10).
+- The README's `small_ranges` row names its second form, a large read in one stream (U11).
+- `show --list` with no runs suggests `oprobe demo` only (U12); a long change is cut in its
+  paths, never its values, and the footer reads "N prove trials hidden" (U15).
+- The progress line leaves out a column that does not fit instead of cutting a number, and
+  writes no colour code under `--color never` (U14).
+- A profile no longer prints the replayed p99 of a remedy (`run` never prints a size); the JSON
+  keeps `replayed_p99_ms`, documented as an estimate (U16).
+- The app's case line names the finding whose remedy is to prove (U17).
+
 ## v11.0.0 — 2026-12-13
 
 The plan is `docs/design/v11-plan.md`, all of it in one release. 11.0 opens the runs, proves

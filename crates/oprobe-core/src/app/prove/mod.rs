@@ -14,8 +14,9 @@
 //! 4. **Decide**: `improved | worse | inconclusive` on the objective (goodput = successful
 //!    operations per second, or p99): whether its sequential, order-adjusted 95 % interval
 //!    excludes no change — the one rule every look and the verdict share. A changed operator
-//!    that throttles or fails more than the run allows, and more than the current one, is
-//!    `inconclusive` whatever its objective says (`throttle_gate`, `error_gate`).
+//!    that throttles or fails more than the run allows, and more than the current one,
+//!    gained nothing it can keep: an improvement is `inconclusive`, and a regression stays
+//!    `worse` (`throttle_gate`, `error_gate`).
 //!    Intervals are log-ratio (never below −100 %) and Wilson/Newcombe for shares; secondary
 //!    metrics are shown, never decisive.
 //! 5. **Save**: every trial is a run whose `parent_id` is this prove (hidden from
@@ -579,6 +580,7 @@ async fn prove_run(
             trials: std::mem::take(&mut t.out),
             budget_exceeded,
             notes,
+            trial_window,
         },
         &mut orphans,
     )?;

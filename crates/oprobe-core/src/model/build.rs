@@ -53,7 +53,7 @@ fn exact_latency(snapshot: &mut Snapshot, ops: &[super::OpRow], sampled: bool) {
     let window_us = (snapshot.elapsed_s * 1e6).ceil() as i64;
     let rows: Vec<&super::OpRow> = ops
         .iter()
-        .filter(|o| o.t_us >= 0 && o.t_us < window_us.max(1))
+        .filter(|o| o.t_us() >= 0 && o.t_us() < window_us.max(1))
         .collect();
     let counted = snapshot.summary.ops;
     // At most 0.05 % of the operations without a row (W9, 11.0: 10.1 allowed 1 %, a whole
@@ -62,15 +62,15 @@ fn exact_latency(snapshot: &mut Snapshot, ops: &[super::OpRow], sampled: bool) {
     if !close(rows.len() as u64, counted) {
         return;
     }
-    let mut all: Vec<u64> = rows.iter().map(|o| o.latency_us).collect();
+    let mut all: Vec<u64> = rows.iter().map(|o| o.latency_us()).collect();
     if let Some(q) = crate::analysis::stats::exact_quantiles(&mut all) {
         snapshot.summary.latency = q;
     }
     for v in &mut snapshot.verbs {
         let mut lat: Vec<u64> = rows
             .iter()
-            .filter(|o| o.verb == v.verb.as_str())
-            .map(|o| o.latency_us)
+            .filter(|o| o.verb() == v.verb.as_str())
+            .map(|o| o.latency_us())
             .collect();
         if close(lat.len() as u64, v.count)
             && let Some(q) = crate::analysis::stats::exact_quantiles(&mut lat)
@@ -213,19 +213,19 @@ pub(crate) fn mark_partial(run: &mut Run, reason: PartialReason) {
 }
 
 fn request_p99(reqs: &[ReqRow], weights: &crate::util::IdMap<f64>) -> RequestStagesP99 {
-    let w = |r: &ReqRow| weights.get(&r.op_id).copied().unwrap_or(1.0);
+    let w = |r: &ReqRow| weights.get(&r.op_id()).copied().unwrap_or(1.0);
     let col = |f: &dyn Fn(&ReqRow) -> Option<u64>| -> f64 {
         let mut v: Vec<(u64, f64)> = reqs.iter().filter_map(|r| Some((f(r)?, w(r)))).collect();
         crate::analysis::stats::weighted_quantile_us_ms(&mut v, 0.99)
     };
     RequestStagesP99 {
-        queue_ms: col(&|r| Some(r.queue_us)),
-        connect_ms: col(&|r| (!r.reused && r.connect_us() > 0).then(|| r.connect_us())),
-        send_ms: col(&|r| Some(r.send_us)),
-        ttfb_ms: col(&|r| Some(r.ttfb_us)),
-        body_ms: col(&|r| Some(r.body_us)),
-        stall_ms: col(&|r| Some(r.stall_us)),
-        total_ms: col(&|r| Some(r.total_us)),
+        queue_ms: col(&|r| Some(r.queue_us())),
+        connect_ms: col(&|r| (!r.reused() && r.connect_us() > 0).then(|| r.connect_us())),
+        send_ms: col(&|r| Some(r.send_us())),
+        ttfb_ms: col(&|r| Some(r.ttfb_us())),
+        body_ms: col(&|r| Some(r.body_us())),
+        stall_ms: col(&|r| Some(r.stall_us())),
+        total_ms: col(&|r| Some(r.total_us())),
     }
 }
 
@@ -242,21 +242,23 @@ fn remotes(reqs: &[ReqRow], weights: &crate::util::IdMap<f64>) -> Vec<RemoteStat
     // in their own row so the table counts every request.
     let mut by: HashMap<Option<std::net::SocketAddr>, RemoteAccum> = HashMap::new();
     for r in reqs {
-        let key = match r.remote {
+        let key = match r.remote() {
             Some(a) => Some(Some(a)),
-            None if r.status == 0 && r.protocol != crate::model::WireProtocol::Inproc => Some(None),
+            None if r.status() == 0 && r.protocol() != crate::model::WireProtocol::Inproc => {
+                Some(None)
+            }
             None => None,
         };
         if let Some(a) = key {
-            let w = weights.get(&r.op_id).copied().unwrap_or(1.0);
+            let w = weights.get(&r.op_id()).copied().unwrap_or(1.0);
             let e = by.entry(a).or_default();
             e.requests += w;
-            let is_cut = r.detail.as_ref().is_some_and(|d| d.cut);
-            if r.is_error() && r.status != 404 && !is_cut {
+            let is_cut = r.detail().is_some_and(|d| d.cut);
+            if r.is_error() && r.status() != 404 && !is_cut {
                 e.errors += w;
             }
-            e.bytes_down += r.bytes_down as f64 * w;
-            e.lat.push((r.total_us, w));
+            e.bytes_down += r.bytes_down() as f64 * w;
+            e.lat.push((r.total_us(), w));
         }
     }
     let mut out: Vec<RemoteStats> = by
@@ -363,10 +365,10 @@ pub(crate) fn workload_info(p: &Profile) -> WorkloadInfo {
 /// Rows for slow operations that sampling dropped, rebuilt from the recorder's slow-op samples
 /// (which also carry the await-tree call stacks).
 fn ensure_slowest(snapshot: &Snapshot, trace: &mut TraceRows) {
-    let present: std::collections::HashSet<u64> = trace.ops.iter().map(|o| o.op_id).collect();
+    let present: std::collections::HashSet<u64> = trace.ops.iter().map(|o| o.op_id()).collect();
     for s in &snapshot.slow_ops {
-        if let Some(row) = trace.ops.iter_mut().find(|o| o.op_id == s.op_id) {
-            if row.await_tree.is_none() {
+        if let Some(row) = trace.ops.iter_mut().find(|o| o.op_id() == s.op_id) {
+            if row.await_tree().is_none() {
                 row.await_tree = s.await_tree.clone();
             }
             continue;
@@ -406,8 +408,8 @@ fn ensure_slowest(snapshot: &Snapshot, trace: &mut TraceRows) {
                 .push(crate::trace::log::req_row(r, s.op_id, t_us, n));
         }
     }
-    crate::store::runfile::sort_rows(&mut trace.ops, |o| (o.t_us, o.op_id));
-    crate::store::runfile::sort_rows(&mut trace.reqs, |r| (r.t_us, r.op_id));
+    crate::store::runfile::sort_rows(&mut trace.ops, |o| (o.t_us(), o.op_id()));
+    crate::store::runfile::sort_rows(&mut trace.reqs, |r| (r.t_us(), r.op_id()));
 }
 
 /// Build the report and keep the trace rows next to it.
@@ -469,8 +471,8 @@ pub fn build_run(i: ReportInput<'_>) -> Run {
     let op_weights: crate::util::IdMap<f64> = trace
         .ops
         .iter()
-        .filter(|o| (o.weight - 1.0).abs() > f64::EPSILON)
-        .map(|o| (o.op_id, o.weight))
+        .filter(|o| (o.weight() - 1.0).abs() > f64::EPSILON)
+        .map(|o| (o.op_id(), o.weight()))
         .collect();
     let c = &snapshot.connections;
     let network = Network {
@@ -506,6 +508,12 @@ pub fn build_run(i: ReportInput<'_>) -> Run {
         request_p99: request_p99(&trace.reqs, &op_weights),
     };
     let region = t.options.get("region").cloned();
+    // Saturation is judged against the run's own requests (§2, 11.1): the probe could not.
+    let self_stats = crate::model::SelfStats::from_observation(
+        &snapshot.client,
+        snapshot.self_obs.as_ref(),
+        crate::engine::selfobs::median_request_ms(&trace.reqs, &trace.ops),
+    );
     let capacity = crate::analysis::capacity::estimate_with(
         &trace.reqs,
         &trace.ops,
@@ -514,10 +522,7 @@ pub fn build_run(i: ReportInput<'_>) -> Run {
             client_cpu_busy_ratio: Some(
                 snapshot.client.cpu_ratio / snapshot.client.cpu_cores.max(1) as f64,
             ),
-            client_saturated: snapshot
-                .self_obs
-                .as_ref()
-                .is_some_and(|o| o.client_saturated),
+            client_saturated: self_stats.client_saturated,
             sched_lag_p99_us: snapshot
                 .self_obs
                 .as_ref()
@@ -578,10 +583,7 @@ pub fn build_run(i: ReportInput<'_>) -> Run {
         bytes: snapshot.bytes.clone(),
         cache: snapshot.cache.clone(),
         integrity: snapshot.integrity.clone(),
-        self_stats: crate::model::SelfStats::from_observation(
-            &snapshot.client,
-            snapshot.self_obs.as_ref(),
-        ),
+        self_stats,
         schedule: crate::model::ScheduleStats::from_open_loop(
             snapshot.open_loop.as_ref(),
             snapshot.elapsed_s,

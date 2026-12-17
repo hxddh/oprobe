@@ -2,7 +2,7 @@
 //!
 //! - **Rate limit** ([`RateLimitFault`]): a token bucket over every request; an empty bucket
 //!   answers `503 SlowDown` (or `429`). Optionally it steps to another rate a while after the
-//!   first request ([`RateLimitFault::after`]): a time-varying limit.
+//!   first measured request ([`RateLimitFault::after`]): a time-varying limit.
 //! - **Per-key limit** ([`KeyRateLimitFault`]): one token bucket per object key (or per
 //!   prefix, the key up to its last `/`): a hot key throttles while the others are served.
 //! - **Queueing** ([`QueueFault`]): an M/M/c server — `servers` requests are served at once,
@@ -32,8 +32,8 @@ pub struct RateLimitFault {
     pub requests_per_s: f64,
     /// Bucket size (requests accepted at once after an idle period).
     pub burst: u32,
-    /// After this long (from the first request the lab served), the rate becomes the second
-    /// value: a time-varying limit.
+    /// After this long (from the first measured request, see [`LimitState::elapsed`]), the rate
+    /// becomes the second value: a time-varying limit.
     pub after: Option<(Duration, f64)>,
 }
 
@@ -140,27 +140,37 @@ impl LimitState {
         (z >> 11) as f64 / (1u64 << 53) as f64
     }
 
-    /// Time since the first request this state saw (it starts the clock).
-    pub(crate) fn elapsed(&self, now: Instant) -> Duration {
+    /// Time since the first measured request: the first request this state saw that the run
+    /// did not mark as unmeasured ([`crate::engine::operator::UNMEASURED_HEADER`]: the probes,
+    /// the dataset's upload, the warmup) starts the clock; `None` while it has not started.
+    /// Unmeasured requests are limited like any other but leave the clock alone: counted from
+    /// the first request, `lab://timevarying`'s drop fell 0.5–1 s into the 3 s window,
+    /// depending on how long the upload and its retries took, and a short side before it was
+    /// read as an in-flight limit (11.0 CI). Counted from the window, it falls half way
+    /// through every run's.
+    pub(crate) fn elapsed(&self, now: Instant, unmeasured: bool) -> Option<Duration> {
         let mut f = lock(&self.first);
-        let start = *f.get_or_insert(now);
-        now.saturating_duration_since(start)
+        let start = match *f {
+            Some(start) => start,
+            None if unmeasured => return None,
+            None => *f.insert(now),
+        };
+        Some(now.saturating_duration_since(start))
     }
 
     /// The rate of `f` now (it may have stepped).
-    pub(crate) fn current_rate(&self, f: &RateLimitFault, now: Instant) -> f64 {
-        match f.after {
-            Some((after, rps)) if self.elapsed(now) >= after => rps,
-            _ => {
-                self.elapsed(now);
-                f.requests_per_s
-            }
+    pub(crate) fn current_rate(&self, f: &RateLimitFault, now: Instant, unmeasured: bool) -> f64 {
+        let elapsed = self.elapsed(now, unmeasured);
+        match (f.after, elapsed) {
+            (Some((after, rps)), Some(e)) if e >= after => rps,
+            _ => f.requests_per_s,
         }
     }
 
-    /// Admit one request under the global bucket (`false`: throttle it).
-    pub(crate) fn admit_global(&self, f: &RateLimitFault, now: Instant) -> bool {
-        let rate = self.current_rate(f, now).max(0.0);
+    /// Admit one request under the global bucket (`false`: throttle it). `unmeasured`: the
+    /// run marked it so, and it does not start the clock of a stepping rate.
+    pub(crate) fn admit_global(&self, f: &RateLimitFault, now: Instant, unmeasured: bool) -> bool {
+        let rate = self.current_rate(f, now, unmeasured).max(0.0);
         let burst = f64::from(f.burst.max(1));
         let mut g = lock(&self.global);
         g.get_or_insert_with(|| Bucket::new(burst, now))
@@ -255,6 +265,10 @@ pub(crate) struct Arrival<'a> {
     pub inflight: usize,
     /// The request's path (`/bucket/key`).
     pub path: &'a str,
+    /// The run marked it as outside the measured window (the probes, the dataset's upload,
+    /// the warmup): limited like any request, but it does not start the clock of a stepping
+    /// rate.
+    pub unmeasured: bool,
 }
 
 /// One row of [`REQUEST_FAULTS`].
@@ -332,7 +346,7 @@ fn limits(f: &super::LabConfig, state: &LimitState, a: &Arrival<'_>) -> Option<E
     let rate_limited = f
         .rate_limit
         .as_ref()
-        .is_some_and(|r| !state.admit_global(r, now));
+        .is_some_and(|r| !state.admit_global(r, now, a.unmeasured));
     let key_limited = !rate_limited
         && f.key_rate_limit
             .as_ref()
@@ -363,7 +377,7 @@ mod tests {
         let t0 = Instant::now();
         // 1000 arrivals over one second (every ms): the burst plus ~100 refills.
         let ok = (0..1000)
-            .filter(|i| s.admit_global(&f, t0 + Duration::from_millis(*i)))
+            .filter(|i| s.admit_global(&f, t0 + Duration::from_millis(*i), false))
             .count();
         assert!((105..=112).contains(&ok), "{ok}");
     }
@@ -379,13 +393,39 @@ mod tests {
         let t0 = Instant::now();
         let ok = |from: u64, to: u64| {
             (from..to)
-                .filter(|i| s.admit_global(&f, t0 + Duration::from_micros(i * 500)))
+                .filter(|i| s.admit_global(&f, t0 + Duration::from_micros(i * 500), false))
                 .count()
         };
         let first = ok(0, 2000);
         let second = ok(2000, 4000);
         assert!((380..=420).contains(&first), "{first}");
         assert!((90..=110).contains(&second), "{second}");
+    }
+
+    /// Unmeasured requests leave the clock of a stepping rate alone: the step comes `after`
+    /// the first measured request, however long the upload and the warmup took.
+    #[test]
+    fn unmeasured_requests_do_not_start_the_clock() {
+        let s = LimitState::default();
+        let f = RateLimitFault {
+            requests_per_s: 400.0,
+            burst: 1,
+            after: Some((Duration::from_secs(1), 100.0)),
+        };
+        let t0 = Instant::now();
+        // Two seconds of upload and warmup: limited at the first rate, no clock.
+        assert_eq!(s.current_rate(&f, t0 + Duration::from_secs(2), true), 400.0);
+        assert_eq!(s.elapsed(t0 + Duration::from_secs(2), true), None);
+        // The window starts the clock at 2 s; the rate steps at 3 s.
+        let at = |ms: u64, unmeasured: bool| {
+            s.current_rate(&f, t0 + Duration::from_millis(ms), unmeasured)
+        };
+        assert_eq!(at(2_000, false), 400.0);
+        assert_eq!(at(2_900, false), 400.0);
+        assert_eq!(at(2_950, true), 400.0);
+        assert_eq!(at(3_000, false), 100.0);
+        // Once started, unmeasured requests read the same clock (the verification after it).
+        assert_eq!(at(3_500, true), 100.0);
     }
 
     #[test]

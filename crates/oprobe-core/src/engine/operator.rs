@@ -13,8 +13,8 @@ use crate::config::TargetSpec;
 use crate::errors::{ErrorCode, OprobeError};
 use crate::net::{FidelityTransport, TlsClientOptions, TransportConfig};
 use crate::operator::{HttpOptions, OperatorSpec};
-use crate::trace::Recorder;
 use crate::trace::layer::{InProcessObserveLayer, TraceContextLayer};
+use crate::trace::{Phase, Recorder};
 
 static REGISTRY: Once = Once::new();
 
@@ -349,10 +349,14 @@ fn transport_layer(
     gate: Option<&Gate>,
 ) -> Result<TraceContextLayer> {
     let https = target.endpoint().is_none_or(|e| e.starts_with("https"));
+    // On the lab, every request outside the measured window says so.
+    let mark = local_endpoint(target).then(|| recorder.clone());
     let transport = FidelityTransport::new(cfg, https, recorder)?;
-    Ok(match gate {
-        Some(g) => TraceContextLayer::new(g.wrap(transport)),
-        None => TraceContextLayer::new(transport),
+    Ok(match (gate, mark) {
+        (Some(g), Some(r)) => TraceContextLayer::new(g.wrap(Unmeasured(transport, r))),
+        (Some(g), None) => TraceContextLayer::new(g.wrap(transport)),
+        (None, Some(r)) => TraceContextLayer::new(Unmeasured(transport, r)),
+        (None, None) => TraceContextLayer::new(transport),
     })
 }
 
@@ -361,38 +365,69 @@ fn transport_layer(
 /// every delete, so a delete-heavy workload looked clean on the fault labs.
 pub(crate) const CLEANUP_HEADER: &str = "x-oprobe-cleanup";
 
-/// A transport that marks every request as cleanup ([`CLEANUP_HEADER`]).
-struct CleanupMark<T>(T);
+/// The header every request outside the measured window carries, on a local endpoint only
+/// (the lab): an untraced transport's (the reachability and protocol probes, the preflight, the
+/// dataset's upload and verification) and the measured transport's outside
+/// [`Phase::Measure`] (the warmup). The lab limits them like any request, but they do not start
+/// the clock of a limit that steps in time (`lab://timevarying`): it counts from the first
+/// measured request, so the step falls at the same point of every run's window however long
+/// the upload and the warmup's retries took (11.1).
+pub(crate) const UNMEASURED_HEADER: &str = "x-oprobe-unmeasured";
 
-impl<T: opendal::HttpTransport> opendal::HttpTransport for CleanupMark<T> {
+/// A transport that marks every request with a header ([`CLEANUP_HEADER`]).
+struct Mark<T>(T, &'static str);
+
+impl<T: opendal::HttpTransport> opendal::HttpTransport for Mark<T> {
     async fn fetch(
         &self,
         mut req: http::Request<opendal::Buffer>,
     ) -> opendal::Result<http::Response<opendal::HttpBody>> {
         req.headers_mut()
-            .insert(CLEANUP_HEADER, http::HeaderValue::from_static("1"));
+            .insert(self.1, http::HeaderValue::from_static("1"));
         self.0.fetch(req).await
     }
 }
 
-/// [`trace_layer`] of an ungated cleaner: its requests carry [`CLEANUP_HEADER`] when the
-/// endpoint is local (a real service never sees the header).
-fn cleaner_trace_layer(target: &TargetSpec) -> Result<TraceContextLayer> {
-    let local = target.endpoint().is_some_and(|e| {
+/// A transport that marks its requests [`UNMEASURED_HEADER`] unless its recorder is measuring
+/// (none: never).
+struct Unmeasured<T>(T, Option<Arc<Recorder>>);
+
+impl<T: opendal::HttpTransport> opendal::HttpTransport for Unmeasured<T> {
+    async fn fetch(
+        &self,
+        mut req: http::Request<opendal::Buffer>,
+    ) -> opendal::Result<http::Response<opendal::HttpBody>> {
+        if self.1.as_ref().is_none_or(|r| r.phase() != Phase::Measure) {
+            req.headers_mut()
+                .insert(UNMEASURED_HEADER, http::HeaderValue::from_static("1"));
+        }
+        self.0.fetch(req).await
+    }
+}
+
+/// Whether `target`'s endpoint is on this machine (the lab): only there are requests marked
+/// (a real service never sees the headers).
+fn local_endpoint(target: &TargetSpec) -> bool {
+    target.endpoint().is_some_and(|e| {
         url::Url::parse(&e).ok().is_some_and(|u| match u.host() {
             Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
             Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
             Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
             None => false,
         })
-    });
-    if !local {
+    })
+}
+
+/// [`trace_layer`] of an ungated cleaner: its requests carry [`CLEANUP_HEADER`] when the
+/// endpoint is local.
+fn cleaner_trace_layer(target: &TargetSpec) -> Result<TraceContextLayer> {
+    if !local_endpoint(target) {
         return trace_layer(target, &HttpOptions::default(), None, None);
     }
     let cfg = transport_config(target, &HttpOptions::default())?;
     let https = target.endpoint().is_some_and(|e| e.starts_with("https"));
     let transport = FidelityTransport::new(cfg, https, None)?;
-    Ok(TraceContextLayer::new(CleanupMark(transport)))
+    Ok(TraceContextLayer::new(Mark(transport, CLEANUP_HEADER)))
 }
 
 /// The measured operator: the service through the instrumented `HttpTransport` (every request is

@@ -53,9 +53,12 @@ the brief (not with `--non-interactive`, `-q` or `-o json`).
 **The loop's end.** A run of an operator that a stored prove proved (`improved` or `trade_off`),
 on the workload of the prove's baseline run, is checked against the proof: "verified: matches the
 proof" (inside the proven interval) or "better than the proof", and no further prove is
-suggested; "short of the proof by N points" otherwise. `-o json`: the run's `verified`
+suggested: a finding whose remedy the proven change makes says `applied in this run (…): what is
+left is the service's`, with no `next`; "short of the proof by N points" otherwise. The
+operator's warm-up is not part of the comparison when one of its layers forces a longer one
+(`layers.tail_cut` warms up 2 s). `-o json`: the run's `verified`
 (`prove_id`, `baseline_run_id`, `objective`, `expected`, `observed_ratio`, `held`: `within`,
-`beyond` or `short`, and `short_by_ratio`).
+`beyond` or `short`, and `short_by_ratio`); `show` of that run carries the same `verified`.
 
 **Workload** ([concepts](concepts.md#workload))
 
@@ -103,20 +106,23 @@ oprobe run prod --existing data/2026/ --max-requests 50000
 `oprobe run lab://demo`, with the same workload and safety flags as `run`. Every 40th request
 of the lab is a straggler that waits 250 ms, and it throttles above 40 requests in flight. Its default
 workload is small files (64 × 64 KiB) with 16 workers for 8 s; `oprobe prove last` then proves
-the top finding's remedy in about a minute.
+the remedy its `next` names in about a minute.
 
 ## `oprobe prove RUN [FINDING]`
 
-A/B-test a change of a run's operator. The change is the remedy of `FINDING` (default: the top
-finding), or `--with`. When the remedy has a size, short trials pick it first. Then the current
+A/B-test a change of a run's operator. The change is the remedy of `FINDING` (default: the first
+finding with a remedy, the one the run's `next` names), or `--with`. When the remedy has a size, short trials pick it first. Then the current
 operator and the changed one run interleaved until a sequential test decides on the objective, or
 the budget ends. One sentence leads, in plain words: the change, the objective from A to B, the
 other metric and how sure ("Set `layers.concurrent_limit.http = 8`: p99 ≥ 252ms → 64.0ms, goodput
 unchanged, high confidence."), or why the operator stays as it is. `--detail` adds the statistics
 after it: the verdict with its 95 % interval, the pairs and the noise, the sizing, every metric's
 change as a forest row (`├──●──┤` over its interval, `┊` no change, `░` the noise) and every note (`oprobe show PROVE_ID` prints them too). Then, when the change is proven
-(`improved`, `trade_off`), the layer diff (Rust and TOML); otherwise `change not proven: …` and no
-code to paste (the JSON keeps the diff). For agents, the JSON carries the lead as `lead` and the
+(`improved`, `trade_off`), the layer diff (Rust and TOML) and `next:`, the changed operator on
+the run's workload (as `next[0]` in the JSON), with, for an `improved` change not saved, `save:`
+the same proof with `--save op.toml`; otherwise `change not proven: …`, no code to paste (the
+JSON keeps the diff), and `next:` when another proof is worth running (longer trials, or the
+run's next finding). For agents, the JSON carries the lead as `lead` and the
 change typed as `settings` (`[{"path": "layers.concurrent_limit.http", "value": 8}]`: numbers
 and booleans as such), beside `diff`. `-o json` prints the prove result (`schemas/prove.json`). Exit 3 when the change
 is worse on the objective.
@@ -158,7 +164,10 @@ more than 3 % but its interval includes no change, the proof runs on (up to `--p
 can tell, and a note says so.
 
 When the proof stops early because more pairs would not help, a note names the smallest change
-its planned pairs could have shown at the noise it measured. On `--objective p99`, when the
+its planned pairs could have shown at the noise it measured. An `inconclusive` proof that ran
+all its pairs ends in a takeaway: the trial length that would decide it if the change is as
+large as its estimate (`--trial`, within the run's own window), which `next` runs; or, when no
+such trial fits, that the effect is below the noise here. On `--objective p99`, when the
 latencies around a trial's p99 differ by more than 2×, a note says `p99 sits on a cliff: lengthen
 the trial`: pass a longer `--trial`, so that each trial has enough operations to place its p99.
 
@@ -269,7 +278,7 @@ multipart and repeated reads (not bandwidth cap or client bound). `prove` refuse
 | `-n`, `--limit N` | with `--list`: at most N runs and N proves, newest first (default 20) |
 | `--rm RUN…` | delete stored runs (a run named twice is deleted once) |
 | `--detail` | every section of the profile: the timeline (one row per interval of 1 s, or 10 s after ten minutes; long runs merge rows), the spread of the requests over keys, sizes, prefixes and remotes, the operator and the five slowest operations |
-| `--by stage\|api\|conn` | group the requests by stage, storage API or connection |
+| `--by stage\|api\|conn` | group the requests by stage, storage API or connection; by stage, a last `retry backoff` row is the operations' waits between attempts, and the shares are of the requests' time and those waits together |
 | `--since DURATION` | only the time range from this far into the window: its goodput, latency quantiles, failures, requests, retries and throttling, where the time went, the verbs, the requests by API and the slowest operations, recomputed from the trace rows (`-o json`: the `range` object). With `--by`, only the range's requests are grouped. In an open-loop run (`--rate`), the arrivals due in the range that never started are counted (`missed_arrivals_count`) and count in its percentiles, each at the least it waited, as in the whole run: the percentiles are then "at least" values, printed with `≥` (`latency_at_least`) |
 | `--until DURATION` | only the time range up to this far into the window (default: its end) |
 
@@ -307,7 +316,7 @@ the finding in the last column (a test runs each one). The app offers the first 
 | `parquet` | 8 ms latency, 503 SlowDown above 24 concurrent requests | the parquet preset, 6 workers | `small_ranges` |
 | `hotkey` | 5 ms latency, 503 SlowDown above 40 requests/s per key | zipf(1.2) reads of 64 × 16 KiB, 16 workers | `key_limit` |
 | `queueing` | an M/M/4 queue, 10 ms mean service time | reads of 64 × 16 KiB, 16 workers | none: latency grows with load, no limit to find |
-| `timevarying` | 5 ms latency, 503 SlowDown above 600 requests/s, 150 requests/s from 1.5 s on | reads of 64 × 16 KiB, 16 workers | `rate_limit` |
+| `timevarying` | 5 ms latency, 503 SlowDown above 600 requests/s, 150 requests/s from 1.5 s into the measured window | reads of 64 × 16 KiB, 16 workers | `rate_limit` |
 | `noisy` | 5 ms latency, 5 % random 5xx unrelated to the load | reads of 64 × 16 KiB, 8 workers | `errors` |
 | `hang` | 20 ms latency, one GET in 50 stalls 2.5 s halfway through its body | reads of 64 × 64 KiB, 16 workers | `hung_requests` |
 | `uplink` | 5 ms latency, every upload stream is read at 32 MiB/s | large-objects, 4 workers | `slow_multipart` |

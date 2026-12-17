@@ -34,6 +34,8 @@ oprobe is a document-style professional tool (Instruments, Xcode, Console). The 
   - the selection follows the platform: macOS fills it with the accent while the list has the
     focus in the key window and with grey otherwise; Windows and GNOME use a subtle fill with an
     accent pill at the leading edge; a secondary click outlines the row the menu acts on;
+  - a run's start reads in the viewer's time zone, as the system writes a short date (its
+    pattern without the year) and in its 12- or 24-hour time (nsh 0.10's `locale_settings`);
   - its width follows a drag of its trailing edge (200–420 pt, 248 by default) and is
     remembered, and ⌃⌘S / Ctrl+Shift+S or the toolbar button hides it;
   - only the detail column paints the window's background: the sidebar is transparent over the
@@ -117,6 +119,8 @@ The shortcuts use the platform's modifier (`mod`: ⌘ on macOS, Ctrl elsewhere).
   file is dragged over it.
 - A web link dropped on the window (nsh 0.9's `FileDropEvent::links`) that names a bucket opens
   New Run on its storage URL (`App::storage_target_of_link`), planned first.
+- On macOS the Dock icon's menu has New Run… and, while a run or a prove goes, Stop
+  (nsh 0.10's `set_dock_menu`).
 - A running job shows its progress on the Dock icon or taskbar button; when it ends with the
   window in the background, a notification says so and the Dock or taskbar asks for attention.
   Run, Prove and Save carry an accessibility hint, and Run and Prove read as busy while they go.
@@ -132,7 +136,8 @@ The shortcuts use the platform's modifier (`mod`: ⌘ on macOS, Ctrl elsewhere).
 - **Spacing**: a 4 pt grid. Content insets are 20 pt (desktop) and 1 cell (terminal). Sections are
   separated by space and a hairline, not by boxes; at most one level of grouping (a grouped inset
   surface for forms).
-- **Color**: one accent (the theme's primary), and semantic colors only for meaning (ok, warning,
+- **Color**: one accent: the one the user chose in the system's settings (nsh 0.10's
+  `accent_color`), else the theme's primary; and semantic colors only for meaning (ok, warning,
   critical, inconclusive). Text on the accent is at least 4.5:1 in both modes, field and
   switch borders at least 3:1 against the background, and the semantic colors read as text at
   4.5:1. Verdicts are a small filled dot plus a word, not an outlined pill.

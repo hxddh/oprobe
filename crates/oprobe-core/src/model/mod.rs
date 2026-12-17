@@ -45,13 +45,13 @@ impl Run {
 
     /// The operation row with `op_id`.
     pub(crate) fn op(&self, op_id: u64) -> Option<&OpRow> {
-        self.ops.iter().find(|o| o.op_id == op_id)
+        self.ops.iter().find(|o| o.op_id() == op_id)
     }
 
     /// Request rows of operation `op_id`, in start order.
     pub(crate) fn requests_of(&self, op_id: u64) -> Vec<&ReqRow> {
-        let mut v: Vec<&ReqRow> = self.reqs.iter().filter(|r| r.op_id == op_id).collect();
-        v.sort_by_key(|r| r.t_us);
+        let mut v: Vec<&ReqRow> = self.reqs.iter().filter(|r| r.op_id() == op_id).collect();
+        v.sort_by_key(|r| r.t_us());
         v
     }
 
@@ -69,19 +69,19 @@ impl Run {
         let s = &self.report.sampling;
         let mut out = crate::util::IdMap::<f64>::default();
         for o in &self.ops {
-            if (o.weight - 1.0).abs() > f64::EPSILON {
-                out.insert(o.op_id, o.weight);
+            if (o.weight() - 1.0).abs() > f64::EPSILON {
+                out.insert(o.op_id(), o.weight());
             }
         }
         if !out.is_empty() || s.seen_ops_count == 0 || s.kept_ops_count >= s.seen_ops_count {
             return out;
         }
-        let measured: Vec<&OpRow> = self.ops.iter().filter(|o| o.t_us >= 0).collect();
-        let forced = |o: &OpRow| !o.ok || o.throttled;
+        let measured: Vec<&OpRow> = self.ops.iter().filter(|o| o.t_us() >= 0).collect();
+        let forced = |o: &OpRow| !o.ok() || o.throttled();
         // The slowest rows the in-memory sampler kept beyond the failed and throttled ones.
         let n_forced = measured.iter().filter(|o| forced(o)).count() as u64;
         let mut rest: Vec<&OpRow> = measured.iter().copied().filter(|o| !forced(o)).collect();
-        rest.sort_by_key(|o| std::cmp::Reverse(o.latency_us));
+        rest.sort_by_key(|o| std::cmp::Reverse(o.latency_us()));
         let slow = (s.always_kept_ops_count.saturating_sub(n_forced) as usize).min(rest.len());
         let sampled = &rest[slow..];
         if sampled.is_empty() {
@@ -106,21 +106,23 @@ impl Run {
             // Kept rows per interval: (always kept, sampled).
             let mut kept: std::collections::HashMap<usize, (u64, u64)> = Default::default();
             for o in measured.iter().filter(|o| forced(o)).chain(&rest[..slow]) {
-                if let Some(i) = interval(o.t_us) {
+                if let Some(i) = interval(o.t_us()) {
                     kept.entry(i).or_default().0 += 1;
                 }
             }
             for o in sampled {
-                if let Some(i) = interval(o.t_us) {
+                if let Some(i) = interval(o.t_us()) {
                     kept.entry(i).or_default().1 += 1;
                 }
             }
             for o in sampled {
-                let Some(i) = interval(o.t_us) else { continue };
+                let Some(i) = interval(o.t_us()) else {
+                    continue;
+                };
                 let (always, n) = kept[&i];
                 let w = (seen_in(i).saturating_sub(always) as f64 / n as f64).max(1.0);
                 if w != 1.0 {
-                    out.insert(o.op_id, w);
+                    out.insert(o.op_id(), w);
                 }
             }
         } else {
@@ -130,7 +132,7 @@ impl Run {
                 .max(sampled.len() as u64);
             let w = unseen as f64 / sampled.len() as f64;
             if w != 1.0 {
-                out.extend(sampled.iter().map(|o| (o.op_id, w)));
+                out.extend(sampled.iter().map(|o| (o.op_id(), w)));
             }
         }
         out

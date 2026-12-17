@@ -179,7 +179,7 @@ impl BaseTiming {
         let last_op_end_s = run
             .ops
             .iter()
-            .map(|o| o.t_us.saturating_add_unsigned(o.latency_us))
+            .map(|o| o.t_us().saturating_add_unsigned(o.latency_us()))
             .max()
             .unwrap_or(0) as f64
             / 1e6;
@@ -501,8 +501,8 @@ pub(super) fn read_chunk_follow(n: u64, run: &Run) -> Vec<(String, String)> {
     let reads: Vec<u64> = run
         .reqs
         .iter()
-        .filter(|q| q.api == crate::trace::Api::GetObject && !q.is_error())
-        .map(|q| q.bytes_down)
+        .filter(|q| q.api() == crate::trace::Api::GetObject && !q.is_error())
+        .map(|q| q.bytes_down())
         .collect();
     let mean = reads.iter().sum::<u64>() / reads.len().max(1) as u64;
     let chunk = (mean / n.max(1)).max(256 * 1024).next_power_of_two();
@@ -511,7 +511,7 @@ pub(super) fn read_chunk_follow(n: u64, run: &Run) -> Vec<(String, String)> {
 
 /// `layers.throttle.burst` for a bandwidth: at least the bandwidth and the largest write.
 pub(super) fn throttle_burst_follow(bw: u64, run: &Run) -> Vec<(String, String)> {
-    let largest = run.reqs.iter().map(|q| q.bytes_up).max().unwrap_or(0);
+    let largest = run.reqs.iter().map(|q| q.bytes_up()).max().unwrap_or(0);
     let burst = bw.max(largest).max(16 << 20);
     vec![("layers.throttle.burst".into(), ByteSize(burst).to_string())]
 }
@@ -524,18 +524,24 @@ pub(super) fn evidence(f: &Finding, key: &str) -> Option<f64> {
         .filter(|v| v.is_finite())
 }
 
-/// Mean latency of successful requests (seconds).
+/// The mean time a successful request of the measured window holds the service (seconds):
+/// from its send to the end of its body ([`crate::analysis::limits::server_interval`]), the
+/// time Little's law needs for the requests in flight at a rate. The warm-up (handshakes, a
+/// cold cache) and the wait for a connection are not part of it (C11, 11.1).
 pub(super) fn mean_request_s(run: &Run) -> f64 {
-    let ok: Vec<u64> = run
+    let ok: Vec<i64> = run
         .reqs
         .iter()
-        .filter(|q| !q.is_error())
-        .map(|q| q.total_us)
+        .filter(|q| q.t_us() >= 0 && !q.is_error())
+        .map(|q| {
+            let (start, end) = crate::analysis::limits::server_interval(q);
+            end - start
+        })
         .collect();
     if ok.is_empty() {
         return 0.01;
     }
-    ok.iter().sum::<u64>() as f64 / ok.len() as f64 / 1e6
+    ok.iter().sum::<i64>() as f64 / ok.len() as f64 / 1e6
 }
 
 /// The change of a finding's remedy.
@@ -811,7 +817,7 @@ pub(super) fn remedy_change_of(run: &Run, f: &Finding) -> Result<Change> {
                 Some(rps) => (
                     ((rps * lat).floor() as u64).max(1),
                     format!(
-                        "the fitted rate × the mean request latency ({rps:.0}/s × {})",
+                        "the fitted rate × the mean time a request holds the service ({rps:.0}/s × {})",
                         crate::util::fmt_ms(lat * 1000.0)
                     ),
                 ),

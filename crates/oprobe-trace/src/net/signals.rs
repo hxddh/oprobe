@@ -70,15 +70,16 @@ pub fn from_headers(h: &http::HeaderMap, status: u16) -> ReqDetail {
     d
 }
 
-/// Retry-After in milliseconds from standard `Retry-After` (seconds or HTTP-date) or
-/// millisecond headers (`x-ms-retry-after-ms`, `retry-after-ms`).
+/// Retry-After in milliseconds from standard `Retry-After` (seconds, or an HTTP-date read
+/// against the response's `Date`) or millisecond headers (`x-ms-retry-after-ms`,
+/// `retry-after-ms`).
 pub fn retry_after_ms(h: &http::HeaderMap) -> Option<u64> {
     for name in ["x-ms-retry-after-ms", "retry-after-ms"] {
         if let Some(ms) = header(h, name).and_then(|v| v.parse::<u64>().ok()) {
             return Some(ms);
         }
     }
-    header(h, "retry-after").and_then(super::parse_retry_after)
+    header(h, "retry-after").and_then(|v| super::parse_retry_after(v, header(h, "date")))
 }
 
 fn cdn_pop(h: &http::HeaderMap) -> Option<String> {
