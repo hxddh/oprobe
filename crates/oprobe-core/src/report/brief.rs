@@ -28,17 +28,17 @@ fn confidence(c: crate::analysis::capacity::Confidence) -> &'static str {
 /// The key numbers on one line.
 pub(crate) fn numbers_line(n: &NumbersView) -> String {
     let mut s = format!(
-        "{:.1} ops/s · {:.1} MiB/s · p50 {} · p99 {} · errors {:.2}%",
+        "{:.1} ops/s · {:.1} MiB/s · p50 {} · p99 {} · errors {}",
         n.goodput_ops_per_s,
         n.mib_per_s,
         fmt_ms(n.p50_ms),
         fmt_ms(n.p99_ms),
-        n.error_ratio * 100.0
+        crate::util::percent(n.error_ratio, 2)
     );
     if n.throttled_requests_count > 0 {
         s += &format!(
-            " · {:.2}% of requests throttled",
-            n.throttled_request_ratio * 100.0
+            " · {} of requests throttled",
+            crate::util::percent(n.throttled_request_ratio, 2)
         );
     }
     s

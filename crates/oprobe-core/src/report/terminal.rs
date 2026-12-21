@@ -8,7 +8,7 @@ use super::style::*;
 use crate::analysis::diagnosis::Severity;
 use crate::model::{OpRow, ReqRow, Run, VerdictLevel, WireProtocol};
 use crate::trace::{ApiStats, VerbStats};
-use crate::util::{fmt_bytes, fmt_ms};
+use crate::util::{fmt_bytes, fmt_ms, percent};
 
 /// `OK` / `Review` / `Attention` / `Critical` badge of a verdict level.
 pub(crate) fn verdict_badge(level: VerdictLevel) -> String {
@@ -47,7 +47,7 @@ fn share_bars(rows: &[super::view::StageShare]) -> String {
         } else {
             dim(&b)
         };
-        let _ = writeln!(out, "  {:<14} {colored} {:>5.1}%", r.title, r.ratio * 100.0);
+        let _ = writeln!(out, "  {:<14} {colored} {:>6}", r.title, percent(r.ratio, 1));
     }
     out
 }
@@ -250,10 +250,7 @@ pub(crate) fn verbs_table(verbs: &[VerbStats], detail: bool) -> String {
                     fmt_ms(v.latency.max),
                     format!("{:.2}", v.requests_per_op),
                     v.retries.to_string(),
-                    format!(
-                        "{:.1}%",
-                        crate::util::ratio(v.throttled as f64, v.count as f64) * 100.0
-                    ),
+                    percent(crate::util::ratio(v.throttled as f64, v.count as f64), 1),
                     errors,
                 ]
             } else {
@@ -337,7 +334,7 @@ pub(crate) fn apis_table(r: &Report, detail: bool) -> String {
     let observed = r.connections.observed();
     let warm = |ratio: f64| {
         if observed {
-            format!("{:.0}%", ratio * 100.0)
+            percent(ratio, 0)
         } else {
             "-".to_owned()
         }
@@ -539,19 +536,19 @@ fn render_with(r: &Report, run: Option<&Run>, detail: bool) -> String {
         &mut out,
         "errors",
         &format!(
-            "{} failed ops ({:.2}%) · {}",
+            "{} failed ops ({}) · {}",
             if sm.failed_ops > 0 {
                 red(&sm.failed_ops.to_string())
             } else {
                 "0".into()
             },
-            sm.error_rate * 100.0,
+            percent(sm.error_rate, 2),
             if r.resilience.throttled_responses > 0 {
                 red(&format!(
-                    "{} throttled ({:.2}% of requests, {:.2}% of ops)",
+                    "{} throttled ({} of requests, {} of ops)",
                     r.resilience.throttled_responses,
-                    sm.throttled_request_ratio * 100.0,
-                    sm.throttled_op_ratio * 100.0
+                    percent(sm.throttled_request_ratio, 2),
+                    percent(sm.throttled_op_ratio, 2)
                 ))
             } else {
                 "0 throttled".into()
@@ -1040,7 +1037,7 @@ pub(crate) fn timeline_section(t: &super::view::TimelineView) -> String {
                     .get(i)
                     .copied()
                     .flatten()
-                    .map_or("-".to_owned(), |c| format!("{:.0}%", c * 100.0)),
+                    .map_or("-".to_owned(), |c| percent(c, 0)),
             ]
         })
         .collect();
@@ -1080,7 +1077,7 @@ pub(crate) fn spread_section(s: &super::view::SpreadView) -> String {
         return out;
     }
     section(&mut out, "SPREAD  (where the requests went)");
-    let pct = |x: Option<f64>| x.map_or("-".to_owned(), |v| format!("{:.1}%", v * 100.0));
+    let pct = |x: Option<f64>| x.map_or("-".to_owned(), |v| percent(v, 1));
     let ms = |x: Option<f64>| x.map_or("-".to_owned(), fmt_ms);
     let groups: [(&str, &str, &[super::view::Slice]); 5] = [
         ("hot key", "of throttling", &s.hot_keys),
@@ -1101,7 +1098,7 @@ pub(crate) fn spread_section(s: &super::view::SpreadView) -> String {
                 let mut row = vec![
                     x.label.clone(),
                     x.requests_count.to_string(),
-                    format!("{:.1}%", x.share_ratio * 100.0),
+                    percent(x.share_ratio, 1),
                 ];
                 if has_thr {
                     // Hot keys carry their share of all throttling, the others their own.
@@ -1241,8 +1238,8 @@ pub(crate) fn range_section_with(run: &Run, v: &super::range::RangeView, detail:
             out,
             "{}",
             yellow(&format!(
-                "rows were sampled ({:.0}% kept): counts are estimates, each row weighted by the operations it stands for",
-                v.kept_ratio * 100.0
+                "rows were sampled ({} kept): counts are estimates, each row weighted by the operations it stands for",
+                percent(v.kept_ratio, 0)
             ))
         );
     }
@@ -1285,10 +1282,10 @@ pub(crate) fn range_section_with(run: &Run, v: &super::range::RangeView, detail:
         &mut out,
         "operations",
         &format!(
-            "{} · {} failed ({:.2}%)",
+            "{} · {} failed ({})",
             v.ops_count,
             v.failed_ops_count,
-            v.error_ratio * 100.0
+            percent(v.error_ratio, 2)
         ),
     );
     if v.missed_arrivals_count > 0 {
@@ -1305,11 +1302,11 @@ pub(crate) fn range_section_with(run: &Run, v: &super::range::RangeView, detail:
         &mut out,
         "requests",
         &format!(
-            "{} · {} retries · {} throttled ({:.2}%)",
+            "{} · {} retries · {} throttled ({})",
             v.requests_count,
             v.retries_count,
             v.throttled_requests_count,
-            v.throttled_request_ratio * 100.0
+            percent(v.throttled_request_ratio, 2)
         ),
     );
     if !v.stages.is_empty() {
@@ -1328,7 +1325,7 @@ pub(crate) fn range_section_with(run: &Run, v: &super::range::RangeView, detail:
                     format!("{:.1}", x.ops_per_s),
                     fmt_ms(x.p50_ms),
                     fmt_ms(x.p99_ms),
-                    format!("{:.2}%", x.error_ratio * 100.0),
+                    percent(x.error_ratio, 2),
                 ]
             })
             .collect();

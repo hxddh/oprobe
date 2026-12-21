@@ -7,12 +7,13 @@ pub fn compact(v: f64) -> String {
     if !v.is_finite() {
         return "—".into();
     }
+    // The unit by the value as printed: 999.6 is `1.00k`, not `1000`.
     let a = v.abs();
-    let (x, suffix) = if a >= 1e9 {
+    let (x, suffix) = if a >= 999.5e6 {
         (v / 1e9, "G")
-    } else if a >= 1e6 {
+    } else if a >= 999.5e3 {
         (v / 1e6, "M")
-    } else if a >= 1e3 {
+    } else if a >= 999.5 {
         (v / 1e3, "k")
     } else {
         (v, "")
@@ -37,19 +38,27 @@ pub fn points(d: f64) -> String {
     }
 }
 
-/// Three significant digits.
+/// Three significant digits, counted on the value as printed (99.96 is `100`, not `100.0`).
 pub fn sig3(x: f64) -> String {
     let a = x.abs();
     if a == 0.0 {
         "0".into()
-    } else if a >= 100.0 {
+    } else if a >= 99.95 {
         format!("{x:.0}")
-    } else if a >= 10.0 {
+    } else if a >= 9.995 {
         format!("{x:.1}")
-    } else if a >= 1.0 {
+    } else if a >= 0.9995 {
         format!("{x:.2}")
     } else {
-        let decimals = (2 - a.log10().floor() as i32).clamp(3, 9) as usize;
+        let mut decimals = (2 - a.log10().floor() as i32).clamp(3, 9) as usize;
+        // Rounded up into the next decade (0.09996 → 0.1000): one decimal fewer.
+        if decimals > 3
+            && format!("{a:.decimals$}")
+                .parse::<f64>()
+                .is_ok_and(|r| r >= 10f64.powi(3 - decimals as i32))
+        {
+            decimals -= 1;
+        }
         format!("{x:.decimals$}")
     }
 }
@@ -65,9 +74,9 @@ pub fn dur_us(us: f64) -> String {
     } else if a < 1.0 {
         // Not zero: under the resolution shown (9.10 B10 printed `0 µs`).
         "<1 µs".into()
-    } else if a < 1_000.0 {
+    } else if a < 999.5 {
         format!("{us:.0} µs")
-    } else if a < 1_000_000.0 {
+    } else if a < 999_500.0 {
         format!("{} ms", sig3(us / 1e3))
     } else if a < 120_000_000.0 {
         format!("{} s", sig3(us / 1e6))
@@ -115,6 +124,9 @@ pub fn ratio(r: f64) -> String {
         "0%".into()
     } else if p.abs() < 0.01 {
         "<0.01%".into()
+    } else if p < 100.0 && p >= 99.95 {
+        // Not all: 99.96 % rounds to 100, which a share below 1 never reads.
+        "99.9%".into()
     } else {
         format!("{}%", sig3(p))
     }
@@ -393,6 +405,16 @@ mod tests {
     #[test]
     fn numbers_keep_their_units() {
         assert_eq!(compact(1234.0), "1.23k");
+        // The unit is picked after rounding, and no share below 1 reads 100 % (11.1).
+        assert_eq!(sig3(99.96), "100");
+        assert_eq!(sig3(9.996), "10.0");
+        assert_eq!(sig3(0.09996), "0.100");
+        assert_eq!(compact(999.6), "1.00k");
+        assert_eq!(compact(999_600.0), "1.00M");
+        assert_eq!(dur_us(999.6), "1.00 ms");
+        assert_eq!(dur_us(999_999.0), "1.00 s");
+        assert_eq!(ratio(0.9996), "99.9%");
+        assert_eq!(ratio(1.0), "100%");
         assert_eq!(dur_ms(0.5), "500 µs");
         assert_eq!(dur_ms(12.34), "12.3 ms");
         // English and Chinese write no space before % (a space is the French or German way).

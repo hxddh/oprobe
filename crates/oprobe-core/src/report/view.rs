@@ -1345,9 +1345,9 @@ impl TlsView {
     /// `16 handshakes · 0.0% resumed · 0 HelloRetryRequest`.
     pub(crate) fn line(&self) -> String {
         format!(
-            "{} handshakes · {:.1}% resumed · {} HelloRetryRequest",
+            "{} handshakes · {} resumed · {} HelloRetryRequest",
             self.handshakes_count,
-            self.resumption_ratio * 100.0,
+            crate::util::percent(self.resumption_ratio, 1),
             self.hrr_count
         )
     }
@@ -1529,7 +1529,7 @@ impl ConnectionView {
     /// `99.6% of requests warm`; `reuse not observed` when the connections were not.
     pub(crate) fn reuse_line(&self) -> String {
         if self.observed {
-            format!("{:.1}% of requests warm", self.reuse_ratio * 100.0)
+            format!("{} of requests warm", crate::util::percent(self.reuse_ratio, 1))
         } else {
             format!("reuse {}", Self::NOT_OBSERVED)
         }
@@ -1749,8 +1749,8 @@ impl CacheView {
 
     pub(crate) fn line(&self) -> String {
         let mut s = format!(
-            "{:.1}% hit ({} of {} lookups, mean {})",
-            self.hit_ratio * 100.0,
+            "{} hit ({} of {} lookups, mean {})",
+            crate::util::percent(self.hit_ratio, 1),
             self.hits_count,
             self.lookups_count,
             crate::util::fmt_ms(self.lookup_mean_ms)
@@ -1832,7 +1832,7 @@ impl ListView {
             fmt_ms(self.page_p99_ms)
         );
         if let Some(r) = self.paginated_ops_ratio.filter(|r| *r > 0.0) {
-            s += &format!(" · {:.1}% multi-page", r * 100.0);
+            s += &format!(" · {} multi-page", crate::util::percent(r, 1));
         }
         s
     }
