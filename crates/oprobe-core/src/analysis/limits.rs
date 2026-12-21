@@ -35,7 +35,7 @@ use crate::model::{OpRow, ReqRow};
 
 /// What the rows do not carry: the client's own CPU and scheduling lag.
 ///
-/// A lag alone never makes the fit `ClientBound` (A1, 11.1.1): `findings::derive` judges the
+/// A lag alone never makes the fit `ClientBound` (A1, 11.2): `findings::derive` judges the
 /// timing it reads against the lag, and the lag spreads the bursts the fit reads
 /// ([`Burst::for_lag`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -1974,7 +1974,7 @@ fn fit_rows(
     let thr_ratio = thr as f64 / n;
     let cpu = inputs.client_cpu_busy_ratio.unwrap_or(0.0);
     // Only a busy CPU: a lag alone is judged against the timing it could distort, finding by
-    // finding (A1, 11.1.1: it selected `ClientBound` here, and the queueing and bandwidth
+    // finding (A1, 11.2: it selected `ClientBound` here, and the queueing and bandwidth
     // findings it should have been weighed against never ran).
     let client_bound = cpu >= CLIENT_BOUND_RATIO;
     let client = || Hypothesis {
@@ -2140,7 +2140,7 @@ pub(crate) mod tests {
         assert_eq!(levels.iter().map(|x| x.1).sum::<u64>(), 300 * 8);
     }
 
-    /// 11.1.1: the queueing chart, the queue wait and the growth of the time to first byte
+    /// 11.2: the queueing chart, the queue wait and the growth of the time to first byte
     /// read the levels the fit reads: the requests in flight from before the window count, and
     /// a lagging client's bursts are spread as the fit spreads them.
     #[test]

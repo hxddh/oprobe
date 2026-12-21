@@ -446,7 +446,7 @@ pub(crate) mod tests {
         assert!(t.cut_count < 10, "{t:?}");
     }
 
-    /// 11.1.1: the warm-up's rows are not the window's: neither replay reads them.
+    /// 11.2: the warm-up's rows are not the window's: neither replay reads them.
     #[test]
     fn the_replays_leave_out_the_warm_up() {
         let mut run = straggler_run();
@@ -461,7 +461,7 @@ pub(crate) mod tests {
         assert_eq!(cache(&run, 1 << 20), None);
     }
 
-    /// 11.1.1: the p99 a tail cut is replayed against counts each sampled row for the
+    /// 11.2: the p99 a tail cut is replayed against counts each sampled row for the
     /// operations it stands for, as the finding's own p99 does.
     #[test]
     fn the_tail_cut_replay_weighs_sampled_rows() {
@@ -493,7 +493,7 @@ pub(crate) mod tests {
         assert!(t.prediction.current < 50.0, "{t:?}");
     }
 
-    /// 11.1.1: a range read of a large object hits only what the reads before it cached of
+    /// 11.2: a range read of a large object hits only what the reads before it cached of
     /// that object, not the whole object (the rows carry no offsets: the replay hits a range
     /// with the share of its object already cached).
     #[test]
@@ -504,7 +504,7 @@ pub(crate) mod tests {
             o.bytes = 64 << 10;
         }
         // Ten objects of 1 GiB, 1 000 reads of 64 KiB: each caches the 2 MiB it touched, so
-        // after 100 reads an object is a fifth cached (11.1.1: 990 of 1 000 were hits).
+        // after 100 reads an object is a fifth cached (11.2: 990 of 1 000 were hits).
         let c = cache(&run, 1 << 30);
         assert!(
             c.as_ref()

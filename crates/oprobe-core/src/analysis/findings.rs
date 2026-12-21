@@ -1291,7 +1291,7 @@ fn waits_for_first_byte(q: &ReqRow) -> bool {
 
 fn tail_stragglers(c: &Ctx) -> Option<Finding> {
     let run = c.run;
-    // The window's requests: the warm-up's are not the run's (11.1.1).
+    // The window's requests: the warm-up's are not the run's (11.2).
     if c.reqs().count() < 50 {
         return None;
     }
@@ -1502,7 +1502,7 @@ const LARGE_SEND_BYTES: u64 = 1 << 20;
 /// The time a request took to upload its body (µs). A send ends once the socket buffers take
 /// the body, and the server reads the rest while the client waits for the first byte: for a
 /// body of [`LARGE_SEND_BYTES`] or more, the upload is the send and that wait together, as
-/// the limit fit reads it (`limits::Obs::upload`; 11.1.1: `lab://uplink` sent 34–51 ms of a
+/// the limit fit reads it (`limits::Obs::upload`; 11.2: `lab://uplink` sent 34–51 ms of a
 /// 250 ms part).
 fn upload_us(q: &ReqRow) -> u64 {
     if q.bytes_up() >= LARGE_SEND_BYTES {
@@ -1567,7 +1567,7 @@ fn hung_requests(c: &Ctx, capped: Option<Direction>) -> Option<Finding> {
                     Stage::Send => capped != Some(Direction::Upload) && stuck_send(q),
                     Stage::Body => capped != Some(Direction::Download) && stuck_body(q),
                     // A large body's upload runs on into the wait for the first byte: it is
-                    // hung only when it also moved far slower than the others (11.1.1).
+                    // hung only when it also moved far slower than the others (11.2).
                     Stage::Ttfb => waits_for_first_byte(q) && stuck_send(q),
                     Stage::Stall => true,
                     Stage::Queue | Stage::Connect => false,
@@ -1950,7 +1950,7 @@ fn service_list_page_count(scheme: &str) -> usize {
 }
 
 fn list_pages(c: &Ctx) -> Option<Finding> {
-    // At or above the service's own page, `list.limit` costs no request (11.1.1: 1 000 over
+    // At or above the service's own page, `list.limit` costs no request (11.2: 1 000 over
     // 5 000 keys fired, and its prove could only be inconclusive).
     let limit = c
         .spec()
@@ -2329,7 +2329,7 @@ fn client_bound(c: &Ctx, growth: Option<&TtfbGrowth>) -> Option<Finding> {
     Some(Finding {
         code: "client_bound".into(),
         severity: Severity::Warning,
-        // A lag well past what the run's requests allow (11.1.1: a fixed 20 ms was High beside
+        // A lag well past what the run's requests allow (11.2: a fixed 20 ms was High beside
         // requests of half a second, below the limit itself).
         confidence: if cpu >= 0.95 || lag > LAG_HIGH_FACTOR * lag_limit {
             Confidence::High
@@ -3007,7 +3007,7 @@ pub(crate) mod tests {
         let rr = f.iter().find(|x| x.code == "repeated_reads").unwrap();
         assert_eq!(rr.remedy.path.as_deref(), Some("layers.cache"));
         // Of 5 GiB objects, a read at another offset touches another chunk: it is no repeat
-        // (11.1.1: hits were keyed by object, and every read after the first was one).
+        // (11.2: hits were keyed by object, and every read after the first was one).
         run.report.workload.dataset.object_size_bytes = 5 << 30;
         assert!(!derive(&run).iter().any(|x| x.code == "repeated_reads"));
         assert!(crate::analysis::simulate::sized_cache(&run).is_ok());
@@ -3798,7 +3798,7 @@ pub(crate) mod tests {
         run.report.self_stats.client_saturated = true;
         run.report.self_stats.cpu_ratio = Some(0.07);
         run.report.self_stats.sched_lag_p99_ms = Some(5.06);
-        // Fitted as the report builder fits it (A1, 11.1.1).
+        // Fitted as the report builder fits it (A1, 11.2).
         refit(&mut run);
         let f = derive(&run);
         // A lag with the CPU idle is a caveat under it (U4, 11.1).
@@ -4011,7 +4011,7 @@ pub(crate) mod tests {
     }
 
     /// The limit models fitted again, with the client the report now describes (its CPU, its
-    /// scheduler lag), as the report builder fits them (A1, 11.1.1).
+    /// scheduler lag), as the report builder fits them (A1, 11.2).
     fn refit(run: &mut Run) {
         run.report.capacity = capacity::estimate_of(run);
     }
@@ -4360,7 +4360,7 @@ pub(crate) mod tests {
         assert_eq!(f[0].remedy.next, None);
     }
 
-    /// 11.1.1: the fit, the findings and the diagnosis read one client CPU: the probe's, over
+    /// 11.2: the fit, the findings and the diagnosis read one client CPU: the probe's, over
     /// the window and the cores in use (11.1 fitted the process's over the run and the
     /// machine's cores, so a client busy on its 2 workers of 16 cores was bound for the
     /// findings and not for the fit).
@@ -4380,7 +4380,7 @@ pub(crate) mod tests {
         assert_eq!(derive(&run)[0].code, "client_bound");
     }
 
-    /// 11.1.1: `client_bound`'s confidence reads the lag against the run's own limit: 25 ms
+    /// 11.2: `client_bound`'s confidence reads the lag against the run's own limit: 25 ms
     /// is High beside requests of 10 ms, not beside requests of half a second.
     #[test]
     fn client_bound_confidence_reads_the_lag_against_the_requests() {
@@ -4409,7 +4409,7 @@ pub(crate) mod tests {
         assert_eq!(c(&run).confidence, Confidence::High);
     }
 
-    /// 11.1.1: listings that walk several pages are a finding only when `list.limit` is below
+    /// 11.2: listings that walk several pages are a finding only when `list.limit` is below
     /// the service's own page: 5 000 keys at its 1 000 a page take 5 requests whatever the
     /// client sets, and the prove (`limit = none`) could only come back inconclusive.
     #[test]
@@ -4443,7 +4443,7 @@ pub(crate) mod tests {
         assert!(!pages(&run, 5000));
     }
 
-    /// 11.1.1: stragglers of the warm-up are not the window's: the finding counts and weighs
+    /// 11.2: stragglers of the warm-up are not the window's: the finding counts and weighs
     /// the window's requests only.
     #[test]
     fn stragglers_of_the_warm_up_do_not_count() {
@@ -4480,7 +4480,7 @@ pub(crate) mod tests {
         run.report.self_stats.client_saturated = true;
         run.report.self_stats.cpu_ratio = Some(0.08);
         run.report.self_stats.sched_lag_p99_ms = Some(5.04);
-        // Fitted with the client as the report builder sees it (A1, 11.1.1: a lag alone
+        // Fitted with the client as the report builder sees it (A1, 11.2: a lag alone
         // selected `ClientBound` in the fit, and only `client_bound` was left).
         let run = with_capacity(run, reqs, ops);
         let f = derive(&run);
@@ -4522,7 +4522,7 @@ pub(crate) mod tests {
         assert_eq!(h.evidence.values["hung_requests_count"], 1.0);
     }
 
-    /// 11.1.1: a send ends once the socket buffers take the body, so a large PUT to a slow
+    /// 11.2: a send ends once the socket buffers take the body, so a large PUT to a slow
     /// reader shows most of its upload as the wait for the first byte. Its upload is the send
     /// and that wait together: it is still a slow single PUT, and not hung while it moved at
     /// the rate of the others.

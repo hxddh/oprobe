@@ -65,7 +65,7 @@ pub(crate) fn saturated(
 }
 
 /// The client's busy CPU as a share of the cores it can use (1 = all of them busy): the one
-/// definition the capacity fit, the findings and the diagnosis read (11.1.1; 11.1 fitted the
+/// definition the capacity fit, the findings and the diagnosis read (11.2; 11.1 fitted the
 /// process's CPU over the whole run against the machine's cores, and judged the findings on
 /// the probe's).
 ///

@@ -179,7 +179,7 @@ pub(crate) fn diagnose(s: &Snapshot, network: bool) -> Diagnosis {
     if thr as f64 / requests > 0.01 {
         bottleneck = Bottleneck::Throttling;
     }
-    // The client's CPU as the fit and the findings read it (11.1.1).
+    // The client's CPU as the fit and the findings read it (11.2).
     let cpu_busy = crate::engine::selfobs::cpu_busy_ratio(
         s.self_obs.as_ref().and_then(|o| o.cpu_ratio),
         &s.client,
