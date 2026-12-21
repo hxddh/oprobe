@@ -1191,14 +1191,14 @@ fn bandwidth_cap(c: &Ctx) -> Option<(Finding, Direction)> {
     // uploads does nothing for the response bodies that share the cap.
     let moving: f64 = c
         .reqs()
-        .map(|q| if upload { q.send_us() } else { q.body_us() } as f64)
+        .map(|q| if upload { upload_us(q) } else { q.body_us() } as f64)
         .sum();
     let total: f64 = c.reqs().map(|q| q.total_us() as f64).sum::<f64>().max(1.0);
     // What one transfer under the cap takes: the time a saturated client's scheduling lag
     // would have to explain for the cap to be its own doing ([`basis`]).
     let transfers: Vec<f64> = c
         .reqs()
-        .map(|q| if upload { q.send_us() } else { q.body_us() } as f64)
+        .map(|q| if upload { upload_us(q) } else { q.body_us() } as f64)
         .filter(|us| *us > 0.0)
         .collect();
     let typical_transfer_ms = if transfers.is_empty() {
@@ -1501,6 +1501,19 @@ const HUNG_FACTOR: f64 = 20.0;
 /// [`hung_requests`] reads a long send against the rate of such sends.
 const LARGE_SEND_BYTES: u64 = 1 << 20;
 
+/// The time a request took to upload its body (µs). A send ends once the socket buffers take
+/// the body, and the server reads the rest while the client waits for the first byte: for a
+/// body of [`LARGE_SEND_BYTES`] or more, the upload is the send and that wait together, as
+/// the limit fit reads it (`limits::Obs::upload`; 11.1.1: `lab://uplink` sent 34–51 ms of a
+/// 250 ms part).
+fn upload_us(q: &ReqRow) -> u64 {
+    if q.bytes_up() >= LARGE_SEND_BYTES {
+        q.send_us() + q.ttfb_us()
+    } else {
+        q.send_us()
+    }
+}
+
 /// `capped`: the bodies in that direction share a bandwidth cap (`bandwidth_cap`), so a
 /// request that spends its time moving its body that way — sending it on a capped uplink,
 /// receiving it on a capped downlink — is slow like every other stream, not hung: a timeout
@@ -1537,10 +1550,10 @@ fn hung_requests(c: &Ctx, capped: Option<Direction>) -> Option<Finding> {
     // were called hung, and prove would have tried an I/O timeout of 200 ms on them. Their
     // rate is read against the large uploads' (a small body's rate is the socket buffer's),
     // the slow ones included: uploads that all move alike are slow, not stuck.
-    let send_rate = |q: &ReqRow| q.bytes_up() as f64 / (q.send_us().max(1) as f64 / 1e6);
+    let send_rate = |q: &ReqRow| q.bytes_up() as f64 / (upload_us(q).max(1) as f64 / 1e6);
     let send_rates: Vec<f64> = c
         .reqs()
-        .filter(|q| q.send_us() > 0 && q.bytes_up() >= LARGE_SEND_BYTES)
+        .filter(|q| upload_us(q) > 0 && q.bytes_up() >= LARGE_SEND_BYTES)
         .map(send_rate)
         .collect();
     let typical_send = (!send_rates.is_empty()).then(|| super::stats::median(&send_rates));
@@ -1555,7 +1568,9 @@ fn hung_requests(c: &Ctx, capped: Option<Direction>) -> Option<Finding> {
                 && match Stage::dominant(q) {
                     Stage::Send => capped != Some(Direction::Upload) && stuck_send(q),
                     Stage::Body => capped != Some(Direction::Download) && stuck_body(q),
-                    Stage::Ttfb => waits_for_first_byte(q),
+                    // A large body's upload runs on into the wait for the first byte: it is
+                    // hung only when it also moved far slower than the others (11.1.1).
+                    Stage::Ttfb => waits_for_first_byte(q) && stuck_send(q),
                     Stage::Stall => true,
                     Stage::Queue | Stage::Connect => false,
                 }
@@ -1833,7 +1848,7 @@ fn single_put(c: &Ctx) -> Option<Finding> {
     if puts.len() < 5 {
         return None;
     }
-    let up: f64 = puts.iter().map(|q| q.send_us() as f64).sum();
+    let up: f64 = puts.iter().map(|q| upload_us(q) as f64).sum();
     let total: f64 = puts
         .iter()
         .map(|q| q.total_us() as f64)
@@ -1904,7 +1919,7 @@ fn slow_multipart(c: &Ctx) -> Option<Finding> {
     if per_op < 2.0 {
         return None;
     }
-    let up: f64 = parts.iter().map(|q| q.send_us() as f64).sum();
+    let up: f64 = parts.iter().map(|q| upload_us(q) as f64).sum();
     let total: f64 = parts
         .iter()
         .map(|q| q.total_us() as f64)
@@ -4493,6 +4508,36 @@ pub(crate) mod tests {
         let q = run.reqs.last_mut().unwrap();
         (q.send_us, q.total_us, q.bytes_up) = (40_000_000, 40_010_000, 1 << 20);
         run.report.self_stats.client_saturated = false;
+        let f = derive(&run);
+        let h = f.iter().find(|x| x.code == "hung_requests").expect("hung");
+        assert_eq!(h.evidence.values["hung_requests_count"], 1.0);
+    }
+
+    /// 11.1.1: a send ends once the socket buffers take the body, so a large PUT to a slow
+    /// reader shows most of its upload as the wait for the first byte. Its upload is the send
+    /// and that wait together: it is still a slow single PUT, and not hung while it moved at
+    /// the rate of the others.
+    #[test]
+    fn a_large_put_mostly_in_its_first_byte_is_a_slow_write_not_hung() {
+        let mut run = quiet();
+        for i in 0..20u64 {
+            let t = i as i64 * 200_000;
+            let mut q = crate::analysis::outliers::test_req(t, 2_010_000);
+            q.op_id = 2000 + i;
+            q.api = crate::trace::Api::PutObject;
+            q.method = std::borrow::Cow::Borrowed("PUT");
+            (q.send_us, q.ttfb_us, q.bytes_up, q.bytes_down) = (40_000, 1_970_000, 32 << 20, 0);
+            run.reqs.push(q);
+            let mut o = crate::analysis::simulate::tests::op(2000 + i, t, 2_010_000);
+            o.verb = std::borrow::Cow::Borrowed("write");
+            run.ops.push(o);
+        }
+        let f = derive(&run);
+        assert_eq!(codes(&f), ["slow_multipart"], "{f:#?}");
+        assert_eq!(f[0].evidence.values["upload_ms_mean"], 2010.0);
+        // One that waited ten times as long for its first byte after the same send is hung.
+        let q = run.reqs.last_mut().unwrap();
+        (q.ttfb_us, q.total_us) = (60_000_000, 60_040_000);
         let f = derive(&run);
         let h = f.iter().find(|x| x.code == "hung_requests").expect("hung");
         assert_eq!(h.evidence.values["hung_requests_count"], 1.0);
