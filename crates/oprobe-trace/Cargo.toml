@@ -33,7 +33,7 @@ opendal-core = { workspace = true }
 # `RetryInterceptor`, for `Handle::retry_notify` (the crate OpenDAL's `RetryLayer` comes from).
 opendal-layer-retry.workspace = true
 await-tree.workspace = true
-hyper-util = { workspace = true, features = ["client-legacy"] }
+hyper-util = { workspace = true, features = ["client-legacy", "client-proxy"] }
 http.workspace = true
 http-body.workspace = true
 httpdate.workspace = true
