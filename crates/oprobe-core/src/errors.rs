@@ -484,6 +484,48 @@ fn typed_code(err: &anyhow::Error) -> Option<ErrorCode> {
     None
 }
 
+/// A TOML parse error as oprobe prints it: the parser's message and where (`line 3, column
+/// 18`), never the source line `toml`'s `Display` quotes (11.1 printed `password = 123456`
+/// to stderr, and under `-o json` to stdout). When the line sets a secret (an unquoted key or
+/// a number, say), the message is left out too: a type error quotes the value.
+pub(crate) fn toml_error(src: &str, message: &str, span: Option<std::ops::Range<usize>>) -> String {
+    let message = message.trim().replace('\n', "; ");
+    let Some(span) = span else {
+        return message;
+    };
+    let start = span.start.min(src.len());
+    let start = (0..=start)
+        .rev()
+        .find(|&i| src.is_char_boundary(i))
+        .unwrap_or(0);
+    let before = &src[..start];
+    let line_no = before.matches('\n').count() + 1;
+    let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+    let column = src[line_start..start].chars().count() + 1;
+    let line = src[line_start..].lines().next().unwrap_or("");
+    if toml_line_sets_secret(line) {
+        format!(
+            "line {line_no}, column {column}: invalid value for a secret (the value is not shown)"
+        )
+    } else {
+        format!("line {line_no}, column {column}: {message}")
+    }
+}
+
+/// Whether a TOML source line sets a secret key: any `key =` on it (a dotted key, or one in an
+/// inline table) names one.
+fn toml_line_sets_secret(line: &str) -> bool {
+    line.split([',', '{'])
+        .filter_map(|piece| piece.split_once('=').map(|(k, _)| k))
+        .any(|key| {
+            let key = key.trim().trim_matches(['"', '\'', '[', ']']);
+            crate::util::is_secret_key(key)
+                || key
+                    .split('.')
+                    .any(|k| crate::util::is_secret_key(k.trim().trim_matches(['"', '\''])))
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -534,7 +534,13 @@ impl OperatorSpec {
     /// Parse an `op.toml` document (validated).
     pub fn parse(toml_text: &str) -> Result<Self, OprobeError> {
         let s: Self = toml::from_str(toml_text).map_err(|e| {
-            OprobeError::new(ErrorCode::ConfigInvalid, format!("invalid operator: {e}"))
+            OprobeError::new(
+                ErrorCode::ConfigInvalid,
+                format!(
+                    "invalid operator: {}",
+                    crate::errors::toml_error(toml_text, e.message(), e.span())
+                ),
+            )
         })?;
         s.validate()?;
         Ok(s)
@@ -1232,6 +1238,39 @@ keep_alive = true
                 .unwrap();
         assert_eq!(on.layers.tail_cut, Some(TailCut::default()));
         assert!(on.layers.retry.is_none());
+    }
+
+    /// S1 (11.1 review): a TOML error never quotes a secret's value: `toml`'s `Display` prints
+    /// the offending line, so an unquoted key or a number landed on stderr and in `-o json`.
+    #[test]
+    fn a_parse_error_never_quotes_a_secret() {
+        for (src, secret) in [
+            (
+                "url = \"s3://b/x\"\n[options]\naccount_key = abc+/==\n",
+                "abc+/==",
+            ),
+            (
+                "url = \"s3://b/x\"\n[options]\npassword = 123456\n",
+                "123456",
+            ),
+            (
+                "url = \"s3://b/x\"\noptions = { secret_access_key = 987654 }\n",
+                "987654",
+            ),
+        ] {
+            let e = OperatorSpec::parse(src).unwrap_err();
+            assert!(!e.message.contains(secret), "{src:?}: {}", e.message);
+            assert!(
+                e.message.contains("line 3") || e.message.contains("line 2"),
+                "{}",
+                e.message
+            );
+        }
+        // Not a secret: the message says what is wrong, and where.
+        let e =
+            OperatorSpec::parse("url = \"s3://b/x\"\n[read]\nconcurrent = \"many\"\n").unwrap_err();
+        assert!(e.message.contains("line 3"), "{}", e.message);
+        assert!(!e.message.contains('|'), "no source excerpt: {}", e.message);
     }
 
     #[test]
