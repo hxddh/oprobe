@@ -124,7 +124,7 @@ pub fn ratio(r: f64) -> String {
         "0%".into()
     } else if p.abs() < 0.01 {
         "<0.01%".into()
-    } else if p < 100.0 && p >= 99.95 {
+    } else if (99.95..100.0).contains(&p) {
         // Not all: 99.96 % rounds to 100, which a share below 1 never reads.
         "99.9%".into()
     } else {
@@ -255,8 +255,8 @@ fn short_date(pattern: &str, year: Option<i32>, month: u32, day: u32) -> String 
     // The year, with the separator after it when it leads, else the one before it.
     while year.is_none()
         && let Some(i) = parts
-        .iter()
-        .position(|p| matches!(p, Part::Field('y' | 'Y' | 'u' | 'G', _)))
+            .iter()
+            .position(|p| matches!(p, Part::Field('y' | 'Y' | 'u' | 'G', _)))
     {
         parts.remove(i);
         if i == 0 {

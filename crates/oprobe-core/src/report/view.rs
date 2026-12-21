@@ -1529,7 +1529,10 @@ impl ConnectionView {
     /// `99.6% of requests warm`; `reuse not observed` when the connections were not.
     pub(crate) fn reuse_line(&self) -> String {
         if self.observed {
-            format!("{} of requests warm", crate::util::percent(self.reuse_ratio, 1))
+            format!(
+                "{} of requests warm",
+                crate::util::percent(self.reuse_ratio, 1)
+            )
         } else {
             format!("reuse {}", Self::NOT_OBSERVED)
         }
@@ -3833,10 +3836,7 @@ mod tests {
         assert_eq!(v.rows[0].retries_per_s, 1.0);
         assert_eq!(v.rows[1].retries_per_s, 1.0);
         let n = NumbersView::of(&b);
-        assert_eq!(
-            v.rows[1].failed_ops_per_s,
-            n.failed_ops_count as f64 / 30.0
-        );
+        assert_eq!(v.rows[1].failed_ops_per_s, n.failed_ops_count as f64 / 30.0);
         assert_eq!(
             v.rows[1].throttled_responses_per_s,
             n.throttled_requests_count as f64 / 30.0
@@ -4628,8 +4628,16 @@ mod tests {
         assert_eq!(v.len(), 2);
         // 1 × 0.3 / 2.3 rounded to 0 (11.1 R1): the failure vanished from the chart.
         assert_eq!(v.errors_count, vec![0, 1]);
-        assert_eq!(v.errors_count.iter().sum::<u64>(), 1, "intervals sum to the total");
-        assert!((v.requests_per_s[1] - 3.0 / 0.3).abs() < 1e-6, "{:?}", v.requests_per_s);
+        assert_eq!(
+            v.errors_count.iter().sum::<u64>(),
+            1,
+            "intervals sum to the total"
+        );
+        assert!(
+            (v.requests_per_s[1] - 3.0 / 0.3).abs() < 1e-6,
+            "{:?}",
+            v.requests_per_s
+        );
     }
 
     /// A verb's distribution is exact when every operation was kept (9.10 B1: the app read

@@ -47,7 +47,12 @@ fn share_bars(rows: &[super::view::StageShare]) -> String {
         } else {
             dim(&b)
         };
-        let _ = writeln!(out, "  {:<14} {colored} {:>6}", r.title, percent(r.ratio, 1));
+        let _ = writeln!(
+            out,
+            "  {:<14} {colored} {:>6}",
+            r.title,
+            percent(r.ratio, 1)
+        );
     }
     out
 }
