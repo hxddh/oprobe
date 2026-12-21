@@ -35,6 +35,7 @@ pub(crate) fn weighted_value(sorted: &[(u64, f64)], total: f64, q: f64) -> Optio
 }
 
 /// Nearest-rank quantile of integer samples (µs) in ms.
+#[cfg(test)]
 pub(crate) fn quantile_us_ms(v: &mut [u64], q: f64) -> f64 {
     if v.is_empty() {
         return 0.0;

@@ -6,7 +6,7 @@
 //! network, the order of operations) and changes one thing. Findings quote them as such and
 //! pair them with the `oprobe run …` command that measures the real effect.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -360,6 +360,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::analysis::outliers::test_req;
     use std::borrow::Cow;
+    use std::collections::HashSet;
 
     pub(crate) fn op(op_id: u64, t_us: i64, latency_us: u64) -> OpRow {
         OpRow {
