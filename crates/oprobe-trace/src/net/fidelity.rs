@@ -207,6 +207,11 @@ impl Drop for StreamGuard {
 /// Bound on remembered connections (see [`Conns::by_addr`]).
 const MAX_TRACKED_CONNS: usize = 8192;
 
+/// Connections an upload reads the kernel statistics of at most ([`Shared::uploading_probe`]):
+/// with more, which one carries the upload is too ambiguous to guess, and the scan only
+/// forgets the closed ones among the next few.
+const MAX_PROBED_CONNS: usize = 32;
+
 #[derive(Default)]
 struct Conns {
     /// Counts the table's events (dials and answered requests): what was used last.
@@ -218,6 +223,8 @@ struct Conns {
     /// The local address alone is not unique: the kernel reuses a local port for connections
     /// to different peers, and object stores answer from many addresses.
     by_addr: HashMap<(SocketAddr, SocketAddr), ConnEntry>,
+    /// Where the next upload's scan of more than [`MAX_PROBED_CONNS`] connections starts.
+    probe_cursor: usize,
 }
 
 struct Shared {
@@ -390,23 +397,45 @@ impl Shared {
     /// headers say which connection it was ([`SendingStream`]).
     ///
     /// The connection table is only locked to list the probes: each one is then read with
-    /// three system calls, which 9.2 made under the lock that every request takes.
+    /// three system calls, which 9.2 made under the lock that every request takes. A
+    /// connection found closed is forgotten, so the table the next upload scans holds the live
+    /// ones (v11.1 review: with keep-alive off every upload read up to 8192 closed ones). With
+    /// more than [`MAX_PROBED_CONNS`] connections the guess is not made: the scan only reads
+    /// the next few, in turn, to forget the closed ones.
     fn uploading_probe(&self, queued: bool) -> Option<Arc<TcpProbe>> {
         if self.active_uploads.load(Ordering::Acquire) > 1 {
             return None;
         }
-        let probes: Vec<Arc<TcpProbe>> = {
-            let c = self.conns.lock().ok()?;
-            let found = c.by_addr.values().filter_map(|e| match &e.sock {
-                Sock::Found(p) => Some(p.clone()),
+        let (probes, whole): (Vec<(ConnAddr, Arc<TcpProbe>)>, bool) = {
+            let mut c = self.conns.lock().ok()?;
+            let found = c.by_addr.iter().filter_map(|(a, e)| match &e.sock {
+                Sock::Found(p) => Some((*a, p.clone())),
                 Sock::Unknown | Sock::Missing | Sock::Finding(_) => None,
             });
-            found.collect()
+            let n = c.by_addr.len();
+            if n <= MAX_PROBED_CONNS {
+                (found.collect(), true)
+            } else {
+                let from = c.probe_cursor % n;
+                let probes: Vec<_> = found.skip(from).take(MAX_PROBED_CONNS).collect();
+                c.probe_cursor = from + MAX_PROBED_CONNS;
+                (probes, false)
+            }
         };
-        let alive: Vec<(&Arc<TcpProbe>, u64)> = probes
-            .iter()
-            .filter_map(|p| Some((p, p.peek()?.notsent_bytes)))
-            .collect();
+        let mut alive: Vec<(&Arc<TcpProbe>, u64)> = Vec::with_capacity(probes.len());
+        let mut closed = Vec::new();
+        for (addr, p) in &probes {
+            match p.peek() {
+                Some(row) => alive.push((p, row.notsent_bytes)),
+                None => closed.push((*addr, p)),
+            }
+        }
+        if !closed.is_empty() {
+            self.forget_closed(&closed);
+        }
+        if !whole {
+            return None;
+        }
         if queued {
             let mut unsent = alive.iter().filter(|(_, unsent)| *unsent > 0);
             match (unsent.next(), unsent.next()) {
@@ -418,6 +447,29 @@ impl Shared {
         match alive.as_slice() {
             [(probe, _)] => Some((*probe).clone()),
             _ => None,
+        }
+    }
+
+    /// Forget the connections whose kernel statistics could not be read: closed (or their
+    /// descriptor now holds another socket). An entry that has since become another
+    /// connection, or that a request still uses or has a dial waiting for, stays; the probe of
+    /// one in use is dropped, so it is not read again.
+    fn forget_closed(&self, closed: &[(ConnAddr, &Arc<TcpProbe>)]) {
+        let Ok(mut c) = self.conns.lock() else {
+            return;
+        };
+        for (addr, probe) in closed {
+            let Some(e) = c.by_addr.get_mut(addr) else {
+                continue;
+            };
+            if !matches!(&e.sock, Sock::Found(p) if Arc::ptr_eq(p, probe)) {
+                continue;
+            }
+            if e.dial.is_none() && e.active_streams.load(Ordering::Relaxed) == 0 {
+                c.by_addr.remove(addr);
+            } else {
+                e.sock = Sock::Missing;
+            }
         }
     }
 }
@@ -1982,6 +2034,61 @@ mod tests {
         let client = client.unwrap();
         let addr = (client.local_addr().unwrap(), client.peer_addr().unwrap());
         (client, server.unwrap().0, addr)
+    }
+
+    /// v11.1 review: an upload read the kernel statistics of every remembered connection (up
+    /// to 8192, three system calls each) on a runtime worker. A connection found closed is
+    /// forgotten, so the next upload's scan holds the live ones only.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_upload_forgets_the_closed_connections_it_probed() {
+        use std::os::fd::AsRawFd;
+        if !tcpinfo::SUPPORTED {
+            return;
+        }
+        let shared = shared();
+        let (client, _server, live) = socket_pair().await;
+        let probe = |fd: i64, (local, remote): ConnAddr| {
+            Sock::Found(Arc::new(TcpProbe::new_seeded(
+                tcpinfo::SockId { fd, local, remote },
+                false,
+            )))
+        };
+        {
+            let mut c = shared.conns.lock().unwrap();
+            for port in 0..1_000u16 {
+                let gone: ConnAddr = (
+                    SocketAddr::from(([127, 0, 0, 1], 20_000 + port)),
+                    SocketAddr::from(([127, 0, 0, 1], 9)),
+                );
+                c.by_addr.insert(
+                    gone,
+                    ConnEntry {
+                        sock: probe(-1, gone),
+                        ..Default::default()
+                    },
+                );
+            }
+            c.by_addr.insert(
+                live,
+                ConnEntry {
+                    sock: probe(i64::from(client.as_raw_fd()), live),
+                    ..Default::default()
+                },
+            );
+        }
+        // Too many to guess from: each upload reads a few, in turn, and forgets the closed.
+        let mut scans = 0;
+        let found = loop {
+            scans += 1;
+            assert!(scans <= 1_000 / MAX_PROBED_CONNS + 3, "{scans} scans");
+            if let Some(p) = shared.uploading_probe(false) {
+                break p;
+            }
+        };
+        assert!(found.is_of(live));
+        assert_eq!(shared.conns.lock().unwrap().by_addr.len(), 1);
+        assert!(shared.uploading_probe(true).is_some_and(|p| p.is_of(live)));
     }
 
     /// The answer of a socket lookup, once it is there.
