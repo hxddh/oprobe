@@ -236,6 +236,31 @@ impl Pending {
         file.sync_all()?;
         std::fs::rename(&self.tmp, &self.path)?;
         self.tmp = std::path::PathBuf::new();
+        // The rename is durable once the directory is: a crash right after a save that
+        // returned must not lose the file (v11.1 review).
+        sync_parent(&self.path)
+    }
+}
+
+/// Flush the directory holding `path` to disk (its entries: a rename into it). Unix only;
+/// a file system that cannot sync a directory is not an error.
+fn sync_parent(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let dir = match path.parent() {
+            Some(d) if !d.as_os_str().is_empty() => d,
+            _ => Path::new("."),
+        };
+        match std::fs::File::open(dir).and_then(|d| d.sync_all()) {
+            Err(e) if matches!(e.kind(), io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported) => {
+                Ok(())
+            }
+            r => r,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
         Ok(())
     }
 }
@@ -396,6 +421,16 @@ mod tests {
         );
         assert!(read(&written).keeps_http_transport());
         assert_eq!(read(&written), kept);
+    }
+
+    /// v11.1 review: the rename of a save is made durable by syncing its directory, also for
+    /// a path with no directory part (the current one) and an absolute one.
+    #[test]
+    fn a_saves_directory_is_synced() {
+        sync_parent(Path::new("x.oprobe")).unwrap();
+        let dir = std::env::temp_dir();
+        sync_parent(&dir.join("x.oprobe")).unwrap();
+        assert!(sync_parent(&dir.join("missing-oprobe-dir/x.oprobe")).is_err() || cfg!(not(unix)));
     }
 
     /// v11.1 review: a crafted file whose latency histogram has more counts than bounds
