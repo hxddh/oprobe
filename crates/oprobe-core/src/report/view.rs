@@ -2115,6 +2115,17 @@ pub struct CompareRow {
     pub throttled_request_ratio: f64,
     pub failed_ops_count: u64,
     pub error_ratio: f64,
+    /// Failed operations per second of the window. Runs of different lengths (a trace and its
+    /// reproduction) compare these rates, not the counts (9.10 B9: a 10 min trace read
+    /// "retries −95 %" beside 30 s).
+    #[serde(default)]
+    pub failed_ops_per_s: f64,
+    /// Retries per second of the window.
+    #[serde(default)]
+    pub retries_per_s: f64,
+    /// Throttled responses per second of the window.
+    #[serde(default)]
+    pub throttled_responses_per_s: f64,
     /// The top finding's code.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub top_finding: Option<String>,
@@ -2147,6 +2158,7 @@ impl CompareView {
             .iter()
             .map(|r| {
                 let n = NumbersView::of(r);
+                let per_s = |count: u64| crate::util::ratio(count as f64, r.run.window_s);
                 CompareRow {
                     operator: VerdictView::of(r).operator,
                     run_id: r.run.id.clone(),
@@ -2154,12 +2166,15 @@ impl CompareView {
                     p50_ms: n.p50_ms,
                     p99_ms: n.p99_ms,
                     p999_ms: n.p999_ms,
-                    requests_per_s: crate::util::ratio(n.requests_count as f64, r.run.window_s),
+                    requests_per_s: per_s(n.requests_count),
                     retries_count: r.resilience.retries,
                     throttled_responses_count: n.throttled_requests_count,
                     throttled_request_ratio: n.throttled_request_ratio,
                     failed_ops_count: n.failed_ops_count,
                     error_ratio: n.error_ratio,
+                    failed_ops_per_s: per_s(n.failed_ops_count),
+                    retries_per_s: per_s(r.resilience.retries),
+                    throttled_responses_per_s: per_s(n.throttled_requests_count),
                     top_finding: r.findings.first().map(|f| f.code.clone()),
                 }
             })
@@ -3802,6 +3817,30 @@ mod tests {
         assert_eq!(names, ["GetObject", "HeadObject"]);
         assert_eq!(v.apis[0].requests_count, vec![7, 0]);
         assert_eq!(v.apis[1].requests_count, vec![0, 5]);
+    }
+
+    /// Runs of different lengths compare rates, in the CLI's JSON as in the app (9.10 B9 was
+    /// fixed in the app alone: `compare -o json` gave counts only).
+    #[test]
+    fn a_comparison_gives_failures_retries_and_throttling_per_second() {
+        let mut a = crate::report::fixture::report();
+        a.run.window_s = 600.0;
+        a.resilience.retries = 600;
+        let mut b = a.clone();
+        b.run.window_s = 30.0;
+        b.resilience.retries = 30;
+        let v = CompareView::of(&[&a, &b]);
+        assert_eq!(v.rows[0].retries_per_s, 1.0);
+        assert_eq!(v.rows[1].retries_per_s, 1.0);
+        let n = NumbersView::of(&b);
+        assert_eq!(
+            v.rows[1].failed_ops_per_s,
+            n.failed_ops_count as f64 / 30.0
+        );
+        assert_eq!(
+            v.rows[1].throttled_responses_per_s,
+            n.throttled_requests_count as f64 / 30.0
+        );
     }
 
     #[test]
