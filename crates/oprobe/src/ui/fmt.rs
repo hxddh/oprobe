@@ -7,12 +7,13 @@ pub fn compact(v: f64) -> String {
     if !v.is_finite() {
         return "—".into();
     }
+    // The unit by the value as printed: 999.6 is `1.00k`, not `1000`.
     let a = v.abs();
-    let (x, suffix) = if a >= 1e9 {
+    let (x, suffix) = if a >= 999.5e6 {
         (v / 1e9, "G")
-    } else if a >= 1e6 {
+    } else if a >= 999.5e3 {
         (v / 1e6, "M")
-    } else if a >= 1e3 {
+    } else if a >= 999.5 {
         (v / 1e3, "k")
     } else {
         (v, "")
@@ -37,19 +38,27 @@ pub fn points(d: f64) -> String {
     }
 }
 
-/// Three significant digits.
+/// Three significant digits, counted on the value as printed (99.96 is `100`, not `100.0`).
 pub fn sig3(x: f64) -> String {
     let a = x.abs();
     if a == 0.0 {
         "0".into()
-    } else if a >= 100.0 {
+    } else if a >= 99.95 {
         format!("{x:.0}")
-    } else if a >= 10.0 {
+    } else if a >= 9.995 {
         format!("{x:.1}")
-    } else if a >= 1.0 {
+    } else if a >= 0.9995 {
         format!("{x:.2}")
     } else {
-        let decimals = (2 - a.log10().floor() as i32).clamp(3, 9) as usize;
+        let mut decimals = (2 - a.log10().floor() as i32).clamp(3, 9) as usize;
+        // Rounded up into the next decade (0.09996 → 0.1000): one decimal fewer.
+        if decimals > 3
+            && format!("{a:.decimals$}")
+                .parse::<f64>()
+                .is_ok_and(|r| r >= 10f64.powi(3 - decimals as i32))
+        {
+            decimals -= 1;
+        }
         format!("{x:.decimals$}")
     }
 }
@@ -65,9 +74,9 @@ pub fn dur_us(us: f64) -> String {
     } else if a < 1.0 {
         // Not zero: under the resolution shown (9.10 B10 printed `0 µs`).
         "<1 µs".into()
-    } else if a < 1_000.0 {
+    } else if a < 999.5 {
         format!("{us:.0} µs")
-    } else if a < 1_000_000.0 {
+    } else if a < 999_500.0 {
         format!("{} ms", sig3(us / 1e3))
     } else if a < 120_000_000.0 {
         format!("{} s", sig3(us / 1e6))
@@ -115,6 +124,9 @@ pub fn ratio(r: f64) -> String {
         "0%".into()
     } else if p.abs() < 0.01 {
         "<0.01%".into()
+    } else if (99.95..100.0).contains(&p) {
+        // Not all: 99.96 % rounds to 100, which a share below 1 never reads.
+        "99.9%".into()
     } else {
         format!("{}%", sig3(p))
     }
@@ -161,7 +173,25 @@ pub fn short_time(rfc3339: &str) -> String {
 /// written the way the system writes a short date (`pattern`, an ICU pattern such as `M/d/yy`
 /// or `y-MM-dd`) without its year, since the sidebar lists recent runs, then the time in 12- or
 /// 24-hour form. 11.0 printed the stored UTC time, 8 hours off for a viewer in UTC+8.
+/// The 12-hour clock's marker is the UI language's (`4:30 PM`, `下午4:30`; 11.1 N1 wrote
+/// `AM`/`PM` in Chinese too).
 pub fn local_time(rfc3339: &str, zone: &str, pattern: &str, twelve_hour: bool) -> String {
+    local_time_in(rfc3339, zone, pattern, twelve_hour, false)
+}
+
+/// [`local_time`] with the year, as the system's short date writes it (`12/16/26 4:30 PM`):
+/// where one run's start is shown on its own (Setup), not in a list of recent runs.
+pub fn local_date_time(rfc3339: &str, zone: &str, pattern: &str, twelve_hour: bool) -> String {
+    local_time_in(rfc3339, zone, pattern, twelve_hour, true)
+}
+
+fn local_time_in(
+    rfc3339: &str,
+    zone: &str,
+    pattern: &str,
+    twelve_hour: bool,
+    year: bool,
+) -> String {
     let Ok(ts) = rfc3339.parse::<jiff::Timestamp>() else {
         return short_time(rfc3339).trim().to_owned();
     };
@@ -172,14 +202,16 @@ pub fn local_time(rfc3339: &str, zone: &str, pattern: &str, twelve_hour: bool) -
             0 => 12,
             h => h,
         };
-        let half = if t.hour() < 12 { "AM" } else { "PM" };
-        format!("{h}:{:02} {half}", t.minute())
+        let clock = format!("{h}:{:02}", t.minute());
+        let half = if t.hour() < 12 { "time.am" } else { "time.pm" };
+        crate::ui::i18n::trf(half, &[&clock])
     } else {
         format!("{:02}:{:02}", t.hour(), t.minute())
     };
+    let year = year.then_some(t.year() as i32);
     format!(
         "{} {time}",
-        short_date(pattern, t.month() as u32, t.day() as u32)
+        short_date(pattern, year, t.month() as u32, t.day() as u32)
     )
 }
 
@@ -187,7 +219,8 @@ pub fn local_time(rfc3339: &str, zone: &str, pattern: &str, twelve_hour: bool) -
 /// (`M/d/yy` → `12/16`, `y-MM-dd` → `12-16`, `dd.MM.yy` → `16.12`, `y/M/d` → `12/16`, `y年M月d日`
 /// → `12月16日`). Fields it does not know (eras, weekdays, text months) write the month and
 /// day as numbers.
-fn short_date(pattern: &str, month: u32, day: u32) -> String {
+/// With `year`, the year is kept and written as the pattern writes it (`yy`: two digits).
+fn short_date(pattern: &str, year: Option<i32>, month: u32, day: u32) -> String {
     #[derive(PartialEq)]
     enum Part {
         Field(char, usize),
@@ -220,9 +253,10 @@ fn short_date(pattern: &str, month: u32, day: u32) -> String {
         }
     }
     // The year, with the separator after it when it leads, else the one before it.
-    while let Some(i) = parts
-        .iter()
-        .position(|p| matches!(p, Part::Field('y' | 'Y' | 'u' | 'G', _)))
+    while year.is_none()
+        && let Some(i) = parts
+            .iter()
+            .position(|p| matches!(p, Part::Field('y' | 'Y' | 'u' | 'G', _)))
     {
         parts.remove(i);
         if i == 0 {
@@ -254,11 +288,22 @@ fn short_date(pattern: &str, month: u32, day: u32) -> String {
                     out.push_str(&day.to_string());
                 }
             }
+            Part::Field('y' | 'Y' | 'u', n) => {
+                if let Some(y) = year {
+                    if *n == 2 {
+                        out.push_str(&format!("{:02}", y.rem_euclid(100)));
+                    } else {
+                        out.push_str(&y.to_string());
+                    }
+                }
+            }
             Part::Field(..) => {}
         }
     }
     if wrote {
         out.trim().to_owned()
+    } else if let Some(y) = year {
+        format!("{y}-{month:02}-{day:02}")
     } else {
         format!("{month:02}-{day:02}")
     }
@@ -393,6 +438,16 @@ mod tests {
     #[test]
     fn numbers_keep_their_units() {
         assert_eq!(compact(1234.0), "1.23k");
+        // The unit is picked after rounding, and no share below 1 reads 100 % (11.1).
+        assert_eq!(sig3(99.96), "100");
+        assert_eq!(sig3(9.996), "10.0");
+        assert_eq!(sig3(0.09996), "0.100");
+        assert_eq!(compact(999.6), "1.00k");
+        assert_eq!(compact(999_600.0), "1.00M");
+        assert_eq!(dur_us(999.6), "1.00 ms");
+        assert_eq!(dur_us(999_999.0), "1.00 s");
+        assert_eq!(ratio(0.9996), "99.9%");
+        assert_eq!(ratio(1.0), "100%");
         assert_eq!(dur_ms(0.5), "500 µs");
         assert_eq!(dur_ms(12.34), "12.3 ms");
         // English and Chinese write no space before % (a space is the French or German way).
@@ -428,6 +483,24 @@ mod tests {
             "12-16 16:30"
         );
         assert_eq!(local_time("garbage", "UTC", "y-MM-dd", false), "garbage");
+        // The 12-hour marker is the UI language's (11.1 N1: `AM`/`PM` in Chinese too).
+        crate::ui::i18n::set(crate::ui::i18n::Lang::Zh);
+        let zh = local_time(at, "UTC", "y/M/d", true);
+        crate::ui::i18n::set(crate::ui::i18n::Lang::En);
+        assert_eq!(zh, "12/16 下午4:30");
+        // Setup shows one run's start with its year.
+        assert_eq!(
+            local_date_time(at, "Asia/Shanghai", "y/M/d", false),
+            "2026/12/17 00:30"
+        );
+        assert_eq!(
+            local_date_time(at, "UTC", "M/d/yy", true),
+            "12/16/26 4:30 PM"
+        );
+        assert_eq!(
+            local_date_time(at, "UTC", "y年M月d日", false),
+            "2026年12月16日 16:30"
+        );
         assert_eq!(count(7), "7");
         assert_eq!(count(8863), "8.86k");
         assert_eq!(bytes(512), "512 B");
