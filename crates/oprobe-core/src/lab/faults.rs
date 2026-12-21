@@ -110,6 +110,9 @@ impl Default for LimitState {
     }
 }
 
+/// Per-key buckets kept at most ([`LimitState::admit_key`]).
+const MAX_KEY_BUCKETS: usize = 65_536;
+
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -178,13 +181,31 @@ impl LimitState {
     }
 
     /// Admit one request for `key` under the per-key buckets (`false`: throttle it).
+    ///
+    /// At most [`MAX_KEY_BUCKETS`] buckets are kept (v11.1 review: one per distinct key, for
+    /// ever): when they are that many, the ones that have refilled are dropped (a full bucket
+    /// is what a new key gets), and if none has, half of them.
     pub(crate) fn admit_key(&self, f: &KeyRateLimitFault, path: &str, now: Instant) -> bool {
         let key = limit_key(path, f.by_prefix);
+        let rate = f.requests_per_s.max(0.0);
         let burst = f64::from(f.burst.max(1));
         let mut m = lock(&self.keys);
+        if m.len() >= MAX_KEY_BUCKETS && !m.contains_key(&key) {
+            m.retain(|_, b| {
+                let dt = now.saturating_duration_since(b.last).as_secs_f64();
+                b.tokens + dt * rate < burst
+            });
+            if m.len() >= MAX_KEY_BUCKETS {
+                let mut i = 0usize;
+                m.retain(|_, _| {
+                    i += 1;
+                    i.is_multiple_of(2)
+                });
+            }
+        }
         m.entry(key)
             .or_insert_with(|| Bucket::new(burst, now))
-            .take(f.requests_per_s.max(0.0), burst, now)
+            .take(rate, burst, now)
     }
 
     /// Wait in line for one of the queue's servers, then for an exponentially distributed
@@ -290,11 +311,15 @@ pub(crate) const REQUEST_FAULTS: &[RequestFault] = &[
         spares_cleanup: true,
         apply: limits,
     },
-    // Resets fall one request before the errors' multiples, so the two never land on the same
-    // request: `error_every_n: 25` is 4 % errors whatever the resets (K4).
+    // Resets fall one request before the errors' multiples, and a reset that still lands on
+    // an error's request (`reset_every_n: 3` and `error_every_n: 2` meet at request 2) yields
+    // to the error: `error_every_n: 25` is 4 % errors whatever the resets (K4).
     RequestFault {
         spares_cleanup: true,
-        apply: |f, _, a| every(f.reset_every_n, a.seq, 1).then_some(Effect::Reset),
+        apply: |f, _, a| {
+            (every(f.reset_every_n, a.seq, 1) && !every(f.error_every_n, a.seq, 0))
+                .then_some(Effect::Reset)
+        },
     },
     RequestFault {
         spares_cleanup: true,
@@ -347,10 +372,10 @@ fn limits(f: &super::LabConfig, state: &LimitState, a: &Arrival<'_>) -> Option<E
         .rate_limit
         .as_ref()
         .is_some_and(|r| !state.admit_global(r, now, a.unmeasured));
-    let key_limited = !rate_limited
-        && f.key_rate_limit
-            .as_ref()
-            .is_some_and(|k| !state.admit_key(k, a.path, now));
+    let key_limited = f
+        .key_rate_limit
+        .as_ref()
+        .is_some_and(|k| !state.admit_key(k, a.path, now));
     let random_5xx = f
         .server_error_ratio
         .filter(|r| *r > 0.0)
@@ -365,6 +390,96 @@ fn limits(f: &super::LabConfig, state: &LimitState, a: &Arrival<'_>) -> Option<E
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The limits doc: every limit is asked of every request, a token taken even when another
+    /// limit throttles it. A per-key token was not taken when the global bucket throttled.
+    #[test]
+    fn every_limit_takes_its_token() {
+        let f = super::super::LabConfig {
+            rate_limit: Some(RateLimitFault {
+                requests_per_s: 0.001,
+                burst: 1,
+                after: None,
+            }),
+            key_rate_limit: Some(KeyRateLimitFault {
+                requests_per_s: 0.001,
+                burst: 3,
+                by_prefix: false,
+            }),
+            ..Default::default()
+        };
+        let s = LimitState::default();
+        let a = |seq| Arrival {
+            seq,
+            inflight: 1,
+            path: "/b/k",
+            unmeasured: false,
+        };
+        assert_eq!(limits(&f, &s, &a(1)), None);
+        // The global bucket is empty: throttled, and the key's tokens are taken all the same.
+        assert_eq!(limits(&f, &s, &a(2)), Some(Effect::Throttle));
+        assert_eq!(limits(&f, &s, &a(3)), Some(Effect::Throttle));
+        let key = KeyRateLimitFault {
+            requests_per_s: 0.001,
+            burst: 3,
+            by_prefix: false,
+        };
+        assert!(!s.admit_key(&key, "/b/k", Instant::now()));
+    }
+
+    /// K4: errors keep their rate whatever the resets, also where the two land on one request.
+    #[test]
+    fn resets_never_take_an_errors_request() {
+        let f = super::super::LabConfig {
+            reset_every_n: Some(3),
+            error_every_n: Some(2),
+            ..Default::default()
+        };
+        let s = LimitState::default();
+        let mut errors = 0;
+        let mut resets = 0;
+        for seq in 1..=60 {
+            let a = Arrival {
+                seq,
+                inflight: 1,
+                path: "/b/k",
+                unmeasured: false,
+            };
+            match REQUEST_FAULTS.iter().find_map(|r| (r.apply)(&f, &s, &a)) {
+                Some(Effect::InternalError) => errors += 1,
+                Some(Effect::Reset) => resets += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(errors, 30);
+        assert!(resets > 0);
+    }
+
+    /// v11.1 review: a per-key limit kept one bucket per distinct key, for ever.
+    #[test]
+    fn per_key_buckets_are_bounded() {
+        let f = KeyRateLimitFault {
+            requests_per_s: 1.0,
+            burst: 2,
+            by_prefix: false,
+        };
+        let s = LimitState::default();
+        let t0 = Instant::now();
+        // A hot key, then many keys seen once each, at once (no bucket refilled).
+        assert!(s.admit_key(&f, "/b/hot", t0));
+        for i in 0..(MAX_KEY_BUCKETS * 2) {
+            s.admit_key(&f, &format!("/b/k{i}"), t0);
+        }
+        assert!(lock(&s.keys).len() <= MAX_KEY_BUCKETS);
+        // Later, the buckets that refilled go first, the ones still in use stay.
+        let later = t0 + Duration::from_secs(10);
+        for i in 0..MAX_KEY_BUCKETS {
+            s.admit_key(&f, &format!("/b/later{i}"), later);
+        }
+        let m = lock(&s.keys);
+        assert!(m.len() <= MAX_KEY_BUCKETS);
+        assert!(m.keys().all(|k| k.starts_with("b/later")));
+    }
 
     #[test]
     fn a_token_bucket_admits_its_rate() {

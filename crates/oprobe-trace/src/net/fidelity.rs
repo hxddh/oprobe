@@ -96,6 +96,118 @@ fn tls_hook(e: TlsEvent) {
 #[derive(Debug, Default)]
 struct DialClaim {
     state: Mutex<ClaimState>,
+    /// The proxy reqwest sends this request through, if any ([`ProxyRoutes::route`]): its
+    /// dials are the proxy's.
+    via: Option<Arc<Via>>,
+}
+
+/// An egress proxy a request goes through.
+#[derive(Debug, PartialEq)]
+struct Via {
+    /// `scheme://host:port`, without credentials.
+    display: String,
+    kind: ViaKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ViaKind {
+    /// `http://`: a forward proxy for `http` targets, a CONNECT tunnel for `https` ones.
+    Http,
+    /// `https://`: TLS to the proxy first, then as `http://`.
+    Https,
+    /// `socks4[a]://`, `socks5[h]://`: a SOCKS handshake after TCP.
+    Socks,
+}
+
+impl ViaKind {
+    /// A dial's TCP and TLS time split into (TCP, proxy, TLS) as far as it can be told from
+    /// outside reqwest: what the proxy adds before the target's own TLS handshake (a CONNECT
+    /// exchange, a SOCKS handshake) is not separable from TCP to the proxy, so both are proxy
+    /// time; through an `https` proxy the proxy's TLS handshake comes first, and the target's
+    /// cannot be told from it, so all of it is.
+    fn split(self, tcp_us: u64, tls_us: u64) -> (u64, u64, u64) {
+        match self {
+            ViaKind::Http if tls_us == 0 => (tcp_us, 0, 0),
+            ViaKind::Http | ViaKind::Socks => (0, tcp_us, tls_us),
+            ViaKind::Https => (0, tcp_us + tls_us, 0),
+        }
+    }
+}
+
+/// Which requests reqwest sends through a proxy, decided as reqwest decides it (v11.1 review:
+/// attribution matched dials by the proxy's resolved addresses, resolved with a blocking lookup
+/// when the layer was built, ignored `NO_PROXY`, and dropped any proxy but `http://`).
+///
+/// reqwest's own matcher: `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` (and their lowercase
+/// forms) by default, the one proxy of `Config::proxy` for every request otherwise.
+struct ProxyRoutes {
+    matcher: hyper_util::client::proxy::matcher::Matcher,
+    /// The proxy of each target scheme (`http`, `https`), once a request went through it.
+    via: [OnceLock<Arc<Via>>; 2],
+}
+
+impl ProxyRoutes {
+    /// The routes of a transport's proxy setting (`None`: from the environment), or `None` when
+    /// no request can go through a proxy.
+    fn new(proxy: &Option<Option<String>>) -> Option<Self> {
+        use hyper_util::client::proxy::matcher::Matcher;
+        let matcher = match proxy {
+            Some(None) => return None,
+            // `reqwest::Proxy::all`: every request, `NO_PROXY` not applied; a URL without a
+            // scheme is `http://` for both.
+            Some(Some(p)) => Matcher::builder().all(p.clone()).build(),
+            None => {
+                let set = ["ALL_PROXY", "HTTPS_PROXY", "HTTP_PROXY"].iter().any(|k| {
+                    [k.to_string(), k.to_ascii_lowercase()]
+                        .iter()
+                        .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
+                });
+                if !set {
+                    return None;
+                }
+                Matcher::from_system()
+            }
+        };
+        Some(Self::of(matcher))
+    }
+
+    fn of(matcher: hyper_util::client::proxy::matcher::Matcher) -> Self {
+        Self {
+            matcher,
+            via: Default::default(),
+        }
+    }
+
+    /// The proxy a request to `target` goes through (`None`: straight to the target).
+    fn route(&self, target: &http::Uri) -> Option<Arc<Via>> {
+        let hit = self.matcher.intercept(target)?;
+        let i = usize::from(target.scheme_str() == Some("https"));
+        let via = self.via[i].get_or_init(|| {
+            let uri = hit.uri();
+            let scheme = uri.scheme_str().unwrap_or("http");
+            let kind = match scheme {
+                "https" => ViaKind::Https,
+                s if s.starts_with("socks") => ViaKind::Socks,
+                _ => ViaKind::Http,
+            };
+            let host = uri.host().unwrap_or_default();
+            let port = uri.port_u16().unwrap_or(match kind {
+                ViaKind::Http => 80,
+                ViaKind::Https => 443,
+                ViaKind::Socks => 1080,
+            });
+            let host = if host.contains(':') && !host.starts_with('[') {
+                format!("[{host}]")
+            } else {
+                host.to_owned()
+            };
+            Arc::new(Via {
+                display: format!("{scheme}://{host}:{port}"),
+                kind,
+            })
+        });
+        Some(via.clone())
+    }
 }
 
 #[derive(Debug, Default)]
@@ -207,6 +319,11 @@ impl Drop for StreamGuard {
 /// Bound on remembered connections (see [`Conns::by_addr`]).
 const MAX_TRACKED_CONNS: usize = 8192;
 
+/// Connections an upload reads the kernel statistics of at most ([`Shared::uploading_probe`]):
+/// with more, which one carries the upload is too ambiguous to guess, and the scan only
+/// forgets the closed ones among the next few.
+const MAX_PROBED_CONNS: usize = 32;
+
 #[derive(Default)]
 struct Conns {
     /// Counts the table's events (dials and answered requests): what was used last.
@@ -218,6 +335,8 @@ struct Conns {
     /// The local address alone is not unique: the kernel reuses a local port for connections
     /// to different peers, and object stores answer from many addresses.
     by_addr: HashMap<(SocketAddr, SocketAddr), ConnEntry>,
+    /// Where the next upload's scan of more than [`MAX_PROBED_CONNS`] connections starts.
+    probe_cursor: usize,
 }
 
 struct Shared {
@@ -227,10 +346,8 @@ struct Shared {
     finder: Arc<SockFinder>,
     /// Concurrent uploads currently sending body frames (`> 1` disables shared socket send-queue attribution).
     active_uploads: AtomicU32,
-    /// Configured egress proxy (display form) and its addresses: a dial whose peer is one of
-    /// them went through the proxy (reqwest applies NO_PROXY itself).
-    proxy: Option<String>,
-    proxy_addrs: Vec<SocketAddr>,
+    /// Which requests go through an egress proxy (`None`: none can).
+    proxies: Option<ProxyRoutes>,
     /// Query `TCP_INFO` at request end.
     tcp_info: bool,
 }
@@ -390,23 +507,45 @@ impl Shared {
     /// headers say which connection it was ([`SendingStream`]).
     ///
     /// The connection table is only locked to list the probes: each one is then read with
-    /// three system calls, which 9.2 made under the lock that every request takes.
+    /// three system calls, which 9.2 made under the lock that every request takes. A
+    /// connection found closed is forgotten, so the table the next upload scans holds the live
+    /// ones (v11.1 review: with keep-alive off every upload read up to 8192 closed ones). With
+    /// more than [`MAX_PROBED_CONNS`] connections the guess is not made: the scan only reads
+    /// the next few, in turn, to forget the closed ones.
     fn uploading_probe(&self, queued: bool) -> Option<Arc<TcpProbe>> {
         if self.active_uploads.load(Ordering::Acquire) > 1 {
             return None;
         }
-        let probes: Vec<Arc<TcpProbe>> = {
-            let c = self.conns.lock().ok()?;
-            let found = c.by_addr.values().filter_map(|e| match &e.sock {
-                Sock::Found(p) => Some(p.clone()),
+        let (probes, whole): (Vec<(ConnAddr, Arc<TcpProbe>)>, bool) = {
+            let mut c = self.conns.lock().ok()?;
+            let found = c.by_addr.iter().filter_map(|(a, e)| match &e.sock {
+                Sock::Found(p) => Some((*a, p.clone())),
                 Sock::Unknown | Sock::Missing | Sock::Finding(_) => None,
             });
-            found.collect()
+            let n = c.by_addr.len();
+            if n <= MAX_PROBED_CONNS {
+                (found.collect(), true)
+            } else {
+                let from = c.probe_cursor % n;
+                let probes: Vec<_> = found.skip(from).take(MAX_PROBED_CONNS).collect();
+                c.probe_cursor = from + MAX_PROBED_CONNS;
+                (probes, false)
+            }
         };
-        let alive: Vec<(&Arc<TcpProbe>, u64)> = probes
-            .iter()
-            .filter_map(|p| Some((p, p.peek()?.notsent_bytes)))
-            .collect();
+        let mut alive: Vec<(&Arc<TcpProbe>, u64)> = Vec::with_capacity(probes.len());
+        let mut closed = Vec::new();
+        for (addr, p) in &probes {
+            match p.peek() {
+                Some(row) => alive.push((p, row.notsent_bytes)),
+                None => closed.push((*addr, p)),
+            }
+        }
+        if !closed.is_empty() {
+            self.forget_closed(&closed);
+        }
+        if !whole {
+            return None;
+        }
         if queued {
             let mut unsent = alive.iter().filter(|(_, unsent)| *unsent > 0);
             match (unsent.next(), unsent.next()) {
@@ -418,6 +557,29 @@ impl Shared {
         match alive.as_slice() {
             [(probe, _)] => Some((*probe).clone()),
             _ => None,
+        }
+    }
+
+    /// Forget the connections whose kernel statistics could not be read: closed (or their
+    /// descriptor now holds another socket). An entry that has since become another
+    /// connection, or that a request still uses or has a dial waiting for, stays; the probe of
+    /// one in use is dropped, so it is not read again.
+    fn forget_closed(&self, closed: &[(ConnAddr, &Arc<TcpProbe>)]) {
+        let Ok(mut c) = self.conns.lock() else {
+            return;
+        };
+        for (addr, probe) in closed {
+            let Some(e) = c.by_addr.get_mut(addr) else {
+                continue;
+            };
+            if !matches!(&e.sock, Sock::Found(p) if Arc::ptr_eq(p, probe)) {
+                continue;
+            }
+            if e.dial.is_none() && e.active_streams.load(Ordering::Relaxed) == 0 {
+                c.by_addr.remove(addr);
+            } else {
+                e.sock = Sock::Missing;
+            }
         }
     }
 }
@@ -663,6 +825,7 @@ where
         let shared = self.shared.clone();
         // hyper calls the connector while it polls the request that needs a connection.
         let claim = CLAIM.try_with(Arc::clone).ok();
+        let via = claim.as_ref().and_then(|c| c.via.clone());
         let marks = Arc::new(Mutex::new(DialMarks::default()));
         let fut = DIAL
             .scope(marks.clone(), self.inner.call(req))
@@ -679,7 +842,7 @@ where
                 _ => 0,
             };
             let tcp_from = m.dns_end.unwrap_or(start);
-            let (mut tcp_us, tls_us) = match m.client_hello {
+            let (mut tcp_us, mut tls_us) = match m.client_hello {
                 Some(h) => (us(tcp_from, h), us(h, end)),
                 None => (us(tcp_from, end), 0),
             };
@@ -689,20 +852,23 @@ where
                     let mut ext = http::Extensions::new();
                     connected.get_extras(&mut ext);
                     let info = ext.get::<HttpInfo>().cloned();
-                    let proxied = info
-                        .as_ref()
-                        .is_some_and(|i| shared.proxy_addrs.contains(&i.remote_addr()));
-                    // Through a proxy, TCP to the proxy and the CONNECT exchange are not
-                    // separable from outside reqwest: report them together as proxy time.
-                    let proxy_us = if proxied && tls_us > 0 {
-                        std::mem::take(&mut tcp_us)
+                    let alpn = if connected.is_negotiated_h2() {
+                        "h2"
+                    } else if tls_us > 0 {
+                        "http/1.1"
                     } else {
-                        0
+                        ""
                     };
+                    // Through a proxy, what it adds is not separable from TCP to it (and, for
+                    // an `https` proxy, from the TLS handshakes): see [`ViaKind::split`].
+                    let mut proxy_us = 0;
+                    if let Some(v) = via.as_deref() {
+                        (tcp_us, proxy_us, tls_us) = v.kind.split(tcp_us, tls_us);
+                    }
                     if let Some(r) = &shared.recorder {
                         r.record_dial(DialRecord {
                             ok: true,
-                            proxy: shared.proxy.clone().filter(|_| proxied),
+                            proxy: via.as_ref().map(|v| v.display.clone()),
                             dns_us,
                             tcp_us,
                             proxy_us,
@@ -711,13 +877,7 @@ where
                                 .as_ref()
                                 .map(|i| i.remote_addr().to_string())
                                 .unwrap_or_default(),
-                            alpn: if connected.is_negotiated_h2() {
-                                "h2".into()
-                            } else if tls_us > 0 {
-                                "http/1.1".into()
-                            } else {
-                                String::new()
-                            },
+                            alpn: alpn.into(),
                             tls_version: m.tls_version.unwrap_or_default().to_owned(),
                             cipher: tls
                                 .as_ref()
@@ -741,7 +901,7 @@ where
                     if let Some(r) = &shared.recorder {
                         r.record_dial(DialRecord {
                             ok: false,
-                            proxy: None,
+                            proxy: via.as_ref().map(|v| v.display.clone()),
                             dns_us,
                             tcp_us,
                             proxy_us: 0,
@@ -784,26 +944,16 @@ impl FidelityTransport {
         recorder: Option<Arc<Recorder>>,
     ) -> anyhow::Result<Self> {
         let tcp_info = cfg.tcp_info && recorder.is_some();
-        let proxy = match &cfg.proxy {
-            Some(Some(p)) => Some(super::ProxyConfig::parse(p, "")?),
-            Some(None) => None,
-            None => super::ProxyConfig::from_env(https),
-        };
-        let proxy_addrs = proxy
-            .as_ref()
-            .and_then(|p| {
-                use std::net::ToSocketAddrs;
-                (p.host.as_str(), p.port).to_socket_addrs().ok()
-            })
-            .map(|a| a.collect())
-            .unwrap_or_default();
+        // An explicit proxy must be one this transport can send through (`http://`).
+        if let Some(Some(p)) = &cfg.proxy {
+            super::ProxyConfig::parse(p, "")?;
+        }
         let shared = Arc::new(Shared {
             recorder,
             conns: Mutex::new(Conns::default()),
             finder: Arc::default(),
             active_uploads: AtomicU32::new(0),
-            proxy: proxy.map(|p| p.display()),
-            proxy_addrs,
+            proxies: ProxyRoutes::new(&cfg.proxy),
             tcp_info,
         });
         // OpenDAL builds reqwest without the `http2` feature, so its default is HTTP/1.1.
@@ -1459,8 +1609,19 @@ impl HttpTransport for FidelityTransport {
             }));
         }
 
-        // The dials hyper starts while it polls this request are this request's.
-        let claim = Arc::<DialClaim>::default();
+        // The dials hyper starts while it polls this request are this request's, and go
+        // through the proxy reqwest picks for its URL.
+        let via = self.shared.proxies.as_ref().and_then(|p| {
+            if *target == original {
+                p.route(&uri)
+            } else {
+                p.route(&target.parse().ok()?)
+            }
+        });
+        let claim = Arc::new(DialClaim {
+            via,
+            ..Default::default()
+        });
         let _settle_dials = ClaimGuard {
             claim: claim.clone(),
             shared: self.shared.clone(),
@@ -1780,11 +1941,62 @@ mod tests {
             recorder: None,
             conns: Mutex::new(Conns::default()),
             finder: Arc::default(),
-            proxy: None,
-            proxy_addrs: Vec::new(),
+            proxies: None,
             tcp_info: false,
             active_uploads: AtomicU32::new(0),
         })
+    }
+
+    /// v11.1 review: proxy attribution matched dials by the proxy's addresses (a blocking
+    /// lookup when the layer was built), ignored `NO_PROXY` and dropped every proxy but
+    /// `http://`. A request's dials now go through the proxy reqwest's own matcher picks for
+    /// its URL, of any scheme, and what a proxy adds is never TCP time.
+    #[test]
+    fn requests_go_through_the_proxy_reqwest_picks() {
+        use hyper_util::client::proxy::matcher::Matcher;
+        let routes = ProxyRoutes::of(
+            Matcher::builder()
+                .http("http://u:p@px:3128".to_owned())
+                .https("socks5h://sx".to_owned())
+                .no("internal.example,10.0.0.0/8".to_owned())
+                .build(),
+        );
+        let r = |routes: &ProxyRoutes, u: &str| {
+            routes
+                .route(&u.parse().unwrap())
+                .map(|v| (v.display.clone(), v.kind))
+        };
+        assert_eq!(
+            r(&routes, "https://s3.amazonaws.com/b/k"),
+            Some(("socks5h://sx:1080".to_owned(), ViaKind::Socks))
+        );
+        assert_eq!(
+            r(&routes, "http://minio:9000/b"),
+            Some(("http://px:3128".to_owned(), ViaKind::Http))
+        );
+        assert_eq!(r(&routes, "https://a.internal.example/b"), None);
+        assert_eq!(r(&routes, "http://10.1.2.3:9000/b"), None);
+
+        // An explicit proxy without a scheme is `http://` for reqwest's `Proxy::all` and for
+        // the routes, for every request (no `NO_PROXY`).
+        let reqwest_proxy = format!("{:?}", reqwest::Proxy::all("px:3128").unwrap());
+        for part in [r#"scheme: "http""#, r#"Domain("px")"#, "port: Some(3128)"] {
+            assert!(reqwest_proxy.contains(part), "{reqwest_proxy}");
+        }
+        let routes = ProxyRoutes::new(&Some(Some("px:3128".to_owned()))).unwrap();
+        for target in ["https://s3.amazonaws.com/b", "http://localhost:9000/b"] {
+            assert_eq!(
+                r(&routes, target),
+                Some(("http://px:3128".to_owned(), ViaKind::Http))
+            );
+        }
+        assert!(ProxyRoutes::new(&Some(None)).is_none());
+
+        // (TCP, proxy, TLS) of a dial through each kind of proxy.
+        assert_eq!(ViaKind::Http.split(10, 0), (10, 0, 0));
+        assert_eq!(ViaKind::Http.split(10, 5), (0, 10, 5));
+        assert_eq!(ViaKind::Socks.split(10, 0), (0, 10, 0));
+        assert_eq!(ViaKind::Https.split(10, 5), (0, 15, 0));
     }
 
     /// Fidelity mode measures OpenDAL's default client (`reqwest::Client::new()`): none of the
@@ -1965,8 +2177,7 @@ mod tests {
             recorder,
             conns: Mutex::new(Conns::default()),
             finder: Arc::default(),
-            proxy: None,
-            proxy_addrs: Vec::new(),
+            proxies: None,
             active_uploads: AtomicU32::new(0),
             tcp_info: true,
         })
@@ -1982,6 +2193,61 @@ mod tests {
         let client = client.unwrap();
         let addr = (client.local_addr().unwrap(), client.peer_addr().unwrap());
         (client, server.unwrap().0, addr)
+    }
+
+    /// v11.1 review: an upload read the kernel statistics of every remembered connection (up
+    /// to 8192, three system calls each) on a runtime worker. A connection found closed is
+    /// forgotten, so the next upload's scan holds the live ones only.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_upload_forgets_the_closed_connections_it_probed() {
+        use std::os::fd::AsRawFd;
+        if !tcpinfo::SUPPORTED {
+            return;
+        }
+        let shared = shared();
+        let (client, _server, live) = socket_pair().await;
+        let probe = |fd: i64, (local, remote): ConnAddr| {
+            Sock::Found(Arc::new(TcpProbe::new_seeded(
+                tcpinfo::SockId { fd, local, remote },
+                false,
+            )))
+        };
+        {
+            let mut c = shared.conns.lock().unwrap();
+            for port in 0..1_000u16 {
+                let gone: ConnAddr = (
+                    SocketAddr::from(([127, 0, 0, 1], 20_000 + port)),
+                    SocketAddr::from(([127, 0, 0, 1], 9)),
+                );
+                c.by_addr.insert(
+                    gone,
+                    ConnEntry {
+                        sock: probe(-1, gone),
+                        ..Default::default()
+                    },
+                );
+            }
+            c.by_addr.insert(
+                live,
+                ConnEntry {
+                    sock: probe(i64::from(client.as_raw_fd()), live),
+                    ..Default::default()
+                },
+            );
+        }
+        // Too many to guess from: each upload reads a few, in turn, and forgets the closed.
+        let mut scans = 0;
+        let found = loop {
+            scans += 1;
+            assert!(scans <= 1_000 / MAX_PROBED_CONNS + 3, "{scans} scans");
+            if let Some(p) = shared.uploading_probe(false) {
+                break p;
+            }
+        };
+        assert!(found.is_of(live));
+        assert_eq!(shared.conns.lock().unwrap().by_addr.len(), 1);
+        assert!(shared.uploading_probe(true).is_some_and(|p| p.is_of(live)));
     }
 
     /// The answer of a socket lookup, once it is there.
@@ -2262,8 +2528,7 @@ mod tests {
             recorder: Some(recorder.clone()),
             conns: Mutex::new(Conns::default()),
             finder: Arc::default(),
-            proxy: None,
-            proxy_addrs: Vec::new(),
+            proxies: None,
             tcp_info: false,
             active_uploads: AtomicU32::new(0),
         });

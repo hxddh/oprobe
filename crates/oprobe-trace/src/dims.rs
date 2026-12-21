@@ -9,9 +9,15 @@ use serde::{Deserialize, Serialize};
 
 /// Prefixes tracked at most (the rest count as `(other)`).
 const MAX_PREFIXES: usize = 256;
-/// Keys tracked for hot-key detection at most.
+/// Keys tracked for hot-key detection at most. When the table is full, the half of it with the
+/// least traffic is dropped, so the keys that are hot now are always tracked (v11.1 review: the
+/// first 8192 keys were kept forever, and a key that became hot later was never seen).
 const MAX_KEYS: usize = 8192;
-/// Keys remembered for cold/warm detection at most (hashes; ~8 bytes each).
+/// Keys remembered for cold/warm detection at most (hashes; ~8 bytes each), in two
+/// generations of half as many: when the current one is full it becomes the previous one, and
+/// the previous one is forgotten. A key read again within about `MAX_SEEN / 2` other keys is
+/// warm (v11.1 review: a full set stopped remembering, and every later key read twice stayed
+/// cold).
 const MAX_SEEN: usize = 2_000_000;
 /// Hot keys reported.
 pub const HOT_KEYS: usize = 20;
@@ -55,7 +61,8 @@ pub struct DimensionStats {
     pub cold_warm: Vec<SliceStats>,
     pub total_requests_count: u64,
     pub total_throttled_count: u64,
-    /// Keys beyond the hot-key table (their traffic is not in `hot_keys`).
+    /// Keys dropped from the hot-key table to make room for others, so their traffic is not in
+    /// `hot_keys` (each time one is dropped).
     pub untracked_keys_count: u64,
 }
 
@@ -132,7 +139,9 @@ pub struct DimAgg {
     sizes: Vec<Slice>,
     cold: Slice,
     warm: Slice,
+    /// The keys read recently ([`MAX_SEEN`]): the current generation, then the previous one.
     seen: HashSet<u64>,
+    seen_before: HashSet<u64>,
     total_requests: u64,
     total_throttled: u64,
 }
@@ -173,6 +182,7 @@ impl DimAgg {
             cold: Slice::new(),
             warm: Slice::new(),
             seen: HashSet::default(),
+            seen_before: HashSet::default(),
             total_requests: 0,
             total_throttled: 0,
         }
@@ -195,15 +205,15 @@ impl DimAgg {
         } else {
             self.other.add(o);
         }
-        let n_keys = self.keys.len();
         if let Some(k) = self.keys.get_mut(o.key) {
             k.0 += o.requests;
             k.1 += o.throttled_requests;
-        } else if n_keys < MAX_KEYS {
+        } else {
+            if self.keys.len() >= MAX_KEYS {
+                self.drop_cold_keys();
+            }
             self.keys
                 .insert(o.key.to_owned(), (o.requests, o.throttled_requests));
-        } else {
-            self.untracked += 1;
         }
         let read =
             o.verb.starts_with("read") || o.verb.starts_with("parquet") || o.verb == "replay.read";
@@ -219,16 +229,54 @@ impl DimAgg {
             self.sizes[i].add(o);
         }
         if read {
-            let h = hash(o.key);
-            if self.seen.contains(&h) {
+            if self.read_before(hash(o.key)) {
                 self.warm.add(o);
             } else {
-                if self.seen.len() < MAX_SEEN {
-                    self.seen.insert(h);
-                }
                 self.cold.add(o);
             }
         }
+    }
+
+    /// Drop the half of the hot-key table with the least traffic (amortised: once per
+    /// `MAX_KEYS / 2` new keys). The keys dropped count in `untracked_keys_count`.
+    fn drop_cold_keys(&mut self) {
+        let mut counts: Vec<u64> = self.keys.values().map(|k| k.0).collect();
+        let mid = counts.len() / 2;
+        let (_, &mut threshold, _) = counts.select_nth_unstable(mid);
+        let before = self.keys.len();
+        self.keys.retain(|_, k| k.0 > threshold);
+        self.untracked += (before - self.keys.len()) as u64;
+    }
+
+    /// Whether the key of hash `h` was read recently; remembers it from now on.
+    fn read_before(&mut self, h: u64) -> bool {
+        if self.seen.contains(&h) {
+            return true;
+        }
+        let before = self.seen_before.contains(&h);
+        if self.seen.len() >= MAX_SEEN / 2 {
+            self.seen_before = std::mem::take(&mut self.seen);
+        }
+        self.seen.insert(h);
+        before
+    }
+
+    /// The keys of the reported slices: prefixes, hot keys and the fixed slices' names (to
+    /// estimate their size).
+    pub fn slice_keys(&self) -> impl Iterator<Item = &str> {
+        let fixed = SIZE_BUCKETS.len() + 3;
+        self.prefixes
+            .keys()
+            .map(String::as_str)
+            .chain(
+                self.keys
+                    .keys()
+                    .map(String::as_str)
+                    .max_by_key(|k| k.len())
+                    .into_iter()
+                    .flat_map(|k| std::iter::repeat_n(k, HOT_KEYS)),
+            )
+            .chain(std::iter::repeat_n("", fixed))
     }
 
     pub fn stats(&self) -> DimensionStats {
@@ -315,6 +363,34 @@ mod tests {
         assert_eq!(s.cold_warm[0].key, "cold");
         assert_eq!(s.cold_warm[0].ops_count, 2);
         assert_eq!(s.cold_warm[1].ops_count, 2);
+    }
+
+    /// v11.1 review: once the hot-key table was full a key that became hot later was never
+    /// tracked; and once 2 M keys were seen every later key stayed cold.
+    #[test]
+    fn a_key_hot_late_is_tracked_and_reads_stay_warm_past_the_bound() {
+        let mut d = DimAgg::new(1);
+        for i in 0..(MAX_KEYS * 3) {
+            d.record(&op("read.full", &format!("a/{i}"), 1, false));
+        }
+        for _ in 0..50 {
+            d.record(&op("read.full", "a/late", 1, true));
+        }
+        let s = d.stats();
+        assert_eq!(s.hot_keys[0].key, "a/late");
+        assert_eq!(s.hot_keys[0].requests_count, 50);
+        assert_eq!(s.hot_keys[0].throttled_count, 50);
+        assert!(s.untracked_keys_count > 0);
+        assert!(d.keys.len() <= MAX_KEYS);
+
+        let mut d = DimAgg::new(1);
+        for h in 0..(MAX_SEEN as u64 + 10) {
+            d.read_before(h);
+        }
+        assert!(d.seen.len() + d.seen_before.len() <= MAX_SEEN);
+        // A key first read past the bound is warm the second time.
+        assert!(!d.read_before(u64::MAX));
+        assert!(d.read_before(u64::MAX));
     }
 
     /// A4: a failure, a stat and a list are in no size class (9.3.3 put them in "0 B").
