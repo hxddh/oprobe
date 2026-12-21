@@ -7,10 +7,11 @@
 //! by `Guard::admit` when it is sent (so retries and re-sent requests count, each with its
 //! body), response bytes are counted by `Guard::add_bytes` as they stream, and a request the
 //! budget has no room for is never sent. In-process services (`memory://`, `fs://`) have no
-//! HTTP: the recorder feeds their completed calls to `Guard::add`. The runner's sampler
-//! calls `Guard::tick`. Cleanup (deleting the run prefix, aborting multipart uploads) is
-//! never counted and never refused. The first breach cancels the run, which cuts what is in
-//! flight, and the command fails with `safety.budget_exceeded` (exit 4).
+//! HTTP transport: `crate::engine::charge::ChargeLayer` admits each of their calls through the
+//! same gate before it runs, with the bytes it writes, and counts the bytes a read returns.
+//! The runner's sampler calls `Guard::tick`. Cleanup (deleting the run prefix, aborting
+//! multipart uploads) is never counted and never refused. The first breach cancels the run,
+//! which cuts what is in flight, and the command fails with `safety.budget_exceeded` (exit 4).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -106,6 +107,9 @@ pub struct Guard {
     cut_short: std::sync::atomic::AtomicBool,
     /// The measurement currently enforced (re-armed by each session sharing this guard).
     cancel: Mutex<Option<Cancel>>,
+    /// The requests sent now are optional work (the re-read that verifies a whole run's
+    /// writes): one the budget refuses stops nothing that had to be done.
+    optional: std::sync::atomic::AtomicBool,
 }
 
 impl oprobe_trace::Budget for Guard {
@@ -150,13 +154,22 @@ impl Guard {
             exceeded: std::sync::atomic::AtomicBool::new(false),
             cut_short: std::sync::atomic::AtomicBool::new(false),
             cancel: Mutex::new(None),
+            optional: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// The requests from now on are optional work: a refused one is not work the budget cut
+    /// short (11.1 marked a whole run partial, exit 4, when its verification read was
+    /// refused). The next measurement's [`Guard::arm`] ends it.
+    pub(crate) fn optional_work(&self) {
+        self.optional.store(true, Ordering::Release);
     }
 
     /// Cancel `cancel` when a budget is exceeded. A guard shared by several measurements
     /// (one aggregate budget for `run --repeat`, `matrix`) is re-armed by each of them; a
     /// guard that has already tripped cancels at once.
     pub(crate) fn arm(&self, cancel: Cancel) {
+        self.optional.store(false, Ordering::Release);
         if self.tripped() {
             cancel.cancel();
         }
@@ -193,7 +206,11 @@ impl Guard {
     /// Once the byte budget is spent, every request is refused, one without a body too: its
     /// response would be cut at its first chunk, after the target has done the work.
     pub(crate) fn admit(&self, body_bytes: u64) -> Result<(), BudgetBreach> {
-        self.tick();
+        // A request that comes after the duration budget ran out is not sent: 11.1 tripped
+        // it here and admitted the request all the same.
+        if let Some(over) = self.over_duration() {
+            return Err(self.trip(over, true, true));
+        }
         let mut spent = None;
         match self.budgets.max_bytes {
             Some(max) => {
@@ -268,28 +285,30 @@ impl Guard {
 
     /// A budget with no room left refused work: the run stops and the budget is breached.
     fn refuse(&self, breach: BudgetBreach) -> BudgetBreach {
-        self.note_cut_short();
+        if !self.optional.load(Ordering::Acquire) {
+            self.note_cut_short();
+        }
         self.trip(breach, false, true)
     }
 
     /// Check the wall-clock budget.
     #[inline]
     pub(crate) fn tick(&self) {
-        if let Some(max) = self.budgets.max_duration_s {
-            let s = self.started.elapsed().as_secs_f64();
-            if s > max {
-                self.trip(
-                    BudgetBreach {
-                        budget: "duration".to_owned(),
-                        limit: max,
-                        observed: s,
-                        refused_request_bytes: None,
-                    },
-                    true,
-                    true,
-                );
-            }
+        if let Some(over) = self.over_duration() {
+            self.trip(over, true, true);
         }
+    }
+
+    /// The duration budget's breach, once the wall clock is past it.
+    fn over_duration(&self) -> Option<BudgetBreach> {
+        let max = self.budgets.max_duration_s?;
+        let s = self.started.elapsed().as_secs_f64();
+        (s > max).then(|| BudgetBreach {
+            budget: "duration".to_owned(),
+            limit: max,
+            observed: s,
+            refused_request_bytes: None,
+        })
     }
 
     /// A budget is spent as `breach` says (`exceeded`: more than its limit was used). `stop`
@@ -769,6 +788,23 @@ pub(crate) async fn preflight(
 #[cfg(test)]
 mod sec_tests {
     use super::*;
+
+    /// 11.1 review: the request that finds the duration budget run out is refused, not
+    /// admitted after its tick tripped the budget.
+    #[test]
+    fn a_request_after_the_duration_budget_is_refused() {
+        let g = Guard::new(Budgets {
+            max_duration_s: Some(0.001),
+            ..Default::default()
+        });
+        let c = Cancel::new();
+        g.arm(c.clone());
+        std::thread::sleep(Duration::from_millis(5));
+        let b = g.admit(0).unwrap_err();
+        assert_eq!(b.budget, "duration");
+        assert!(c.is_cancelled());
+        assert_eq!(g.usage().0, 0, "the refused request is not counted");
+    }
 
     #[test]
     fn request_budget_trips_once_and_cancels() {

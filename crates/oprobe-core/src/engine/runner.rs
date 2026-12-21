@@ -93,6 +93,9 @@ async fn join_workers(mut set: JoinSet<()>) -> Result<()> {
     first_err.map_or(Ok(()), Err)
 }
 
+/// Where the warm-up's write slots start: past any slot of the window (four per worker).
+const WARMUP_SLOTS: u64 = 1 << 32;
+
 /// Write slots of in-flight open-loop operations: a slot (scratch key) is held by exactly one
 /// operation at a time, so concurrent writes never race on the same key (which would make the
 /// sampled integrity check compare against the wrong payload).
@@ -377,12 +380,22 @@ impl Session {
                 .into());
             }
         }
+        // A prove's later trials read the dataset its first one uploaded: they upload nothing
+        // (11.1 charged each of them the whole upload, and stopped the prove early).
+        let shared_ready = match opts.dataset_root.as_deref() {
+            Some(root) if needs_objects && spec.existing_prefix.is_none() && !spec.persist => {
+                let manifest = super::dataset::shared_manifest(root, &spec, profile.workload.seed);
+                cleaner.exists(&manifest).await.unwrap_or(false)
+            }
+            _ => false,
+        };
         // So is a dataset whose upload alone would spend the request budget: the run would
         // stop before its window (10.0 P2.2). One request per object, or its parts of ~8 MiB
         // with the multipart upload's create and complete.
         if needs_objects
             && spec.existing_prefix.is_none()
             && !spec.persist
+            && !shared_ready
             && let Some(g) = opts.guard.as_ref()
             && let Some(max) = g.max_requests()
         {
@@ -732,6 +745,10 @@ impl Session {
         // A window that ends at its deadline cuts what is still in flight there: the measured
         // window censors it, and the warmup's operations, never measured, are just dropped.
         let cutoff = (opts.censor_at_end && max_ops.is_none()).then_some(deadline);
+        // The warm-up writes keys of its own: a write it dropped at its deadline may still be
+        // stored after the window's write to the same key, which verification then read as
+        // corrupted.
+        let phase_slots = if measured { 0 } else { WARMUP_SLOTS };
 
         let rate = opts.rate.or_else(|| {
             self.profile
@@ -768,7 +785,7 @@ impl Session {
                             // still starting theirs).
                             let in_window = measured && (max_ops.is_some() || rec.window_open());
                             let kind = pick_kind(&mut rng, &cum);
-                            let slot = (w as u64) * 4 + seq % 4;
+                            let slot = (w as u64) * 4 + seq % 4 + phase_slots;
                             seq += 1;
                             run_one(
                                 &ctx,
@@ -952,7 +969,7 @@ impl Session {
                             &ctx,
                             &job,
                             &mut op_rng,
-                            lease.1,
+                            lease.1 + phase_slots,
                             intended,
                             cutoff,
                             true,
@@ -1032,7 +1049,15 @@ impl Session {
     pub async fn verify_writes(&self, recorder: Option<&Recorder>) -> (u64, u64) {
         let items: Vec<(String, u32)> = self.written.lock().map(|w| w.clone()).unwrap_or_default();
         let (mut ok, mut bad) = (0, 0);
+        // The re-read is charged to the budgets, but it is no work the run had to do: what
+        // the budget has no room for stays unverified, and the run stays whole.
+        if let Some(g) = &self.guard {
+            g.optional_work();
+        }
         for (path, crc) in items {
+            if self.guard.as_ref().is_some_and(|g| g.tripped()) {
+                break;
+            }
             if let Ok(buf) = self.admin.read(&path).await {
                 let got = buf
                     .clone()
@@ -1363,6 +1388,37 @@ mod tests {
         p
     }
 
+    /// P1 (11.1 review): a prove's later trials read the dataset its first trial uploaded,
+    /// and are not refused for an upload they do not make. 11.1 charged each of them the
+    /// whole upload against `--max-requests` and stopped the prove early.
+    #[tokio::test]
+    async fn a_trial_on_a_shared_dataset_is_not_charged_its_upload() {
+        let lab = crate::lab::LabServer::spawn("127.0.0.1:0", crate::lab::LabConfig::default())
+            .await
+            .unwrap();
+        let mut p = lab.profile("b");
+        p.workload = profile("memory://").workload;
+        p.workload.dataset.as_mut().unwrap().objects = 30;
+        let guard = crate::guard::Guard::new(crate::guard::Budgets {
+            max_requests_count: Some(60),
+            ..Default::default()
+        });
+        let opts = || SessionOptions {
+            guard: Some(guard.clone()),
+            dataset_root: Some("oprobe-run-01SHARED/dataset/".to_owned()),
+            ..Default::default()
+        };
+        let first = Session::open_with(p.clone(), Cancel::new(), quiet(), opts())
+            .await
+            .unwrap();
+        first.close().await;
+        assert!(guard.usage().0 > 30, "{:?}", guard.usage());
+        let second = Session::open_with(p, Cancel::new(), quiet(), opts()).await;
+        let second = second.expect("the second trial uploads nothing");
+        second.close().await;
+        assert!(guard.usage().0 < 60, "{:?}", guard.usage());
+    }
+
     fn opts(ms: u64, rate: Option<f64>) -> RunOptions {
         RunOptions {
             duration: Duration::from_millis(ms),
@@ -1491,6 +1547,41 @@ mod tests {
             );
             let (ok, bad) = s.verify_writes(None).await;
             assert_eq!(bad, 0, "straggler every {every}: {ok} verified");
+            s.close().await;
+        }
+    }
+
+    /// 11.1 review: the warm-up writes keys of its own. A write it dropped at its deadline
+    /// (`censor_at_end`) may be stored after the window wrote the same key, and the re-read
+    /// then called the window's write corrupted.
+    #[tokio::test]
+    async fn the_warmup_never_writes_the_windows_keys() {
+        let mut p = profile("memory://");
+        p.workload.verify = true;
+        p.workload.mix = vec![crate::config::OpSpec {
+            weight: 1,
+            op: crate::config::OpKind::Write {
+                size: crate::util::ByteSize::kib(1),
+            },
+        }];
+        for rate in [None, Some(200.0)] {
+            let s = Session::open(p.clone(), Cancel::new(), quiet())
+                .await
+                .unwrap();
+            let knobs = Knobs::of(&s.profile);
+            let mut o = opts(150, rate);
+            o.warmup = Duration::from_millis(100);
+            s.run(&knobs, &o, None).await.unwrap();
+            let written: Vec<String> = s
+                .written
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|w| w.0.clone())
+                .collect();
+            let warm = |p: &String| p.contains(&format!("w-{WARMUP_SLOTS}"));
+            assert!(written.iter().any(warm), "{rate:?}: {written:?}");
+            assert!(written.iter().any(|p| !warm(p)), "{rate:?}: {written:?}");
             s.close().await;
         }
     }

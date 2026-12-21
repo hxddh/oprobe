@@ -289,10 +289,14 @@ fn patch_operator_file(path: &Path, pairs: &[(String, String)]) -> Result<Operat
         )
     })?;
     OperatorSpec::parse(&raw).map_err(|e| with_file(e, path))?;
-    let mut doc: toml_edit::DocumentMut = raw.parse().map_err(|e| {
+    let mut doc: toml_edit::DocumentMut = raw.parse().map_err(|e: toml_edit::TomlError| {
         OprobeError::new(
             ErrorCode::ConfigInvalid,
-            format!("`{}`: {e}", path.display()),
+            format!(
+                "`{}`: {}",
+                path.display(),
+                crate::errors::toml_error(&raw, e.message(), e.span())
+            ),
         )
     })?;
     crate::operator::patch_toml_table(doc.as_table_mut(), pairs)?;
@@ -318,13 +322,18 @@ fn patch_config_operator(
         )
         .with_hint(crate::store::config::CONFIG_HINT)
     };
+    // The read, the edit and the write under one lock: the CLI and the app may save to the
+    // config at once, and 11.1 lost one of two concurrent saves.
+    let _lock = crate::store::lock_beside(path)?;
     ConfigFile::load(path)?;
     let raw = match std::fs::read_to_string(path) {
         Ok(r) => r,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e.into()),
     };
-    let mut doc: toml_edit::DocumentMut = raw.parse().map_err(|e| invalid(format!("{e}")))?;
+    let mut doc: toml_edit::DocumentMut = raw.parse().map_err(|e: toml_edit::TomlError| {
+        invalid(crate::errors::toml_error(&raw, e.message(), e.span()))
+    })?;
     if !doc.contains_key("operators") || !doc["operators"].is_table() {
         let mut ops = toml_edit::Table::new();
         ops.set_implicit(true);
@@ -346,7 +355,8 @@ fn patch_config_operator(
         ops[name] = toml_edit::Item::Table(sub.as_table().clone());
     }
     let out = doc.to_string();
-    let validated: ConfigFile = toml::from_str(&out).map_err(|e| invalid(format!("{e}")))?;
+    let validated: ConfigFile = toml::from_str(&out)
+        .map_err(|e| invalid(crate::errors::toml_error(&out, e.message(), e.span())))?;
     validated.defaults.validate()?;
     for (n, op) in &validated.operators {
         op.validate().map_err(|e| {
@@ -365,6 +375,27 @@ fn patch_config_operator(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 11.1 review: saves to the config file from several processes at once lose none.
+    #[test]
+    fn concurrent_config_saves_lose_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("config.toml");
+        let base = OperatorSpec::from_url("memory://");
+        std::thread::scope(|s| {
+            for t in 0..4 {
+                let (path, base) = (&path, &base);
+                s.spawn(move || {
+                    for i in 0..10 {
+                        let pairs = [("read.concurrent".to_owned(), "2".to_owned())];
+                        patch_config_operator(path, &format!("op{t}x{i}"), base, &pairs).unwrap();
+                    }
+                });
+            }
+        });
+        let cfg = ConfigFile::load(&path).unwrap();
+        assert_eq!(cfg.operators.len(), 40, "{:?}", cfg.operators.keys());
+    }
 
     fn app(dir: &Path) -> App {
         App::new(crate::store::Paths {

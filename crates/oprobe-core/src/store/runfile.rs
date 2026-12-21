@@ -1031,6 +1031,8 @@ pub(crate) enum Block {
 pub(crate) struct RunFileWriter {
     path: PathBuf,
     tmp: PathBuf,
+    /// Never replace `path` (a stored run's file).
+    exclusive: bool,
     enc: Option<zstd::stream::Encoder<'static, BufWriter<std::fs::File>>>,
     limits: Limits,
     /// Bytes written so far as a reader counts them (block heads and payloads).
@@ -1040,12 +1042,21 @@ pub(crate) struct RunFileWriter {
 }
 
 impl RunFileWriter {
-    /// Start a run file with its header.
+    /// Start a run file with its header (tests: the store writes through [`write_run`]).
+    #[cfg(test)]
     pub(crate) fn create(path: &Path, header: &RunHeader) -> Result<Self> {
-        Self::create_within(path, header, Limits::default())
+        Self::create_within(path, header, Limits::default(), false)
     }
 
-    fn create_within(path: &Path, header: &RunHeader, limits: Limits) -> Result<Self> {
+    /// `exclusive`: a stored run's file, whose `<path>.tmp` the caller reserved
+    /// ([`super::runs::RunStore::reserve`]): it is moved into place only when `path` does not
+    /// exist (another run's file). Otherwise `path` is replaced.
+    fn create_within(
+        path: &Path,
+        header: &RunHeader,
+        limits: Limits,
+        exclusive: bool,
+    ) -> Result<Self> {
         if let Some(dir) = path.parent() {
             super::create_private_dir_all(dir)
                 .with_context(|| format!("cannot create {}", dir.display()))?;
@@ -1059,6 +1070,7 @@ impl RunFileWriter {
         let mut w = Self {
             path: path.to_owned(),
             tmp,
+            exclusive,
             enc: Some(enc),
             limits,
             decoded: 0,
@@ -1175,8 +1187,16 @@ impl RunFileWriter {
         let file = w.into_inner().map_err(|e| e.into_error())?;
         file.sync_all().ok();
         drop(file);
-        std::fs::rename(&self.tmp, &self.path)
-            .with_context(|| format!("cannot write {}", self.path.display()))?;
+        // Never over another run's file (two processes that minted one id).
+        let moved = if self.exclusive {
+            super::rename_new(&self.tmp, &self.path)
+        } else {
+            std::fs::rename(&self.tmp, &self.path)
+        };
+        if let Err(e) = moved {
+            let _ = std::fs::remove_file(&self.tmp);
+            return Err(e).with_context(|| format!("cannot write {}", self.path.display()));
+        }
         Ok(self.path.clone())
     }
 }
@@ -1388,9 +1408,10 @@ fn read_exact_or_eof(r: &mut impl Read, buf: &mut [u8]) -> Result<bool> {
 }
 
 /// Write a finished run as `oprobe.run/10` (rows in segments of [`SEGMENT_ROWS`], by time).
-pub(crate) fn write_run(path: &Path, run: &Run) -> Result<PathBuf> {
+/// `exclusive`: a stored run's reserved file, never moved over an existing one.
+pub(crate) fn write_run(path: &Path, run: &Run, exclusive: bool) -> Result<PathBuf> {
     let header = RunHeader::new(run.report.run.id.clone(), run.report.spec.clone());
-    let mut w = RunFileWriter::create(path, &header)?;
+    let mut w = RunFileWriter::create_within(path, &header, Limits::default(), exclusive)?;
     for p in &run.report.timeline {
         w.write_interval(&IntervalBlock::of(p))?;
     }
@@ -1518,7 +1539,8 @@ impl std::fmt::Debug for RunFileStream {
 }
 
 impl RunFileStream {
-    /// Start `path` (through `<path>.tmp`) with its header.
+    /// Start `path` (through `<path>.tmp`, which the caller reserved with
+    /// [`super::runs::RunStore::reserve`]) with its header.
     pub(crate) fn create(
         path: &Path,
         header: &RunHeader,
@@ -1533,7 +1555,7 @@ impl RunFileStream {
         max_rows: usize,
         limits: Limits,
     ) -> Result<std::sync::Arc<Self>> {
-        let mut w = RunFileWriter::create_within(path, header, limits)?;
+        let mut w = RunFileWriter::create_within(path, header, limits, true)?;
         let json_budget = w.room();
         let (tx, rx) = std::sync::mpsc::sync_channel::<Segment>(STREAM_QUEUE);
         let thread = std::thread::Builder::new()
@@ -2082,7 +2104,7 @@ mod tests {
         println!("report alone {:?}", t.elapsed());
         let dir = tempfile::tempdir().unwrap();
         let new = dir.path().join("new.oprobe");
-        write_run(&new, &run).unwrap();
+        write_run(&new, &run, false).unwrap();
         let t = std::time::Instant::now();
         read_report_file(&new).unwrap();
         println!("report alone, indexed {:?}", t.elapsed());
@@ -2181,7 +2203,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("r.oprobe");
         let run = rows();
-        write_run(&path, &run).unwrap();
+        write_run(&path, &run, false).unwrap();
         assert!(!path.with_extension("oprobe.tmp").exists());
         let back = read_run(std::fs::File::open(&path).unwrap()).unwrap();
         assert_eq!(back.ops.len(), run.ops.len());
@@ -2536,7 +2558,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("r.oprobe");
         let run = rows();
-        write_run(&path, &run).unwrap();
+        write_run(&path, &run, false).unwrap();
         let mut f = std::fs::File::open(&path).unwrap();
         let at = report_offset(&mut f).unwrap().expect("an index");
         assert!(at > 0);
@@ -2609,7 +2631,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("r.oprobe");
         let run = rows();
-        write_run(&path, &run).unwrap();
+        write_run(&path, &run, false).unwrap();
         let bytes = std::fs::read(&path).unwrap();
         // What this file takes of each limit.
         let mut rd = RunFileReader::new(&bytes[..]).unwrap();
@@ -3147,7 +3169,7 @@ mod tests {
             ..Default::default()
         };
         let path = dir.path().join("bytes.oprobe");
-        let mut w = RunFileWriter::create_within(&path, &header, limits).unwrap();
+        let mut w = RunFileWriter::create_within(&path, &header, limits, false).unwrap();
         w.write_rows(&ops, &reqs).unwrap();
         w.finish(&report).unwrap();
         let bytes = std::fs::read(&path).unwrap();
@@ -3265,13 +3287,13 @@ mod tests {
         for (i, w) in [0.0, -2.0, 0.5, 1e300, 1e17].into_iter().enumerate() {
             let mut run = crate::report::fixture::run();
             run.ops[0].weight = w;
-            let path = write_run(&dir.path().join(format!("w{i}.oprobe")), &run).unwrap();
+            let path = write_run(&dir.path().join(format!("w{i}.oprobe")), &run, false).unwrap();
             let e = read_run(std::fs::File::open(&path).unwrap()).unwrap_err();
             assert!(format!("{e:#}").contains("operation weight"), "{w}: {e:#}");
         }
         let mut run = crate::report::fixture::run();
         run.ops[0].weight = 4.0;
-        let path = write_run(&dir.path().join("ok.oprobe"), &run).unwrap();
+        let path = write_run(&dir.path().join("ok.oprobe"), &run, false).unwrap();
         let back = read_run(std::fs::File::open(&path).unwrap()).unwrap();
         assert_eq!(
             back.ops

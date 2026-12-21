@@ -656,6 +656,113 @@ fn a_duration_budget_too_small_to_judge_is_refused_upfront() {
     );
 }
 
+/// 11.1 review: `OPROBE_OUTPUT` is read in any case, as `-o` is.
+#[test]
+fn the_output_format_is_read_in_any_case() {
+    let env = Env::new();
+    for v in ["JSON", "Json"] {
+        let o = env
+            .cmd()
+            .env("OPROBE_OUTPUT", v)
+            .args(["show", "--list"])
+            .output()
+            .unwrap();
+        assert_eq!(code(&o), 0, "{v}: {}", stderr(&o));
+        assert!(json(&o)["runs"].is_array(), "{v}: {}", stdout(&o));
+    }
+    let o = env.run(&["show", "--list", "-o", "JSON"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+}
+
+/// 11.1 review: an empty run reference names no run. It was a prefix of every id, and
+/// `show --rm ""` deleted the only run.
+#[test]
+fn an_empty_run_reference_removes_nothing() {
+    let env = Env::new();
+    let o = env.run(&[
+        "run",
+        "memory://",
+        "-d",
+        "200ms",
+        "--set",
+        "warmup=0s",
+        "-q",
+        "-o",
+        "json",
+    ]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    for empty in ["", " "] {
+        let o = env.run(&["show", "--rm", empty, "-o", "json"]);
+        assert_eq!(error_code(&o), "usage.unknown_run", "{}", stdout(&o));
+    }
+    let o = env.run(&["show", "--list", "-o", "json"]);
+    assert_eq!(
+        json(&o)["runs"].as_array().unwrap().len(),
+        1,
+        "{}",
+        stdout(&o)
+    );
+}
+
+/// 11.1 review: a damaged report `.json` is the user's file to fix (usage, exit 2), with the
+/// hint a damaged run file gets, not an internal error.
+#[test]
+fn a_damaged_report_json_is_a_usage_error() {
+    let env = Env::new();
+    for (name, body) in [
+        (
+            "cut.json",
+            "{\"schema\": \"oprobe.report/11\", \"run\": {\"id\"",
+        ),
+        ("odd.json", "{\"schema\": \"oprobe.report/11\", \"run\": 7}"),
+    ] {
+        let f = env.path(name);
+        std::fs::write(&f, body).unwrap();
+        let o = env.run(&["show", f.to_str().unwrap(), "-o", "json"]);
+        assert_eq!(code(&o), 2, "{name}: {}\n{}", stdout(&o), stderr(&o));
+        assert_eq!(error_code(&o), "usage.invalid_argument", "{name}");
+        let e = json(&o);
+        assert!(
+            e["error"]["hint"]
+                .as_str()
+                .unwrap_or("")
+                .contains("copy it again"),
+            "{name}: {e}"
+        );
+    }
+}
+
+/// 11.1 review: every operator of a comparison is checked, not just the first: the second
+/// one's layer needs a 2 s warm-up the budget cannot hold.
+#[test]
+fn a_duration_budget_too_small_for_any_operator_is_refused_upfront() {
+    let env = Env::new();
+    let op = env.path("op.toml");
+    std::fs::write(&op, "url = \"lab://clean\"\n\n[layers]\ntail_cut = true\n").unwrap();
+    let o = env.run(&[
+        "run",
+        "lab://clean",
+        op.to_str().unwrap(),
+        "-d",
+        "1s",
+        "--set",
+        "warmup=0s",
+        "--max-duration",
+        "2s",
+        "-o",
+        "json",
+    ]);
+    assert_eq!(code(&o), 4, "{}\n{}", stdout(&o), stderr(&o));
+    assert_eq!(error_code(&o), "safety.budget_exceeded");
+    let o = env.run(&["show", "--list", "-o", "json"]);
+    assert_eq!(
+        json(&o)["runs"].as_array().map_or(0, |r| r.len()),
+        0,
+        "{}",
+        stdout(&o)
+    );
+}
+
 /// 10.0 P2.3: the loop has an end. A run of the operator a prove proved, on the same workload,
 /// is checked against the proof: `verified` names the prove, its interval and what this run
 /// observed against the prove's baseline run. Inside (or beyond) the interval it is verified

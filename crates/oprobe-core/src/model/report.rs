@@ -379,7 +379,13 @@ impl Report {
         if let Some(o) = v.as_object_mut() {
             o.remove("kind");
         }
-        Ok(serde_json::from_value(v)?)
+        // A report of this version that does not decode is damaged (11.1 called it internal).
+        serde_json::from_value(v).map_err(|e| {
+            bad(
+                format!("the report is damaged or truncated: {e}"),
+                "copy it again, or re-run the workload".to_owned(),
+            )
+        })
     }
 }
 

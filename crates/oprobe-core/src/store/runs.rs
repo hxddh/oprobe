@@ -150,7 +150,7 @@ impl RunSummary {
 pub(crate) fn encode_run(run: &Run) -> Result<Vec<u8>> {
     let dir = tempdir_for_encode()?;
     let path = dir.join("run.oprobe");
-    super::runfile::write_run(&path, run)?;
+    super::runfile::write_run(&path, run, false)?;
     let bytes = std::fs::read(&path)?;
     let _ = std::fs::remove_dir_all(&dir);
     Ok(bytes)
@@ -210,7 +210,7 @@ pub(crate) fn decode_run(r: impl Read) -> Result<Run> {
 
 /// Write a run file (streamed in segments, moved into place when complete).
 pub fn write_run_file(path: &Path, run: &Run) -> Result<()> {
-    super::runfile::write_run(path, run).map(|_| ())
+    super::runfile::write_run(path, run, false).map(|_| ())
 }
 
 /// Read a run file.
@@ -258,6 +258,46 @@ fn parsed_prove(path: &Path) -> Option<serde_json::Value> {
     Some(v)
 }
 
+/// Whether `path` still names the file `f` is open on (not unlinked or replaced).
+fn still_linked(f: &std::fs::File, path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (f.metadata(), std::fs::metadata(path)) {
+            (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        // Windows refuses to delete a file another handle has open.
+        let _ = f;
+        path.exists()
+    }
+}
+
+/// A run id reserved in the store ([`RunStore::reserve`]): its empty `<id>.oprobe.tmp`,
+/// removed when dropped unless [`Reservation::keep`] handed it to the run file's writer.
+#[derive(Debug)]
+pub(crate) struct Reservation {
+    tmp: Option<PathBuf>,
+}
+
+impl Reservation {
+    /// The run file's writer owns the file now.
+    pub(crate) fn keep(mut self) {
+        self.tmp = None;
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if let Some(t) = self.tmp.take() {
+            let _ = std::fs::remove_file(t);
+        }
+    }
+}
+
 /// Runs under one directory.
 #[derive(Clone, Debug)]
 pub struct RunStore {
@@ -302,12 +342,7 @@ impl RunStore {
     pub(crate) fn update_case(&self, id: &str, f: impl FnOnce(&mut CaseRecord)) -> Result<()> {
         anyhow::ensure!(RunId::parse(id).is_some(), "invalid run id `{id}`");
         std::fs::create_dir_all(&self.dir)?;
-        let lock = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(self.dir.join(format!("{id}.case.lock")))?;
-        lock.lock()?;
+        let _lock = self.lock_case(id)?;
         let mut c = self.case(id);
         f(&mut c);
         super::atomic_write(
@@ -316,12 +351,55 @@ impl RunStore {
         )
     }
 
+    /// Reserve run id `id` before the run writes anything: its in-progress file
+    /// `<id>.oprobe.tmp`, created only when neither it nor a stored run or prove of that id
+    /// exists (`AlreadyExists` otherwise: the caller takes another id). Two processes can mint
+    /// one id in the same millisecond (1 in 64); 11.1 caught that only for runs with a
+    /// pending-cleanup marker, and two `lab://` runs wrote one `<id>.oprobe.tmp`.
+    pub(crate) fn reserve(&self, id: &str) -> std::io::Result<Reservation> {
+        if RunId::parse(id).is_none() {
+            return Err(std::io::Error::other(format!("invalid run id `{id}`")));
+        }
+        super::create_private_dir_all(&self.dir)?;
+        if self.run_path(id).exists() || self.prove_path(id).exists() {
+            return Err(std::io::ErrorKind::AlreadyExists.into());
+        }
+        let mut tmp = self.run_path(id).into_os_string();
+        tmp.push(".tmp");
+        let tmp = PathBuf::from(tmp);
+        super::private_file_new(&tmp)?;
+        Ok(Reservation { tmp: Some(tmp) })
+    }
+
+    /// Lock `<id>.case.lock` exclusively. A lock taken on a file that [`Self::delete`] has
+    /// unlinked meanwhile is no lock (another process can create and lock a new file): it is
+    /// taken again on the file the path names now. (11.1 unlinked the file while another
+    /// process held it, and two processes held "the" lock.)
+    fn lock_case(&self, id: &str) -> Result<std::fs::File> {
+        let path = self.dir.join(format!("{id}.case.lock"));
+        loop {
+            let lock = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&path)?;
+            lock.lock()?;
+            if still_linked(&lock, &path) {
+                return Ok(lock);
+            }
+        }
+    }
+
     /// Save a run (file + sidecar). Returns the run file path.
     pub(crate) fn save(&self, run: &Run) -> Result<PathBuf> {
         let id = run.id();
         anyhow::ensure!(RunId::parse(id).is_some(), "invalid run id `{id}`");
         let path = self.run_path(id);
-        write_run_file(&path, run)?;
+        let reserved = self.reserve(id).map_err(|e| {
+            anyhow::Error::new(e).context(format!("cannot save run `{id}`: its id is taken"))
+        })?;
+        super::runfile::write_run(&path, run, true)?;
+        reserved.keep();
         let summary = RunSummary::from(&run.report);
         super::atomic_write(
             &self.sidecar_path(id),
@@ -375,8 +453,47 @@ impl RunStore {
         Ok(ids)
     }
 
+    /// Remove what crashed processes left in the store, a day on: the run file of a run that
+    /// never finished (`<id>.oprobe.tmp`) and the temporaries of an atomic write
+    /// (`.<name>.tmp-<pid>-<n>`). A run in progress writes its file as it goes, and an atomic
+    /// write lasts moments. A run file whose run left a pending-cleanup marker is left to the
+    /// marker's sweep, which removes it once the run's test data is gone. (11.1 kept them for
+    /// good when no marker named them: `lab://`, `memory://`, `--read-only`, `--existing`.)
+    pub(crate) fn sweep_stale_temporaries(&self) {
+        const STALE: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+        let Ok(rd) = std::fs::read_dir(&self.dir) else {
+            return;
+        };
+        let pending = self.dir.parent().map(super::pending::dir);
+        for e in rd.filter_map(|e| e.ok()) {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let run_tmp = name
+                .strip_suffix(".oprobe.tmp")
+                .filter(|id| RunId::parse(id).is_some());
+            let write_tmp = name.starts_with('.') && name.contains(".tmp-");
+            if run_tmp.is_none() && !write_tmp {
+                continue;
+            }
+            if let (Some(id), Some(p)) = (run_tmp, &pending)
+                && p.join(id).exists()
+            {
+                continue;
+            }
+            let old = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age > STALE);
+            if old && e.file_type().is_ok_and(|t| t.is_file()) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+
     /// Summaries of stored runs, newest first (sidecars are rebuilt when missing).
     pub(crate) fn list(&self) -> Result<Vec<RunSummary>> {
+        self.sweep_stale_temporaries();
         let mut out = Vec::new();
         for id in self.ids()?.into_iter().rev() {
             let side = self.sidecar_path(&id);
@@ -425,6 +542,13 @@ impl RunStore {
                 .with_hint("list runs with `oprobe show --list`")
                 .into()
         };
+        // An empty reference is a prefix of every id: 11.1 resolved it to the only run, and
+        // `show --rm "$EMPTY"` deleted it.
+        if r.trim().is_empty() {
+            return Err(OprobeError::new(ErrorCode::UsageUnknownRun, "empty run reference")
+                .with_hint("name a run: its id, `last`, a label or a file; list them with `oprobe show --list`")
+                .into());
+        }
         let p = Path::new(r);
         let looks_like_path = r.contains('/')
             || r.contains(std::path::MAIN_SEPARATOR)
@@ -438,7 +562,11 @@ impl RunStore {
             };
         }
         let ids = self.ids()?;
-        if let Some(rest) = r.strip_prefix("last") {
+        // `last` and `last~N`; a label such as `last-good` is a label (11.1 refused it).
+        if let Some(rest) = r
+            .strip_prefix("last")
+            .filter(|rest| rest.is_empty() || rest.starts_with('~'))
+        {
             // `last` names the runs the user made, never prove's trials (U4).
             let ids = self.top_level_ids()?;
             let n = match rest {
@@ -548,8 +676,14 @@ impl RunStore {
             }
         })?;
         let _ = std::fs::remove_file(self.sidecar_path(id));
+        // Under the case's lock: an update in progress finishes first, and one waiting takes
+        // the lock again on a new file.
+        let lock = self.lock_case(id).ok();
         let _ = std::fs::remove_file(self.case_path(id));
-        let _ = std::fs::remove_file(self.dir.join(format!("{id}.case.lock")));
+        if lock.is_some() {
+            let _ = std::fs::remove_file(self.dir.join(format!("{id}.case.lock")));
+        }
+        drop(lock);
         Ok(())
     }
 
@@ -581,6 +715,15 @@ impl RunStore {
 
     /// Save the result of a prove (`<id>.prove.json`).
     pub(crate) fn save_prove(&self, id: &str, result: &serde_json::Value) -> Result<PathBuf> {
+        anyhow::ensure!(RunId::parse(id).is_some(), "invalid prove id `{id}`");
+        let path = self.prove_path(id);
+        // Never over another prove's result (two processes that minted one id).
+        super::atomic_write_new(&path, serde_json::to_string_pretty(result)?.as_bytes())?;
+        Ok(path)
+    }
+
+    /// Store the result of prove `id` again (it changed after [`Self::save_prove`]: `--save`).
+    pub(crate) fn replace_prove(&self, id: &str, result: &serde_json::Value) -> Result<PathBuf> {
         anyhow::ensure!(RunId::parse(id).is_some(), "invalid prove id `{id}`");
         let path = self.prove_path(id);
         super::atomic_write(&path, serde_json::to_string_pretty(result)?.as_bytes())?;
@@ -631,7 +774,10 @@ impl RunStore {
     pub(crate) fn resolve_prove(&self, r: &str) -> Result<Option<PathBuf>> {
         let r = r.trim();
         if r.is_empty() {
-            return Ok(None);
+            // Never a prefix of every prove id.
+            return Err(OprobeError::new(ErrorCode::UsageUnknownRun, "empty run reference")
+                .with_hint("name a run: its id, `last`, a label or a file; list them with `oprobe show --list`")
+                .into());
         }
         let p = Path::new(r);
         if r.ends_with(".prove.json") {
@@ -1077,6 +1223,121 @@ pub(crate) mod tests {
         run
     }
 
+    /// 11.1 review: a run id two processes minted in the same millisecond is reserved by
+    /// one of them; nothing is written over another run's file or prove.
+    #[test]
+    fn a_run_id_is_reserved_and_never_written_over() {
+        let d = tempfile::tempdir().unwrap();
+        let store = RunStore::new(d.path().join("runs"));
+        let id = "20261120-143005-a1b2";
+        let r = store.reserve(id).unwrap();
+        let tmp = d.path().join("runs").join(format!("{id}.oprobe.tmp"));
+        assert!(tmp.exists());
+        let taken = store.reserve(id).unwrap_err();
+        assert_eq!(taken.kind(), std::io::ErrorKind::AlreadyExists);
+        // Given up (the run failed before it wrote its file): the name is free again.
+        drop(r);
+        assert!(!tmp.exists());
+        // A stored run holds its id.
+        store.save(&sample_run(id, None)).unwrap();
+        let taken = store.reserve(id).unwrap_err();
+        assert_eq!(taken.kind(), std::io::ErrorKind::AlreadyExists);
+        let first = std::fs::read(store.run_path(id)).unwrap();
+        assert!(store.save(&sample_run(id, Some("other"))).is_err());
+        assert_eq!(std::fs::read(store.run_path(id)).unwrap(), first);
+        // So does a stored prove.
+        let pid = "20261120-143005-a1b3";
+        store.save_prove(pid, &serde_json::json!({"a": 1})).unwrap();
+        assert!(store.save_prove(pid, &serde_json::json!({"a": 2})).is_err());
+        assert_eq!(
+            store.reserve(pid).unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        let names: Vec<_> = std::fs::read_dir(d.path().join("runs"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp"))
+            .collect();
+        assert!(names.is_empty(), "{names:?}");
+    }
+
+    /// 11.1 review: what a crashed run without a pending-cleanup marker left (its
+    /// `.oprobe.tmp`, an atomic write's temporary) is swept a day on when runs are listed;
+    /// a fresh one, and one a marker still names, stay.
+    #[test]
+    fn listing_sweeps_what_crashed_runs_left() {
+        let d = tempfile::tempdir().unwrap();
+        let runs = d.path().join("runs");
+        let store = RunStore::new(&runs);
+        std::fs::create_dir_all(&runs).unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 86400);
+        let file = |name: &str, aged: bool| {
+            let p = runs.join(name);
+            let f = std::fs::File::create(&p).unwrap();
+            if aged {
+                f.set_modified(old).unwrap();
+            }
+            p
+        };
+        let crashed = file("20261120-143005-a1b2.oprobe.tmp", true);
+        let write = file(".20261120-143005-a1b2.json.tmp-123-abcd", true);
+        let running = file("20261120-143006-a1b2.oprobe.tmp", false);
+        let marked = file("20261120-143007-a1b2.oprobe.tmp", true);
+        let pending = super::super::pending::dir(d.path());
+        std::fs::create_dir_all(&pending).unwrap();
+        std::fs::write(pending.join("20261120-143007-a1b2"), "{}").unwrap();
+        let other = file("notes.txt", true);
+        store.list().unwrap();
+        assert!(!crashed.exists());
+        assert!(!write.exists());
+        assert!(running.exists());
+        assert!(marked.exists());
+        assert!(other.exists());
+    }
+
+    /// 11.1 review: deleting a run does not unlink its case lock under a process holding
+    /// it: the delete waits for the update in progress.
+    #[test]
+    fn deleting_a_run_waits_for_its_case_update() {
+        let d = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(RunStore::new(d.path().join("runs")));
+        let id = "20261120-143005-a1b2";
+        store.save(&sample_run(id, None)).unwrap();
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let updater = {
+            let store = store.clone();
+            std::thread::spawn(move || {
+                store
+                    .update_case(id, |c| {
+                        held_tx.send(()).unwrap();
+                        go_rx.recv().unwrap();
+                        c.saved = Some(CaseSaved {
+                            to: "op.toml".into(),
+                            operator_ref: None,
+                        });
+                    })
+                    .unwrap();
+            })
+        };
+        held_rx.recv().unwrap();
+        let deleter = {
+            let store = store.clone();
+            std::thread::spawn(move || store.delete(id).unwrap())
+        };
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(
+            !deleter.is_finished(),
+            "the delete took a held lock's file away"
+        );
+        go_tx.send(()).unwrap();
+        updater.join().unwrap();
+        deleter.join().unwrap();
+        let lock = d.path().join(format!("runs/{id}.case.lock"));
+        assert!(!lock.exists());
+        assert!(!d.path().join(format!("runs/{id}.case.json")).exists());
+    }
+
     #[test]
     fn run_files_round_trip() {
         let d = tempfile::tempdir().unwrap();
@@ -1206,6 +1467,25 @@ pub(crate) mod tests {
             let e = store.resolve(bad).unwrap_err();
             assert_eq!(crate::errors::classify(&e, "s3").code, code, "{bad}");
         }
+        // 11.1 review: an empty reference names no run (it was a prefix of every id), and a
+        // label that starts with `last` is a label.
+        for empty in ["", "  "] {
+            let e = store.resolve(empty).unwrap_err();
+            assert_eq!(
+                crate::errors::classify(&e, "s3").code,
+                ErrorCode::UsageUnknownRun
+            );
+            assert!(store.resolve_prove(empty).is_err());
+        }
+        let only = tempfile::tempdir().unwrap();
+        let one = RunStore::new(only.path().join("runs"));
+        one.save(&sample_run("20261120-143005-a1b2", Some("last-good")))
+            .unwrap();
+        assert!(one.resolve("").is_err());
+        assert_eq!(
+            name(one.resolve("last-good").unwrap()),
+            "20261120-143005-a1b2"
+        );
         let list = store.list().unwrap();
         assert_eq!(list.len(), 3);
         assert_eq!(list[0].id, "20261121-090000-e5f6");
@@ -1233,7 +1513,7 @@ pub(crate) mod tests {
         assert_eq!(store.proves().unwrap().len(), 1);
         // Parsed once per version of the file: a rewritten prove reads as rewritten.
         store
-            .save_prove(
+            .replace_prove(
                 "20261122-095959-b1b1",
                 &serde_json::json!({"prove_id": "20261122-095959-b1b1", "verdict": "holds"}),
             )

@@ -248,6 +248,11 @@ fn an_inconclusive_prove_says_what_it_means() {
     let (stopped, longer) = inconclusive_takeaway(&iv(-0.2, 0.4), 3, 6, s(1), s(30));
     assert!(stopped.contains("--pairs"), "{stopped}");
     assert_eq!(longer, None);
+    // A trial already at the window cap: a longer one is never suggested past it (11.1
+    // suggested `--trial 5s` with a 4 s cap).
+    let (capped, longer) = inconclusive_takeaway(&iv(0.02, 0.18), 12, 12, s(4), s(4));
+    assert_eq!(longer, None, "{capped}");
+    assert!(!capped.contains("--trial"), "{capped}");
 }
 
 #[test]
@@ -1967,4 +1972,31 @@ fn the_rate_limit_start_reads_the_measured_window() {
     }
     let s = plan::mean_request_s(&run);
     assert!((s - 0.020).abs() < 1e-9, "{s}");
+}
+
+/// E1 (11.1 review): the prove's shared dataset is deleted with the profile its trials ran
+/// with — secrets restored — never the stored spec, whose secrets are `<redacted>` (11.1 got
+/// a 403 there and left the dataset billed).
+#[test]
+fn the_shared_dataset_is_deleted_with_the_trials_credentials() {
+    let d = tempfile::tempdir().unwrap();
+    let ctx = Ctx::new(
+        crate::app::EventSink::silent(),
+        crate::store::Paths {
+            config_file: d.path().join("config.toml"),
+            data_dir: d.path().join("data"),
+        },
+    );
+    let mut op = crate::operator::OperatorSpec::from_url("memory://");
+    op.options
+        .insert("secret_access_key".to_owned(), "hunter2".to_owned());
+    let p = Profile::from_operator(op);
+    let shared = SharedDataset::new("01TESTPROVE".to_owned());
+    assert!(shared.root_for(&ctx, &p, false).is_some());
+    let held = shared.held.lock().unwrap();
+    let used = &held.as_ref().expect("held after the first trial").profile;
+    assert_eq!(
+        used.operator.options.get("secret_access_key").unwrap(),
+        "hunter2"
+    );
 }

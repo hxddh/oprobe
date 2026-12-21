@@ -167,11 +167,15 @@ pub(super) fn save_step(
     out.settings = Setting::of(&out.change);
     out.lead = out.lead_sentence();
     // The proof first: a `--save` that fails after it must not lose it.
-    let store_prove = |out: &ProveOutput| -> Result<bool> {
-        match ctx
-            .store()
-            .save_prove(prove_id, &serde_json::to_value(out)?)
-        {
+    // `replace`: this prove's own result, stored before; a new one never replaces another's.
+    let store_prove = |out: &ProveOutput, replace: bool| -> Result<bool> {
+        let v = serde_json::to_value(out)?;
+        let stored = if replace {
+            ctx.store().replace_prove(prove_id, &v)
+        } else {
+            ctx.store().save_prove(prove_id, &v)
+        };
+        match stored {
             Ok(_) => Ok(true),
             Err(e) => {
                 ctx.out.warn(format!("cannot save the prove result: {e:#}"));
@@ -180,7 +184,8 @@ pub(super) fn save_step(
         }
     };
     // Once stored, its trials belong to the prove (`show --rm PROVE` removes them).
-    if store_prove(&out)? {
+    let stored = store_prove(&out, false)?;
+    if stored {
         orphans.armed = false;
     }
     if let Some(dest) = save_now {
@@ -217,7 +222,7 @@ pub(super) fn save_step(
             }
         }
         // Stored now, if not before: the trials belong to it.
-        if store_prove(&out)? {
+        if store_prove(&out, stored)? {
             orphans.armed = false;
         }
     }

@@ -78,10 +78,16 @@ pub async fn run(operators: Vec<String>, f: RunFlags, ctx: &Ctx) -> Result<u8> {
             // In JSON, one document: the proof goes beside the runs.
             if ctx.out.format.is_machine() {
                 if let (true, Some((run, finding))) = (f.prove, provable) {
-                    match prove_after(run, finding, &f.safety, ctx, cancel).await? {
-                        ProveOutcome::Proved(p) => r.prove = Some(p),
-                        ProveOutcome::Plan(_) => {}
-                    }
+                    let scheme = r
+                        .runs
+                        .first()
+                        .and_then(|o| {
+                            crate::config::TargetSpec::from_url(&o.report.spec.profile.operator.url)
+                                .ok()
+                        })
+                        .map_or_else(|| "s3".to_owned(), |t| t.scheme);
+                    let proved = prove_after(run, finding, &f.safety, ctx, cancel).await;
+                    beside_runs(&mut r, proved, &scheme);
                 }
                 return ctx.out.finish(r.as_ref());
             }
@@ -102,6 +108,17 @@ pub async fn run(operators: Vec<String>, f: RunFlags, ctx: &Ctx) -> Result<u8> {
                 ProveOutcome::Plan(p) => ctx.out.finish(p.as_ref()),
             }
         }
+    }
+}
+
+/// `run --prove -o json`: the proof goes beside the runs, and so does its error. The runs
+/// stand, and the document exits with the error's class (11.1 printed the error alone, and
+/// the runs' JSON was lost).
+fn beside_runs(r: &mut crate::app::RunSet, proved: Result<ProveOutcome>, scheme: &str) {
+    match proved {
+        Ok(ProveOutcome::Proved(p)) => r.prove = Some(p),
+        Ok(ProveOutcome::Plan(_)) => {}
+        Err(e) => r.error = Some(crate::errors::classify(&e, scheme)),
     }
 }
 
@@ -266,4 +283,31 @@ pub async fn lab(a: LabArgs, ctx: &Ctx) -> Result<u8> {
         lab.requests_served()
     ));
     Ok(exit::OK)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::errors::{ErrorCode, OprobeError};
+    use crate::output::CommandOutput;
+
+    /// 11.1 review: a proof that fails after `run -o json --prove` keeps the runs' document,
+    /// with the proof's error in it, and exits with that error's class.
+    #[test]
+    fn a_failed_proof_keeps_the_runs_document() {
+        let mut r = crate::app::RunSet {
+            runs: Vec::new(),
+            comparison: None,
+            error: None,
+            prove: None,
+        };
+        let e: anyhow::Error = OprobeError::new(ErrorCode::AuthDenied, "access denied").into();
+        beside_runs(&mut r, Err(e), "s3");
+        let body = r.error.as_ref().unwrap();
+        assert_eq!(body.code, ErrorCode::AuthDenied);
+        assert_eq!(r.exit_code(), ErrorCode::AuthDenied.exit_code());
+        let v = serde_json::to_value(&r).unwrap();
+        assert!(v["runs"].is_array(), "{v}");
+        assert_eq!(v["error"]["code"], "auth.denied", "{v}");
+    }
 }

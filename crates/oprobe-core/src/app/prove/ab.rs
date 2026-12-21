@@ -504,19 +504,20 @@ pub(super) fn inconclusive_takeaway(
     let half = (d.high - d.low).abs() / 2.0;
     let effect = d.estimate.abs();
     let needed = (effect > 1e-3).then(|| trial.as_secs_f64() * (half / effect).powi(2) * 1.5);
-    match needed.filter(|&t| t.ceil() <= cap.as_secs_f64()) {
-        Some(t) => {
-            let longer = Duration::from_secs((t.ceil() as u64).max(trial.as_secs() + 1));
-            (
-                format!(
-                    "takeaway: {pairs} pairs could not tell the change from noise (the interval spans {span:.0} points): trials of {} (--trial {}){more_pairs} can decide it, if the change is as large as its estimate ({:+.1} %)",
-                    crate::util::HumanDuration(longer),
-                    crate::util::HumanDuration(longer),
-                    d.estimate * 100.0
-                ),
-                Some(longer),
-            )
-        }
+    // Longer than this trial, and within the window cap (11.1 suggested `--trial` past it).
+    let longer = needed
+        .map(|t| Duration::from_secs((t.ceil() as u64).max(trial.as_secs() + 1)))
+        .filter(|l| *l <= cap);
+    match longer {
+        Some(longer) => (
+            format!(
+                "takeaway: {pairs} pairs could not tell the change from noise (the interval spans {span:.0} points): trials of {} (--trial {}){more_pairs} can decide it, if the change is as large as its estimate ({:+.1} %)",
+                crate::util::HumanDuration(longer),
+                crate::util::HumanDuration(longer),
+                d.estimate * 100.0
+            ),
+            Some(longer),
+        ),
         None => (
             format!(
                 "takeaway: the effect is below the noise here: {pairs} pairs of {} trials could not tell the change from noise (the interval spans {span:.0} points), and no trial within the run's {} window would decide it; {}",

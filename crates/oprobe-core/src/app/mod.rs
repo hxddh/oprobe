@@ -549,6 +549,13 @@ impl App {
         if let Some((first, rest)) = resolved.split_first_mut() {
             for r in rest {
                 r.profile.workload = first.profile.workload.clone();
+                // Its layer is measured after the warm-up it needs, as on its own (11.1
+                // measured `tail_cut` cold when it came second).
+                if let Some(need) = r.profile.operator.layer_warmup()
+                    && r.profile.workload.warmup.0 < need
+                {
+                    r.profile.workload.warmup = crate::util::HumanDuration(need);
+                }
                 r.profile.validate()?;
             }
         }
@@ -626,8 +633,9 @@ impl App {
         let ctx = self.ctx(&sink);
         let mut budgets = run::budgets(&ctx, &req.safety)?;
         self.first_contact_budget(&ctx, &resolved, &req.safety, &mut budgets)?;
-        if let Some(first) = resolved.first() {
-            run::refuse_unjudgeable_duration(&first.profile, &budgets)?;
+        // Every operator's (a layer's warm-up lengthens one's): 11.1 checked only the first.
+        for r in &resolved {
+            run::refuse_unjudgeable_duration(&r.profile, &budgets)?;
         }
         let guard = crate::engine::measure::guard_for(&budgets);
         let mut runs = Vec::new();

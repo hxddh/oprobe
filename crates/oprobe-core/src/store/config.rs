@@ -153,7 +153,11 @@ impl ConfigFile {
         let cfg: Self = toml::from_str(&raw).map_err(|e| {
             OprobeError::new(
                 ErrorCode::ConfigInvalid,
-                format!("invalid config file `{}`: {e}", path.display()),
+                format!(
+                    "invalid config file `{}`: {}",
+                    path.display(),
+                    crate::errors::toml_error(&raw, e.message(), e.span())
+                ),
             )
             .with_hint(CONFIG_HINT)
         })?;
@@ -221,6 +225,29 @@ mod tests {
         )
         .unwrap();
         assert!(ConfigFile::load(&p).is_err());
+    }
+
+    /// S1 (11.1 review): the config file's parse error never quotes a secret's value.
+    #[test]
+    fn a_config_parse_error_never_quotes_a_secret() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.toml");
+        for (src, secret) in [
+            (
+                "[operators.x]\nurl = \"azblob://c/x\"\n[operators.x.options]\naccount_key = abc+/==\n",
+                "abc+/==",
+            ),
+            (
+                "[operators.x]\nurl = \"s3://b/x\"\n[operators.x.options]\npassword = 123456\n",
+                "123456",
+            ),
+        ] {
+            std::fs::write(&p, src).unwrap();
+            let e = ConfigFile::load(&p).unwrap_err();
+            let body = crate::errors::classify(&e, "s3");
+            assert!(!body.message.contains(secret), "{}", body.message);
+            assert!(body.message.contains("line 4"), "{}", body.message);
+        }
     }
 
     #[test]
