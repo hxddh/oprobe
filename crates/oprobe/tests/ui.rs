@@ -1289,9 +1289,21 @@ fn standalone_prove_json_opens_without_origin_run_and_fields_clear_without_snapb
         .unwrap();
         external
     };
-    cx.launch(Some(prove_file.to_string_lossy().into_owned()));
+    // The prove file is read off the UI thread (11.1 U1: parsed twice, and every trial's
+    // whole run file read, on the UI thread): while reads are held, the app answers and the
+    // prove waits.
+    let hold = std::sync::Arc::new(AtomicBool::new(true));
+    oprobe::ui::set_launch(oprobe::ui::Launch {
+        paths: Some(cx.paths()),
+        open: Some(prove_file.to_string_lossy().into_owned()),
+        hold_reads: Some(hold.clone()),
+        ..Default::default()
+    });
     let mut app = cx.start();
     choose(&mut app, "English");
+    wait_long(&mut app, "id:loading");
+    assert!(!has(&app, "id:prove-result"), "read on the UI thread");
+    hold.store(false, Ordering::Relaxed);
     wait_long(&mut app, "id:operator");
     wait_long(&mut app, "id:prove-result");
     wait_long(&mut app, "text:/Pair 1/");
