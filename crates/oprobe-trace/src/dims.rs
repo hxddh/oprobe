@@ -231,6 +231,24 @@ impl DimAgg {
         }
     }
 
+    /// The keys of the reported slices: prefixes, hot keys and the fixed slices' names (to
+    /// estimate their size).
+    pub fn slice_keys(&self) -> impl Iterator<Item = &str> {
+        let fixed = SIZE_BUCKETS.len() + 3;
+        self.prefixes
+            .keys()
+            .map(String::as_str)
+            .chain(
+                self.keys
+                    .keys()
+                    .map(String::as_str)
+                    .max_by_key(|k| k.len())
+                    .into_iter()
+                    .flat_map(|k| std::iter::repeat_n(k, HOT_KEYS)),
+            )
+            .chain(std::iter::repeat_n("", fixed))
+    }
+
     pub fn stats(&self) -> DimensionStats {
         let mut prefixes: Vec<SliceStats> = self.prefixes.iter().map(|(k, s)| s.stats(k)).collect();
         if self.other.ops > 0 {

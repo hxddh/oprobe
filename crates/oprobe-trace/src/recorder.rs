@@ -24,6 +24,15 @@ fn rec(h: &mut Histogram<u64>, us: u64) {
     let _ = h.record(us.min(HIST_MAX_US));
 }
 
+/// The latencies of one open interval: two significant digits (within 1 %) and 32-bit counts,
+/// about 13 KiB, where the run-wide histograms' three digits take about 180 KiB. An interval
+/// keeps only its quantiles once it closes ([`Bucket::close`]); its maximum stays exact.
+type IntervalHist = Histogram<u32>;
+
+fn interval_hist() -> IntervalHist {
+    Histogram::new_with_bounds(1, HIST_MAX_US, 2).expect("valid histogram bounds")
+}
+
 /// Whether request `r` dialed its connection: a connection counts as new through the request
 /// that used it first.
 fn dialed(r: &RequestRecord) -> bool {
@@ -227,9 +236,17 @@ fn fold_last(mut t: Vec<TimelinePoint>) -> Vec<TimelinePoint> {
 /// 10-second intervals would be 259 200) and its file opens quickly.
 const MAX_INTERVALS: usize = 2000;
 
-/// Intervals an operation still running can hold open (with their latency histograms): an
-/// interval older than this closes even if one of its operations has not finished.
+/// Intervals behind the newest that are kept as they are across an idle gap (the operation
+/// being recorded may still have events in them: a retry, a throttled answer); the older ones
+/// are archived ([`Recorder::ensure_bucket`]).
 const MAX_OPEN_INTERVALS: usize = MAX_INTERVALS / 4;
+
+/// Intervals an operation still running can hold open with a latency histogram (an
+/// [`IntervalHist`] each): an interval older than this closes even if one of its operations has
+/// not finished, and that operation's latency then counts only in the interval's maximum. A
+/// writer left open for hours costs at most this many histograms (under 1 MiB; v11.1 review
+/// T1: 500 histograms of 180 KiB, about 90 MiB per layer).
+const MAX_TIMED_INTERVALS: usize = 64;
 
 /// Start and length (s) of interval `idx`.
 fn bucket_span(idx: usize) -> (f64, f64) {
@@ -339,8 +356,9 @@ struct Bucket {
     /// every operation that started in it finished, so a long run holds a few numbers per
     /// interval, not a histogram each, and a snapshot does not recompute quantiles over the
     /// whole run.
-    latency: Option<Histogram<u64>>,
-    /// p50, p90, p99, p99.9, max (µs) of a closed interval, at full histogram precision.
+    latency: Option<IntervalHist>,
+    /// p50, p90, p99, p99.9 (µs) of a closed interval, at the histogram's precision, and the
+    /// exact maximum of the interval (kept as operations complete, open or closed).
     q_us: [u64; 5],
     /// Operations per heatmap latency row ([`HEAT_BOUNDS_MS`]).
     heat: [u32; 20],
@@ -375,29 +393,26 @@ impl Bucket {
         }
     }
 
-    fn qs(h: &Histogram<u64>) -> [u64; 5] {
+    /// The quantiles of `h`, with `max_us` (exact) as the maximum and as the bound of every
+    /// quantile (the histogram rounds up within its precision).
+    fn qs(h: &IntervalHist, max_us: u64) -> [u64; 5] {
         if h.is_empty() {
-            return [0; 5];
+            return [0, 0, 0, 0, max_us];
         }
-        [
-            crate::quantile::of_histogram(h, 0.5),
-            crate::quantile::of_histogram(h, 0.9),
-            crate::quantile::of_histogram(h, 0.99),
-            crate::quantile::of_histogram(h, 0.999),
-            h.max(),
-        ]
+        let q = |q| crate::quantile::of_histogram(h, q).min(max_us);
+        [q(0.5), q(0.9), q(0.99), q(0.999), max_us]
     }
 
     fn close(&mut self) {
         self.open = false;
         if let Some(h) = self.latency.take() {
-            self.q_us = Self::qs(&h);
+            self.q_us = Self::qs(&h, self.q_us[4]);
         }
     }
 
     fn quantiles(&self) -> [u64; 5] {
         match &self.latency {
-            Some(h) => Self::qs(h),
+            Some(h) => Self::qs(h, self.q_us[4]),
             None => self.q_us,
         }
     }
@@ -922,11 +937,58 @@ impl Recorder {
         let _ = self.guard.set(guard);
     }
 
-    /// About how many bytes the kept trace rows take as JSON.
+    /// An upper estimate of the JSON bytes of [`Self::snapshot`], without taking one: a save
+    /// reserves room for its file from it (v11.1 review T1: a save took a whole extra snapshot,
+    /// under the aggregate lock, only to size the file). It counts the parts whose number
+    /// grows (intervals, APIs, verbs, error classes, slow operations, key slices) at the
+    /// largest size each can take as JSON.
+    pub fn snapshot_json_len(&self) -> u64 {
+        /// The parts of fixed size: summaries, stages, connections, the latency histogram.
+        const FIXED: u64 = 32 << 10;
+        const PER_API: u64 = 4 << 10;
+        const PER_VERB: u64 = 2 << 10;
+        const PER_INTERVAL: u64 = 900;
+        const PER_INTERVAL_VERB: u64 = 450;
+        const PER_REQUEST: u64 = 1_500;
+        const PER_SLICE: u64 = 300;
+        let text = |s: &str| 2 * s.len() as u64 + 2;
+        let a = self.agg();
+        let intervals = a.buckets.iter().chain(a.archive.iter().map(|x| &x.b));
+        let timeline: u64 = intervals
+            .map(|b| PER_INTERVAL + b.verbs.len() as u64 * PER_INTERVAL_VERB)
+            .sum();
+        let errors: u64 = a.res.error_classes.keys().map(|k| 32 + text(k)).sum();
+        let slow: u64 = a
+            .slow
+            .iter()
+            .map(|s| {
+                1_000
+                    + text(&s.key)
+                    + s.await_tree.as_deref().map_or(0, text)
+                    + s.error.as_deref().map_or(0, text)
+                    + s.requests.len() as u64 * PER_REQUEST
+            })
+            .sum();
+        let dims: u64 = a
+            .dims
+            .slice_keys()
+            .map(|k| PER_SLICE + text(k))
+            .sum::<u64>();
+        FIXED
+            + a.apis.len() as u64 * PER_API
+            + a.verbs.len() as u64 * PER_VERB
+            + timeline
+            + errors
+            + slow
+            + dims
+    }
+
+    /// About how many bytes the kept trace rows take as JSON (an upper estimate kept as rows
+    /// are sampled: nothing is serialised).
     pub fn trace_json_len(&self) -> u64 {
         self.trace
             .iter()
-            .map(|t| t.lock().unwrap_or_else(|e| e.into_inner()).json_len())
+            .map(|t| t.lock().unwrap_or_else(|e| e.into_inner()).approx_json_len())
             .sum()
     }
 
@@ -1684,11 +1746,14 @@ impl Recorder {
             // Requests whose rows were dropped (more than the scope keeps) count at the start.
             b.requests += c.data.dropped_requests;
             if b.open {
-                rec(b.latency.get_or_insert_with(hist), c.latency_us);
-            } else {
-                // A late completion in an interval closed while it ran: its maximum stays exact.
-                b.q_us[4] = b.q_us[4].max(c.latency_us.min(HIST_MAX_US));
+                let _ = b
+                    .latency
+                    .get_or_insert_with(interval_hist)
+                    .record(c.latency_us.clamp(1, HIST_MAX_US));
             }
+            // The maximum stays exact, also for a late completion in an interval closed while
+            // it ran.
+            b.q_us[4] = b.q_us[4].max(c.latency_us.min(HIST_MAX_US));
             b.heat[heat] += 1;
             let v = b.verb(c.verb);
             v.ops += 1;
@@ -1808,21 +1873,26 @@ impl Recorder {
         if a.base + a.buckets.len() > idx {
             return;
         }
+        // An operation that started before the window (still running across a
+        // `snapshot_and_reset`) holds none of its intervals: its completion lands in the
+        // window's first interval, which it never started in (v11.1 review T1: it held every
+        // interval open from the first).
         let oldest_live = self
             .live_ops
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .values()
+            .filter(|t| **t >= window_start)
             .min()
             .copied();
         // A long-lived operation (a writer or lister open for hours, a stream never drained)
-        // holds at most `MAX_OPEN_INTERVALS` open: older intervals close anyway, so the
+        // holds at most `MAX_TIMED_INTERVALS` open: older intervals close anyway, so the
         // timeline can still be archived and stays bounded. Its completion then lands in the
-        // closed (or archived) interval's counters, without its latency histogram.
+        // closed (or archived) interval's counters and maximum, without its latency histogram.
         let first_open = oldest_live
             .map(|t| bucket_index(t.saturating_duration_since(window_start).as_secs()))
             .unwrap_or(idx)
-            .max(idx.saturating_sub(MAX_OPEN_INTERVALS))
+            .max(idx.saturating_sub(MAX_TIMED_INTERVALS))
             .min(idx);
         for b in a.buckets.iter_mut().take(first_open.saturating_sub(a.base)) {
             b.close();
@@ -2476,6 +2546,129 @@ mod tests {
             let last = t.last().unwrap();
             assert!(last.t_s + last.len_s >= (month_s + 20) as f64);
         }
+    }
+
+    /// Bytes of the per-interval latency histograms the recorder holds now.
+    fn interval_hist_bytes(a: &Agg) -> usize {
+        fn bytes<T: hdrhistogram::Counter>(h: &Histogram<T>) -> usize {
+            h.distinct_values() * std::mem::size_of::<T>()
+        }
+        a.buckets
+            .iter()
+            .chain(a.archive.iter().map(|x| &x.b))
+            .filter_map(|b| b.latency.as_ref())
+            .map(bytes)
+            .sum()
+    }
+
+    /// v11.1 review T1: one writer left open while operations complete every second kept 500
+    /// intervals open, each with a 3-digit histogram (about 180 KiB): ~90 MiB per layer. The
+    /// open intervals with a latency histogram are now few and cheap.
+    #[test]
+    fn a_long_lived_operation_bounds_interval_histogram_memory() {
+        let rec = Recorder::always_on(0);
+        let start = rec.window_start();
+        let at = |s: u64| start + std::time::Duration::from_secs(s);
+        rec.op_started_at(u64::MAX, at(0));
+        let mut most = 0;
+        let mut open = 0;
+        for s in 1..1_200u64 {
+            rec.op_started_at(s, at(s));
+            rec.complete_op(
+                true,
+                OpCompletion {
+                    verb: "stat",
+                    op_id: s,
+                    started: at(s),
+                    latency_us: 1_000 + s,
+                    logical_read: 0,
+                    logical_write: 0,
+                    error: None,
+                    key: String::new(),
+                    data: Default::default(),
+                    schedule_us: None,
+                },
+            );
+            let a = rec.agg();
+            most = most.max(interval_hist_bytes(&a));
+            open = open.max(a.buckets.iter().filter(|b| b.latency.is_some()).count());
+        }
+        assert!(open <= MAX_TIMED_INTERVALS + 1, "{open} open histograms");
+        assert!(most <= 1 << 20, "{most} bytes of interval histograms");
+        // The intervals still report their latency.
+        let t = rec.snapshot().timeline;
+        assert!(t.iter().filter(|p| p.ops_count > 0).all(|p| p.max_ms >= 1.0));
+    }
+
+    /// v11.1 review T1: a save took a whole snapshot only to size its file. The estimate
+    /// covers the snapshot's JSON without taking one.
+    #[test]
+    fn the_snapshot_size_estimate_covers_the_snapshot() {
+        let rec = Recorder::always_on(0);
+        let start = rec.window_start();
+        let verbs = ["stat", "read.full", "write", "list"];
+        let mut n = 0u64;
+        for s in (0..4_000u64).step_by(3) {
+            for (i, verb) in verbs.iter().enumerate() {
+                n += 1;
+                let started = start + std::time::Duration::from_secs(s);
+                rec.op_started_at(n, started);
+                rec.complete_op(
+                    i != 3 || s % 2 == 0,
+                    OpCompletion {
+                        verb,
+                        op_id: n,
+                        started,
+                        latency_us: 1 + n * 977 % 9_000_000,
+                        logical_read: n,
+                        logical_write: 0,
+                        error: (i == 3 && s % 2 == 1).then(|| format!("class {}", s % 50)),
+                        key: format!("p{}/{}", s % 300, "k".repeat((s % 200) as usize)),
+                        data: Default::default(),
+                        schedule_us: None,
+                    },
+                );
+            }
+            let est = rec.snapshot_json_len();
+            if s % 300 == 0 {
+                let exact = crate::file::json_len(&rec.snapshot());
+                assert!(est >= exact, "estimate {est} < {exact} bytes at {s} s");
+                assert!(est <= 3 * exact + (64 << 10), "estimate {est} vs {exact} at {s} s");
+            }
+        }
+    }
+
+    /// v11.1 review T1: an operation still running across `snapshot_and_reset` started before
+    /// the new window; it pinned the window's intervals open from 0 (`saturating_sub`).
+    #[test]
+    fn an_operation_from_before_the_window_does_not_pin_its_intervals() {
+        let rec = Recorder::always_on(0);
+        rec.op_started_at(u64::MAX, Instant::now());
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        rec.snapshot_and_reset();
+        let start = rec.window_start();
+        let at = |s: u64| start + std::time::Duration::from_secs(s);
+        for s in 1..40u64 {
+            rec.op_started_at(s, at(s));
+            rec.complete_op(
+                true,
+                OpCompletion {
+                    verb: "stat",
+                    op_id: s,
+                    started: at(s),
+                    latency_us: 1_000,
+                    logical_read: 0,
+                    logical_write: 0,
+                    error: None,
+                    key: String::new(),
+                    data: Default::default(),
+                    schedule_us: None,
+                },
+            );
+        }
+        let a = rec.agg();
+        let open = a.buckets.iter().filter(|b| b.latency.is_some()).count();
+        assert!(open <= 2, "{open} intervals held open by an operation of the last window");
     }
 
     /// T1: completions racing `snapshot_and_reset` land in the new window's intervals. 9.3.3

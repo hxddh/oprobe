@@ -494,7 +494,8 @@ impl Handle {
     /// now, with a margin for what is recorded until the save takes it).
     fn prepare_save(&self, path: &Path) -> std::io::Result<file::Pending> {
         let mut pending = file::Pending::create(path)?;
-        let now = file::json_len(&self.recorder.snapshot()) + self.recorder.trace_json_len();
+        // Estimates, both: neither a snapshot nor the rows are serialised to size the file.
+        let now = self.recorder.snapshot_json_len() + self.recorder.trace_json_len();
         pending.reserve(now + now / 4 + (1 << 20))?;
         Ok(pending)
     }

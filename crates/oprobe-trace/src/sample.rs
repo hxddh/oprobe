@@ -78,12 +78,60 @@ impl SamplingStats {
 pub struct WholeOp {
     pub op: OpRow,
     pub reqs: Vec<ReqRow>,
+    /// [`approx_json_len`] of the operation and its requests, taken once when it is offered.
+    len: u64,
 }
 
 impl WholeOp {
     fn rows(&self) -> usize {
         1 + self.reqs.len()
     }
+}
+
+/// JSON bytes of a string field at most (twice the text: escapes are rare in keys and errors).
+fn text_len(s: &str) -> u64 {
+    2 * s.len() as u64 + 2
+}
+
+/// An upper estimate of the JSON bytes of an operation row, without serialising it: every
+/// field's name and a 20-digit number, plus its text.
+fn op_json_len(op: &OpRow) -> u64 {
+    600 + text_len(&op.verb)
+        + text_len(&op.key)
+        + op.error.as_deref().map_or(0, text_len)
+        + op.await_tree.as_deref().map_or(0, text_len)
+}
+
+/// An upper estimate of the JSON bytes of a request row (see [`op_json_len`]).
+fn req_json_len(r: &ReqRow) -> u64 {
+    let opt = |s: &Option<String>| s.as_deref().map_or(0, text_len);
+    let mut n = 900
+        + text_len(&r.method)
+        + r.service_op.as_deref().map_or(0, text_len)
+        + opt(&r.request_id)
+        + opt(&r.error);
+    if let Some(t) = &r.tls {
+        n += 200 + text_len(&t.version) + opt(&t.cipher) + opt(&t.group);
+    }
+    if r.tcp.is_some() {
+        n += 900;
+    }
+    if let Some(d) = &r.detail {
+        n += 400
+            + opt(&d.error_code)
+            + opt(&d.host_id)
+            + opt(&d.region)
+            + opt(&d.server_timing)
+            + opt(&d.cache_status);
+    }
+    n
+}
+
+/// An upper estimate of the JSON bytes of an operation with its requests, cheap enough to take
+/// as rows are kept: a save reserves room from the running sum instead of serialising every
+/// kept row to size the file (v11.1 review: twice per save, under the shard locks).
+pub fn approx_json_len(op: &OpRow, reqs: &[ReqRow]) -> u64 {
+    op_json_len(op) + reqs.iter().map(req_json_len).sum::<u64>()
 }
 
 #[derive(Debug, Default)]
@@ -134,7 +182,11 @@ pub struct OpSampler {
     slow_rows: usize,
     unscoped: Vec<ReqRow>,
     unscoped_seen: u64,
+    /// [`req_json_len`] of `unscoped`.
+    unscoped_len: u64,
     kept_rows: usize,
+    /// [`approx_json_len`] of the kept operations.
+    kept_len: u64,
     seen_ops: u64,
     seen_reqs: u64,
     rng: SmallRng,
@@ -158,7 +210,9 @@ impl OpSampler {
             slow_rows: 0,
             unscoped: Vec::new(),
             unscoped_seen: 0,
+            unscoped_len: 0,
             kept_rows: 0,
+            kept_len: 0,
             seen_ops: 0,
             seen_reqs: 0,
             rng: SmallRng::seed_from_u64(0x0b5e_7ace),
@@ -180,6 +234,12 @@ impl OpSampler {
             + crate::file::json_len(&self.unscoped)
     }
 
+    /// An upper estimate of [`Self::json_len`], kept as rows come and go (nothing is
+    /// serialised).
+    pub fn approx_json_len(&self) -> u64 {
+        self.kept_len + self.unscoped_len
+    }
+
     pub fn config(&self) -> SampleConfig {
         self.cfg
     }
@@ -198,11 +258,13 @@ impl OpSampler {
     pub fn offer(&mut self, op: OpRow, reqs: Vec<ReqRow>) {
         self.seen_ops += 1;
         self.seen_reqs += reqs.len() as u64;
-        let w = WholeOp { op, reqs };
+        let len = approx_json_len(&op, &reqs);
+        let w = WholeOp { op, reqs, len };
         if !w.op.ok || w.op.throttled {
             // Every failed or throttled operation, while it fits in half the budget.
             if self.always_rows + w.rows() <= self.cfg.max_rows / 2 {
                 self.kept_rows += w.rows();
+                self.kept_len += w.len;
                 self.always_rows += w.rows();
                 self.always.push(w);
                 return;
@@ -222,6 +284,7 @@ impl OpSampler {
                     .is_some_and(|Reverse(m)| w.op.latency_us > m.0.op.latency_us);
             if qualifies {
                 self.kept_rows += w.rows();
+                self.kept_len += w.len;
                 self.slow_rows += w.rows();
                 self.slow.push(Reverse(Slow(w)));
                 // Over either cap: the fastest of the slow set go to the reservoir.
@@ -230,6 +293,7 @@ impl OpSampler {
                         break;
                     };
                     self.kept_rows -= out.rows();
+                    self.kept_len -= out.len;
                     self.slow_rows -= out.rows();
                     self.reservoir(out);
                 }
@@ -247,11 +311,14 @@ impl OpSampler {
         self.unscoped_seen += 1;
         let cap = (self.cfg.max_rows / 16).max(usize::from(self.cfg.max_rows > 0));
         if self.unscoped.len() < cap {
+            self.unscoped_len += req_json_len(&row);
             self.unscoped.push(row);
         } else if cap > 0 {
             let j = self.rng.random_range(0..self.unscoped_seen);
             if (j as usize) < cap {
-                self.unscoped[j as usize] = row;
+                self.unscoped_len += req_json_len(&row);
+                let old = std::mem::replace(&mut self.unscoped[j as usize], row);
+                self.unscoped_len -= req_json_len(&old);
             }
         }
     }
@@ -266,12 +333,15 @@ impl OpSampler {
         s.seen += 1;
         if s.items.len() < cap {
             self.kept_rows += w.rows();
+            self.kept_len += w.len;
             s.items.push(w);
         } else {
             let j = self.rng.random_range(0..s.seen);
             if (j as usize) < cap {
                 let old = std::mem::replace(&mut s.items[j as usize], w);
-                self.kept_rows = self.kept_rows + s.items[j as usize].rows() - old.rows();
+                let new = &s.items[j as usize];
+                self.kept_rows = self.kept_rows + new.rows() - old.rows();
+                self.kept_len = self.kept_len + new.len - old.len;
             }
         }
     }
@@ -292,6 +362,7 @@ impl OpSampler {
                 };
                 let s = self.strata.remove(&k).unwrap_or_default();
                 self.kept_rows -= s.items.iter().map(WholeOp::rows).sum::<usize>();
+                self.kept_len -= s.items.iter().map(|w| w.len).sum::<u64>();
                 continue;
             }
             self.stratum_cap = (largest * 3 / 4).max(1);
@@ -301,6 +372,7 @@ impl OpSampler {
                     let j = self.rng.random_range(0..s.items.len());
                     let out = s.items.swap_remove(j);
                     self.kept_rows -= out.rows();
+                    self.kept_len -= out.len;
                 }
             }
         }
@@ -364,6 +436,7 @@ mod tests {
     use super::*;
     use crate::log::{op_row, req_row};
     use crate::record::{Api, Protocol, RequestRecord, RequestTiming};
+    use crate::rows::{TcpRow, TlsRow};
 
     fn req(op: u64, status: u16) -> ReqRow {
         let r = RequestRecord {
@@ -467,6 +540,63 @@ mod tests {
         let total_w: f64 = ops.iter().map(|o| o.weight).sum();
         assert!((total_w - st.seen_ops as f64).abs() < 1e-6, "{total_w}");
         assert!(ops.iter().filter(|o| !o.ok).all(|o| (o.weight - 1.0).abs() < 1e-9));
+    }
+
+    /// v11.1 review: a save serialised every kept row to size its file. The running estimate
+    /// covers the rows' JSON, also as rows are evicted and replaced, at the largest sizes
+    /// their fields take.
+    #[test]
+    fn the_running_size_estimate_covers_the_kept_rows() {
+        let mut s = OpSampler::new(SampleConfig {
+            max_rows: 300,
+            ..SampleConfig::default()
+        });
+        let big = |i: u64| {
+            let mut r = req(i, if i % 7 == 0 { 503 } else { 200 });
+            r.t_us = -i64::MAX;
+            r.op_id = u64::MAX;
+            r.queue_us = u64::MAX;
+            r.total_us = u64::MAX;
+            r.bytes_down = u64::MAX;
+            r.remote = Some("[ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]:65535".parse().unwrap());
+            r.request_id = Some("x".repeat(64));
+            r.error = Some("\"quoted\" error".to_owned());
+            r.tls = Some(Box::new(TlsRow {
+                resumed: true,
+                version: "TLSv1.3".into(),
+                cipher: Some("TLS13_AES_256_GCM_SHA384".into()),
+                hrr: true,
+                group: Some("X25519MLKEM768".into()),
+            }));
+            r.tcp = Some(Box::new(TcpRow {
+                rtt_us: u64::MAX,
+                rttvar_us: u64::MAX,
+                retrans: u64::MAX,
+                cwnd: u64::MAX,
+                delivery_rate_bps: u64::MAX,
+                busy_us: u64::MAX,
+                rwnd_limited_us: u64::MAX,
+                sndbuf_limited_us: u64::MAX,
+                min_rtt_us: u64::MAX,
+                notsent_bytes: u64::MAX,
+                unacked_count: u64::MAX,
+                ..Default::default()
+            }));
+            r
+        };
+        for i in 1..=2_000u64 {
+            let mut o = op(i, i as i64 * 1_000, i, i % 5 != 0);
+            o.key = format!("dir/{}", "k".repeat((i % 300) as usize));
+            o.await_tree = Some("tree\n".repeat(20));
+            s.offer(o, (0..(i % 4)).map(big).collect());
+            s.offer_unscoped(big(i));
+            let exact = s.json_len();
+            let est = s.approx_json_len();
+            assert!(est >= exact, "estimate {est} < {exact} bytes at {i}");
+            assert!(est <= 3 * exact, "estimate {est} far above {exact} bytes at {i}");
+        }
+        s.take();
+        assert_eq!(s.approx_json_len(), 0);
     }
 
     #[test]

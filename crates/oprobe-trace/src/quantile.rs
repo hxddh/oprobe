@@ -61,14 +61,14 @@ pub fn bucket<'a>(counts: impl IntoIterator<Item = &'a u64> + Clone, q: f64) -> 
 /// The value at quantile `q` of a recorder histogram: the highest value equivalent to the
 /// recorded one at the nearest rank (hdrhistogram's resolution), never above the largest
 /// recorded. 0 when empty.
-pub fn of_histogram(h: &Histogram<u64>, q: f64) -> u64 {
+pub fn of_histogram<T: hdrhistogram::Counter>(h: &Histogram<T>, q: f64) -> u64 {
     if h.is_empty() {
         return 0;
     }
     let r = rank(h.len(), q);
     let mut acc = 0u64;
     for v in h.iter_recorded() {
-        acc += v.count_at_value();
+        acc = acc.saturating_add(v.count_at_value().as_u64());
         if acc >= r {
             return v.value_iterated_to().min(h.max());
         }
