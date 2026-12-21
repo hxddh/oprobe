@@ -1725,7 +1725,9 @@ fn small_ranges(c: &Ctx, have_cap: bool) -> Option<Finding> {
         });
     }
     // Several ranges per operation fetched one after another, each waiting for its first
-    // byte: fetch them concurrently.
+    // byte: fetch them concurrently. (Ranges of 64–256 KiB without `read.gap` go here when
+    // fetched one at a time and to coalescing above when concurrent: 11.1's third branch for
+    // them could never run.)
     if reads.len() >= 50 && per_op >= 3.0 && ttfb / total >= 0.5 && concurrent <= 1 {
         return Some(Finding {
             code: "small_ranges".into(),
@@ -1749,35 +1751,6 @@ fn small_ranges(c: &Ctx, have_cap: bool) -> Option<Finding> {
                 ..Default::default()
             },
             remedy: remedy("small_ranges", Some("sequential")),
-        });
-    }
-    // Many small ranges per operation, waiting for the first byte: coalesce.
-    if reads.len() >= 50
-        && per_op >= 3.0
-        && mean < 256.0 * 1024.0
-        && ttfb / total >= 0.5
-        && !gap_set
-    {
-        return Some(Finding {
-            code: "small_ranges".into(),
-            severity: Severity::Warning,
-            confidence: Confidence::Medium,
-            cause: "Each read is many small range requests, each paying a full round trip.".into(),
-            evidence: Evidence {
-                text: format!(
-                    "{per_op:.1} range requests per read operation, {} on average; {:.0}% of their time waits for the first byte",
-                    crate::util::fmt_bytes(mean as u64),
-                    ttfb * 100.0 / total
-                ),
-                values: values(&[
-                    ("requests_per_op_mean", per_op),
-                    ("mean_request_bytes", mean),
-                    ("ttfb_ratio", ttfb / total),
-                    ("mean_ttfb_ms", ttfb / reads.len() as f64 / 1000.0),
-                ]),
-                ..Default::default()
-            },
-            remedy: remedy("small_ranges", Some("gap")),
         });
     }
     // Large reads streamed through one request each: split them.
