@@ -138,6 +138,29 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
 /// the file it points to, and keeping that file's permissions. 9.3.3's `--save` replaced a
 /// symlinked `op.toml` (the one under version control was never updated) with a file of its
 /// own, and reset the mode of every file it edited to `0600`.
+/// Lock `<path>.lock` exclusively (created beside `path`, through a link to the file it
+/// names): a read-modify-write of `path` that another process may make at the same time.
+/// Released when the returned handle closes, a crashed process's included.
+pub(crate) fn lock_beside(path: &Path) -> Result<std::fs::File> {
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut name = target.clone().into_os_string();
+    name.push(".lock");
+    let lock = PathBuf::from(name);
+    if let Some(dir) = lock.parent().filter(|d| !d.as_os_str().is_empty()) {
+        create_private_dir_all(dir)
+            .with_context(|| format!("cannot create directory `{}`", dir.display()))?;
+    }
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock)
+        .with_context(|| format!("cannot open `{}`", lock.display()))?;
+    f.lock()
+        .with_context(|| format!("cannot lock `{}`", lock.display()))?;
+    Ok(f)
+}
+
 /// Move `from` to `to`, unless `to` exists (`AlreadyExists`): a name that belongs to one
 /// writer (a run's file, a prove's result) is never replaced by another's. A hard link makes
 /// the check and the move one step; where links are not supported, the check comes first.

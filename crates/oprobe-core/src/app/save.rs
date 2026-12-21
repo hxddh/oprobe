@@ -322,6 +322,9 @@ fn patch_config_operator(
         )
         .with_hint(crate::store::config::CONFIG_HINT)
     };
+    // The read, the edit and the write under one lock: the CLI and the app may save to the
+    // config at once, and 11.1 lost one of two concurrent saves.
+    let _lock = crate::store::lock_beside(path)?;
     ConfigFile::load(path)?;
     let raw = match std::fs::read_to_string(path) {
         Ok(r) => r,
@@ -372,6 +375,27 @@ fn patch_config_operator(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 11.1 review: saves to the config file from several processes at once lose none.
+    #[test]
+    fn concurrent_config_saves_lose_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("config.toml");
+        let base = OperatorSpec::from_url("memory://");
+        std::thread::scope(|s| {
+            for t in 0..4 {
+                let (path, base) = (&path, &base);
+                s.spawn(move || {
+                    for i in 0..10 {
+                        let pairs = [("read.concurrent".to_owned(), "2".to_owned())];
+                        patch_config_operator(path, &format!("op{t}x{i}"), base, &pairs).unwrap();
+                    }
+                });
+            }
+        });
+        let cfg = ConfigFile::load(&path).unwrap();
+        assert_eq!(cfg.operators.len(), 40, "{:?}", cfg.operators.keys());
+    }
 
     fn app(dir: &Path) -> App {
         App::new(crate::store::Paths {
