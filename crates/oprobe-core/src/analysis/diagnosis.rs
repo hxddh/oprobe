@@ -179,10 +179,13 @@ pub(crate) fn diagnose(s: &Snapshot, network: bool) -> Diagnosis {
     if thr as f64 / requests > 0.01 {
         bottleneck = Bottleneck::Throttling;
     }
-    let cores = s.client.cpu_cores.max(1) as f64;
-    let cpu_busy = s.client.cpu_ratio;
+    // The client's CPU as the fit and the findings read it (11.1.1).
+    let cpu_busy = crate::engine::selfobs::cpu_busy_ratio(
+        s.self_obs.as_ref().and_then(|o| o.cpu_ratio),
+        &s.client,
+    );
     // A saturated load generator overrides any stage share (A9).
-    if cpu_busy >= crate::analysis::limits::CLIENT_BOUND_RATIO * cores
+    if cpu_busy >= crate::analysis::limits::CLIENT_BOUND_RATIO
         && !matches!(bottleneck, Bottleneck::Throttling | Bottleneck::None)
     {
         bottleneck = Bottleneck::Client;

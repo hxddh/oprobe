@@ -526,11 +526,7 @@ fn halves_agree(c: &Ctx, kind: HypothesisKind) -> bool {
     }
     let half = (w * 0.5 * 1e6) as i64;
     let end = (w * 1e6).ceil() as i64;
-    let inputs = capacity::FitInputs {
-        client_cpu_busy_ratio: Some(client_busy_ratio(c.r)),
-        client_saturated: c.r.self_stats.client_saturated,
-        sched_lag_p99_us: c.r.self_stats.sched_lag_p99_ms.map(|ms| ms * 1e3),
-    };
+    let inputs = capacity::FitInputs::of(&c.r.self_stats);
     [(0, half), (half, end)].iter().all(|(a, b)| {
         let hs = capacity::fit(
             &c.run.reqs,
@@ -553,12 +549,9 @@ fn same_finding(a: HypothesisKind, b: HypothesisKind) -> bool {
     a == b || matches!((a, b), (RateLimit, TimeVarying) | (TimeVarying, RateLimit))
 }
 
-/// Client CPU busy share of its cores.
+/// Client CPU busy share of its cores ([`crate::engine::selfobs::cpu_busy_ratio`]).
 pub(crate) fn client_busy_ratio(r: &Report) -> f64 {
-    let p = &r.self_stats.process;
-    r.self_stats
-        .cpu_ratio
-        .unwrap_or(p.cpu_ratio / p.cpu_cores.max(1) as f64)
+    r.self_stats.cpu_busy_ratio()
 }
 
 /// Operations that failed as `rate_limited` in a run where the service throttled nothing.
@@ -3786,7 +3779,10 @@ pub(crate) mod tests {
         let transfer_ms = cap.evidence.values["typical_transfer_ms"];
         assert!(transfer_ms > TYPICAL_LAG_FACTOR * 5.06, "{transfer_ms}");
         run.report.self_stats.client_saturated = true;
+        run.report.self_stats.cpu_ratio = Some(0.07);
         run.report.self_stats.sched_lag_p99_ms = Some(5.06);
+        // Fitted as the report builder fits it (A1, 11.1.1).
+        refit(&mut run);
         let f = derive(&run);
         // A lag with the CPU idle is a caveat under it (U4, 11.1).
         assert_eq!(codes(&f), ["bandwidth_cap", "client_bound"], "{f:#?}");
@@ -3865,7 +3861,9 @@ pub(crate) mod tests {
         let upload_ms = excess_latency_ms(&f).expect("a part's time");
         assert!((upload_ms - 250.0).abs() < 1.0, "{upload_ms}");
         run.report.self_stats.client_saturated = true;
+        run.report.self_stats.cpu_ratio = Some(0.15);
         run.report.self_stats.sched_lag_p99_ms = Some(5.35);
+        refit(&mut run);
         let f = derive(&run);
         // A lag with the CPU idle is a caveat under it (U4, 11.1).
         assert_eq!(codes(&f), ["slow_multipart", "client_bound"], "{f:#?}");
@@ -3990,14 +3988,15 @@ pub(crate) mod tests {
             .max()
             .unwrap();
         run.report.run.window_s = last as f64 / 1e6;
-        run.report.capacity = capacity::estimate_with(
-            &reqs,
-            &ops,
-            capacity::Window::measured(run.report.run.window_s),
-            &capacity::FitInputs::default(),
-        );
         (run.reqs, run.ops) = (reqs, ops);
+        refit(&mut run);
         run
+    }
+
+    /// The limit models fitted again, with the client the report now describes (its CPU, its
+    /// scheduler lag), as the report builder fits them (A1, 11.1.1).
+    fn refit(run: &mut Run) {
+        run.report.capacity = capacity::estimate_of(run);
     }
 
     /// A saturated uplink: uploads that share 8 MiB/s take seconds beside each other, among
@@ -4344,15 +4343,38 @@ pub(crate) mod tests {
         assert_eq!(f[0].remedy.next, None);
     }
 
+    /// 11.1.1: the fit, the findings and the diagnosis read one client CPU: the probe's, over
+    /// the window and the cores in use (11.1 fitted the process's over the run and the
+    /// machine's cores, so a client busy on its 2 workers of 16 cores was bound for the
+    /// findings and not for the fit).
+    #[test]
+    fn the_fit_and_the_findings_read_one_client_cpu() {
+        let (reqs, ops) = crate::analysis::limits::tests::queueing_bursts(|b| 2 + b % 14);
+        let mut run = base();
+        run.report.self_stats.cpu_ratio = Some(0.95);
+        run.report.self_stats.process.cpu_ratio = 1.9;
+        run.report.self_stats.process.cpu_cores = 16;
+        let run = with_capacity(run, reqs, ops);
+        assert_eq!(
+            run.report.capacity.selected().map(|h| h.kind),
+            Some(HypothesisKind::ClientBound)
+        );
+        assert_eq!(client_busy_ratio(&run.report), 0.95);
+        assert_eq!(derive(&run)[0].code, "client_bound");
+    }
+
     /// U5 (11.1): a scheduler that lagged with the CPU idle does not switch the queueing form
     /// off; the wait is judged against the lag, as on any run.
     #[test]
     fn a_lagging_scheduler_leaves_a_queue_that_dwarfs_it() {
         let (reqs, ops) = crate::analysis::limits::tests::queueing_bursts(|b| 2 + b % 14);
-        let mut run = with_capacity(base(), reqs, ops);
+        let mut run = base();
         run.report.self_stats.client_saturated = true;
         run.report.self_stats.cpu_ratio = Some(0.08);
         run.report.self_stats.sched_lag_p99_ms = Some(5.04);
+        // Fitted with the client as the report builder sees it (A1, 11.1.1: a lag alone
+        // selected `ClientBound` in the fit, and only `client_bound` was left).
+        let run = with_capacity(run, reqs, ops);
         let f = derive(&run);
         assert!(f.iter().any(|x| x.code == "throttling"), "{f:#?}");
         assert_ne!(f[0].code, "client_bound", "{f:#?}");

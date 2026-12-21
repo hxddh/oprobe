@@ -33,17 +33,30 @@ use super::capacity::Confidence;
 use super::hypothesis::{Direction, Hypothesis, HypothesisKind, HypothesisParams};
 use crate::model::{OpRow, ReqRow};
 
-/// What the rows do not carry: the client's own saturation.
+/// What the rows do not carry: the client's own CPU and scheduling lag.
+///
+/// A lag alone never makes the fit `ClientBound` (A1, 11.1.1): `findings::derive` judges the
+/// timing it reads against the lag, and the lag spreads the bursts the fit reads
+/// ([`Burst::for_lag`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct FitInputs {
-    /// Busy CPU of the load generator as a share of its cores (1 = every core busy).
+    /// Busy CPU of the load generator as a share of its cores (1 = every core busy,
+    /// [`crate::engine::selfobs::cpu_busy_ratio`]).
     pub client_cpu_busy_ratio: Option<f64>,
-    /// The client's scheduler lagged (`report.self.client_saturated`, T7): its timing, not
-    /// the service, set the pace.
-    pub client_saturated: bool,
     /// The client's scheduler lag, p99 (µs): how far one wave of requests spreads
     /// ([`Burst::for_lag`]).
     pub sched_lag_p99_us: Option<f64>,
+}
+
+impl FitInputs {
+    /// What a report measured of its client (`report.self`): the inputs the report builder
+    /// fits with, and every later fit of the same rows.
+    pub(crate) fn of(s: &crate::model::SelfStats) -> Self {
+        Self {
+            client_cpu_busy_ratio: Some(s.cpu_busy_ratio()),
+            sched_lag_p99_us: s.sched_lag_p99_ms.map(|ms| ms * 1e3),
+        }
+    }
 }
 
 /// BIC gap to the runner-up for high confidence.
@@ -1942,21 +1955,19 @@ fn fit_rows(
     let thr = obs.iter().filter(|o| o.thr).count() as u64;
     let thr_ratio = thr as f64 / n;
     let cpu = inputs.client_cpu_busy_ratio.unwrap_or(0.0);
-    let client_bound = cpu >= CLIENT_BOUND_RATIO || inputs.client_saturated;
+    // Only a busy CPU: a lag alone is judged against the timing it could distort, finding by
+    // finding (A1, 11.1.1: it selected `ClientBound` here, and the queueing and bandwidth
+    // findings it should have been weighed against never ran).
+    let client_bound = cpu >= CLIENT_BOUND_RATIO;
     let client = || Hypothesis {
         kind: HypothesisKind::ClientBound,
         params: HypothesisParams::default(),
         log_likelihood: None,
         bic: None,
-        evidence: vec![if cpu >= CLIENT_BOUND_RATIO {
-            format!(
-                "the load generator kept {:.0}% of its CPU busy: it, not the service, set the pace",
-                cpu * 100.0
-            )
-        } else {
-            "the load generator's scheduler lagged: its timing, not the service, set the pace"
-                .to_owned()
-        }],
+        evidence: vec![format!(
+            "the load generator kept {:.0}% of its CPU busy: it, not the service, set the pace",
+            cpu * 100.0
+        )],
         confidence: if cpu >= 0.95 {
             Confidence::High
         } else {
@@ -3352,7 +3363,6 @@ pub(crate) mod tests {
             (i64::MIN, i64::MAX),
             &FitInputs {
                 client_cpu_busy_ratio: Some(0.97),
-                client_saturated: false,
                 sched_lag_p99_us: None,
             },
         );

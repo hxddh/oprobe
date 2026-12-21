@@ -58,6 +58,21 @@ pub(crate) fn saturated(
         || cpu_ratio.is_some_and(|c| c >= SATURATED_CPU_RATIO)
 }
 
+/// The client's busy CPU as a share of the cores it can use (1 = all of them busy): the one
+/// definition the capacity fit, the findings and the diagnosis read (11.1.1; 11.1 fitted the
+/// process's CPU over the whole run against the machine's cores, and judged the findings on
+/// the probe's).
+///
+/// It is the probe's measure (`cpu_ratio`: the process CPU over the measurement window, a
+/// share of the cores in use, which are the runtime's workers bounded by the machine), and
+/// only without a probe the process's CPU over the run as a share of the machine's cores.
+pub(crate) fn cpu_busy_ratio(
+    probe_cpu_ratio: Option<f64>,
+    process: &crate::trace::ClientStats,
+) -> f64 {
+    probe_cpu_ratio.unwrap_or(process.cpu_ratio / process.cpu_cores.max(1) as f64)
+}
+
 /// The median time of the window's successful requests (ms), weighted by what each sampled
 /// row stands for. Without request rows (`memory://`, `fs://`), the operations' service time:
 /// an open loop's queue (`breakdown.queue_us`) is the schedule's lateness, which a lagging
