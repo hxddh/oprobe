@@ -1506,17 +1506,34 @@ pub(crate) struct QueueWait {
     pub wait_us: f64,
 }
 
+/// The observations of the requests that started in `[from_us, to_us)`, read as the fit reads
+/// them ([`fit`]): the requests in flight from before the window count in its levels
+/// ([`carried_intervals`]), and a client that lagged (p99 `sched_lag_p99_us`) spreads its
+/// bursts ([`Burst::for_lag`]). 11.1 rebuilt the levels of the queue's readers without
+/// either, so the wait, the growth and the chart read other levels than the fit.
+fn window_observations(
+    reqs: &[ReqRow],
+    window: (i64, i64),
+    sched_lag_p99_us: Option<f64>,
+) -> Vec<Obs> {
+    let inw = |t: i64| t >= window.0 && t < window.1;
+    let rows: Vec<&ReqRow> = reqs.iter().filter(|q| inw(q.t_us())).collect();
+    let carried = carried_intervals(reqs, &rows, inw);
+    observations(&rows, &[], &carried, Burst::for_lag(sched_lag_p99_us)).0
+}
+
 /// The wait the queueing model of `servers` attributes to the requests that started in
 /// `[from_us, to_us)`: of a request that arrived at `L` in flight, the share `1 − 1/factor(L)`
 /// of its own time to first byte. It is the model's wait, request by request: unlike "time
 /// to first byte beyond the service time", noise around the service time adds nothing to it.
-pub(crate) fn queue_wait(reqs: &[ReqRow], window: (i64, i64), servers: u64) -> Option<QueueWait> {
+pub(crate) fn queue_wait(
+    reqs: &[ReqRow],
+    window: (i64, i64),
+    servers: u64,
+    sched_lag_p99_us: Option<f64>,
+) -> Option<QueueWait> {
     let servers = u32::try_from(servers).ok().filter(|s| *s > 0)?;
-    let rows: Vec<&ReqRow> = reqs
-        .iter()
-        .filter(|q| q.t_us() >= window.0 && q.t_us() < window.1)
-        .collect();
-    let (obs, _, _) = observations(&rows, &[], &[], Burst::for_lag(None));
+    let obs = window_observations(reqs, window, sched_lag_p99_us);
     let answered = || obs.iter().filter(|o| o.ok && !o.thr && o.ttfb_us > 0);
     let wait = |o: &Obs| o.ttfb_us as f64 * (1.0 - 1.0 / queue_factor(o.level, servers));
     let mut per_level: HashMap<u32, (f64, f64)> = HashMap::new();
@@ -1564,17 +1581,18 @@ impl TtfbGrowth {
 /// [`TtfbGrowth`] of the requests that started in `[from_us, to_us)`; `None` when the run
 /// did not send enough of them at half its busiest level or less.
 ///
-/// "Enough" is twice the busiest level. The rows of a window do not show the requests still
-/// in flight from before it, so its first requests only seem to arrive at few in flight —
-/// at most one per level below the busiest. They carry the busy level's time to first byte
-/// and would make any service look as if it had room; among twice as many real ones they
-/// cannot.
-pub(crate) fn ttfb_growth(reqs: &[ReqRow], window: (i64, i64)) -> Option<TtfbGrowth> {
-    let rows: Vec<&ReqRow> = reqs
-        .iter()
-        .filter(|q| q.t_us() >= window.0 && q.t_us() < window.1)
-        .collect();
-    let (obs, _, _) = observations(&rows, &[], &[], Burst::for_lag(None));
+/// "Enough" is twice the busiest level. Requests the rows do not show (cut by sampling, or
+/// issued before the warm-up's rows) make a window's first requests seem to arrive at few in
+/// flight — at most one per level below the busiest. They carry the busy level's time to
+/// first byte and would make any service look as if it had room; among twice as many real
+/// ones they cannot. The requests in flight from before the window count, as in the fit
+/// ([`window_observations`]).
+pub(crate) fn ttfb_growth(
+    reqs: &[ReqRow],
+    window: (i64, i64),
+    sched_lag_p99_us: Option<f64>,
+) -> Option<TtfbGrowth> {
+    let obs = window_observations(reqs, window, sched_lag_p99_us);
     // (API, level, ln level, ln ttfb ms)
     let pts: Vec<(u32, u32, f64, f64)> = obs
         .iter()
@@ -1639,12 +1657,12 @@ pub(crate) fn ttfb_growth(reqs: &[ReqRow], window: (i64, i64)) -> Option<TtfbGro
 /// chart of it shows what the fit saw: `(level, requests, ms)`, ascending. Typical is the
 /// geometric mean with the mix of APIs taken out, as the fit does (each request's distance in
 /// `ln` from its API's mean, around the mean of all). Answered, unthrottled requests only.
-pub(crate) fn ttfb_by_level(reqs: &[ReqRow], window: (i64, i64)) -> Vec<(u32, u64, f64)> {
-    let rows: Vec<&ReqRow> = reqs
-        .iter()
-        .filter(|q| q.t_us() >= window.0 && q.t_us() < window.1)
-        .collect();
-    let (obs, _, _) = observations(&rows, &[], &[], Burst::for_lag(None));
+pub(crate) fn ttfb_by_level(
+    reqs: &[ReqRow],
+    window: (i64, i64),
+    sched_lag_p99_us: Option<f64>,
+) -> Vec<(u32, u64, f64)> {
+    let obs = window_observations(reqs, window, sched_lag_p99_us);
     let pts: Vec<(u32, u32, f64)> = obs
         .iter()
         .filter(|o| o.ok && !o.thr && o.ttfb_us > 0)
@@ -2113,13 +2131,30 @@ pub(crate) mod tests {
     #[test]
     fn the_ttfb_by_level_is_what_the_queueing_fit_reads() {
         let (reqs, _) = queueing_bursts(|_| 8);
-        let levels = ttfb_by_level(&reqs, (i64::MIN, i64::MAX));
+        let levels = ttfb_by_level(&reqs, (i64::MIN, i64::MAX), None);
         assert!(levels.len() >= 6, "{levels:?}");
         assert!(levels.windows(2).all(|w| w[0].0 < w[1].0));
         let at = |l: u32| levels.iter().find(|x| x.0 == l).map_or(0.0, |x| x.2);
         assert!((at(1) - 10.0).abs() < 1.5, "{levels:?}");
         assert!(at(8) > at(4) * 1.5, "{levels:?}");
         assert_eq!(levels.iter().map(|x| x.1).sum::<u64>(), 300 * 8);
+    }
+
+    /// 11.1.1: the queueing chart, the queue wait and the growth of the time to first byte
+    /// read the levels the fit reads: the requests in flight from before the window count, and
+    /// a lagging client's bursts are spread as the fit spreads them.
+    #[test]
+    fn the_queue_readers_count_requests_carried_into_the_window() {
+        let mut reqs: Vec<ReqRow> = (0..4).map(|i| req(-1.0, 1000.0, 200, 100 + i)).collect();
+        reqs.extend((0..40).map(|i| req(f64::from(i) * 20.0, 10.0, 200, i as u64 + 1)));
+        let levels = ttfb_by_level(&reqs, (0, i64::MAX), None);
+        assert_eq!(
+            levels.iter().map(|l| l.0).collect::<Vec<_>>(),
+            [5],
+            "{levels:?}"
+        );
+        let w = queue_wait(&reqs, (0, i64::MAX), 4, None).expect("a populated level");
+        assert_eq!(w.busiest_inflight_count, 5);
     }
 
     /// 9.8 A3: a request issued before the window that reached the server after the window's

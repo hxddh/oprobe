@@ -1125,7 +1125,12 @@ fn queueing(c: &Ctx) -> Option<Finding> {
     let servers = h.params.servers_count?;
     let service_ms = h.params.service_ms?;
     let window = (0, (c.r.run.window_s * 1e6).ceil() as i64);
-    let q = super::limits::queue_wait(&c.run.reqs, window, servers)?;
+    let q = super::limits::queue_wait(
+        &c.run.reqs,
+        window,
+        servers,
+        c.r.self_stats.sched_lag_p99_ms.map(|ms| ms * 1e3),
+    )?;
     let lag_ms = c.r.self_stats.sched_lag_p99_ms.unwrap_or(0.0);
     if q.busiest_wait_ms <= QUEUE_LAG_FACTOR * lag_ms {
         return None;
@@ -2493,7 +2498,13 @@ pub(crate) fn derive(run: &Run) -> Vec<Finding> {
     } else {
         let window = (0, (r.run.window_s * 1e6).ceil() as i64);
         let growth = (backlog(r).is_some() && !client_busy(r))
-            .then(|| super::limits::ttfb_growth(&run.reqs, window))
+            .then(|| {
+                super::limits::ttfb_growth(
+                    &run.reqs,
+                    window,
+                    r.self_stats.sched_lag_p99_ms.map(|ms| ms * 1e3),
+                )
+            })
             .flatten();
         client_bound(&c, growth.as_ref())
     };
