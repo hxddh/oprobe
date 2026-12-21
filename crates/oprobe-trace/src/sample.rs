@@ -552,7 +552,7 @@ mod tests {
             ..SampleConfig::default()
         });
         let big = |i: u64| {
-            let mut r = req(i, if i % 7 == 0 { 503 } else { 200 });
+            let mut r = req(i, if i.is_multiple_of(7) { 503 } else { 200 });
             r.t_us = -i64::MAX;
             r.op_id = u64::MAX;
             r.queue_us = u64::MAX;
@@ -585,7 +585,7 @@ mod tests {
             r
         };
         for i in 1..=2_000u64 {
-            let mut o = op(i, i as i64 * 1_000, i, i % 5 != 0);
+            let mut o = op(i, i as i64 * 1_000, i, !i.is_multiple_of(5));
             o.key = format!("dir/{}", "k".repeat((i % 300) as usize));
             o.await_tree = Some("tree\n".repeat(20));
             s.offer(o, (0..(i % 4)).map(big).collect());

@@ -2614,7 +2614,7 @@ mod tests {
                 let started = start + std::time::Duration::from_secs(s);
                 rec.op_started_at(n, started);
                 rec.complete_op(
-                    i != 3 || s % 2 == 0,
+                    i != 3 || s.is_multiple_of(2),
                     OpCompletion {
                         verb,
                         op_id: n,
@@ -2622,7 +2622,7 @@ mod tests {
                         latency_us: 1 + n * 977 % 9_000_000,
                         logical_read: n,
                         logical_write: 0,
-                        error: (i == 3 && s % 2 == 1).then(|| format!("class {}", s % 50)),
+                        error: (i == 3 && !s.is_multiple_of(2)).then(|| format!("class {}", s % 50)),
                         key: format!("p{}/{}", s % 300, "k".repeat((s % 200) as usize)),
                         data: Default::default(),
                         schedule_us: None,
@@ -2630,7 +2630,7 @@ mod tests {
                 );
             }
             let est = rec.snapshot_json_len();
-            if s % 300 == 0 {
+            if s.is_multiple_of(300) {
                 let exact = crate::file::json_len(&rec.snapshot());
                 assert!(est >= exact, "estimate {est} < {exact} bytes at {s} s");
                 assert!(est <= 3 * exact + (64 << 10), "estimate {est} vs {exact} at {s} s");

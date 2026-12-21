@@ -1612,7 +1612,7 @@ impl HttpTransport for FidelityTransport {
         // The dials hyper starts while it polls this request are this request's, and go
         // through the proxy reqwest picks for its URL.
         let via = self.shared.proxies.as_ref().and_then(|p| {
-            if target == &original {
+            if *target == original {
                 p.route(&uri)
             } else {
                 p.route(&target.parse().ok()?)

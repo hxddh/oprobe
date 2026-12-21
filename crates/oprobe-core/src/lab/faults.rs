@@ -199,7 +199,7 @@ impl LimitState {
                 let mut i = 0usize;
                 m.retain(|_, _| {
                     i += 1;
-                    i % 2 == 0
+                    i.is_multiple_of(2)
                 });
             }
         }
