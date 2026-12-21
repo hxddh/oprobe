@@ -656,6 +656,37 @@ fn a_duration_budget_too_small_to_judge_is_refused_upfront() {
     );
 }
 
+/// 11.1 review: every operator of a comparison is checked, not just the first: the second
+/// one's layer needs a 2 s warm-up the budget cannot hold.
+#[test]
+fn a_duration_budget_too_small_for_any_operator_is_refused_upfront() {
+    let env = Env::new();
+    let op = env.path("op.toml");
+    std::fs::write(&op, "url = \"lab://clean\"\n\n[layers]\ntail_cut = true\n").unwrap();
+    let o = env.run(&[
+        "run",
+        "lab://clean",
+        op.to_str().unwrap(),
+        "-d",
+        "1s",
+        "--set",
+        "warmup=0s",
+        "--max-duration",
+        "2s",
+        "-o",
+        "json",
+    ]);
+    assert_eq!(code(&o), 4, "{}\n{}", stdout(&o), stderr(&o));
+    assert_eq!(error_code(&o), "safety.budget_exceeded");
+    let o = env.run(&["show", "--list", "-o", "json"]);
+    assert_eq!(
+        json(&o)["runs"].as_array().map_or(0, |r| r.len()),
+        0,
+        "{}",
+        stdout(&o)
+    );
+}
+
 /// 10.0 P2.3: the loop has an end. A run of the operator a prove proved, on the same workload,
 /// is checked against the proof: `verified` names the prove, its interval and what this run
 /// observed against the prove's baseline run. Inside (or beyond) the interval it is verified

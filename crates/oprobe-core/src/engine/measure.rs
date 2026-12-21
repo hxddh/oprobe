@@ -788,6 +788,50 @@ mod tests {
         assert_eq!(m.run.report.verdict.exit_code, exit::BUDGET);
     }
 
+    /// P2 (11.1 review): the re-read that verifies a whole run's writes is charged, but a
+    /// read the budget refuses leaves the write unverified: the run is whole, not partial
+    /// with exit 4 for the verification it could not afford.
+    #[tokio::test]
+    async fn a_verification_the_budget_cannot_afford_is_no_breach() {
+        let mut p = quick("memory://");
+        // Workers 0 and 4 write the sampled slots: two writes to verify.
+        p.workload.concurrency = 8;
+        p.workload.max_ops = Some(80);
+        p.workload.verify = true;
+        p.workload.duration = crate::util::HumanDuration(std::time::Duration::from_secs(30));
+        let run = |max: u64| {
+            let p = p.clone();
+            async move {
+                let budgets = Budgets {
+                    max_requests_count: Some(max),
+                    ..Default::default()
+                };
+                let guard = guard_for(&budgets).unwrap();
+                let rails = Rails::new(&p, false, None, budgets).unwrap();
+                let mut req = Request::new(p, rails, Cancel::new(), silent());
+                req.guard = Some(guard.clone());
+                let m = measure(req).await.unwrap();
+                (m, guard.usage().0)
+            }
+        };
+        let (m, all) = run(u64::MAX).await;
+        assert!(m.breach.is_none());
+        let mut v = m.run.report.integrity.verified;
+        let (_, again) = run(u64::MAX).await;
+        assert_eq!(all, again, "a deterministic count");
+        // No room for the last verifying read.
+        let (m, used) = run(all - 1).await;
+        assert_eq!(used, all - 1);
+        assert!(m.breach.is_none(), "{:?}", m.breach);
+        assert!(!m.run.report.is_partial(), "{:?}", m.run.report.run.partial);
+        assert_ne!(m.run.report.verdict.exit_code, exit::BUDGET);
+        assert_eq!(m.run.report.summary.ops, 80);
+        // The write it could not read is left unverified, not called corrupted.
+        v -= 1;
+        assert_eq!(m.run.report.integrity.verified, v);
+        assert_eq!(m.run.report.integrity.corrupted, 0);
+    }
+
     /// K1-8: a run whose file cannot be created is not measured, but the dataset it had
     /// already uploaded is removed (9.2 returned the error and left it on the target).
     #[tokio::test(flavor = "multi_thread")]

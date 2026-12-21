@@ -239,6 +239,11 @@ pub(crate) struct Via<'a> {
 /// The error of a dataset upload the run's cancellation stopped.
 const CANCELLED: &str = "cancelled while uploading the dataset";
 
+/// The manifest of the dataset kept under a shared root (one prove's trials) for `spec`.
+pub(crate) fn shared_manifest(root: &str, spec: &DatasetSpec, seed: u64) -> String {
+    format!("{root}{}/_manifest.json", fingerprint(spec, seed))
+}
+
 impl Dataset {
     /// Prepare the dataset: discover existing objects, reuse a persisted dataset, or upload one.
     ///
