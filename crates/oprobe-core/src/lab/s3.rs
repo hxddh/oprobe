@@ -122,6 +122,11 @@ pub(super) struct MultipartUploadState {
 
 const MAX_COMPLETED_UPLOADS: usize = 1024;
 
+/// Multipart uploads open at once at most. An upload with no part holds no bytes, so the
+/// store's byte cap does not bound how many are created and never completed (v11.1 review);
+/// more are refused like a full store.
+pub(super) const MAX_OPEN_UPLOADS: usize = 4096;
+
 #[derive(Default)]
 pub(super) struct CompletedUploads {
     pub(super) order: std::collections::VecDeque<String>,
@@ -1020,12 +1025,22 @@ async fn create_multipart(
     (bucket, raw_key): (&str, &str),
     req_id: &str,
 ) -> Response<BoxBody> {
-    store.multipart.created.fetch_add(1, Ordering::Relaxed);
     let upload_id = format!(
         "mpu-{}",
         store.upload_seq.fetch_add(1, Ordering::Relaxed) + 1
     );
     if let Ok(mut ups) = store.uploads.write() {
+        if ups.len() >= MAX_OPEN_UPLOADS {
+            return s3_error(
+                StatusCode::INSUFFICIENT_STORAGE,
+                "LabTooManyUploads",
+                &format!(
+                    "The lab holds {MAX_OPEN_UPLOADS} open multipart uploads: complete or abort them first."
+                ),
+                req_id,
+            );
+        }
+        store.multipart.created.fetch_add(1, Ordering::Relaxed);
         ups.insert(
             upload_id.clone(),
             MultipartUploadState {
@@ -1633,6 +1648,22 @@ mod tests {
             took < due + Duration::from_millis(25),
             "{took:?} for {due:?}"
         );
+    }
+
+    /// v11.1 review: multipart uploads created and never completed hold no bytes, so the store's
+    /// byte cap did not bound them.
+    #[tokio::test]
+    async fn open_multipart_uploads_are_bounded() {
+        let store = S3Store::new(LabConfig::default(), LabLimits::default());
+        let faults = LabConfig::default();
+        let h = http::HeaderMap::new();
+        for i in 0..MAX_OPEN_UPLOADS {
+            let r = create_multipart(&h, &store, &faults, ("b", &format!("k{i}")), "r").await;
+            assert_eq!(r.status(), StatusCode::OK);
+        }
+        let r = create_multipart(&h, &store, &faults, ("b", "one-more"), "r").await;
+        assert_eq!(r.status(), StatusCode::INSUFFICIENT_STORAGE);
+        assert_eq!(store.uploads.read().unwrap().len(), MAX_OPEN_UPLOADS);
     }
 
     #[test]
