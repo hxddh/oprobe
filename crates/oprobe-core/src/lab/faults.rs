@@ -311,11 +311,15 @@ pub(crate) const REQUEST_FAULTS: &[RequestFault] = &[
         spares_cleanup: true,
         apply: limits,
     },
-    // Resets fall one request before the errors' multiples, so the two never land on the same
-    // request: `error_every_n: 25` is 4 % errors whatever the resets (K4).
+    // Resets fall one request before the errors' multiples, and a reset that still lands on
+    // an error's request (`reset_every_n: 3` and `error_every_n: 2` meet at request 2) yields
+    // to the error: `error_every_n: 25` is 4 % errors whatever the resets (K4).
     RequestFault {
         spares_cleanup: true,
-        apply: |f, _, a| every(f.reset_every_n, a.seq, 1).then_some(Effect::Reset),
+        apply: |f, _, a| {
+            (every(f.reset_every_n, a.seq, 1) && !every(f.error_every_n, a.seq, 0))
+                .then_some(Effect::Reset)
+        },
     },
     RequestFault {
         spares_cleanup: true,
@@ -368,10 +372,10 @@ fn limits(f: &super::LabConfig, state: &LimitState, a: &Arrival<'_>) -> Option<E
         .rate_limit
         .as_ref()
         .is_some_and(|r| !state.admit_global(r, now, a.unmeasured));
-    let key_limited = !rate_limited
-        && f.key_rate_limit
-            .as_ref()
-            .is_some_and(|k| !state.admit_key(k, a.path, now));
+    let key_limited = f
+        .key_rate_limit
+        .as_ref()
+        .is_some_and(|k| !state.admit_key(k, a.path, now));
     let random_5xx = f
         .server_error_ratio
         .filter(|r| *r > 0.0)
@@ -386,6 +390,70 @@ fn limits(f: &super::LabConfig, state: &LimitState, a: &Arrival<'_>) -> Option<E
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The limits doc: every limit is asked of every request, a token taken even when another
+    /// limit throttles it. A per-key token was not taken when the global bucket throttled.
+    #[test]
+    fn every_limit_takes_its_token() {
+        let f = super::super::LabConfig {
+            rate_limit: Some(RateLimitFault {
+                requests_per_s: 0.001,
+                burst: 1,
+                after: None,
+            }),
+            key_rate_limit: Some(KeyRateLimitFault {
+                requests_per_s: 0.001,
+                burst: 3,
+                by_prefix: false,
+            }),
+            ..Default::default()
+        };
+        let s = LimitState::default();
+        let a = |seq| Arrival {
+            seq,
+            inflight: 1,
+            path: "/b/k",
+            unmeasured: false,
+        };
+        assert_eq!(limits(&f, &s, &a(1)), None);
+        // The global bucket is empty: throttled, and the key's tokens are taken all the same.
+        assert_eq!(limits(&f, &s, &a(2)), Some(Effect::Throttle));
+        assert_eq!(limits(&f, &s, &a(3)), Some(Effect::Throttle));
+        let key = KeyRateLimitFault {
+            requests_per_s: 0.001,
+            burst: 3,
+            by_prefix: false,
+        };
+        assert!(!s.admit_key(&key, "/b/k", Instant::now()));
+    }
+
+    /// K4: errors keep their rate whatever the resets, also where the two land on one request.
+    #[test]
+    fn resets_never_take_an_errors_request() {
+        let f = super::super::LabConfig {
+            reset_every_n: Some(3),
+            error_every_n: Some(2),
+            ..Default::default()
+        };
+        let s = LimitState::default();
+        let mut errors = 0;
+        let mut resets = 0;
+        for seq in 1..=60 {
+            let a = Arrival {
+                seq,
+                inflight: 1,
+                path: "/b/k",
+                unmeasured: false,
+            };
+            match REQUEST_FAULTS.iter().find_map(|r| (r.apply)(&f, &s, &a)) {
+                Some(Effect::InternalError) => errors += 1,
+                Some(Effect::Reset) => resets += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(errors, 30);
+        assert!(resets > 0);
+    }
 
     /// v11.1 review: a per-key limit kept one bucket per distinct key, for ever.
     #[test]
