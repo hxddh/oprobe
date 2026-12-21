@@ -186,8 +186,6 @@ impl std::hash::Hasher for IdHasher {
     }
 }
 
-/// A page of the documentation as this version shipped it (`docs/concepts.md#glossary` →
-/// `https://github.com/hxddh/oprobe/blob/v6.3.0/docs/concepts.md#glossary`).
 /// Give the pages freed after a large read back to the system. glibc keeps what a run's
 /// decode and its views freed in its per-thread arenas (a 637k-operation run held 787 MiB with
 /// its model open, 462 MiB once trimmed); other allocators return it themselves.
@@ -199,6 +197,8 @@ pub fn release_memory() {
     }
 }
 
+/// A page of the documentation as this version shipped it (`docs/concepts.md#glossary` →
+/// `https://github.com/hxddh/oprobe/blob/v6.3.0/docs/concepts.md#glossary`).
 pub fn docs_url(path: &str) -> String {
     format!(
         "https://github.com/hxddh/oprobe/blob/v{}/{path}",
