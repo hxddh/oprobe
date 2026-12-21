@@ -19,8 +19,13 @@ pub use crate::model::{Report, Run};
 pub fn load_json(path: &Path) -> Result<Report> {
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("cannot read report `{}`", path.display()))?;
-    let v: serde_json::Value = serde_json::from_str(&raw)
-        .with_context(|| format!("`{}` is not valid JSON", path.display()))?;
+    let v: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
+        crate::errors::OprobeError::new(
+            crate::errors::ErrorCode::UsageInvalidArgument,
+            format!("`{}` is not valid JSON: {e}", path.display()),
+        )
+        .with_hint("the report file is damaged or truncated: copy it again, or re-run the workload")
+    })?;
     Report::from_json_value(v).with_context(|| format!("cannot load `{}`", path.display()))
 }
 
