@@ -2234,6 +2234,10 @@ fn cpu_bound(r: &Report) -> bool {
     client_busy(r) && !lag_bound(r)
 }
 
+/// How many times its limit ([`crate::engine::selfobs::lag_limit_ms`]) a scheduling lag must
+/// be for `client_bound` to be High: at the 5 ms floor, the 20 ms it always was.
+const LAG_HIGH_FACTOR: f64 = 4.0;
+
 /// `client_bound`: the client's CPU or its scheduler set the pace (A9, T7), or an open-loop
 /// schedule fell behind its workers.
 ///
@@ -2324,7 +2328,9 @@ fn client_bound(c: &Ctx, growth: Option<&TtfbGrowth>) -> Option<Finding> {
     Some(Finding {
         code: "client_bound".into(),
         severity: Severity::Warning,
-        confidence: if cpu >= 0.95 || lag > 20.0 {
+        // A lag well past what the run's requests allow (11.1.1: a fixed 20 ms was High beside
+        // requests of half a second, below the limit itself).
+        confidence: if cpu >= 0.95 || lag > LAG_HIGH_FACTOR * lag_limit {
             Confidence::High
         } else {
             Confidence::Medium
@@ -4361,6 +4367,35 @@ pub(crate) mod tests {
         );
         assert_eq!(client_busy_ratio(&run.report), 0.95);
         assert_eq!(derive(&run)[0].code, "client_bound");
+    }
+
+    /// 11.1.1: `client_bound`'s confidence reads the lag against the run's own limit: 25 ms
+    /// is High beside requests of 10 ms, not beside requests of half a second.
+    #[test]
+    fn client_bound_confidence_reads_the_lag_against_the_requests() {
+        let mut run = quiet();
+        for q in &mut run.reqs {
+            (q.total_us, q.ttfb_us) = (q.total_us * 50, q.ttfb_us * 50);
+        }
+        run.report.self_stats.cpu_ratio = Some(0.9);
+        run.report.self_stats.client_saturated = true;
+        run.report.self_stats.sched_lag_p99_ms = Some(25.0);
+        let c = |run: &Run| {
+            derive(run)
+                .into_iter()
+                .find(|x| x.code == "client_bound")
+                .expect("client_bound")
+        };
+        let f = c(&run);
+        assert_eq!(f.evidence.values["sched_lag_limit_ms"], 50.0, "{f:#?}");
+        assert_eq!(f.confidence, Confidence::Medium);
+        run.report.self_stats.sched_lag_p99_ms = Some(250.0);
+        assert_eq!(c(&run).confidence, Confidence::High);
+        let mut run = quiet();
+        run.report.self_stats.cpu_ratio = Some(0.9);
+        run.report.self_stats.client_saturated = true;
+        run.report.self_stats.sched_lag_p99_ms = Some(25.0);
+        assert_eq!(c(&run).confidence, Confidence::High);
     }
 
     /// U5 (11.1): a scheduler that lagged with the CPU idle does not switch the queueing form
