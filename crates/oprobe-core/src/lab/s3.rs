@@ -304,33 +304,50 @@ pub(super) fn extract_xml_tag_values(xml: &str, tag: &str) -> Vec<String> {
     out
 }
 
-fn parse_http_range_header(hdr: &str, total_len: usize) -> Option<(usize, usize)> {
-    let spec = hdr.trim().strip_prefix("bytes=")?;
-    let first_range = spec.split(',').next()?.trim();
-    let (start_s, end_s) = first_range.split_once('-')?;
-    if start_s.is_empty() {
-        let suffix: usize = end_s.parse().ok()?;
-        if suffix == 0 || total_len == 0 {
-            return None;
+/// What a GET's `Range` header asks of an object of `total_len` bytes.
+#[derive(Debug, PartialEq)]
+enum RangeAsk {
+    /// No range, or one that does not parse (another unit, a reversed range, no numbers): the
+    /// whole object, `200`, as RFC 9110 §14.2 says and S3 does.
+    Whole,
+    /// Bytes `start..=end`, `206`.
+    Part(usize, usize),
+    /// A valid range that selects nothing (it starts past the end, or an empty suffix): `416`.
+    Unsatisfiable,
+}
+
+fn parse_http_range_header(hdr: &str, total_len: usize) -> RangeAsk {
+    let parse = || -> Option<RangeAsk> {
+        let spec = hdr.trim().strip_prefix("bytes=")?;
+        let first_range = spec.split(',').next()?.trim();
+        let (start_s, end_s) = first_range.split_once('-')?;
+        let (start_s, end_s) = (start_s.trim(), end_s.trim());
+        if start_s.is_empty() {
+            let suffix: usize = end_s.parse().ok()?;
+            if suffix == 0 || total_len == 0 {
+                return Some(RangeAsk::Unsatisfiable);
+            }
+            return Some(RangeAsk::Part(
+                total_len.saturating_sub(suffix),
+                total_len - 1,
+            ));
         }
-        let start = total_len.saturating_sub(suffix);
-        Some((start, total_len - 1))
-    } else {
         let start: usize = start_s.parse().ok()?;
-        if start >= total_len {
-            return None;
-        }
         let end = if end_s.is_empty() {
-            total_len - 1
-        } else {
-            end_s.parse::<usize>().ok()?.min(total_len - 1)
-        };
-        if start > end {
             None
         } else {
-            Some((start, end))
+            Some(end_s.parse::<usize>().ok()?)
+        };
+        if end.is_some_and(|end| end < start) {
+            return None;
         }
-    }
+        if start >= total_len {
+            return Some(RangeAsk::Unsatisfiable);
+        }
+        let end = end.map_or(total_len - 1, |e| e.min(total_len - 1));
+        Some(RangeAsk::Part(start, end))
+    };
+    parse().unwrap_or(RangeAsk::Whole)
 }
 
 struct ServerInflightGuard {
@@ -386,36 +403,47 @@ async fn build_shaped_body(
         return full_body(payload);
     }
     let chunk_size = 32 * 1024_usize;
-    let sleep_per_chunk_us = rate_kib.map_or(0, |rate_kib| {
-        ((chunk_size as f64 / (rate_kib as f64 * 1024.0)) * 1_000_000.0) as u64
-    });
+    let bytes_per_s = rate_kib.map(|rate_kib| rate_kib as f64 * 1024.0);
 
-    let stream = futures::stream::unfold((payload, 0_usize), move |(buf, pos)| {
-        let aggregate = aggregate.clone();
-        async move {
-            if pos >= buf.len() {
-                return None;
+    // The per-stream cap paces against the stream's start, like `read_upload`: chunk `pos` is
+    // due `pos / rate` after the first one. Sleeping a chunk's time after each chunk added
+    // every timer overshoot, and the stream drifted below its cap (v11.1 review:
+    // `lab://lossy` under 4 MiB/s).
+    let stream = futures::stream::unfold(
+        (payload, 0_usize, None::<tokio::time::Instant>),
+        move |(buf, pos, start)| {
+            let aggregate = aggregate.clone();
+            async move {
+                if pos >= buf.len() {
+                    return None;
+                }
+                let end = (pos + chunk_size).min(buf.len());
+                let slice = buf.slice(pos..end);
+                let now = tokio::time::Instant::now();
+                let start = start.unwrap_or(now);
+                let mut due = start;
+                if let Some(rate) = bytes_per_s {
+                    due += Duration::from_secs_f64(pos as f64 / rate);
+                }
+                if let Some((store, kib)) = &aggregate {
+                    // The shared budget paces every stream together: the wait is the later of
+                    // the two caps.
+                    let shared =
+                        store
+                            .limits
+                            .pace_bytes(slice.len(), *kib, std::time::Instant::now());
+                    due = due.max(now + shared);
+                }
+                if due > now {
+                    tokio::time::sleep_until(due).await;
+                }
+                Some((
+                    Ok::<_, Infallible>(Frame::data(slice)),
+                    (buf, end, Some(start)),
+                ))
             }
-            let end = (pos + chunk_size).min(buf.len());
-            let slice = buf.slice(pos..end);
-            let mut wait = Duration::ZERO;
-            if pos > 0 && sleep_per_chunk_us > 0 {
-                wait = Duration::from_micros(sleep_per_chunk_us);
-            }
-            if let Some((store, kib)) = &aggregate {
-                // The shared budget paces every stream together: the wait is the later of
-                // the two caps.
-                let shared = store
-                    .limits
-                    .pace_bytes(slice.len(), *kib, std::time::Instant::now());
-                wait = wait.max(shared);
-            }
-            if !wait.is_zero() {
-                tokio::time::sleep(wait).await;
-            }
-            Some((Ok::<_, Infallible>(Frame::data(slice)), (buf, end)))
-        }
-    });
+        },
+    );
     StreamBody::new(stream).boxed()
 }
 
@@ -1297,8 +1325,9 @@ async fn get_object(
     let range_hdr = header(h, "range");
     let range = match &range_hdr {
         Some(r) if total_len > 0 => match parse_http_range_header(r, total_len) {
-            Some(r) => Some(r),
-            None => {
+            RangeAsk::Part(start, end) => Some((start, end)),
+            RangeAsk::Whole => None,
+            RangeAsk::Unsatisfiable => {
                 let mut resp = s3_error(
                     StatusCode::RANGE_NOT_SATISFIABLE,
                     "InvalidRange",
@@ -1560,6 +1589,51 @@ async fn put_object<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A malformed or reversed range is ignored (the whole object); one past the end, or an
+    /// empty suffix, is unsatisfiable.
+    #[test]
+    fn ranges_parse_as_rfc_9110_and_s3_read_them() {
+        let p = |h: &str| parse_http_range_header(h, 10);
+        assert_eq!(p("bytes=2-4"), RangeAsk::Part(2, 4));
+        assert_eq!(p("bytes=2-"), RangeAsk::Part(2, 9));
+        assert_eq!(p("bytes=8-100"), RangeAsk::Part(8, 9));
+        assert_eq!(p("bytes=-3"), RangeAsk::Part(7, 9));
+        assert_eq!(p("bytes=-30"), RangeAsk::Part(0, 9));
+        for whole in [
+            "bytes=5-2",
+            "bytes=x-3",
+            "items=0-3",
+            "bytes=3",
+            "bytes=-",
+            "bytes=1-y",
+        ] {
+            assert_eq!(p(whole), RangeAsk::Whole, "{whole}");
+        }
+        assert_eq!(p("bytes=10-"), RangeAsk::Unsatisfiable);
+        assert_eq!(p("bytes=10-12"), RangeAsk::Unsatisfiable);
+        assert_eq!(p("bytes=-0"), RangeAsk::Unsatisfiable);
+    }
+
+    /// A shaped body paces against its start: 2 MiB at 8 MiB/s in 32 KiB chunks takes about
+    /// 250 ms. Sleeping each chunk's time after the chunk added every timer overshoot (64 of
+    /// them) and drifted below the cap.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_shaped_body_keeps_its_rate() {
+        let payload = Bytes::from(vec![7u8; 2 << 20]);
+        let start = std::time::Instant::now();
+        let body = build_shaped_body(payload, Some(8 << 10), None).await;
+        let got = body.collect().await.unwrap().to_bytes();
+        let took = start.elapsed();
+        assert_eq!(got.len(), 2 << 20);
+        // The last chunk is due at (2 MiB - 32 KiB) / 8 MiB/s.
+        let due = Duration::from_secs_f64(((2 << 20) - (32 << 10)) as f64 / (8 << 20) as f64);
+        assert!(took >= due, "{took:?}");
+        assert!(
+            took < due + Duration::from_millis(25),
+            "{took:?} for {due:?}"
+        );
+    }
 
     #[test]
     fn batch_delete_xml_preserves_plus_percent_and_entities() {

@@ -1324,4 +1324,31 @@ mod body_tests {
         assert!(r.starts_with("HTTP/1.1 503"), "{}", &r[..r.len().min(300)]);
         assert!(r.to_ascii_lowercase().contains("connection: close"), "{r}");
     }
+
+    /// A malformed or reversed range is ignored (RFC 9110 §14.2, as S3 does): the whole object,
+    /// 200. A range that starts past the end is still 416.
+    #[tokio::test]
+    async fn a_malformed_range_is_ignored() {
+        let lab = LabServer::spawn("127.0.0.1:0", LabConfig::default())
+            .await
+            .unwrap();
+        assert!(
+            put(lab.addr, "k", b"0123456789")
+                .await
+                .starts_with("HTTP/1.1 200")
+        );
+        let ranged = |range: &'static str| async move {
+            let head = format!(
+                "GET /b/k HTTP/1.1\r\nhost: lab\r\nrange: {range}\r\nconnection: close\r\n\r\n"
+            );
+            exchange(lab.addr, &head, b"", Duration::from_secs(5)).await
+        };
+        for bad in ["bytes=5-2", "bytes=x-3", "items=0-3", "bytes=3"] {
+            let r = ranged(bad).await;
+            assert!(r.starts_with("HTTP/1.1 200"), "{bad}: {r}");
+            assert!(r.ends_with("0123456789"), "{bad}: {r}");
+        }
+        assert!(ranged("bytes=2-4").await.starts_with("HTTP/1.1 206"));
+        assert!(ranged("bytes=10-").await.starts_with("HTTP/1.1 416"));
+    }
 }
