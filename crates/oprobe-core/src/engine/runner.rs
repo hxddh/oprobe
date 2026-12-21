@@ -93,6 +93,9 @@ async fn join_workers(mut set: JoinSet<()>) -> Result<()> {
     first_err.map_or(Ok(()), Err)
 }
 
+/// Where the warm-up's write slots start: past any slot of the window (four per worker).
+const WARMUP_SLOTS: u64 = 1 << 32;
+
 /// Write slots of in-flight open-loop operations: a slot (scratch key) is held by exactly one
 /// operation at a time, so concurrent writes never race on the same key (which would make the
 /// sampled integrity check compare against the wrong payload).
@@ -742,6 +745,10 @@ impl Session {
         // A window that ends at its deadline cuts what is still in flight there: the measured
         // window censors it, and the warmup's operations, never measured, are just dropped.
         let cutoff = (opts.censor_at_end && max_ops.is_none()).then_some(deadline);
+        // The warm-up writes keys of its own: a write it dropped at its deadline may still be
+        // stored after the window's write to the same key, which verification then read as
+        // corrupted.
+        let phase_slots = if measured { 0 } else { WARMUP_SLOTS };
 
         let rate = opts.rate.or_else(|| {
             self.profile
@@ -778,7 +785,7 @@ impl Session {
                             // still starting theirs).
                             let in_window = measured && (max_ops.is_some() || rec.window_open());
                             let kind = pick_kind(&mut rng, &cum);
-                            let slot = (w as u64) * 4 + seq % 4;
+                            let slot = (w as u64) * 4 + seq % 4 + phase_slots;
                             seq += 1;
                             run_one(
                                 &ctx,
@@ -962,7 +969,7 @@ impl Session {
                             &ctx,
                             &job,
                             &mut op_rng,
-                            lease.1,
+                            lease.1 + phase_slots,
                             intended,
                             cutoff,
                             true,
@@ -1540,6 +1547,41 @@ mod tests {
             );
             let (ok, bad) = s.verify_writes(None).await;
             assert_eq!(bad, 0, "straggler every {every}: {ok} verified");
+            s.close().await;
+        }
+    }
+
+    /// 11.1 review: the warm-up writes keys of its own. A write it dropped at its deadline
+    /// (`censor_at_end`) may be stored after the window wrote the same key, and the re-read
+    /// then called the window's write corrupted.
+    #[tokio::test]
+    async fn the_warmup_never_writes_the_windows_keys() {
+        let mut p = profile("memory://");
+        p.workload.verify = true;
+        p.workload.mix = vec![crate::config::OpSpec {
+            weight: 1,
+            op: crate::config::OpKind::Write {
+                size: crate::util::ByteSize::kib(1),
+            },
+        }];
+        for rate in [None, Some(200.0)] {
+            let s = Session::open(p.clone(), Cancel::new(), quiet())
+                .await
+                .unwrap();
+            let knobs = Knobs::of(&s.profile);
+            let mut o = opts(150, rate);
+            o.warmup = Duration::from_millis(100);
+            s.run(&knobs, &o, None).await.unwrap();
+            let written: Vec<String> = s
+                .written
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|w| w.0.clone())
+                .collect();
+            let warm = |p: &String| p.contains(&format!("w-{WARMUP_SLOTS}"));
+            assert!(written.iter().any(warm), "{rate:?}: {written:?}");
+            assert!(written.iter().any(|p| !warm(p)), "{rate:?}: {written:?}");
             s.close().await;
         }
     }
