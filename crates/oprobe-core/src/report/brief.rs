@@ -62,7 +62,7 @@ pub(crate) fn render_width(r: &Report, width: usize) -> String {
         }
     };
     let badge = super::terminal::verdict_badge(v.level);
-    let badge_pad = " ".repeat(visible_width(&badge) + 1);
+    let badge_pad = " ".repeat(display_width(&badge) + 1);
     for (i, l) in wrap_text(&v.headline, width, &badge_pad, "  ")
         .into_iter()
         .enumerate()

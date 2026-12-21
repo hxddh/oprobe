@@ -199,7 +199,7 @@ pub(crate) const WIDTH: usize = 80;
 /// cut: a continuation is indented two columns past the line's own indent, and a word longer
 /// than the width (a URL, a command's argument) stays whole on its own line.
 pub(crate) fn wrap_line(line: &str, max: usize) -> Vec<String> {
-    if visible_width(line) <= max {
+    if display_width(line) <= max {
         return vec![line.to_owned()];
     }
     let indent = line.chars().take_while(|c| *c == ' ').count();
@@ -209,7 +209,7 @@ pub(crate) fn wrap_line(line: &str, max: usize) -> Vec<String> {
     let mut cur_w = indent;
     let mut fresh = true;
     for word in line[indent..].split(' ') {
-        let w = visible_width(word);
+        let w = display_width(word);
         if !fresh && cur_w + 1 + w > max {
             out.push(std::mem::replace(&mut cur, cont.clone()));
             cur_w = cont.len();
@@ -1181,8 +1181,8 @@ pub(crate) fn wrap_text(s: &str, width: usize) -> Vec<String> {
     let mut lines = Vec::new();
     let mut cur = String::new();
     for word in s.split_whitespace() {
-        let wl = word.chars().count();
-        let cl = cur.chars().count();
+        let wl = display_width(word);
+        let cl = display_width(&cur);
         if cl > 0 && cl + 1 + wl > width {
             lines.push(std::mem::take(&mut cur));
         }
@@ -1446,9 +1446,9 @@ mod tests {
         assert!(text.contains(&run.report.target.display), "{text}");
         for l in text.lines() {
             assert!(
-                visible_width(l) <= WIDTH || !l.trim().contains(' '),
+                display_width(l) <= WIDTH || !l.trim().contains(' '),
                 "{} > 80: {l}",
-                visible_width(l)
+                display_width(l)
             );
         }
         for s in [
@@ -1626,11 +1626,11 @@ mod tests {
         let w = wrap_line(&s, 10);
         assert_eq!(w.len(), 2, "{w:?}");
         assert!(w[0].starts_with("  \x1b[31m"));
-        assert_eq!(visible_width(&w[0]), 102);
+        assert_eq!(display_width(&w[0]), 102);
         assert_eq!(w[1], "    tail");
         let cmd = "  more: oprobe show 20261120-143005-a1b2 --detail · oprobe show 20261120-143005-a1b2 --by stage|api|conn";
         let w = wrap_line(cmd, 40);
-        assert!(w.iter().all(|l| visible_width(l) <= 40), "{w:?}");
+        assert!(w.iter().all(|l| display_width(l) <= 40), "{w:?}");
         assert_eq!(
             w.iter().map(|l| l.trim()).collect::<Vec<_>>().join(" "),
             cmd.trim()

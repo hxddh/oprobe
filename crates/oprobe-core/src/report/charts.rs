@@ -297,8 +297,9 @@ impl Forest {
                 )
             })
             .collect();
-        let wn = names.iter().map(|n| n.chars().count()).max().unwrap_or(0);
-        let wv = numbers.iter().map(|n| n.chars().count()).max().unwrap_or(0);
+        use super::style::{display_width, pad};
+        let wn = names.iter().map(|n| display_width(n)).max().unwrap_or(0);
+        let wv = numbers.iter().map(|n| display_width(n)).max().unwrap_or(0);
         self.rows
             .iter()
             .zip(names.iter().zip(&numbers))
@@ -333,7 +334,9 @@ impl Forest {
                 }
                 bar[e] = '●';
                 format!(
-                    "{name:<wn$}  {num:<wv$}  {}",
+                    "{}  {}  {}",
+                    pad(name, wn),
+                    pad(num, wv),
                     bar.into_iter().collect::<String>().trim_end()
                 )
             })
