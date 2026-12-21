@@ -150,7 +150,7 @@ impl RunSummary {
 pub(crate) fn encode_run(run: &Run) -> Result<Vec<u8>> {
     let dir = tempdir_for_encode()?;
     let path = dir.join("run.oprobe");
-    super::runfile::write_run(&path, run)?;
+    super::runfile::write_run(&path, run, false)?;
     let bytes = std::fs::read(&path)?;
     let _ = std::fs::remove_dir_all(&dir);
     Ok(bytes)
@@ -210,7 +210,7 @@ pub(crate) fn decode_run(r: impl Read) -> Result<Run> {
 
 /// Write a run file (streamed in segments, moved into place when complete).
 pub fn write_run_file(path: &Path, run: &Run) -> Result<()> {
-    super::runfile::write_run(path, run).map(|_| ())
+    super::runfile::write_run(path, run, false).map(|_| ())
 }
 
 /// Read a run file.
@@ -256,6 +256,28 @@ fn parsed_prove(path: &Path) -> Option<serde_json::Value> {
             .insert(path.to_owned(), (print, v.clone()));
     }
     Some(v)
+}
+
+/// A run id reserved in the store ([`RunStore::reserve`]): its empty `<id>.oprobe.tmp`,
+/// removed when dropped unless [`Reservation::keep`] handed it to the run file's writer.
+#[derive(Debug)]
+pub(crate) struct Reservation {
+    tmp: Option<PathBuf>,
+}
+
+impl Reservation {
+    /// The run file's writer owns the file now.
+    pub(crate) fn keep(mut self) {
+        self.tmp = None;
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if let Some(t) = self.tmp.take() {
+            let _ = std::fs::remove_file(t);
+        }
+    }
 }
 
 /// Runs under one directory.
@@ -316,12 +338,36 @@ impl RunStore {
         )
     }
 
+    /// Reserve run id `id` before the run writes anything: its in-progress file
+    /// `<id>.oprobe.tmp`, created only when neither it nor a stored run or prove of that id
+    /// exists (`AlreadyExists` otherwise: the caller takes another id). Two processes can mint
+    /// one id in the same millisecond (1 in 64); 11.1 caught that only for runs with a
+    /// pending-cleanup marker, and two `lab://` runs wrote one `<id>.oprobe.tmp`.
+    pub(crate) fn reserve(&self, id: &str) -> std::io::Result<Reservation> {
+        if RunId::parse(id).is_none() {
+            return Err(std::io::Error::other(format!("invalid run id `{id}`")));
+        }
+        super::create_private_dir_all(&self.dir)?;
+        if self.run_path(id).exists() || self.prove_path(id).exists() {
+            return Err(std::io::ErrorKind::AlreadyExists.into());
+        }
+        let mut tmp = self.run_path(id).into_os_string();
+        tmp.push(".tmp");
+        let tmp = PathBuf::from(tmp);
+        super::private_file_new(&tmp)?;
+        Ok(Reservation { tmp: Some(tmp) })
+    }
+
     /// Save a run (file + sidecar). Returns the run file path.
     pub(crate) fn save(&self, run: &Run) -> Result<PathBuf> {
         let id = run.id();
         anyhow::ensure!(RunId::parse(id).is_some(), "invalid run id `{id}`");
         let path = self.run_path(id);
-        write_run_file(&path, run)?;
+        let reserved = self.reserve(id).map_err(|e| {
+            anyhow::Error::new(e).context(format!("cannot save run `{id}`: its id is taken"))
+        })?;
+        super::runfile::write_run(&path, run, true)?;
+        reserved.keep();
         let summary = RunSummary::from(&run.report);
         super::atomic_write(
             &self.sidecar_path(id),
@@ -581,6 +627,15 @@ impl RunStore {
 
     /// Save the result of a prove (`<id>.prove.json`).
     pub(crate) fn save_prove(&self, id: &str, result: &serde_json::Value) -> Result<PathBuf> {
+        anyhow::ensure!(RunId::parse(id).is_some(), "invalid prove id `{id}`");
+        let path = self.prove_path(id);
+        // Never over another prove's result (two processes that minted one id).
+        super::atomic_write_new(&path, serde_json::to_string_pretty(result)?.as_bytes())?;
+        Ok(path)
+    }
+
+    /// Store the result of prove `id` again (it changed after [`Self::save_prove`]: `--save`).
+    pub(crate) fn replace_prove(&self, id: &str, result: &serde_json::Value) -> Result<PathBuf> {
         anyhow::ensure!(RunId::parse(id).is_some(), "invalid prove id `{id}`");
         let path = self.prove_path(id);
         super::atomic_write(&path, serde_json::to_string_pretty(result)?.as_bytes())?;
@@ -1077,6 +1132,44 @@ pub(crate) mod tests {
         run
     }
 
+    /// 11.1 review: a run id two processes minted in the same millisecond is reserved by
+    /// one of them; nothing is written over another run's file or prove.
+    #[test]
+    fn a_run_id_is_reserved_and_never_written_over() {
+        let d = tempfile::tempdir().unwrap();
+        let store = RunStore::new(d.path().join("runs"));
+        let id = "20261120-143005-a1b2";
+        let r = store.reserve(id).unwrap();
+        let tmp = d.path().join("runs").join(format!("{id}.oprobe.tmp"));
+        assert!(tmp.exists());
+        let taken = store.reserve(id).unwrap_err();
+        assert_eq!(taken.kind(), std::io::ErrorKind::AlreadyExists);
+        // Given up (the run failed before it wrote its file): the name is free again.
+        drop(r);
+        assert!(!tmp.exists());
+        // A stored run holds its id.
+        store.save(&sample_run(id, None)).unwrap();
+        let taken = store.reserve(id).unwrap_err();
+        assert_eq!(taken.kind(), std::io::ErrorKind::AlreadyExists);
+        let first = std::fs::read(store.run_path(id)).unwrap();
+        assert!(store.save(&sample_run(id, Some("other"))).is_err());
+        assert_eq!(std::fs::read(store.run_path(id)).unwrap(), first);
+        // So does a stored prove.
+        let pid = "20261120-143005-a1b3";
+        store.save_prove(pid, &serde_json::json!({"a": 1})).unwrap();
+        assert!(store.save_prove(pid, &serde_json::json!({"a": 2})).is_err());
+        assert_eq!(
+            store.reserve(pid).unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        let names: Vec<_> = std::fs::read_dir(d.path().join("runs"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp"))
+            .collect();
+        assert!(names.is_empty(), "{names:?}");
+    }
+
     #[test]
     fn run_files_round_trip() {
         let d = tempfile::tempdir().unwrap();
@@ -1233,7 +1326,7 @@ pub(crate) mod tests {
         assert_eq!(store.proves().unwrap().len(), 1);
         // Parsed once per version of the file: a rewritten prove reads as rewritten.
         store
-            .save_prove(
+            .replace_prove(
                 "20261122-095959-b1b1",
                 &serde_json::json!({"prove_id": "20261122-095959-b1b1", "verdict": "holds"}),
             )

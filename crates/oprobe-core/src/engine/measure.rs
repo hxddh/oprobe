@@ -372,28 +372,38 @@ pub async fn measure(req: Request) -> Result<Measured> {
     let mut rails = rails;
     let mut marker = marker;
     // Another process minted the same id in the same millisecond (1 in 64): this run takes a
-    // new one before it writes anything (9.10 E2: both ran under one prefix).
-    let mut created = match (&pending_dir, &marker) {
-        (Some(dir), Some(m)) => Some(crate::store::pending::Pending::create(
-            dir,
-            &rails.run_id.to_string(),
-            m,
-        )),
-        _ => None,
-    };
-    for _ in 0..8 {
-        match (&created, &pending_dir) {
-            (Some(Err(e)), Some(dir)) if crate::store::pending::is_taken(e) => {
-                rails.remint();
-                marker = profile
+    // new one before it writes anything (9.10 E2: both ran under one prefix). The id is
+    // reserved in the store, and by the pending-cleanup marker when the run has one (11.1
+    // reserved it only by the marker: two `lab://` runs wrote one run file).
+    let mut reserved = None;
+    let mut created = None;
+    for attempt in 0..8 {
+        if attempt > 0 {
+            rails.remint();
+            marker = marker.and_then(|_| {
+                profile
                     .operator
                     .target()
                     .ok()
-                    .and_then(|t| crate::store::pending::Marker::of(&t, &rails.run_prefix));
-                created = marker.as_ref().map(|m| {
-                    crate::store::pending::Pending::create(dir, &rails.run_id.to_string(), m)
-                });
-            }
+                    .and_then(|t| crate::store::pending::Marker::of(&t, &rails.run_prefix))
+            });
+        }
+        let id = rails.run_id.to_string();
+        reserved = match &store {
+            Some(s) => match s.reserve(&id) {
+                Ok(r) => Some(r),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                // The run file's own creation reports what is wrong with the store.
+                Err(_) => None,
+            },
+            None => None,
+        };
+        created = match (&pending_dir, &marker) {
+            (Some(dir), Some(m)) => Some(crate::store::pending::Pending::create(dir, &id, m)),
+            _ => None,
+        };
+        match &created {
+            Some(Err(e)) if crate::store::pending::is_taken(e) => reserved = None,
             _ => break,
         }
     }
@@ -458,7 +468,12 @@ pub async fn measure(req: Request) -> Result<Measured> {
             trace_max_requests,
         );
         let st = match created {
-            Ok(st) => st,
+            Ok(st) => {
+                if let Some(r) = reserved.take() {
+                    r.keep();
+                }
+                st
+            }
             // The session is open: its dataset is on the target. The run cannot be saved, so
             // it is not measured, but what it wrote is removed all the same (9.2 returned
             // here and left the dataset).
