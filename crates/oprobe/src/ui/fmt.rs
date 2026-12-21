@@ -173,7 +173,25 @@ pub fn short_time(rfc3339: &str) -> String {
 /// written the way the system writes a short date (`pattern`, an ICU pattern such as `M/d/yy`
 /// or `y-MM-dd`) without its year, since the sidebar lists recent runs, then the time in 12- or
 /// 24-hour form. 11.0 printed the stored UTC time, 8 hours off for a viewer in UTC+8.
+/// The 12-hour clock's marker is the UI language's (`4:30 PM`, `下午4:30`; 11.1 N1 wrote
+/// `AM`/`PM` in Chinese too).
 pub fn local_time(rfc3339: &str, zone: &str, pattern: &str, twelve_hour: bool) -> String {
+    local_time_in(rfc3339, zone, pattern, twelve_hour, false)
+}
+
+/// [`local_time`] with the year, as the system's short date writes it (`12/16/26 4:30 PM`):
+/// where one run's start is shown on its own (Setup), not in a list of recent runs.
+pub fn local_date_time(rfc3339: &str, zone: &str, pattern: &str, twelve_hour: bool) -> String {
+    local_time_in(rfc3339, zone, pattern, twelve_hour, true)
+}
+
+fn local_time_in(
+    rfc3339: &str,
+    zone: &str,
+    pattern: &str,
+    twelve_hour: bool,
+    year: bool,
+) -> String {
     let Ok(ts) = rfc3339.parse::<jiff::Timestamp>() else {
         return short_time(rfc3339).trim().to_owned();
     };
@@ -184,14 +202,16 @@ pub fn local_time(rfc3339: &str, zone: &str, pattern: &str, twelve_hour: bool) -
             0 => 12,
             h => h,
         };
-        let half = if t.hour() < 12 { "AM" } else { "PM" };
-        format!("{h}:{:02} {half}", t.minute())
+        let clock = format!("{h}:{:02}", t.minute());
+        let half = if t.hour() < 12 { "time.am" } else { "time.pm" };
+        crate::ui::i18n::trf(half, &[&clock])
     } else {
         format!("{:02}:{:02}", t.hour(), t.minute())
     };
+    let year = year.then_some(t.year() as i32);
     format!(
         "{} {time}",
-        short_date(pattern, t.month() as u32, t.day() as u32)
+        short_date(pattern, year, t.month() as u32, t.day() as u32)
     )
 }
 
@@ -199,7 +219,8 @@ pub fn local_time(rfc3339: &str, zone: &str, pattern: &str, twelve_hour: bool) -
 /// (`M/d/yy` → `12/16`, `y-MM-dd` → `12-16`, `dd.MM.yy` → `16.12`, `y/M/d` → `12/16`, `y年M月d日`
 /// → `12月16日`). Fields it does not know (eras, weekdays, text months) write the month and
 /// day as numbers.
-fn short_date(pattern: &str, month: u32, day: u32) -> String {
+/// With `year`, the year is kept and written as the pattern writes it (`yy`: two digits).
+fn short_date(pattern: &str, year: Option<i32>, month: u32, day: u32) -> String {
     #[derive(PartialEq)]
     enum Part {
         Field(char, usize),
@@ -232,7 +253,8 @@ fn short_date(pattern: &str, month: u32, day: u32) -> String {
         }
     }
     // The year, with the separator after it when it leads, else the one before it.
-    while let Some(i) = parts
+    while year.is_none()
+        && let Some(i) = parts
         .iter()
         .position(|p| matches!(p, Part::Field('y' | 'Y' | 'u' | 'G', _)))
     {
@@ -266,11 +288,22 @@ fn short_date(pattern: &str, month: u32, day: u32) -> String {
                     out.push_str(&day.to_string());
                 }
             }
+            Part::Field('y' | 'Y' | 'u', n) => {
+                if let Some(y) = year {
+                    if *n == 2 {
+                        out.push_str(&format!("{:02}", y.rem_euclid(100)));
+                    } else {
+                        out.push_str(&y.to_string());
+                    }
+                }
+            }
             Part::Field(..) => {}
         }
     }
     if wrote {
         out.trim().to_owned()
+    } else if let Some(y) = year {
+        format!("{y}-{month:02}-{day:02}")
     } else {
         format!("{month:02}-{day:02}")
     }
@@ -450,6 +483,24 @@ mod tests {
             "12-16 16:30"
         );
         assert_eq!(local_time("garbage", "UTC", "y-MM-dd", false), "garbage");
+        // The 12-hour marker is the UI language's (11.1 N1: `AM`/`PM` in Chinese too).
+        crate::ui::i18n::set(crate::ui::i18n::Lang::Zh);
+        let zh = local_time(at, "UTC", "y/M/d", true);
+        crate::ui::i18n::set(crate::ui::i18n::Lang::En);
+        assert_eq!(zh, "12/16 下午4:30");
+        // Setup shows one run's start with its year.
+        assert_eq!(
+            local_date_time(at, "Asia/Shanghai", "y/M/d", false),
+            "2026/12/17 00:30"
+        );
+        assert_eq!(
+            local_date_time(at, "UTC", "M/d/yy", true),
+            "12/16/26 4:30 PM"
+        );
+        assert_eq!(
+            local_date_time(at, "UTC", "y年M月d日", false),
+            "2026年12月16日 16:30"
+        );
         assert_eq!(count(7), "7");
         assert_eq!(count(8863), "8.86k");
         assert_eq!(bytes(512), "512 B");

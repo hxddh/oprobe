@@ -1368,7 +1368,16 @@ fn setup(m: &ProfileModel) -> View {
                 .map(|w| prop(tr("write.path"), write_line(w))),
         )
         .child(prop(tr("setup.seed"), st.seed.to_string()))
-        .child(prop(tr("setup.started"), st.started_at.clone()))
+        .child(prop(tr("setup.started"), {
+            // The viewer's time, as the sidebar writes it (11.1 N1: the stored UTC time).
+            let locale = nsh_core::prelude::locale_settings();
+            fmt::local_date_time(
+                &st.started_at,
+                locale.time_zone.as_str(),
+                locale.short_date_pattern.as_str(),
+                locale.hour_cycle.twelve_hour(),
+            )
+        }))
         .child(prop(
             tr("setup.client"),
             format!(
