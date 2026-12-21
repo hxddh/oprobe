@@ -1033,7 +1033,8 @@ pub(crate) fn evidence_label(key: &str, v: f64) -> (String, String) {
 /// A percentage with as many decimals as it needs: `4.7%`, `0.12%`, `100%`.
 fn pct(p: f64) -> String {
     if p == 0.0 || p.abs() >= 10.0 {
-        format!("{p:.0}%")
+        // A share just below 100 % never reads as all of it (`99.9%`).
+        crate::util::percent(p / 100.0, 0)
     } else if p.abs() >= 0.1 {
         format!("{p:.1}%")
     } else {
@@ -1071,6 +1072,16 @@ pub struct TimeWindow {
 
 #[cfg(test)]
 mod tests {
+    /// A share just below 100 % never prints as all of it.
+    #[test]
+    fn a_share_below_all_never_prints_as_all() {
+        assert_eq!(super::pct(99.6), "99.9%");
+        assert_eq!(super::pct(100.0), "100%");
+        assert_eq!(super::pct(42.4), "42%");
+        assert_eq!(super::pct(1.23), "1.2%");
+        assert_eq!(super::pct(0.0), "0%");
+    }
+
     /// 11.1 U10: a run of a lab's own workload is labelled by it, not by the preset it starts
     /// from (`lab://lossy · small-files` read 8 × 4 MiB objects whole).
     #[test]
