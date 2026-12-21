@@ -10,6 +10,12 @@
 //! The recorder adds the measured observer cost per operation. The result is
 //! `report.self` ([`crate::model::SelfStats`]); `client_saturated` flags a run whose
 //! server-side stages cannot be trusted.
+//!
+//! A stored run keeps the `client_saturated` it was built with, also one stored by 11.0 (a
+//! fixed 5 ms lag): the flag is not judged again on load. The report's findings, capacity,
+//! verdict and exit code were derived from it together, and none of them is derived again
+//! when a run is read; a flag judged anew would contradict the findings stored beside it
+//! (a `client_bound` with no saturated client). Run the target again for the 11.1 rule.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
