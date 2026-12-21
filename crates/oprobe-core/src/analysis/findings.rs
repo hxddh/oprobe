@@ -1286,7 +1286,8 @@ fn waits_for_first_byte(q: &ReqRow) -> bool {
 
 fn tail_stragglers(c: &Ctx) -> Option<Finding> {
     let run = c.run;
-    if run.reqs.len() < 50 {
+    // The window's requests: the warm-up's are not the run's (11.1.1).
+    if c.reqs().count() < 50 {
         return None;
     }
     // A configured layer is judged on what it let through (9.9 dropped the finding whenever
@@ -1319,7 +1320,7 @@ fn tail_stragglers(c: &Ctx) -> Option<Finding> {
     // queueing has no stragglers to cut (the replay below only counts TTFB-bound requests).
     // Every API with stragglers the tail cut would remove (largest gain first).
     let affected_with = |setup: &simulate::TailCutSetup| {
-        let mut apis: Vec<crate::trace::Api> = run.reqs.iter().map(|q| q.api()).collect();
+        let mut apis: Vec<crate::trace::Api> = c.reqs().map(|q| q.api()).collect();
         apis.sort_by_key(|a| a.label());
         apis.dedup();
         let mut affected: Vec<(
@@ -1335,9 +1336,8 @@ fn tail_stragglers(c: &Ctx) -> Option<Finding> {
             let Some(deadline) = replay.deadline_us else {
                 continue;
             };
-            let over: Vec<&ReqRow> = run
-                .reqs
-                .iter()
+            let over: Vec<&ReqRow> = c
+                .reqs()
                 .filter(|q| q.api() == api && !q.is_error() && q.total_us() > deadline)
                 .collect();
             let ttfb_bound = over.iter().filter(|q| waits_for_first_byte(q)).count();
@@ -1371,9 +1371,8 @@ fn tail_stragglers(c: &Ctx) -> Option<Finding> {
     let per_api: Vec<(&str, usize, f64, f64, f64)> = affected
         .iter()
         .map(|(_, api, over, _)| {
-            let ok: Vec<&ReqRow> = run
-                .reqs
-                .iter()
+            let ok: Vec<&ReqRow> = c
+                .reqs()
                 .filter(|q| q.api() == *api && !q.is_error())
                 .collect();
             let all_w: f64 = ok.iter().map(|q| weight(q.op_id())).sum();
@@ -1415,9 +1414,8 @@ fn tail_stragglers(c: &Ctx) -> Option<Finding> {
     text += &format!("; operation p50 {} · p99 {}", fmt_ms(p50), fmt_ms(p99));
     // What the stragglers cost: the wait beyond a typical request of every request that waits
     // for its first byte past its API's deadline, as a share of all request time.
-    let mut ttfb_all: Vec<(u64, f64)> = run
-        .reqs
-        .iter()
+    let mut ttfb_all: Vec<(u64, f64)> = c
+        .reqs()
         .filter(|q| !q.is_error())
         .map(|q| (q.ttfb_us(), weight(q.op_id())))
         .collect();
@@ -1428,12 +1426,7 @@ fn tail_stragglers(c: &Ctx) -> Option<Finding> {
         .filter(|q| waits_for_first_byte(q))
         .map(|q| (q.total_us() as f64 - typ_all_us).max(0.0))
         .sum();
-    let total: f64 = run
-        .reqs
-        .iter()
-        .map(|q| q.total_us() as f64)
-        .sum::<f64>()
-        .max(1.0);
+    let total: f64 = c.reqs().map(|q| q.total_us() as f64).sum::<f64>().max(1.0);
     Some(Finding {
         code: "tail_stragglers".into(),
         severity: Severity::Warning,
@@ -3023,12 +3016,16 @@ pub(crate) mod tests {
             ("Requests saved per 1\u{202f}000 reads".to_owned(), n)
         );
         assert_eq!(rr.remedy.path.as_deref(), Some("layers.cache"));
-        // The same small reads of 5 GiB objects: `CacheLayer` caches the chunks they touch,
+        // The same small reads of 4 MiB objects: `CacheLayer` caches the chunks they touch,
         // so the cache is still the remedy (9.x's whole-object `FoyerLayer` did not fit).
-        run.report.workload.dataset.object_size_bytes = 5 << 30;
+        run.report.workload.dataset.object_size_bytes = 4 << 20;
         let f = derive(&run);
         let rr = f.iter().find(|x| x.code == "repeated_reads").unwrap();
         assert_eq!(rr.remedy.path.as_deref(), Some("layers.cache"));
+        // Of 5 GiB objects, a read at another offset touches another chunk: it is no repeat
+        // (11.1.1: hits were keyed by object, and every read after the first was one).
+        run.report.workload.dataset.object_size_bytes = 5 << 30;
+        assert!(!derive(&run).iter().any(|x| x.code == "repeated_reads"));
         assert!(crate::analysis::simulate::sized_cache(&run).is_ok());
         // Each read the whole 5 GiB object: no in-memory cache holds one, the replay saves
         // nothing, and there is no finding (nor a cache `prove` would size, 9.2).
@@ -4460,6 +4457,34 @@ pub(crate) mod tests {
         run.report.target.scheme = "azblob".into();
         assert!(pages(&run, 1000));
         assert!(!pages(&run, 5000));
+    }
+
+    /// 11.1.1: stragglers of the warm-up are not the window's: the finding counts and weighs
+    /// the window's requests only.
+    #[test]
+    fn stragglers_of_the_warm_up_do_not_count() {
+        let run = base();
+        let text = |run: &Run| {
+            derive(run)
+                .into_iter()
+                .find(|x| x.code == "tail_stragglers")
+                .expect("stragglers")
+                .evidence
+                .text
+        };
+        let before = text(&run);
+        let mut warm = run.clone();
+        for q in &run.reqs {
+            let mut q = q.clone();
+            (q.t_us, q.op_id) = (q.t_us - 10_000_000, q.op_id + 100_000);
+            warm.reqs.push(q);
+        }
+        for o in &run.ops {
+            let mut o = o.clone();
+            (o.t_us, o.op_id) = (o.t_us - 10_000_000, o.op_id + 100_000);
+            warm.ops.push(o);
+        }
+        assert_eq!(text(&warm), before);
     }
 
     /// U5 (11.1): a scheduler that lagged with the CPU idle does not switch the queueing form
