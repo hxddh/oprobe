@@ -972,6 +972,15 @@ impl Drop for LabHandle {
     }
 }
 
+/// How long a client has to complete its TLS handshake: a client that connects and says
+/// nothing would otherwise hold its connection, and its slot under the connection cap, forever
+/// (hyper's header-read timeout starts after the handshake).
+const TLS_HANDSHAKE_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_millis(500)
+} else {
+    Duration::from_secs(10)
+};
+
 /// Spawn an ephemeral or bound S3-compatible HTTP/HTTPS chaos server.
 pub struct LabServer;
 
@@ -1041,14 +1050,27 @@ impl LabServer {
         let keep_alive = !faults.close_connections;
 
         tokio::spawn(async move {
+            let mut accept_errors = 0u32;
             loop {
                 tokio::select! {
                     _ = &mut shutdown_rx => {
                         break;
                     }
                     accepted = listener.accept() => {
-                        let Ok((tcp, _peer)) = accepted else {
-                            continue;
+                        let (tcp, _peer) = match accepted {
+                            Ok(a) => {
+                                accept_errors = 0;
+                                a
+                            }
+                            Err(_) => {
+                                // Out of descriptors (EMFILE) or memory: accepting again at
+                                // once fails again, in a busy loop. Back off, longer while it
+                                // lasts, so connections that close free what is missing.
+                                accept_errors = (accept_errors + 1).min(6);
+                                tokio::time::sleep(Duration::from_millis(5 << accept_errors))
+                                    .await;
+                                continue;
+                            }
                         };
                         // Over the connection cap: close it at once.
                         let Ok(permit) = connections.clone().try_acquire_owned() else {
@@ -1074,7 +1096,10 @@ impl LabServer {
                             if !allow_h2 {
                                 let io_plain_or_tls = tls_acc;
                                 if let Some(acc) = io_plain_or_tls {
-                                    if let Ok(tls_s) = acc.accept(tcp).await {
+                                    if let Ok(Ok(tls_s)) =
+                                        tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acc.accept(tcp))
+                                            .await
+                                    {
                                         let _ = hyper::server::conn::http1::Builder::new()
                                             .timer(hyper_util::rt::TokioTimer::new())
                                             .keep_alive(keep_alive)
@@ -1092,7 +1117,9 @@ impl LabServer {
                             }
 
                             if let Some(acc) = tls_acc {
-                                if let Ok(tls_s) = acc.accept(tcp).await {
+                                if let Ok(Ok(tls_s)) =
+                                    tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acc.accept(tcp)).await
+                                {
                                     let _ = builder.serve_connection(TokioIo::new(tls_s), svc).await;
                                 }
                             } else {
@@ -1350,5 +1377,24 @@ mod body_tests {
         }
         assert!(ranged("bytes=2-4").await.starts_with("HTTP/1.1 206"));
         assert!(ranged("bytes=10-").await.starts_with("HTTP/1.1 416"));
+    }
+
+    /// A TLS client that never says hello held its connection, and its slot under the
+    /// connection cap, forever. The handshake has a deadline.
+    #[tokio::test]
+    async fn a_silent_tls_client_is_dropped() {
+        let lab = LabServer::spawn(
+            "127.0.0.1:0",
+            LabConfig {
+                enable_tls: true,
+                ..LabConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        let mut s = tokio::net::TcpStream::connect(lab.addr).await.unwrap();
+        let mut buf = [0u8; 16];
+        let read = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT * 3, s.read(&mut buf)).await;
+        assert!(matches!(read, Ok(Ok(0)) | Ok(Err(_))), "{read:?}");
     }
 }
