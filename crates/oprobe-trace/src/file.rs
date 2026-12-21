@@ -1,5 +1,5 @@
 //! The `.oprobe` file a traced operator writes ([`crate::Handle::save`],
-//! [`crate::Snapshot::save`]): format `oprobe.trace/10`, which `oprobe show FILE` and the
+//! [`crate::Snapshot::save`]): format `oprobe.trace/11`, which `oprobe show FILE` and the
 //! workbench open like any other profile.
 //!
 //! It is one JSON document, so it can be read without oprobe:
@@ -16,8 +16,9 @@
 //! }
 //! ```
 //!
-//! The format is stable across 10.x: fields are only ever added. `oprobe.trace/10` holds the
-//! application's operations (`rows.ops`), each request linked to the operation that issued it.
+//! The format is stable across 11.x: fields are only ever added. Since `oprobe.trace/10` it
+//! holds the application's operations (`rows.ops`), each request linked to the operation that
+//! issued it.
 //!
 //! A layer that kept the operator's own HTTP transport (`Config::keep_http_transport`) writes
 //! `"http_transport": "installed"` in `service` instead of `http_version` and `keep_alive`: the
@@ -306,6 +307,19 @@ impl TraceFile {
                 format!("`{what}` is format `{}`, not `{TRACE_FORMAT}`", self.format),
             ));
         }
+        let h = &self.snapshot.latency_histogram;
+        if h.lower_ms.len() != h.counts.len() || h.upper_ms.len() != h.counts.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "`{what}` is not a valid trace: its latency_histogram has {} counts, {} lower \
+                     and {} upper bounds",
+                    h.counts.len(),
+                    h.lower_ms.len(),
+                    h.upper_ms.len()
+                ),
+            ));
+        }
         Ok(self)
     }
 
@@ -382,6 +396,41 @@ mod tests {
         );
         assert!(read(&written).keeps_http_transport());
         assert_eq!(read(&written), kept);
+    }
+
+    /// v11.1 review: a crafted file whose latency histogram has more counts than bounds
+    /// panicked `quantile_ms`; one whose counts overflow panicked the sum. It is refused as
+    /// invalid data, and the quantile of such a histogram (built in memory) does not panic.
+    #[test]
+    fn a_latency_histogram_with_unequal_vectors_is_refused() {
+        let mut v: serde_json::Value = serde_json::from_slice(&doc(TRACE_FORMAT)).unwrap();
+        v["snapshot"]["latency_histogram"] = serde_json::json!({
+            "bins_per_decade_count": 10,
+            "lower_ms": [1.0],
+            "upper_ms": [2.0],
+            "counts": [0, 0, 5],
+            "max_ms": 3.0,
+        });
+        let bytes = serde_json::to_vec(&v).unwrap();
+        let e = TraceFile::from_slice(&bytes, "x").unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert!(e.to_string().contains("latency_histogram"), "{e}");
+
+        let h = crate::snapshot::LatencyHistogram {
+            lower_ms: vec![1.0],
+            upper_ms: vec![2.0],
+            counts: vec![0, 0, 5],
+            ..Default::default()
+        };
+        assert_eq!(h.quantile_ms(0.5), None);
+        let h = crate::snapshot::LatencyHistogram {
+            lower_ms: vec![1.0, 2.0],
+            upper_ms: vec![2.0, 3.0],
+            counts: vec![u64::MAX, u64::MAX],
+            max_ms: 3.0,
+            ..Default::default()
+        };
+        assert!(h.quantile_ms(1.0).is_some());
     }
 
     /// 11.0 writes `oprobe.trace/11` and reads its own major and the one before (design v11

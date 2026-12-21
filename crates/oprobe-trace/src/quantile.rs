@@ -41,7 +41,11 @@ pub fn rank(n: u64, q: f64) -> u64 {
 /// The index of the first of `counts` whose cumulative count reaches quantile `q`; `None`
 /// without counts.
 pub fn bucket<'a>(counts: impl IntoIterator<Item = &'a u64> + Clone, q: f64) -> Option<usize> {
-    let total: u64 = counts.clone().into_iter().sum();
+    // Saturating: counts read from a file can add up past `u64::MAX`.
+    let total = counts
+        .clone()
+        .into_iter()
+        .fold(0u64, |t, c| t.saturating_add(*c));
     if total == 0 {
         return None;
     }
@@ -49,7 +53,7 @@ pub fn bucket<'a>(counts: impl IntoIterator<Item = &'a u64> + Clone, q: f64) -> 
     let mut acc = 0u64;
     let mut last = 0;
     for (i, c) in counts.into_iter().enumerate() {
-        acc += c;
+        acc = acc.saturating_add(*c);
         last = i;
         if *c > 0 && acc >= r {
             return Some(i);
