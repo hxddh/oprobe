@@ -247,8 +247,9 @@ pub struct RunSet {
     /// Several operators: the side-by-side table and how each differs from the first.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub comparison: Option<crate::report::view::CompareView>,
-    /// A spent budget stopped the command (`safety.budget_exceeded`, exit 4): `runs` holds
-    /// what finished and the partial run it cut short, all saved.
+    /// The command's error: a spent budget stopped it (`safety.budget_exceeded`, exit 4) and
+    /// `runs` holds what finished and the partial run it cut short, all saved; or, under
+    /// `run --prove -o json`, the proof failed after the runs, which stand.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<crate::errors::ErrorBody>,
     /// `run --prove`: the proof of the run's top provable remedy (absent when there was none).

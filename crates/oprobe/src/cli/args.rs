@@ -87,13 +87,14 @@ pub struct Cli {
         short = 'o',
         long = "output",
         value_enum,
+        ignore_case = true,
         global = true,
         env = "OPROBE_OUTPUT"
     )]
     pub output: Option<OutputArg>,
 
     /// When to use colors [default: `[defaults] color`, else auto]
-    #[arg(long, value_enum, global = true)]
+    #[arg(long, value_enum, ignore_case = true, global = true)]
     pub color: Option<ColorChoice>,
 
     /// No progress or informational messages on stderr

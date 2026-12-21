@@ -1597,7 +1597,7 @@
           "type": "null"
         }
       ],
-      "description": "A spent budget stopped the command (`safety.budget_exceeded`, exit 4): `runs` holds\nwhat finished and the partial run it cut short, all saved."
+      "description": "The command's error: a spent budget stopped it (`safety.budget_exceeded`, exit 4) and\n`runs` holds what finished and the partial run it cut short, all saved; or, under\n`run --prove -o json`, the proof failed after the runs, which stand."
     },
     "next": {
       "description": "Suggested next steps.",
