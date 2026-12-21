@@ -1954,8 +1954,23 @@ fn ops_with<'a>(c: &Ctx<'a>, api: crate::trace::Api) -> HashMap<u64, Vec<&'a Req
     m
 }
 
+/// The keys a service returns in one list page when the client sets no limit: Azure's 5 000,
+/// and the 1 000 of S3 and the services that follow it (GCS, OSS, COS, OBS) elsewhere.
+fn service_list_page_count(scheme: &str) -> usize {
+    match scheme {
+        "azblob" | "azdls" => 5000,
+        _ => 1000,
+    }
+}
+
 fn list_pages(c: &Ctx) -> Option<Finding> {
-    let limit = c.spec().list.limit?;
+    // At or above the service's own page, `list.limit` costs no request (11.1.1: 1 000 over
+    // 5 000 keys fired, and its prove could only be inconclusive).
+    let limit = c
+        .spec()
+        .list
+        .limit
+        .filter(|l| *l < service_list_page_count(&c.r.target.scheme))?;
     let pages = ops_with(c, crate::trace::Api::ListObjects);
     let lists: Vec<&crate::model::OpRow> = c
         .run
@@ -4396,6 +4411,40 @@ pub(crate) mod tests {
         run.report.self_stats.client_saturated = true;
         run.report.self_stats.sched_lag_p99_ms = Some(25.0);
         assert_eq!(c(&run).confidence, Confidence::High);
+    }
+
+    /// 11.1.1: listings that walk several pages are a finding only when `list.limit` is below
+    /// the service's own page: 5 000 keys at its 1 000 a page take 5 requests whatever the
+    /// client sets, and the prove (`limit = none`) could only come back inconclusive.
+    #[test]
+    fn list_pages_are_a_finding_only_below_the_services_page() {
+        let mut run = quiet();
+        for i in 0..10u64 {
+            let t = i as i64 * 100_000;
+            let mut o = crate::analysis::simulate::tests::op(5000 + i, t, 50_000);
+            o.verb = std::borrow::Cow::Borrowed("list");
+            o.requests = 5;
+            run.ops.push(o);
+            for p in 0..5i64 {
+                let mut q = crate::analysis::outliers::test_req(t + p * 10_000, 10_000);
+                q.op_id = 5000 + i;
+                q.api = crate::trace::Api::ListObjects;
+                run.reqs.push(q);
+            }
+        }
+        run.report.target.scheme = "s3".into();
+        let pages = |run: &Run, limit: usize| {
+            let mut run = run.clone();
+            run.report.spec.profile.operator.list.limit = Some(limit);
+            derive(&run).into_iter().any(|f| {
+                f.code == "metadata_cost" && f.remedy.path.as_deref() == Some("list.limit")
+            })
+        };
+        assert!(pages(&run, 100));
+        assert!(!pages(&run, 1000));
+        run.report.target.scheme = "azblob".into();
+        assert!(pages(&run, 1000));
+        assert!(!pages(&run, 5000));
     }
 
     /// U5 (11.1): a scheduler that lagged with the CPU idle does not switch the queueing form
