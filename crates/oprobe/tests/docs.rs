@@ -312,7 +312,10 @@ fn the_release_waits_for_ci_and_fails_without_a_crates_token() {
 
 #[test]
 fn the_release_is_tagged_only_after_it_was_built() {
-    let yml = std::fs::read_to_string(root().join(".github/workflows/release.yml")).unwrap();
+    // A Windows checkout ends its lines with CRLF; the checks below read LF.
+    let yml = std::fs::read_to_string(root().join(".github/workflows/release.yml"))
+        .unwrap()
+        .replace("\r\n", "\n");
     // A job runs from its `  name:` line to the next line indented by exactly two spaces.
     let job = |name: &str| -> String {
         let head = format!("  {name}:");
