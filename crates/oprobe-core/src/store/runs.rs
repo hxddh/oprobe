@@ -421,8 +421,47 @@ impl RunStore {
         Ok(ids)
     }
 
+    /// Remove what crashed processes left in the store, a day on: the run file of a run that
+    /// never finished (`<id>.oprobe.tmp`) and the temporaries of an atomic write
+    /// (`.<name>.tmp-<pid>-<n>`). A run in progress writes its file as it goes, and an atomic
+    /// write lasts moments. A run file whose run left a pending-cleanup marker is left to the
+    /// marker's sweep, which removes it once the run's test data is gone. (11.1 kept them for
+    /// good when no marker named them: `lab://`, `memory://`, `--read-only`, `--existing`.)
+    pub(crate) fn sweep_stale_temporaries(&self) {
+        const STALE: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+        let Ok(rd) = std::fs::read_dir(&self.dir) else {
+            return;
+        };
+        let pending = self.dir.parent().map(super::pending::dir);
+        for e in rd.filter_map(|e| e.ok()) {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let run_tmp = name
+                .strip_suffix(".oprobe.tmp")
+                .filter(|id| RunId::parse(id).is_some());
+            let write_tmp = name.starts_with('.') && name.contains(".tmp-");
+            if run_tmp.is_none() && !write_tmp {
+                continue;
+            }
+            if let (Some(id), Some(p)) = (run_tmp, &pending)
+                && p.join(id).exists()
+            {
+                continue;
+            }
+            let old = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age > STALE);
+            if old && e.file_type().is_ok_and(|t| t.is_file()) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+
     /// Summaries of stored runs, newest first (sidecars are rebuilt when missing).
     pub(crate) fn list(&self) -> Result<Vec<RunSummary>> {
+        self.sweep_stale_temporaries();
         let mut out = Vec::new();
         for id in self.ids()?.into_iter().rev() {
             let side = self.sidecar_path(&id);
@@ -1168,6 +1207,40 @@ pub(crate) mod tests {
             .filter(|n| n.contains(".tmp"))
             .collect();
         assert!(names.is_empty(), "{names:?}");
+    }
+
+    /// 11.1 review: what a crashed run without a pending-cleanup marker left (its
+    /// `.oprobe.tmp`, an atomic write's temporary) is swept a day on when runs are listed;
+    /// a fresh one, and one a marker still names, stay.
+    #[test]
+    fn listing_sweeps_what_crashed_runs_left() {
+        let d = tempfile::tempdir().unwrap();
+        let runs = d.path().join("runs");
+        let store = RunStore::new(&runs);
+        std::fs::create_dir_all(&runs).unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 86400);
+        let file = |name: &str, aged: bool| {
+            let p = runs.join(name);
+            let f = std::fs::File::create(&p).unwrap();
+            if aged {
+                f.set_modified(old).unwrap();
+            }
+            p
+        };
+        let crashed = file("20261120-143005-a1b2.oprobe.tmp", true);
+        let write = file(".20261120-143005-a1b2.json.tmp-123-abcd", true);
+        let running = file("20261120-143006-a1b2.oprobe.tmp", false);
+        let marked = file("20261120-143007-a1b2.oprobe.tmp", true);
+        let pending = super::super::pending::dir(d.path());
+        std::fs::create_dir_all(&pending).unwrap();
+        std::fs::write(pending.join("20261120-143007-a1b2"), "{}").unwrap();
+        let other = file("notes.txt", true);
+        store.list().unwrap();
+        assert!(!crashed.exists());
+        assert!(!write.exists());
+        assert!(running.exists());
+        assert!(marked.exists());
+        assert!(other.exists());
     }
 
     #[test]
