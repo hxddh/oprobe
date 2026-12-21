@@ -422,20 +422,21 @@ async fn build_shaped_body(
 /// The whole body of an upload, read no faster than `kib_s` (none: at once). Frames are taken
 /// as they come and the next is awaited only once the bytes so far are due, so the client's
 /// send backs up behind the server's reads.
-async fn read_upload(body: Incoming, kib_s: Option<u64>) -> Bytes {
+///
+/// `Err` when the body did not arrive whole (the client went away, a stream was reset): the
+/// caller stores nothing (v11.1 review L2: an empty or truncated body was stored over the
+/// object). Its length was admitted from `Content-Length` ([`caps::admit`]), which hyper holds
+/// the body to.
+async fn read_upload(body: Incoming, kib_s: Option<u64>) -> Result<Bytes, hyper::Error> {
     let Some(rate) = kib_s.filter(|&r| r > 0) else {
-        return body
-            .collect()
-            .await
-            .map(|c| c.to_bytes())
-            .unwrap_or_default();
+        return body.collect().await.map(|c| c.to_bytes());
     };
     let bytes_per_s = rate as f64 * 1024.0;
     let start = tokio::time::Instant::now();
     let mut body = body;
     let mut buf = BytesMut::new();
-    while let Some(Ok(frame)) = body.frame().await {
-        if let Ok(data) = frame.into_data() {
+    while let Some(frame) = body.frame().await {
+        if let Ok(data) = frame?.into_data() {
             buf.extend_from_slice(&data);
             tokio::time::sleep_until(
                 start + Duration::from_secs_f64(buf.len() as f64 / bytes_per_s),
@@ -443,7 +444,78 @@ async fn read_upload(body: Incoming, kib_s: Option<u64>) -> Bytes {
             .await;
         }
     }
-    buf.freeze()
+    Ok(buf.freeze())
+}
+
+/// `400 IncompleteBody`: the body of an upload did not arrive whole.
+fn incomplete_body(req_id: &str) -> Response<BoxBody> {
+    s3_error(
+        StatusCode::BAD_REQUEST,
+        "IncompleteBody",
+        "You did not provide the number of bytes specified by the Content-Length HTTP header.",
+        req_id,
+    )
+}
+
+/// The body of a request that carries no object data (a batch delete, a multipart complete, a
+/// copy), read up to [`caps::MAX_CONTROL_BODY_BYTES`] whatever its framing (chunked or
+/// HTTP/2 bodies have no `Content-Length` to refuse up front). `Err` is the answer: `400`, and
+/// for HTTP/1.x a closed connection when the body was not read to its end.
+async fn read_control(
+    body: Incoming,
+    version: http::Version,
+    req_id: &str,
+) -> Result<Bytes, Response<BoxBody>> {
+    let limited = http_body_util::Limited::new(body, caps::MAX_CONTROL_BODY_BYTES as usize);
+    match limited.collect().await {
+        Ok(c) => Ok(c.to_bytes()),
+        Err(e) if e.is::<http_body_util::LengthLimitError>() => {
+            let mut resp = s3_error(
+                StatusCode::BAD_REQUEST,
+                "MaxMessageLengthExceeded",
+                &format!(
+                    "Your request was too big (the lab reads at most {} bytes of it).",
+                    caps::MAX_CONTROL_BODY_BYTES
+                ),
+                req_id,
+            );
+            close_after(&mut resp, version);
+            Err(resp)
+        }
+        Err(_) => Err(incomplete_body(req_id)),
+    }
+}
+
+/// Ask an HTTP/1.x client to close the connection after `resp` (its request's body was not
+/// read to its end). RFC 9113 §8.2.2 forbids connection-specific headers on HTTP/2+, where the
+/// stream is reset instead.
+pub(super) fn close_after(resp: &mut Response<BoxBody>, version: http::Version) {
+    if version < http::Version::HTTP_2 {
+        resp.headers_mut().insert(
+            http::header::CONNECTION,
+            http::HeaderValue::from_static("close"),
+        );
+    }
+}
+
+/// Read and discard a request's body up to `limit` bytes, keeping none of it (a faulted
+/// request is answered once its body is in, so every client sees the answer). `false` when
+/// the body went past `limit` or failed: the connection is then closed after the answer
+/// (v11.1 review L1: fault paths collected any body whole).
+async fn drain(mut body: Incoming, limit: u64) -> bool {
+    let mut read = 0u64;
+    while let Some(frame) = body.frame().await {
+        let Ok(frame) = frame else {
+            return false;
+        };
+        if let Ok(data) = frame.into_data() {
+            read += data.len() as u64;
+            if read > limit {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Half of `payload`, a stall, then the rest.
@@ -550,6 +622,13 @@ async fn handle_s3_request<'a>(
             .headers()
             .contains_key(crate::engine::operator::UNMEASURED_HEADER),
     };
+    // How much of a faulted request's body is read before its answer: an upload's admitted
+    // length ([`caps::admit`]), else a control body's.
+    let drain_limit = if upload_guard.is_some() {
+        store.caps.max_object_bytes
+    } else {
+        caps::MAX_CONTROL_BODY_BYTES
+    };
     for fault in faults::REQUEST_FAULTS {
         if is_delete_cleanup && fault.spares_cleanup {
             continue;
@@ -557,17 +636,24 @@ async fn handle_s3_request<'a>(
         match (fault.apply)(&faults, &store.limits, &arrival) {
             None => {}
             Some(faults::Effect::InternalError) => {
-                let _ = req.into_body().collect().await;
-                return Ok(internal_error(&req_id));
+                let whole = drain(req.into_body(), drain_limit).await;
+                let mut resp = internal_error(&req_id);
+                if !whole {
+                    close_after(&mut resp, req_version);
+                }
+                return Ok(resp);
             }
             Some(faults::Effect::Throttle) => {
                 store.emitted_throttles.fetch_add(1, Ordering::Relaxed);
                 // By default read the request body first so every client sees the 503 itself;
                 // `throttle_early_close` reproduces gateways that answer and hang up mid-upload.
-                if !faults.throttle_early_close {
-                    let _ = req.into_body().collect().await;
+                let whole =
+                    faults.throttle_early_close || drain(req.into_body(), drain_limit).await;
+                let mut resp = throttled(&faults, req_version, &req_id);
+                if !whole {
+                    close_after(&mut resp, req_version);
                 }
-                return Ok(throttled(&faults, req_version, &req_id));
+                return Ok(resp);
             }
             Some(faults::Effect::Reset) => {
                 // An error from the service makes hyper drop the connection without a response.
@@ -717,12 +803,11 @@ async fn delete_objects(
     bucket: &str,
     req_id: &str,
 ) -> std::result::Result<Response<BoxBody>, std::io::Error> {
-    let body_bytes = req
-        .into_body()
-        .collect()
-        .await
-        .map(|c| c.to_bytes())
-        .unwrap_or_default();
+    let version = req.version();
+    let body_bytes = match read_control(req.into_body(), version, req_id).await {
+        Ok(b) => b,
+        Err(resp) => return Ok(resp),
+    };
     let xml_str = String::from_utf8_lossy(&body_bytes);
     let keys = extract_xml_tag_values(&xml_str, "Key");
     let quiet = extract_xml_tag_values(&xml_str, "Quiet")
@@ -960,7 +1045,9 @@ async fn upload_part(
         .get("partNumber")
         .and_then(|s| s.parse().ok())
         .unwrap_or(1);
-    let part_bytes = read_upload(req.into_body(), faults.upload_stream_kib_s).await;
+    let Ok(part_bytes) = read_upload(req.into_body(), faults.upload_stream_kib_s).await else {
+        return Ok(incomplete_body(req_id));
+    };
     store.multipart.parts.fetch_add(1, Ordering::Relaxed);
     store
         .multipart
@@ -1026,7 +1113,10 @@ async fn complete_multipart(
     req_id: &str,
 ) -> std::result::Result<Response<BoxBody>, std::io::Error> {
     store.multipart.completed.fetch_add(1, Ordering::Relaxed);
-    let _ = req.into_body().collect().await;
+    let version = req.version();
+    if let Err(resp) = read_control(req.into_body(), version, req_id).await {
+        return Ok(resp);
+    }
     if !faults.multipart_merge_delay.is_zero() {
         tokio::time::sleep(faults.multipart_merge_delay).await;
     }
@@ -1299,7 +1389,20 @@ async fn put_object<'a>(
     let if_match = header(&h, "if-match");
     let copy_source = header(&h, "x-amz-copy-source");
     let checksum = header(&h, "x-amz-checksum-crc32c");
-    let body_bytes = read_upload(req.into_body(), upload_kib_s).await;
+    let version = req.version();
+    // A copy carries no object data: its body (if any) is read like a control body, never
+    // kept (v11.1 review L1: it was read whole, outside the store's accounting).
+    let body_bytes = if copy_source.is_some() {
+        match read_control(req.into_body(), version, req_id).await {
+            Ok(_) => Bytes::new(),
+            Err(resp) => return Ok(resp),
+        }
+    } else {
+        match read_upload(req.into_body(), upload_kib_s).await {
+            Ok(b) => b,
+            Err(_) => return Ok(incomplete_body(req_id)),
+        }
+    };
     let fail = |status, code: &str, msg: &str| Ok(s3_error(status, code, msg, req_id));
 
     // Reserve store quota for CopyObject BEFORE taking `objects.write()` so a scan never deadlocks.

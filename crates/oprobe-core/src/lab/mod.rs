@@ -1195,3 +1195,133 @@ mod cert_tests {
         assert!(store.usage.try_reserve(&store, 40, 100).is_ok());
     }
 }
+
+/// The lab's limits on what a client sends, over raw HTTP/1.1 (v11.1 review L1, L2, and the
+/// lab's own robustness).
+#[cfg(test)]
+mod body_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Send `head` and `body` on a new connection, then read the response until the server
+    /// closes or `wait` passes.
+    async fn exchange(addr: SocketAddr, head: &str, body: &[u8], wait: Duration) -> String {
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s.write_all(head.as_bytes()).await.unwrap();
+        let _ = s.write_all(body).await;
+        let mut out = Vec::new();
+        let _ = tokio::time::timeout(wait, s.read_to_end(&mut out)).await;
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    async fn put(addr: SocketAddr, key: &str, data: &[u8]) -> String {
+        let head = format!(
+            "PUT /b/{key} HTTP/1.1\r\nhost: lab\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            data.len()
+        );
+        exchange(addr, &head, data, Duration::from_secs(5)).await
+    }
+
+    async fn get(addr: SocketAddr, key: &str) -> String {
+        let head = format!("GET /b/{key} HTTP/1.1\r\nhost: lab\r\nconnection: close\r\n\r\n");
+        exchange(addr, &head, b"", Duration::from_secs(5)).await
+    }
+
+    /// One chunk of `n` bytes in chunked transfer coding (no terminating chunk).
+    fn chunk(n: usize) -> Vec<u8> {
+        let mut c = format!("{n:x}\r\n").into_bytes();
+        c.extend(std::iter::repeat_n(b'<', n));
+        c.extend_from_slice(b"\r\n");
+        c
+    }
+
+    /// L2: a PUT whose body never fully arrives (a client cancelled by a timeout) stored what
+    /// it had read, empty or truncated, over the object. It must store nothing.
+    #[tokio::test]
+    async fn a_cancelled_put_does_not_overwrite_the_object() {
+        for rate in [None, Some(100_000)] {
+            let lab = LabServer::spawn(
+                "127.0.0.1:0",
+                LabConfig {
+                    upload_stream_kib_s: rate,
+                    ..LabConfig::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert!(
+                put(lab.addr, "k", b"hello")
+                    .await
+                    .starts_with("HTTP/1.1 200")
+            );
+            // 100 bytes promised, 10 sent, then the client goes away.
+            let head = "PUT /b/k HTTP/1.1\r\nhost: lab\r\ncontent-length: 100\r\n\r\n";
+            exchange(lab.addr, head, &[b'x'; 10], Duration::from_millis(1)).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let r = get(lab.addr, "k").await;
+            assert!(r.ends_with("hello"), "rate {rate:?}: {r}");
+        }
+    }
+
+    /// L1: a chunked batch delete (no Content-Length) was collected without a limit.
+    #[tokio::test]
+    async fn a_control_body_over_its_limit_is_refused() {
+        let lab = LabServer::spawn("127.0.0.1:0", LabConfig::default())
+            .await
+            .unwrap();
+        let head = "POST /b?delete HTTP/1.1\r\nhost: lab\r\ntransfer-encoding: chunked\r\n\r\n";
+        let mut body = Vec::new();
+        for _ in 0..(caps::MAX_CONTROL_BODY_BYTES as usize / (64 << 10) + 2) {
+            body.extend(chunk(64 << 10));
+        }
+        body.extend_from_slice(b"0\r\n\r\n");
+        let r = exchange(lab.addr, head, &body, Duration::from_secs(5)).await;
+        assert!(r.starts_with("HTTP/1.1 400"), "{}", &r[..r.len().min(300)]);
+    }
+
+    /// L1: a copy's body (it should have none) was read whole into memory, uncounted.
+    #[tokio::test]
+    async fn a_copy_with_a_body_over_the_control_limit_is_refused() {
+        let lab = LabServer::spawn("127.0.0.1:0", LabConfig::default())
+            .await
+            .unwrap();
+        assert!(
+            put(lab.addr, "src", b"data")
+                .await
+                .starts_with("HTTP/1.1 200")
+        );
+        let head = "PUT /b/dst HTTP/1.1\r\nhost: lab\r\nx-amz-copy-source: /b/src\r\n\
+                    transfer-encoding: chunked\r\n\r\n";
+        let mut body = Vec::new();
+        for _ in 0..(caps::MAX_CONTROL_BODY_BYTES as usize / (64 << 10) + 2) {
+            body.extend(chunk(64 << 10));
+        }
+        body.extend_from_slice(b"0\r\n\r\n");
+        let r = exchange(lab.addr, head, &body, Duration::from_secs(5)).await;
+        assert!(r.starts_with("HTTP/1.1 400"), "{}", &r[..r.len().min(300)]);
+        assert!(get(lab.addr, "dst").await.starts_with("HTTP/1.1 404"));
+    }
+
+    /// L1: a throttled or failed request's body was collected whole before the answer. It is
+    /// read (not kept) up to the limit, and past it the connection closes.
+    #[tokio::test]
+    async fn a_faulted_requests_body_is_not_read_past_its_limit() {
+        let lab = LabServer::spawn(
+            "127.0.0.1:0",
+            LabConfig {
+                throttle_every_n_requests: Some(1),
+                ..LabConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        let head = "POST /b?delete HTTP/1.1\r\nhost: lab\r\ntransfer-encoding: chunked\r\n\r\n";
+        let mut body = Vec::new();
+        for _ in 0..(caps::MAX_CONTROL_BODY_BYTES as usize / (64 << 10) + 2) {
+            body.extend(chunk(64 << 10));
+        }
+        let r = exchange(lab.addr, head, &body, Duration::from_secs(5)).await;
+        assert!(r.starts_with("HTTP/1.1 503"), "{}", &r[..r.len().min(300)]);
+        assert!(r.to_ascii_lowercase().contains("connection: close"), "{r}");
+    }
+}

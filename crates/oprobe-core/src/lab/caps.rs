@@ -183,9 +183,10 @@ pub(super) fn admit<'a>(
 ) -> Result<Option<InflightGuard<'a>>, (StatusCode, &'static str, String)> {
     let limits = &store.caps;
     // PutObject and UploadPart carry object data; POSTs (batch delete, multipart create and
-    // complete) only small XML documents.
-    let carries_object = *method == Method::PUT && headers.get("x-amz-copy-source").is_none();
-    let control = *method == Method::POST;
+    // complete) only small XML documents, and a copy nothing.
+    let copy = headers.get("x-amz-copy-source").is_some();
+    let carries_object = *method == Method::PUT && !copy;
+    let control = *method == Method::POST || (*method == Method::PUT && copy);
     if !carries_object && !control {
         return Ok(None);
     }
