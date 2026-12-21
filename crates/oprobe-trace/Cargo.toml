@@ -1,6 +1,6 @@
 [package]
 name = "oprobe-trace"
-version = "1.1.0"
+version = "1.1.1"
 edition.workspace = true
 # OpenDAL 0.60's own floor (`opendal-core` declares 1.95), not the workspace's: the workbench needs a
 # newer compiler for its UI toolkit, an embedder of this crate does not.

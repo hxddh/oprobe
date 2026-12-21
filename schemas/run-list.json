@@ -295,7 +295,7 @@
       ]
     }
   },
-  "$id": "https://raw.githubusercontent.com/hxddh/oprobe/v11.1.0/schemas/run-list.json",
+  "$id": "https://raw.githubusercontent.com/hxddh/oprobe/v11.2.0/schemas/run-list.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "The result of `oprobe show --list -o json`: the stored runs",
   "properties": {
