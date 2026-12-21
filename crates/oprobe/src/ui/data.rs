@@ -447,6 +447,36 @@ pub fn proves_and_case(
     (proves, app.case(&RunRef::from(id)).ok().flatten())
 }
 
+/// A prove opened from a `.prove.json` ([`opened_prove`]).
+pub struct OpenedProve {
+    pub run_id: String,
+    /// The prove, with its tails from the store.
+    pub proved: super::jobs::Proved,
+    /// The run core makes of the prove when its own run is not stored (`None`: it is).
+    pub standalone: Option<ProfileModel>,
+}
+
+/// Read and parse prove file `path` once, off the UI thread (11.1 U1). `Ok(None)`: the file is
+/// no prove and `named` (a `.prove.json`) is false, so it opens as a run instead.
+pub fn opened_prove(app: &App, path: &str, named: bool) -> Result<Option<OpenedProve>, String> {
+    let out = match std::fs::read(path)
+        .map_err(|e| format!("{:#}", anyhow::Error::from(e)))
+        .and_then(|b| crate::app::ProveOutput::from_json_slice(&b).map_err(|e| e.to_string()))
+    {
+        Ok(out) => out,
+        Err(e) if named => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    let stored = !out.run_id.is_empty() && app.store().run_path(&out.run_id).is_file();
+    let standalone = (!stored).then(|| of_standalone_prove(&out));
+    let proved = super::jobs::Proved::from_output(out.clone()).with_tails(app, &out);
+    Ok(Some(OpenedProve {
+        run_id: out.run_id,
+        proved,
+        standalone,
+    }))
+}
+
 /// A `.prove.json` whose run is not in the local store (a prove shared by a teammate), shown
 /// over the run core makes of it ([`view::prove_run`]).
 pub fn of_standalone_prove(p: &crate::app::ProveOutput) -> ProfileModel {
@@ -847,32 +877,30 @@ pub struct MetricRow {
 
 /// The metrics compared side by side.
 pub fn compare_rows(ps: &[ProfileModel]) -> Vec<MetricRow> {
+    let reports: Vec<&Report> = ps.iter().map(|p| &p.rows.0.report).collect();
+    let core = view::CompareView::of(&reports).rows;
     let row = |key, higher_is_better, f: fn(&ProfileModel) -> f64| MetricRow {
         key,
         higher_is_better,
         values: ps.iter().map(f).collect(),
     };
+    // Per second, as core gives them: runs of different lengths compare their rates.
+    let rate = |key, f: fn(&view::CompareRow) -> f64| MetricRow {
+        key,
+        higher_is_better: key == "requests_per_s",
+        values: core.iter().map(f).collect(),
+    };
     vec![
         row("goodput", true, |p| p.good_ops_per_s),
         row("bandwidth", true, |p| p.mib_per_s),
-        row("requests_per_s", true, |p| {
-            crate::util::ratio(p.requests_count as f64, p.window_s)
-        }),
+        rate("requests_per_s", |r| r.requests_per_s),
         row("p50", false, |p| p.p50_ms),
         row("p99", false, |p| p.p99_ms),
         row("p999", false, |p| p.p999_ms),
         row("errors", false, |p| p.error_ratio),
-        // Per second: runs of different lengths (a trace and its reproduction) compare their
-        // rates, not their totals (9.10 B9: a 10 min trace read "retries −95 %" beside 30 s).
-        row("failed", false, |p| {
-            crate::util::ratio(p.retry.failed_ops_count as f64, p.window_s)
-        }),
-        row("retries", false, |p| {
-            crate::util::ratio(p.retry.retries_count as f64, p.window_s)
-        }),
-        row("throttled_count", false, |p| {
-            crate::util::ratio(p.throttled_count as f64, p.window_s)
-        }),
+        rate("failed", |r| r.failed_ops_per_s),
+        rate("retries", |r| r.retries_per_s),
+        rate("throttled_count", |r| r.throttled_responses_per_s),
         row("throttled", false, |p| p.throttled_ratio),
     ]
 }

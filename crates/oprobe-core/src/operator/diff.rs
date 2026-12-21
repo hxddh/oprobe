@@ -501,6 +501,9 @@ fn toml_diff(b: &OperatorSpec, changes: &[Change]) -> String {
         }
     }
     let mut removed = Vec::new();
+    // Secret options: a comment, never `<redacted>` as their value (11.1 wrote it, and the
+    // TOML applied gave the option that string).
+    let mut secrets = Vec::new();
     for c in changes {
         let parts: Vec<&str> = c.path.split('.').collect();
         match parts[0] {
@@ -522,6 +525,9 @@ fn toml_diff(b: &OperatorSpec, changes: &[Change]) -> String {
                     _ => rb.http.toml().get(parts[1]).cloned(),
                 };
                 match value {
+                    Some(toml::Value::String(v)) if parts[0] == "options" && v == REDACTED => {
+                        secrets.push(parts[1].to_owned());
+                    }
                     Some(v) => put(&mut doc, parts[0], parts[1], v),
                     None => removed.push(c.path.clone()),
                 }
@@ -572,11 +578,20 @@ fn toml_diff(b: &OperatorSpec, changes: &[Change]) -> String {
     if let Some(u) = doc.remove("url") {
         let _ = writeln!(out, "url = {u}");
     }
+    if !secrets.is_empty() {
+        doc.entry("options".to_owned())
+            .or_insert_with(|| toml::Value::Table(Default::default()));
+    }
     for (name, t) in &doc {
         let toml::Value::Table(t) = t else { continue };
         let _ = writeln!(out, "[{name}]");
         for (k, v) in t {
             let _ = writeln!(out, "{k} = {}", inline(v));
+        }
+        if name == "options" {
+            for k in &secrets {
+                let _ = writeln!(out, "# {k}: {SECRET_NOTE}");
+            }
         }
     }
     for r in removed {
@@ -1318,8 +1333,21 @@ mod tests {
             "{:?}",
             d.changes
         );
+        // The TOML names the secret in a comment, never with `<redacted>` as its value (11.1
+        // review): applied, it would set the option to that string.
         assert!(
-            d.toml.contains("secret_access_key = \"<redacted>\""),
+            d.toml
+                .contains("# secret_access_key: a secret, not written here"),
+            "{}",
+            d.toml
+        );
+        assert!(!d.toml.contains(REDACTED), "{}", d.toml);
+        let parsed: toml::Value = toml::from_str(&d.toml).unwrap();
+        assert!(
+            parsed
+                .get("options")
+                .and_then(|o| o.get("secret_access_key"))
+                .is_none(),
             "{}",
             d.toml
         );

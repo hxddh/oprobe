@@ -485,8 +485,15 @@ impl Drop for OrphanTrials {
 pub(super) struct SharedDataset {
     pub(super) prove_id: String,
     /// `None` until the first trial that shares the dataset; then the marker, if the target
-    /// has data that outlives the process (`memory://` and `lab://` do not).
-    pub(super) held: std::sync::Mutex<Option<Option<crate::store::pending::Pending>>>,
+    /// has data that outlives the process (`memory://` and `lab://` do not), and the profile
+    /// that trial ran with: its secrets restored, where the stored spec has them redacted
+    /// (11.1 deleted the dataset with the redacted spec, got a 403 and left it billed).
+    pub(super) held: std::sync::Mutex<Option<Held>>,
+}
+
+pub(super) struct Held {
+    pub(super) pending: Option<crate::store::pending::Pending>,
+    pub(super) profile: Profile,
 }
 
 impl SharedDataset {
@@ -540,19 +547,25 @@ impl SharedDataset {
                     }
                 }
             };
-            *held = Some(pending);
+            *held = Some(Held {
+                pending,
+                profile: p.clone(),
+            });
         }
         Some(format!("{}dataset/", self.prefix()))
     }
 
     /// Delete the shared dataset (if a trial made one), then its marker once the prefix is
-    /// verified empty; otherwise the marker stays and the next run sweeps the prefix.
-    pub(super) async fn delete(&self, ctx: &Ctx, base: &Profile) {
-        let Some(pending) = self.held.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+    /// verified empty; otherwise the marker stays and the next run sweeps the prefix. It deletes
+    /// with the profile the trials ran with, never the stored (redacted) spec.
+    pub(super) async fn delete(&self, ctx: &Ctx) {
+        let Some(Held { pending, profile }) =
+            self.held.lock().unwrap_or_else(|e| e.into_inner()).take()
+        else {
             return;
         };
         let prefix = self.prefix();
-        match crate::engine::cleanup::delete_prefix_of(base, &prefix).await {
+        match crate::engine::cleanup::delete_prefix_of(&profile, &prefix).await {
             Ok(c) if c.verified => {
                 if let Some(p) = pending {
                     p.finish();

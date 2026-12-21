@@ -138,6 +138,75 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
 /// the file it points to, and keeping that file's permissions. 9.3.3's `--save` replaced a
 /// symlinked `op.toml` (the one under version control was never updated) with a file of its
 /// own, and reset the mode of every file it edited to `0600`.
+/// Lock `<path>.lock` exclusively (created beside `path`, through a link to the file it
+/// names): a read-modify-write of `path` that another process may make at the same time.
+/// Released when the returned handle closes, a crashed process's included.
+pub(crate) fn lock_beside(path: &Path) -> Result<std::fs::File> {
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut name = target.clone().into_os_string();
+    name.push(".lock");
+    let lock = PathBuf::from(name);
+    if let Some(dir) = lock.parent().filter(|d| !d.as_os_str().is_empty()) {
+        create_private_dir_all(dir)
+            .with_context(|| format!("cannot create directory `{}`", dir.display()))?;
+    }
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock)
+        .with_context(|| format!("cannot open `{}`", lock.display()))?;
+    f.lock()
+        .with_context(|| format!("cannot lock `{}`", lock.display()))?;
+    Ok(f)
+}
+
+/// Move `from` to `to`, unless `to` exists (`AlreadyExists`): a name that belongs to one
+/// writer (a run's file, a prove's result) is never replaced by another's. A hard link makes
+/// the check and the move one step; where links are not supported, the check comes first.
+pub(crate) fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    match std::fs::hard_link(from, to) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(from);
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
+        Err(_) if to.exists() => Err(std::io::ErrorKind::AlreadyExists.into()),
+        Err(_) => std::fs::rename(from, to),
+    }
+}
+
+/// [`atomic_write`] of a file that must not exist yet (`AlreadyExists` when it does).
+pub(crate) fn atomic_write_new(path: &Path, bytes: &[u8]) -> Result<()> {
+    let dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    create_private_dir_all(&dir)
+        .with_context(|| format!("cannot create directory `{}`", dir.display()))?;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".into());
+    let tmp = dir.join(format!(
+        ".{name}.tmp-{}-{:04x}",
+        std::process::id(),
+        rand::random::<u16>()
+    ));
+    let res = (|| -> std::io::Result<()> {
+        let mut f = private_file_new(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        rename_new(&tmp, path)
+    })();
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("cannot write `{}`", path.display()));
+    }
+    Ok(())
+}
+
 pub(crate) fn atomic_replace(path: &Path, bytes: &[u8]) -> Result<()> {
     let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let perms = std::fs::metadata(&target).ok().map(|m| m.permissions());

@@ -105,9 +105,9 @@ fn fit(cols: &[String], width: usize) -> String {
     let mut line = String::new();
     for c in cols {
         let sep = if line.is_empty() { "" } else { "  " };
-        if crate::report::style::visible_width(&line)
+        if crate::report::style::display_width(&line)
             + sep.len()
-            + crate::report::style::visible_width(c)
+            + crate::report::style::display_width(c)
             <= room
         {
             line.push_str(sep);

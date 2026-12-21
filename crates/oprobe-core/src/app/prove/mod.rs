@@ -400,7 +400,7 @@ pub(crate) async fn prove(ctx: &Ctx, req: ProveRequest, cancel: Cancel) -> Resul
     let shared = SharedDataset::new(RunId::new().to_string());
     let res = prove_run(ctx, &run, req, cancel, &shared).await;
     // Every way out of the trials, an error or an interruption included.
-    shared.delete(ctx, &run.report.spec.profile).await;
+    shared.delete(ctx).await;
     res.map_err(|e| explain_unstored_secrets(e, &scheme, &unstored))
 }
 

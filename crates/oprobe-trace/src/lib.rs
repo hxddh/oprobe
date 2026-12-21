@@ -229,15 +229,19 @@ impl Config {
         self
     }
 
-    /// The egress proxy: `Some("http://host:port")`, or `None` for no proxy. By default it is
-    /// taken from `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`/`NO_PROXY`.
+    /// The egress proxy: `Some("http://host:port")` for every request (`host:port` without a
+    /// scheme is `http://`, as for reqwest), or `None` for no proxy. By default reqwest takes
+    /// it from `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`/`NO_PROXY` for each request's URL (also
+    /// an `https://` or `socks5://` proxy there), and the trace attributes the same requests'
+    /// connections to it.
     pub fn proxy(mut self, url: Option<&str>) -> Self {
         self.transport.proxy = Some(url.map(str::to_owned));
         self
     }
 
-    /// Whether the endpoint is HTTPS; it selects `HTTPS_PROXY` over `HTTP_PROXY` (default
-    /// true).
+    /// Whether the endpoint is HTTPS (default true): a plain-HTTP endpoint is spoken to with
+    /// HTTP/2 prior knowledge when HTTP/2 is asked for. Which proxy a request goes through is
+    /// decided by its own URL.
     pub fn https(mut self, on: bool) -> Self {
         self.https = on;
         self
@@ -494,7 +498,8 @@ impl Handle {
     /// now, with a margin for what is recorded until the save takes it).
     fn prepare_save(&self, path: &Path) -> std::io::Result<file::Pending> {
         let mut pending = file::Pending::create(path)?;
-        let now = file::json_len(&self.recorder.snapshot()) + self.recorder.trace_json_len();
+        // Estimates, both: neither a snapshot nor the rows are serialised to size the file.
+        let now = self.recorder.snapshot_json_len() + self.recorder.trace_json_len();
         pending.reserve(now + now / 4 + (1 << 20))?;
         Ok(pending)
     }

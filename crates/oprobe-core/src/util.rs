@@ -186,8 +186,6 @@ impl std::hash::Hasher for IdHasher {
     }
 }
 
-/// A page of the documentation as this version shipped it (`docs/concepts.md#glossary` →
-/// `https://github.com/hxddh/oprobe/blob/v6.3.0/docs/concepts.md#glossary`).
 /// Give the pages freed after a large read back to the system. glibc keeps what a run's
 /// decode and its views freed in its per-thread arenas (a 637k-operation run held 787 MiB with
 /// its model open, 462 MiB once trimmed); other allocators return it themselves.
@@ -199,6 +197,8 @@ pub fn release_memory() {
     }
 }
 
+/// A page of the documentation as this version shipped it (`docs/concepts.md#glossary` →
+/// `https://github.com/hxddh/oprobe/blob/v6.3.0/docs/concepts.md#glossary`).
 pub fn docs_url(path: &str) -> String {
     format!(
         "https://github.com/hxddh/oprobe/blob/v{}/{path}",
@@ -231,19 +231,37 @@ pub fn fmt_bytes(v: u64) -> String {
     }
 }
 
-/// Format a millisecond latency with adaptive precision.
+/// Format a millisecond latency with adaptive precision. The unit and the decimals are picked
+/// by the value as printed: 999.6 ms is `1.00s`, not `1000ms`.
 pub(crate) fn fmt_ms(ms: f64) -> String {
+    let a = ms.abs();
     if !ms.is_finite() {
         "-".to_owned()
-    } else if ms >= 1000.0 {
+    } else if a >= 999.5 {
         format!("{:.2}s", ms / 1000.0)
-    } else if ms >= 100.0 {
+    } else if a >= 99.95 {
         format!("{ms:.0}ms")
-    } else if ms >= 10.0 {
+    } else if a >= 9.995 {
         format!("{ms:.1}ms")
     } else {
         format!("{ms:.2}ms")
     }
+}
+
+/// A share (0–1) as a percentage with `decimals` decimals (`12.3%`). Rounding never makes a
+/// share below 1 read `100%`: 99.96 % is `99.9%` (99.99 % with two decimals), as kept rows,
+/// warm requests and hits must not claim all of them.
+pub(crate) fn percent(ratio: f64, decimals: usize) -> String {
+    let p = ratio * 100.0;
+    if !p.is_finite() {
+        return "-".to_owned();
+    }
+    let s = format!("{p:.decimals$}");
+    if p < 100.0 && s.parse::<f64>().is_ok_and(|v| v >= 100.0) {
+        let d = decimals.max(1);
+        return format!("{:.d$}%", 100.0 - 10f64.powi(-(d as i32)));
+    }
+    format!("{s}%")
 }
 
 /// Keys whose values must never be printed or persisted.
@@ -460,6 +478,20 @@ mod tests {
         );
         assert_eq!(utc_time(2026, 13, 1, 0, 0, 0), None);
         assert!(parse_compact_utc("2026111xT093000Z").is_none());
+    }
+
+    #[test]
+    fn rounding_picks_the_unit_and_never_says_all() {
+        assert_eq!(fmt_ms(999.6), "1.00s");
+        assert_eq!(fmt_ms(99.96), "100ms");
+        assert_eq!(fmt_ms(9.996), "10.0ms");
+        assert_eq!(fmt_ms(12.34), "12.3ms");
+        assert_eq!(percent(0.996, 0), "99.9%");
+        assert_eq!(percent(0.9996, 1), "99.9%");
+        assert_eq!(percent(0.99996, 2), "99.99%");
+        assert_eq!(percent(1.0, 0), "100%");
+        assert_eq!(percent(0.123, 1), "12.3%");
+        assert_eq!(percent(0.0, 2), "0.00%");
     }
 
     #[test]

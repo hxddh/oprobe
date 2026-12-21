@@ -268,6 +268,12 @@
           "minimum": 0,
           "type": "integer"
         },
+        "failed_ops_per_s": {
+          "default": 0.0,
+          "description": "Failed operations per second of the window. Runs of different lengths (a trace and its\nreproduction) compare these rates, not the counts (9.10 B9: a 10 min trace read\n\"retries −95 %\" beside 30 s).",
+          "format": "double",
+          "type": "number"
+        },
         "goodput_ops_per_s": {
           "format": "double",
           "type": "number"
@@ -301,6 +307,12 @@
           "minimum": 0,
           "type": "integer"
         },
+        "retries_per_s": {
+          "default": 0.0,
+          "description": "Retries per second of the window.",
+          "format": "double",
+          "type": "number"
+        },
         "run_id": {
           "type": "string"
         },
@@ -313,6 +325,12 @@
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "throttled_responses_per_s": {
+          "default": 0.0,
+          "description": "Throttled responses per second of the window.",
+          "format": "double",
+          "type": "number"
         },
         "top_finding": {
           "description": "The top finding's code.",
@@ -334,7 +352,10 @@
         "throttled_responses_count",
         "throttled_request_ratio",
         "failed_ops_count",
-        "error_ratio"
+        "error_ratio",
+        "failed_ops_per_s",
+        "retries_per_s",
+        "throttled_responses_per_s"
       ],
       "type": "object"
     },
@@ -1573,7 +1594,7 @@
       "type": "object"
     }
   },
-  "$id": "https://raw.githubusercontent.com/hxddh/oprobe/v11.1.0/schemas/run.json",
+  "$id": "https://raw.githubusercontent.com/hxddh/oprobe/v11.2.0/schemas/run.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "The result of `oprobe run -o json` (and `demo`): one run per operator, each with its brief (and its report with `--detail`), and the comparison when there are several; `oprobe show A B -o json` prints the same document",
   "properties": {
@@ -1597,7 +1618,7 @@
           "type": "null"
         }
       ],
-      "description": "A spent budget stopped the command (`safety.budget_exceeded`, exit 4): `runs` holds\nwhat finished and the partial run it cut short, all saved."
+      "description": "The command's error: a spent budget stopped it (`safety.budget_exceeded`, exit 4) and\n`runs` holds what finished and the partial run it cut short, all saved; or, under\n`run --prove -o json`, the proof failed after the runs, which stand."
     },
     "next": {
       "description": "Suggested next steps.",

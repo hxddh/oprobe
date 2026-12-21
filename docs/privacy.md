@@ -70,7 +70,11 @@ better, give credentials as options or through the environment.
 operations and their requests, with their API, method, status, timing, bytes, connection and
 request ID. Object keys are never stored: an operation's key is its first path segment (at most
 32 bytes) and a hash of the whole key (`logs/#3f2a…`), so a top-level directory name can be in
-the file, but not a key; an error text has every path it names hashed the same way (OpenDAL's
+the file, but not a key. The hash is a 48-bit FNV-1a of the key with no salt, the same in every
+process: it hides a key nobody can guess, but whoever has the file and guesses a key (or tries a
+dictionary of likely names, such as `logs/2026/11/01.parquet` and its neighbours) can confirm it
+by hashing it the same way. Treat a key whose name is itself the secret as readable from the
+file. An error text has every path it names hashed the same way (OpenDAL's
 `path`, `from`, `to` and `source`, a key in a URL however it is encoded, and the path of every
 URL, and its query values that name a key (`prefix`, `name`, `marker`, a listing's cursor, …),
 known key or not, also for a request that belongs to no operation). Request IDs and remote

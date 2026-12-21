@@ -6,14 +6,14 @@
 //! network, the order of operations) and changes one thing. Findings quote them as such and
 //! pair them with the `oprobe run …` command that measures the real effect.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use std::time::Duration;
 
-use super::stats::{Rng, quantile_us_ms};
+use super::stats::{Rng, weighted_quantile_us_ms};
 #[cfg(test)]
 use crate::engine::stack::RetryParams;
 use crate::engine::stack::{TailCutHistogram, TailCutParams};
@@ -51,14 +51,17 @@ impl Prediction {
     }
 }
 
-fn op_p99_ms(lat_us: impl Iterator<Item = u64>) -> f64 {
-    let mut v: Vec<u64> = lat_us.collect();
-    quantile_us_ms(&mut v, 0.99)
+/// The quantile `q` (ms) of `(latency µs, weight)` operations: each sampled row counts for the
+/// operations it stands for ([`Run::op_weights`]), as the findings' own quantiles do.
+fn op_quantile_ms(lat_us: impl Iterator<Item = (u64, f64)>, q: f64) -> f64 {
+    let mut v: Vec<(u64, f64)> = lat_us.collect();
+    weighted_quantile_us_ms(&mut v, q)
 }
 
+/// The requests of the measurement window by operation (the warm-up's are not the window's).
 fn reqs_by_op(reqs: &[ReqRow]) -> HashMap<u64, Vec<&ReqRow>> {
     let mut m: HashMap<u64, Vec<&ReqRow>> = HashMap::new();
-    for r in reqs.iter().filter(|r| r.op_id() != 0) {
+    for r in reqs.iter().filter(|r| r.op_id() != 0 && r.t_us() >= 0) {
         m.entry(r.op_id()).or_default().push(r);
     }
     m
@@ -110,13 +113,18 @@ pub(crate) struct TailCutReplay {
 /// it starts ([`TailCutParams::deadline`], the layer's rule) is cut at the deadline and
 /// re-issued after the retry backoff; the re-issue takes a time drawn from the requests that
 /// finished within the deadline. Each operation saves the largest saving of its cut requests
-/// (conservative when an operation's requests overlap).
+/// (conservative when an operation's requests overlap). The rows of the measurement window
+/// only; sampled rows count for the operations they stand for.
 pub(crate) fn tail_cut(
     run: &Run,
     api: crate::trace::Api,
     setup: &TailCutSetup,
 ) -> Option<TailCutReplay> {
-    let rows: Vec<&ReqRow> = run.reqs.iter().filter(|r| r.api() == api).collect();
+    let rows: Vec<&ReqRow> = run
+        .reqs
+        .iter()
+        .filter(|r| r.api() == api && r.t_us() >= 0)
+        .collect();
     let mut ok: Vec<u64> = rows
         .iter()
         .filter(|r| !r.is_error())
@@ -131,19 +139,22 @@ pub(crate) fn tail_cut(
         .ops
         .iter()
         .filter(|o| {
-            by_op
-                .get(&o.op_id())
-                .is_some_and(|v| v.iter().any(|r| r.api() == api))
+            o.t_us() >= 0
+                && by_op
+                    .get(&o.op_id())
+                    .is_some_and(|v| v.iter().any(|r| r.api() == api))
         })
         .collect();
     if affected.len() < 20 {
         return None;
     }
+    let w = run.op_weights();
+    let weight = |id: u64| w.get(&id).copied().unwrap_or(1.0);
     // A fixed seed: the same trace always gives the same estimate.
     let mut rng = Rng::new(0x7a11_c075);
     let mut hist = TailCutHistogram::default();
     let mut saving: HashMap<u64, u64> = HashMap::new();
-    let mut cut = 0u64;
+    let mut cut = 0.0f64;
     for q in &rows {
         let deadline = setup.params.deadline(&hist).map(|d| d.as_micros() as u64);
         match deadline {
@@ -154,7 +165,7 @@ pub(crate) fn tail_cut(
                     continue;
                 }
                 let redo = ok[rng.index(fast)];
-                cut += 1;
+                cut += weight(q.op_id());
                 hist.record(Duration::from_micros(redo));
                 let s = q.total_us().saturating_sub(d + setup.backoff_us + redo);
                 let e = saving.entry(q.op_id()).or_default();
@@ -165,11 +176,21 @@ pub(crate) fn tail_cut(
         }
     }
     let deadline_us = setup.params.deadline(&hist).map(|d| d.as_micros() as u64);
-    let before = op_p99_ms(affected.iter().map(|o| o.latency_us()));
-    let after = op_p99_ms(affected.iter().map(|o| {
-        o.latency_us()
-            .saturating_sub(saving.get(&o.op_id()).copied().unwrap_or(0))
-    }));
+    let before = op_quantile_ms(
+        affected.iter().map(|o| (o.latency_us(), weight(o.op_id()))),
+        0.99,
+    );
+    let after = op_quantile_ms(
+        affected.iter().map(|o| {
+            (
+                o.latency_us()
+                    .saturating_sub(saving.get(&o.op_id()).copied().unwrap_or(0)),
+                weight(o.op_id()),
+            )
+        }),
+        0.99,
+    );
+    let ops_w: f64 = affected.iter().map(|o| weight(o.op_id())).sum();
     let d_ms = deadline_us.map_or(0, |d| d / 1000);
     let api_label = api.label();
     Some(TailCutReplay {
@@ -181,7 +202,7 @@ pub(crate) fn tail_cut(
             predicted: after,
             predicted_lo: after,
             predicted_hi: before.max(after),
-            requests_per_1k_ops_delta: cut as f64 * 1000.0 / affected.len() as f64,
+            requests_per_1k_ops_delta: cut * 1000.0 / ops_w.max(1.0),
             replayed_ops_count: affected.len() as u64,
             note: format!(
                 "estimate: replayed {} operations through TailCutLayer's rule (p{} of recent {api_label} latencies × {}, at least {} ms); a cut request is re-issued after the retry backoff and takes a time drawn from the requests that finished in time",
@@ -192,7 +213,7 @@ pub(crate) fn tail_cut(
             ),
         },
         deadline_us,
-        cut_count: cut,
+        cut_count: cut.round() as u64,
     })
 }
 
@@ -238,66 +259,97 @@ pub(crate) fn sized_cache(run: &Run) -> Result<crate::operator::Cache, String> {
     crate::operator::Cache::sized_for(set, largest)
 }
 
-/// Replay the read operations' keys through an LRU cache of `capacity_bytes` (object size =
-/// the bytes each read returned); a hit costs no backend request.
+/// Replay the window's read operations through an LRU cache of `capacity_bytes`, keyed by
+/// object and range; a hit costs no backend request. A read of the whole object hits once the
+/// object is cached whole. The rows carry no offsets, so a range read hits with the share of
+/// its object the reads before it cached (each caches the chunks it touched,
+/// [`crate::operator::build::cache_fetch_bytes`]): 11.1 keyed hits by object, and a range at
+/// another offset of a large object counted as one. Sampled rows count for the operations
+/// they stand for.
 pub(crate) fn cache(run: &Run, capacity_bytes: u64) -> Option<Prediction> {
     let mut reads: Vec<&OpRow> = run
         .ops
         .iter()
-        .filter(|o| o.ok() && o.verb().starts_with("read") && o.bytes() > 0)
+        .filter(|o| o.t_us() >= 0 && o.ok() && o.verb().starts_with("read") && o.bytes() > 0)
         .collect();
     if reads.len() < 50 {
         return None;
     }
     reads.sort_by_key(|o| o.t_us());
+    let w = run.op_weights();
+    let weight = |id: u64| w.get(&id).copied().unwrap_or(1.0);
+    // Each object's size: the dataset's, or its largest read when that is larger.
+    let obj_bytes = run.report.workload.dataset.object_size_bytes;
+    let mut size: HashMap<&str, u64> = HashMap::new();
+    for o in &reads {
+        let e = size.entry(o.key()).or_insert(obj_bytes);
+        *e = (*e).max(o.bytes());
+    }
+    // A fixed seed: the same trace always gives the same estimate.
+    let mut rng = Rng::new(0xcac4_e5ed);
+    const SCALE: usize = 1 << 20;
     let mut lru: VecDeque<(&str, u64)> = VecDeque::new();
-    let mut present: HashSet<&str> = HashSet::new();
+    let mut cached: HashMap<&str, u64> = HashMap::new();
     let mut used = 0u64;
-    let (mut hits, mut saved_reqs) = (0u64, 0u64);
+    let (mut hits, mut saved_reqs, mut all) = (0.0f64, 0.0f64, 0.0f64);
+    let mut lat_before = Vec::with_capacity(reads.len());
     let mut lat_after = Vec::with_capacity(reads.len());
     for o in &reads {
         let key = o.key();
-        if present.contains(key) {
-            hits += 1;
-            saved_reqs += o.requests() as u64;
-            if let Some(i) = lru.iter().position(|(k, _)| *k == key) {
-                let e = lru.remove(i).expect("present");
-                lru.push_back(e);
-            }
-            lat_after.push(o.breakdown().client_us + o.breakdown().cache_us);
+        let wt = weight(o.op_id());
+        all += wt;
+        lat_before.push((o.latency_us(), wt));
+        let sz = size[key];
+        let have = cached.get(key).copied().unwrap_or(0);
+        let hit = if o.bytes() >= sz {
+            have >= sz
+        } else {
+            have > 0 && (rng.index(SCALE) as f64) < have as f64 / sz as f64 * SCALE as f64
+        };
+        if let Some(i) = lru.iter().position(|(k, _)| *k == key) {
+            let e = lru.remove(i).expect("present");
+            used -= e.1;
+        }
+        if hit {
+            hits += wt;
+            saved_reqs += o.requests() as f64 * wt;
+            lru.push_back((key, have));
+            used += have;
+            lat_after.push((o.breakdown().client_us + o.breakdown().cache_us, wt));
             continue;
         }
-        lat_after.push(o.latency_us());
-        if o.bytes() > capacity_bytes {
+        lat_after.push((o.latency_us(), wt));
+        let want = sz.min(have + crate::operator::build::cache_fetch_bytes(sz, o.bytes()));
+        if want > capacity_bytes {
+            cached.remove(key);
             continue;
         }
-        while used + o.bytes() > capacity_bytes {
+        while used + want > capacity_bytes {
             let Some((k, b)) = lru.pop_front() else { break };
-            present.remove(k);
+            cached.remove(k);
             used -= b;
         }
-        lru.push_back((key, o.bytes()));
-        present.insert(key);
-        used += o.bytes();
+        lru.push_back((key, want));
+        cached.insert(key, want);
+        used += want;
     }
-    if hits == 0 {
+    if hits <= 0.0 {
         return None;
     }
-    let mut before: Vec<u64> = reads.iter().map(|o| o.latency_us()).collect();
     Some(Prediction {
         kind: "cache".into(),
         setting: format!("read cache of {}", crate::util::ByteSize(capacity_bytes)),
         metric: "p50_ms of read operations".into(),
-        current: quantile_us_ms(&mut before, 0.5),
-        predicted: quantile_us_ms(&mut lat_after, 0.5),
+        current: weighted_quantile_us_ms(&mut lat_before, 0.5),
+        predicted: weighted_quantile_us_ms(&mut lat_after, 0.5),
         predicted_lo: 0.0,
         predicted_hi: 0.0,
-        requests_per_1k_ops_delta: -(saved_reqs as f64) * 1000.0 / reads.len() as f64,
+        requests_per_1k_ops_delta: -saved_reqs * 1000.0 / all.max(1.0),
         replayed_ops_count: reads.len() as u64,
         note: format!(
-            "estimate: replayed {} reads through an LRU; {:.0}% would hit (the bytes each read returned; CacheLayer caches the 1 MiB chunks a read touches)",
+            "estimate: replayed {} reads through an LRU; {:.0}% would hit (by object and range; CacheLayer caches the 1 MiB chunks a read touches)",
             reads.len(),
-            hits as f64 * 100.0 / reads.len() as f64
+            hits * 100.0 / all.max(1.0)
         ),
     }
     .bounded())
@@ -308,6 +360,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::analysis::outliers::test_req;
     use std::borrow::Cow;
+    use std::collections::HashSet;
 
     pub(crate) fn op(op_id: u64, t_us: i64, latency_us: u64) -> OpRow {
         OpRow {
@@ -391,6 +444,77 @@ pub(crate) mod tests {
         let t = tail_cut(&run, crate::trace::Api::GetObject, &setup).unwrap();
         assert!(t.deadline_us.unwrap() > 840_000, "{t:?}");
         assert!(t.cut_count < 10, "{t:?}");
+    }
+
+    /// 11.2: the warm-up's rows are not the window's: neither replay reads them.
+    #[test]
+    fn the_replays_leave_out_the_warm_up() {
+        let mut run = straggler_run();
+        for o in &mut run.ops {
+            o.t_us -= 10_000_000;
+        }
+        for q in &mut run.reqs {
+            q.t_us -= 10_000_000;
+        }
+        let setup = TailCutSetup::of(&run.report).unwrap();
+        assert_eq!(tail_cut(&run, crate::trace::Api::GetObject, &setup), None);
+        assert_eq!(cache(&run, 1 << 20), None);
+    }
+
+    /// 11.2: the p99 a tail cut is replayed against counts each sampled row for the
+    /// operations it stands for, as the finding's own p99 does.
+    #[test]
+    fn the_tail_cut_replay_weighs_sampled_rows() {
+        let mut run = straggler_run();
+        // Five stragglers in 1 000 operations: the p99 is a fast operation's.
+        let slow = |id: u64| (id - 1) % 200 == 7;
+        for o in &mut run.ops {
+            if !slow(o.op_id) {
+                o.latency_us = o.latency_us.min(20_000);
+            }
+        }
+        for q in &mut run.reqs {
+            if !slow(q.op_id) {
+                q.total_us = q.total_us.min(20_000);
+                q.ttfb_us = q.total_us - 10;
+            }
+        }
+        // A sample that kept every straggler and one fast operation in ten.
+        run.ops.retain(|o| slow(o.op_id) || o.op_id % 10 == 0);
+        for o in &mut run.ops {
+            if !slow(o.op_id) {
+                o.weight = 10.0;
+            }
+        }
+        let ids: HashSet<u64> = run.ops.iter().map(|o| o.op_id).collect();
+        run.reqs.retain(|q| ids.contains(&q.op_id));
+        let setup = TailCutSetup::of(&run.report).unwrap();
+        let t = tail_cut(&run, crate::trace::Api::GetObject, &setup).unwrap();
+        assert!(t.prediction.current < 50.0, "{t:?}");
+    }
+
+    /// 11.2: a range read of a large object hits only what the reads before it cached of
+    /// that object, not the whole object (the rows carry no offsets: the replay hits a range
+    /// with the share of its object already cached).
+    #[test]
+    fn ranged_reads_at_other_offsets_are_not_hits() {
+        let mut run = straggler_run();
+        run.report.workload.dataset.object_size_bytes = 1 << 30;
+        for o in &mut run.ops {
+            o.bytes = 64 << 10;
+        }
+        // Ten objects of 1 GiB, 1 000 reads of 64 KiB: each caches the 2 MiB it touched, so
+        // after 100 reads an object is a fifth cached (11.2: 990 of 1 000 were hits).
+        let c = cache(&run, 1 << 30);
+        assert!(
+            c.as_ref()
+                .is_none_or(|c| c.requests_per_1k_ops_delta > -150.0),
+            "{c:?}"
+        );
+        // The whole object read again and again hits.
+        run.report.workload.dataset.object_size_bytes = 64 << 10;
+        let c = cache(&run, 1 << 30).unwrap();
+        assert!(c.requests_per_1k_ops_delta < -900.0, "{c:?}");
     }
 
     #[test]

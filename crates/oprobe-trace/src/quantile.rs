@@ -41,7 +41,11 @@ pub fn rank(n: u64, q: f64) -> u64 {
 /// The index of the first of `counts` whose cumulative count reaches quantile `q`; `None`
 /// without counts.
 pub fn bucket<'a>(counts: impl IntoIterator<Item = &'a u64> + Clone, q: f64) -> Option<usize> {
-    let total: u64 = counts.clone().into_iter().sum();
+    // Saturating: counts read from a file can add up past `u64::MAX`.
+    let total = counts
+        .clone()
+        .into_iter()
+        .fold(0u64, |t, c| t.saturating_add(*c));
     if total == 0 {
         return None;
     }
@@ -49,7 +53,7 @@ pub fn bucket<'a>(counts: impl IntoIterator<Item = &'a u64> + Clone, q: f64) -> 
     let mut acc = 0u64;
     let mut last = 0;
     for (i, c) in counts.into_iter().enumerate() {
-        acc += c;
+        acc = acc.saturating_add(*c);
         last = i;
         if *c > 0 && acc >= r {
             return Some(i);
@@ -61,14 +65,14 @@ pub fn bucket<'a>(counts: impl IntoIterator<Item = &'a u64> + Clone, q: f64) -> 
 /// The value at quantile `q` of a recorder histogram: the highest value equivalent to the
 /// recorded one at the nearest rank (hdrhistogram's resolution), never above the largest
 /// recorded. 0 when empty.
-pub fn of_histogram(h: &Histogram<u64>, q: f64) -> u64 {
+pub fn of_histogram<T: hdrhistogram::Counter>(h: &Histogram<T>, q: f64) -> u64 {
     if h.is_empty() {
         return 0;
     }
     let r = rank(h.len(), q);
     let mut acc = 0u64;
     for v in h.iter_recorded() {
-        acc += v.count_at_value();
+        acc = acc.saturating_add(v.count_at_value().as_u64());
         if acc >= r {
             return v.value_iterated_to().min(h.max());
         }

@@ -506,7 +506,12 @@ impl LatencyHistogram {
 
     /// The latency (ms) at quantile `q` (0–1): the upper bound of the bin that reaches its
     /// nearest rank, never above the slowest operation. `None` when empty.
+    /// `None` also when the bounds do not match the counts (a trace file with such a histogram
+    /// is refused when it is read).
     pub fn quantile_ms(&self, q: f64) -> Option<f64> {
+        if self.lower_ms.len() != self.counts.len() || self.upper_ms.len() != self.counts.len() {
+            return None;
+        }
         let i = crate::quantile::bucket(&self.counts, q)?;
         Some(self.upper_ms[i].min(self.max_ms).max(self.lower_ms[i]))
     }

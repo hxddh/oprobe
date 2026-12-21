@@ -27,7 +27,7 @@
       "type": "object"
     }
   },
-  "$id": "https://raw.githubusercontent.com/hxddh/oprobe/v11.1.0/schemas/lab.json",
+  "$id": "https://raw.githubusercontent.com/hxddh/oprobe/v11.2.0/schemas/lab.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "The startup document of `oprobe lab -o json`: endpoint, scenario and active faults",
   "properties": {

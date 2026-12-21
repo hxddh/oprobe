@@ -518,17 +518,7 @@ pub fn build_run(i: ReportInput<'_>) -> Run {
         &trace.reqs,
         &trace.ops,
         crate::analysis::capacity::Window::measured(snapshot.elapsed_s),
-        &crate::analysis::capacity::FitInputs {
-            client_cpu_busy_ratio: Some(
-                snapshot.client.cpu_ratio / snapshot.client.cpu_cores.max(1) as f64,
-            ),
-            client_saturated: self_stats.client_saturated,
-            sched_lag_p99_us: snapshot
-                .self_obs
-                .as_ref()
-                .and_then(|o| o.sched_lag_p99_ms)
-                .map(|ms| ms * 1e3),
-        },
+        &crate::analysis::capacity::FitInputs::of(&self_stats),
     );
     let partial = interrupted.then_some(PartialInfo {
         reason: PartialReason::Interrupted,

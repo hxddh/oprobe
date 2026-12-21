@@ -4,6 +4,121 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## v11.2.0 — 2026-12-21
+
+The review is `docs/design/v11.1-review.md`; every item in it is fixed here, each with a test.
+11.2 is additive: no format, schema or CLI removals. Run files, proves and traces of 11.1 open
+unchanged. oprobe-trace 1.1.1 (no API change).
+
+### Added
+
+- `compare` JSON (`CompareRow`): `failed_ops_per_s`, `retries_per_s` and
+  `throttled_responses_per_s`, so runs of different lengths compare rates; the app's Compare
+  reads them from core instead of computing its own.
+
+### Changed
+
+- The fit, the findings and the diagnosis read one client CPU: the probe's, over the
+  measurement window and the cores in use.
+- `RunSet.error` (`run -o json`) also carries a failed `--prove`'s error.
+- Stored runs keep the `client_saturated` they were built with; run the target again for the
+  11.1 rule.
+- `docs/privacy.md` says a key's hash is unsalted: a guessed key can be confirmed.
+- Release workflow: a read-only token by default; only `publish` writes; checkouts that push
+  nothing keep no credentials; the crates.io token is scoped to the publish step.
+- CI runs the app's headless suite on Windows for pull requests.
+
+### Fixed
+
+**Analysis**
+
+- **A scheduling lag alone no longer makes the capacity fit client-bound** (A1). 11.1's
+  lag-only saturation still selected `ClientBound` in the fit, hiding the queueing and
+  bandwidth findings it was meant to sit under; the 11.1 tests fitted with default inputs and
+  missed it.
+- `client_bound` is High only for a lag well past the run's own limit, not a fixed 20 ms.
+- `metadata_cost` names `list.limit` only when it is below the service's own page (1000, or
+  Azure's 5000).
+- A large upload is judged by its send and first-byte wait together: a slow single PUT is
+  found, and one that moved at the others' rate is not hung.
+- `tail_stragglers` and the tail-cut and cache replays leave out the warm-up and weigh sampled
+  rows; a range read at another offset of a large object is no longer a cache hit.
+- The queue wait, the TTFB growth and the queueing chart read the levels the fit reads.
+
+**Prove and run**
+
+- **The prove's shared dataset is deleted with the credentials the trials used**, not the
+  stored spec's `<redacted>` ones (E1): with a key in `config.toml` or `--set`, 11.1 got a 403
+  and left the dataset billed.
+- Trials after the first are no longer charged the shared dataset's upload against
+  `--max-requests`.
+- A verification read the budget cannot afford leaves the write unverified instead of marking
+  a whole run partial (exit 4).
+- A request after the duration budget is refused; the up-front duration check covers every
+  operator, and a later operator keeps its layer's warm-up.
+- A prove trial's warm-up never writes the window's keys, so a dropped warm-up PUT can no
+  longer make a write read as corrupted.
+- An inconclusive prove never suggests a `--trial` longer than the window allows.
+- `run -o json --prove` keeps the runs' document when the proof fails.
+
+**Operator, store and CLI**
+
+- **TOML parse errors no longer print the offending line** (S1): a secret (unquoted, or a
+  number) never reaches stderr or `-o json`.
+- The TOML diff names a secret option in a comment instead of writing `<redacted>` as its value.
+- `--set options.KEY=none` (or `unset`) removes the option, as documented.
+- Every saved run reserves its id: two processes that mint one id no longer write one run file,
+  and no run file or prove is replaced.
+- `show --list` sweeps run files and temporaries left by crashed runs, a day on.
+- An empty run reference names no run (`show --rm ""` deleted the only one); labels such as
+  `last-good` resolve.
+- Deleting a run no longer unlinks a held case lock, and saves to `config.toml` are locked.
+- A damaged report `.json` is `usage.invalid_argument` with the damaged-file hint.
+- `OPROBE_OUTPUT=JSON` and `--color NEVER` are accepted; the bare app honours
+  `[defaults] color`.
+
+**Report and app**
+
+- The timeline's last interval keeps its own events whole when the drain is folded in (R1): no
+  more fake cliff (98 requests in 0.98 s showed 36 req/s), and a lone failure no longer rounds
+  to 0.
+- Opening a `.prove.json` in the app no longer freezes it: the file is read once off the UI
+  thread, and the A/B tails read only each trial's report (U1).
+- The app's Setup shows the run's start in local time, and the 12-hour marker follows the
+  language (`上午`/`下午`).
+- CLI tables, wrapping and the forest chart measure terminal columns: CJK keys and emoji align.
+- Rounding picks the unit after rounding (`1.00k`, `1.00 s`), and no share below 100 % prints
+  as `100%`.
+
+**oprobe-trace 1.1.1**
+
+- **A long-lived writer or hung request no longer costs ~90 MiB** (T1): open intervals keep
+  2-digit histograms (~13 KiB, exact max), at most 64 open; an operation live across
+  `save_and_reset` no longer holds the new window's intervals. A save is sized from estimates,
+  not an extra snapshot and a second serialisation of every row.
+- An upload no longer reads the kernel statistics of every remembered connection; closed ones
+  are forgotten.
+- Proxied dials are attributed as reqwest routes them (`NO_PROXY`, `https://` and `socks5://`
+  proxies), with no blocking lookup in `layer()`; a CONNECT or SOCKS handshake is proxy time,
+  not TCP.
+- A trace whose latency histogram vectors disagree is refused instead of panicking the reader.
+- Hot keys that become hot after the first 8192 are reported, and reads past 2 M keys are still
+  told cold or warm.
+- A save syncs its directory after the rename.
+
+**Lab**
+
+- **The lab bounds every request body** (L1): control and copy bodies are capped at 4 MiB, and
+  a faulted request's body is drained, not kept.
+- **A cancelled upload no longer overwrites an object** (L2): 400 IncompleteBody, nothing
+  stored.
+- A malformed or reversed `Range` is ignored (200, as S3 does), and bandwidth caps no longer
+  drift below their rate.
+- `accept()` errors back off, silent TLS handshakes time out, and per-key rate buckets and open
+  multipart uploads are bounded.
+- The per-key limit takes its token when the global limit throttles, and a reset never takes an
+  error's request.
+
 ## v11.1.0 — 2026-12-16
 
 The plan is `docs/design/v11.1-plan.md`. 11.1 is additive: no format, schema or CLI removals.

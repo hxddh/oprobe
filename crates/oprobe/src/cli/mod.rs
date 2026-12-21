@@ -30,15 +30,10 @@ pub async fn main(mut cli: Cli) -> ExitCode {
     let defaults = ConfigFile::load(&paths.config_file)
         .ok()
         .map(|c| c.defaults);
-    // The flag, else `[defaults] color` (9.3.3 validated it and never applied it).
-    let color =
-        cli.color.unwrap_or_else(
-            || match defaults.as_ref().and_then(|d| d.color.as_deref()) {
-                Some("always") => ColorChoice::Always,
-                Some("never") => ColorChoice::Never,
-                _ => ColorChoice::Auto,
-            },
-        );
+    let color = color_choice(
+        cli.color,
+        defaults.as_ref().and_then(|d| d.color.as_deref()),
+    );
     cli.color = Some(color);
     match color {
         ColorChoice::Always => style::set(true),
@@ -87,6 +82,27 @@ pub async fn main(mut cli: Cli) -> ExitCode {
         }
     };
     ExitCode::from(code)
+}
+
+/// The flag, else `[defaults] color` (9.3.3 validated it and never applied it), else auto.
+fn color_choice(flag: Option<ColorChoice>, setting: Option<&str>) -> ColorChoice {
+    flag.unwrap_or(match setting {
+        Some("always") => ColorChoice::Always,
+        Some("never") => ColorChoice::Never,
+        _ => ColorChoice::Auto,
+    })
+}
+
+/// [`color_choice`] for the bare app, which starts before [`main`] reads the config: the
+/// flag, else the config file's `[defaults] color` (11.1 ignored the setting there).
+pub fn app_color(cli: &Cli) -> ColorChoice {
+    let setting = cli.color.is_none().then(|| {
+        let paths = Paths::resolve(cli.config.as_deref());
+        ConfigFile::load(&paths.config_file)
+            .ok()
+            .and_then(|c| c.defaults.color)
+    });
+    color_choice(cli.color, setting.flatten().as_deref())
 }
 
 /// Set when a measuring command is told to stop (the first signal, or stderr closing).
@@ -351,4 +367,27 @@ fn install_ctrl_c(cancel: crate::engine::Cancel) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 11.1 review: the bare app takes `[defaults] color` from the config file, as the
+    /// commands do; the flag wins.
+    #[test]
+    fn the_app_takes_its_color_from_the_config() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = d.path().join("config.toml");
+        std::fs::write(&cfg, "[defaults]\ncolor = \"never\"\n").unwrap();
+        let cli = |extra: &[&str]| {
+            let mut args = vec!["oprobe", "--config", cfg.to_str().unwrap()];
+            args.extend_from_slice(extra);
+            parse_cli(args.into_iter().map(Into::into).collect()).unwrap()
+        };
+        assert_eq!(app_color(&cli(&[])), ColorChoice::Never);
+        assert_eq!(app_color(&cli(&["--color", "always"])), ColorChoice::Always);
+        // Any case, as `OPROBE_OUTPUT=JSON` is taken.
+        assert_eq!(app_color(&cli(&["--color", "ALWAYS"])), ColorChoice::Always);
+    }
 }

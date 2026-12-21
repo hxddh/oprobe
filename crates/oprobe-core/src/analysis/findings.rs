@@ -526,11 +526,7 @@ fn halves_agree(c: &Ctx, kind: HypothesisKind) -> bool {
     }
     let half = (w * 0.5 * 1e6) as i64;
     let end = (w * 1e6).ceil() as i64;
-    let inputs = capacity::FitInputs {
-        client_cpu_busy_ratio: Some(client_busy_ratio(c.r)),
-        client_saturated: c.r.self_stats.client_saturated,
-        sched_lag_p99_us: c.r.self_stats.sched_lag_p99_ms.map(|ms| ms * 1e3),
-    };
+    let inputs = capacity::FitInputs::of(&c.r.self_stats);
     [(0, half), (half, end)].iter().all(|(a, b)| {
         let hs = capacity::fit(
             &c.run.reqs,
@@ -553,12 +549,9 @@ fn same_finding(a: HypothesisKind, b: HypothesisKind) -> bool {
     a == b || matches!((a, b), (RateLimit, TimeVarying) | (TimeVarying, RateLimit))
 }
 
-/// Client CPU busy share of its cores.
+/// Client CPU busy share of its cores ([`crate::engine::selfobs::cpu_busy_ratio`]).
 pub(crate) fn client_busy_ratio(r: &Report) -> f64 {
-    let p = &r.self_stats.process;
-    r.self_stats
-        .cpu_ratio
-        .unwrap_or(p.cpu_ratio / p.cpu_cores.max(1) as f64)
+    r.self_stats.cpu_busy_ratio()
 }
 
 /// Operations that failed as `rate_limited` in a run where the service throttled nothing.
@@ -1132,7 +1125,12 @@ fn queueing(c: &Ctx) -> Option<Finding> {
     let servers = h.params.servers_count?;
     let service_ms = h.params.service_ms?;
     let window = (0, (c.r.run.window_s * 1e6).ceil() as i64);
-    let q = super::limits::queue_wait(&c.run.reqs, window, servers)?;
+    let q = super::limits::queue_wait(
+        &c.run.reqs,
+        window,
+        servers,
+        c.r.self_stats.sched_lag_p99_ms.map(|ms| ms * 1e3),
+    )?;
     let lag_ms = c.r.self_stats.sched_lag_p99_ms.unwrap_or(0.0);
     if q.busiest_wait_ms <= QUEUE_LAG_FACTOR * lag_ms {
         return None;
@@ -1198,14 +1196,14 @@ fn bandwidth_cap(c: &Ctx) -> Option<(Finding, Direction)> {
     // uploads does nothing for the response bodies that share the cap.
     let moving: f64 = c
         .reqs()
-        .map(|q| if upload { q.send_us() } else { q.body_us() } as f64)
+        .map(|q| if upload { upload_us(q) } else { q.body_us() } as f64)
         .sum();
     let total: f64 = c.reqs().map(|q| q.total_us() as f64).sum::<f64>().max(1.0);
     // What one transfer under the cap takes: the time a saturated client's scheduling lag
     // would have to explain for the cap to be its own doing ([`basis`]).
     let transfers: Vec<f64> = c
         .reqs()
-        .map(|q| if upload { q.send_us() } else { q.body_us() } as f64)
+        .map(|q| if upload { upload_us(q) } else { q.body_us() } as f64)
         .filter(|us| *us > 0.0)
         .collect();
     let typical_transfer_ms = if transfers.is_empty() {
@@ -1293,7 +1291,8 @@ fn waits_for_first_byte(q: &ReqRow) -> bool {
 
 fn tail_stragglers(c: &Ctx) -> Option<Finding> {
     let run = c.run;
-    if run.reqs.len() < 50 {
+    // The window's requests: the warm-up's are not the run's (11.2).
+    if c.reqs().count() < 50 {
         return None;
     }
     // A configured layer is judged on what it let through (9.9 dropped the finding whenever
@@ -1326,7 +1325,7 @@ fn tail_stragglers(c: &Ctx) -> Option<Finding> {
     // queueing has no stragglers to cut (the replay below only counts TTFB-bound requests).
     // Every API with stragglers the tail cut would remove (largest gain first).
     let affected_with = |setup: &simulate::TailCutSetup| {
-        let mut apis: Vec<crate::trace::Api> = run.reqs.iter().map(|q| q.api()).collect();
+        let mut apis: Vec<crate::trace::Api> = c.reqs().map(|q| q.api()).collect();
         apis.sort_by_key(|a| a.label());
         apis.dedup();
         let mut affected: Vec<(
@@ -1342,9 +1341,8 @@ fn tail_stragglers(c: &Ctx) -> Option<Finding> {
             let Some(deadline) = replay.deadline_us else {
                 continue;
             };
-            let over: Vec<&ReqRow> = run
-                .reqs
-                .iter()
+            let over: Vec<&ReqRow> = c
+                .reqs()
                 .filter(|q| q.api() == api && !q.is_error() && q.total_us() > deadline)
                 .collect();
             let ttfb_bound = over.iter().filter(|q| waits_for_first_byte(q)).count();
@@ -1378,9 +1376,8 @@ fn tail_stragglers(c: &Ctx) -> Option<Finding> {
     let per_api: Vec<(&str, usize, f64, f64, f64)> = affected
         .iter()
         .map(|(_, api, over, _)| {
-            let ok: Vec<&ReqRow> = run
-                .reqs
-                .iter()
+            let ok: Vec<&ReqRow> = c
+                .reqs()
                 .filter(|q| q.api() == *api && !q.is_error())
                 .collect();
             let all_w: f64 = ok.iter().map(|q| weight(q.op_id())).sum();
@@ -1422,9 +1419,8 @@ fn tail_stragglers(c: &Ctx) -> Option<Finding> {
     text += &format!("; operation p50 {} · p99 {}", fmt_ms(p50), fmt_ms(p99));
     // What the stragglers cost: the wait beyond a typical request of every request that waits
     // for its first byte past its API's deadline, as a share of all request time.
-    let mut ttfb_all: Vec<(u64, f64)> = run
-        .reqs
-        .iter()
+    let mut ttfb_all: Vec<(u64, f64)> = c
+        .reqs()
         .filter(|q| !q.is_error())
         .map(|q| (q.ttfb_us(), weight(q.op_id())))
         .collect();
@@ -1435,12 +1431,7 @@ fn tail_stragglers(c: &Ctx) -> Option<Finding> {
         .filter(|q| waits_for_first_byte(q))
         .map(|q| (q.total_us() as f64 - typ_all_us).max(0.0))
         .sum();
-    let total: f64 = run
-        .reqs
-        .iter()
-        .map(|q| q.total_us() as f64)
-        .sum::<f64>()
-        .max(1.0);
+    let total: f64 = c.reqs().map(|q| q.total_us() as f64).sum::<f64>().max(1.0);
     Some(Finding {
         code: "tail_stragglers".into(),
         severity: Severity::Warning,
@@ -1508,6 +1499,19 @@ const HUNG_FACTOR: f64 = 20.0;
 /// [`hung_requests`] reads a long send against the rate of such sends.
 const LARGE_SEND_BYTES: u64 = 1 << 20;
 
+/// The time a request took to upload its body (µs). A send ends once the socket buffers take
+/// the body, and the server reads the rest while the client waits for the first byte: for a
+/// body of [`LARGE_SEND_BYTES`] or more, the upload is the send and that wait together, as
+/// the limit fit reads it (`limits::Obs::upload`; 11.2: `lab://uplink` sent 34–51 ms of a
+/// 250 ms part).
+fn upload_us(q: &ReqRow) -> u64 {
+    if q.bytes_up() >= LARGE_SEND_BYTES {
+        q.send_us() + q.ttfb_us()
+    } else {
+        q.send_us()
+    }
+}
+
 /// `capped`: the bodies in that direction share a bandwidth cap (`bandwidth_cap`), so a
 /// request that spends its time moving its body that way — sending it on a capped uplink,
 /// receiving it on a capped downlink — is slow like every other stream, not hung: a timeout
@@ -1544,10 +1548,10 @@ fn hung_requests(c: &Ctx, capped: Option<Direction>) -> Option<Finding> {
     // were called hung, and prove would have tried an I/O timeout of 200 ms on them. Their
     // rate is read against the large uploads' (a small body's rate is the socket buffer's),
     // the slow ones included: uploads that all move alike are slow, not stuck.
-    let send_rate = |q: &ReqRow| q.bytes_up() as f64 / (q.send_us().max(1) as f64 / 1e6);
+    let send_rate = |q: &ReqRow| q.bytes_up() as f64 / (upload_us(q).max(1) as f64 / 1e6);
     let send_rates: Vec<f64> = c
         .reqs()
-        .filter(|q| q.send_us() > 0 && q.bytes_up() >= LARGE_SEND_BYTES)
+        .filter(|q| upload_us(q) > 0 && q.bytes_up() >= LARGE_SEND_BYTES)
         .map(send_rate)
         .collect();
     let typical_send = (!send_rates.is_empty()).then(|| super::stats::median(&send_rates));
@@ -1562,7 +1566,9 @@ fn hung_requests(c: &Ctx, capped: Option<Direction>) -> Option<Finding> {
                 && match Stage::dominant(q) {
                     Stage::Send => capped != Some(Direction::Upload) && stuck_send(q),
                     Stage::Body => capped != Some(Direction::Download) && stuck_body(q),
-                    Stage::Ttfb => waits_for_first_byte(q),
+                    // A large body's upload runs on into the wait for the first byte: it is
+                    // hung only when it also moved far slower than the others (11.2).
+                    Stage::Ttfb => waits_for_first_byte(q) && stuck_send(q),
                     Stage::Stall => true,
                     Stage::Queue | Stage::Connect => false,
                 }
@@ -1719,7 +1725,9 @@ fn small_ranges(c: &Ctx, have_cap: bool) -> Option<Finding> {
         });
     }
     // Several ranges per operation fetched one after another, each waiting for its first
-    // byte: fetch them concurrently.
+    // byte: fetch them concurrently. (Ranges of 64–256 KiB without `read.gap` go here when
+    // fetched one at a time and to coalescing above when concurrent: 11.1's third branch for
+    // them could never run.)
     if reads.len() >= 50 && per_op >= 3.0 && ttfb / total >= 0.5 && concurrent <= 1 {
         return Some(Finding {
             code: "small_ranges".into(),
@@ -1743,35 +1751,6 @@ fn small_ranges(c: &Ctx, have_cap: bool) -> Option<Finding> {
                 ..Default::default()
             },
             remedy: remedy("small_ranges", Some("sequential")),
-        });
-    }
-    // Many small ranges per operation, waiting for the first byte: coalesce.
-    if reads.len() >= 50
-        && per_op >= 3.0
-        && mean < 256.0 * 1024.0
-        && ttfb / total >= 0.5
-        && !gap_set
-    {
-        return Some(Finding {
-            code: "small_ranges".into(),
-            severity: Severity::Warning,
-            confidence: Confidence::Medium,
-            cause: "Each read is many small range requests, each paying a full round trip.".into(),
-            evidence: Evidence {
-                text: format!(
-                    "{per_op:.1} range requests per read operation, {} on average; {:.0}% of their time waits for the first byte",
-                    crate::util::fmt_bytes(mean as u64),
-                    ttfb * 100.0 / total
-                ),
-                values: values(&[
-                    ("requests_per_op_mean", per_op),
-                    ("mean_request_bytes", mean),
-                    ("ttfb_ratio", ttfb / total),
-                    ("mean_ttfb_ms", ttfb / reads.len() as f64 / 1000.0),
-                ]),
-                ..Default::default()
-            },
-            remedy: remedy("small_ranges", Some("gap")),
         });
     }
     // Large reads streamed through one request each: split them.
@@ -1840,7 +1819,7 @@ fn single_put(c: &Ctx) -> Option<Finding> {
     if puts.len() < 5 {
         return None;
     }
-    let up: f64 = puts.iter().map(|q| q.send_us() as f64).sum();
+    let up: f64 = puts.iter().map(|q| upload_us(q) as f64).sum();
     let total: f64 = puts
         .iter()
         .map(|q| q.total_us() as f64)
@@ -1911,7 +1890,7 @@ fn slow_multipart(c: &Ctx) -> Option<Finding> {
     if per_op < 2.0 {
         return None;
     }
-    let up: f64 = parts.iter().map(|q| q.send_us() as f64).sum();
+    let up: f64 = parts.iter().map(|q| upload_us(q) as f64).sum();
     let total: f64 = parts
         .iter()
         .map(|q| q.total_us() as f64)
@@ -1961,8 +1940,23 @@ fn ops_with<'a>(c: &Ctx<'a>, api: crate::trace::Api) -> HashMap<u64, Vec<&'a Req
     m
 }
 
+/// The keys a service returns in one list page when the client sets no limit: Azure's 5 000,
+/// and the 1 000 of S3 and the services that follow it (GCS, OSS, COS, OBS) elsewhere.
+fn service_list_page_count(scheme: &str) -> usize {
+    match scheme {
+        "azblob" | "azdls" => 5000,
+        _ => 1000,
+    }
+}
+
 fn list_pages(c: &Ctx) -> Option<Finding> {
-    let limit = c.spec().list.limit?;
+    // At or above the service's own page, `list.limit` costs no request (11.2: 1 000 over
+    // 5 000 keys fired, and its prove could only be inconclusive).
+    let limit = c
+        .spec()
+        .list
+        .limit
+        .filter(|l| *l < service_list_page_count(&c.r.target.scheme))?;
     let pages = ops_with(c, crate::trace::Api::ListObjects);
     let lists: Vec<&crate::model::OpRow> = c
         .run
@@ -2241,6 +2235,10 @@ fn cpu_bound(r: &Report) -> bool {
     client_busy(r) && !lag_bound(r)
 }
 
+/// How many times its limit ([`crate::engine::selfobs::lag_limit_ms`]) a scheduling lag must
+/// be for `client_bound` to be High: at the 5 ms floor, the 20 ms it always was.
+const LAG_HIGH_FACTOR: f64 = 4.0;
+
 /// `client_bound`: the client's CPU or its scheduler set the pace (A9, T7), or an open-loop
 /// schedule fell behind its workers.
 ///
@@ -2331,7 +2329,9 @@ fn client_bound(c: &Ctx, growth: Option<&TtfbGrowth>) -> Option<Finding> {
     Some(Finding {
         code: "client_bound".into(),
         severity: Severity::Warning,
-        confidence: if cpu >= 0.95 || lag > 20.0 {
+        // A lag well past what the run's requests allow (11.2: a fixed 20 ms was High beside
+        // requests of half a second, below the limit itself).
+        confidence: if cpu >= 0.95 || lag > LAG_HIGH_FACTOR * lag_limit {
             Confidence::High
         } else {
             Confidence::Medium
@@ -2471,7 +2471,13 @@ pub(crate) fn derive(run: &Run) -> Vec<Finding> {
     } else {
         let window = (0, (r.run.window_s * 1e6).ceil() as i64);
         let growth = (backlog(r).is_some() && !client_busy(r))
-            .then(|| super::limits::ttfb_growth(&run.reqs, window))
+            .then(|| {
+                super::limits::ttfb_growth(
+                    &run.reqs,
+                    window,
+                    r.self_stats.sched_lag_p99_ms.map(|ms| ms * 1e3),
+                )
+            })
             .flatten();
         client_bound(&c, growth.as_ref())
     };
@@ -2994,12 +3000,16 @@ pub(crate) mod tests {
             ("Requests saved per 1\u{202f}000 reads".to_owned(), n)
         );
         assert_eq!(rr.remedy.path.as_deref(), Some("layers.cache"));
-        // The same small reads of 5 GiB objects: `CacheLayer` caches the chunks they touch,
+        // The same small reads of 4 MiB objects: `CacheLayer` caches the chunks they touch,
         // so the cache is still the remedy (9.x's whole-object `FoyerLayer` did not fit).
-        run.report.workload.dataset.object_size_bytes = 5 << 30;
+        run.report.workload.dataset.object_size_bytes = 4 << 20;
         let f = derive(&run);
         let rr = f.iter().find(|x| x.code == "repeated_reads").unwrap();
         assert_eq!(rr.remedy.path.as_deref(), Some("layers.cache"));
+        // Of 5 GiB objects, a read at another offset touches another chunk: it is no repeat
+        // (11.2: hits were keyed by object, and every read after the first was one).
+        run.report.workload.dataset.object_size_bytes = 5 << 30;
+        assert!(!derive(&run).iter().any(|x| x.code == "repeated_reads"));
         assert!(crate::analysis::simulate::sized_cache(&run).is_ok());
         // Each read the whole 5 GiB object: no in-memory cache holds one, the replay saves
         // nothing, and there is no finding (nor a cache `prove` would size, 9.2).
@@ -3786,7 +3796,10 @@ pub(crate) mod tests {
         let transfer_ms = cap.evidence.values["typical_transfer_ms"];
         assert!(transfer_ms > TYPICAL_LAG_FACTOR * 5.06, "{transfer_ms}");
         run.report.self_stats.client_saturated = true;
+        run.report.self_stats.cpu_ratio = Some(0.07);
         run.report.self_stats.sched_lag_p99_ms = Some(5.06);
+        // Fitted as the report builder fits it (A1, 11.2).
+        refit(&mut run);
         let f = derive(&run);
         // A lag with the CPU idle is a caveat under it (U4, 11.1).
         assert_eq!(codes(&f), ["bandwidth_cap", "client_bound"], "{f:#?}");
@@ -3865,7 +3878,9 @@ pub(crate) mod tests {
         let upload_ms = excess_latency_ms(&f).expect("a part's time");
         assert!((upload_ms - 250.0).abs() < 1.0, "{upload_ms}");
         run.report.self_stats.client_saturated = true;
+        run.report.self_stats.cpu_ratio = Some(0.15);
         run.report.self_stats.sched_lag_p99_ms = Some(5.35);
+        refit(&mut run);
         let f = derive(&run);
         // A lag with the CPU idle is a caveat under it (U4, 11.1).
         assert_eq!(codes(&f), ["slow_multipart", "client_bound"], "{f:#?}");
@@ -3990,14 +4005,15 @@ pub(crate) mod tests {
             .max()
             .unwrap();
         run.report.run.window_s = last as f64 / 1e6;
-        run.report.capacity = capacity::estimate_with(
-            &reqs,
-            &ops,
-            capacity::Window::measured(run.report.run.window_s),
-            &capacity::FitInputs::default(),
-        );
         (run.reqs, run.ops) = (reqs, ops);
+        refit(&mut run);
         run
+    }
+
+    /// The limit models fitted again, with the client the report now describes (its CPU, its
+    /// scheduler lag), as the report builder fits them (A1, 11.2).
+    fn refit(run: &mut Run) {
+        run.report.capacity = capacity::estimate_of(run);
     }
 
     /// A saturated uplink: uploads that share 8 MiB/s take seconds beside each other, among
@@ -4344,15 +4360,129 @@ pub(crate) mod tests {
         assert_eq!(f[0].remedy.next, None);
     }
 
+    /// 11.2: the fit, the findings and the diagnosis read one client CPU: the probe's, over
+    /// the window and the cores in use (11.1 fitted the process's over the run and the
+    /// machine's cores, so a client busy on its 2 workers of 16 cores was bound for the
+    /// findings and not for the fit).
+    #[test]
+    fn the_fit_and_the_findings_read_one_client_cpu() {
+        let (reqs, ops) = crate::analysis::limits::tests::queueing_bursts(|b| 2 + b % 14);
+        let mut run = base();
+        run.report.self_stats.cpu_ratio = Some(0.95);
+        run.report.self_stats.process.cpu_ratio = 1.9;
+        run.report.self_stats.process.cpu_cores = 16;
+        let run = with_capacity(run, reqs, ops);
+        assert_eq!(
+            run.report.capacity.selected().map(|h| h.kind),
+            Some(HypothesisKind::ClientBound)
+        );
+        assert_eq!(client_busy_ratio(&run.report), 0.95);
+        assert_eq!(derive(&run)[0].code, "client_bound");
+    }
+
+    /// 11.2: `client_bound`'s confidence reads the lag against the run's own limit: 25 ms
+    /// is High beside requests of 10 ms, not beside requests of half a second.
+    #[test]
+    fn client_bound_confidence_reads_the_lag_against_the_requests() {
+        let mut run = quiet();
+        for q in &mut run.reqs {
+            (q.total_us, q.ttfb_us) = (q.total_us * 50, q.ttfb_us * 50);
+        }
+        run.report.self_stats.cpu_ratio = Some(0.9);
+        run.report.self_stats.client_saturated = true;
+        run.report.self_stats.sched_lag_p99_ms = Some(25.0);
+        let c = |run: &Run| {
+            derive(run)
+                .into_iter()
+                .find(|x| x.code == "client_bound")
+                .expect("client_bound")
+        };
+        let f = c(&run);
+        assert_eq!(f.evidence.values["sched_lag_limit_ms"], 50.0, "{f:#?}");
+        assert_eq!(f.confidence, Confidence::Medium);
+        run.report.self_stats.sched_lag_p99_ms = Some(250.0);
+        assert_eq!(c(&run).confidence, Confidence::High);
+        let mut run = quiet();
+        run.report.self_stats.cpu_ratio = Some(0.9);
+        run.report.self_stats.client_saturated = true;
+        run.report.self_stats.sched_lag_p99_ms = Some(25.0);
+        assert_eq!(c(&run).confidence, Confidence::High);
+    }
+
+    /// 11.2: listings that walk several pages are a finding only when `list.limit` is below
+    /// the service's own page: 5 000 keys at its 1 000 a page take 5 requests whatever the
+    /// client sets, and the prove (`limit = none`) could only come back inconclusive.
+    #[test]
+    fn list_pages_are_a_finding_only_below_the_services_page() {
+        let mut run = quiet();
+        for i in 0..10u64 {
+            let t = i as i64 * 100_000;
+            let mut o = crate::analysis::simulate::tests::op(5000 + i, t, 50_000);
+            o.verb = std::borrow::Cow::Borrowed("list");
+            o.requests = 5;
+            run.ops.push(o);
+            for p in 0..5i64 {
+                let mut q = crate::analysis::outliers::test_req(t + p * 10_000, 10_000);
+                q.op_id = 5000 + i;
+                q.api = crate::trace::Api::ListObjects;
+                run.reqs.push(q);
+            }
+        }
+        run.report.target.scheme = "s3".into();
+        let pages = |run: &Run, limit: usize| {
+            let mut run = run.clone();
+            run.report.spec.profile.operator.list.limit = Some(limit);
+            derive(&run).into_iter().any(|f| {
+                f.code == "metadata_cost" && f.remedy.path.as_deref() == Some("list.limit")
+            })
+        };
+        assert!(pages(&run, 100));
+        assert!(!pages(&run, 1000));
+        run.report.target.scheme = "azblob".into();
+        assert!(pages(&run, 1000));
+        assert!(!pages(&run, 5000));
+    }
+
+    /// 11.2: stragglers of the warm-up are not the window's: the finding counts and weighs
+    /// the window's requests only.
+    #[test]
+    fn stragglers_of_the_warm_up_do_not_count() {
+        let run = base();
+        let text = |run: &Run| {
+            derive(run)
+                .into_iter()
+                .find(|x| x.code == "tail_stragglers")
+                .expect("stragglers")
+                .evidence
+                .text
+        };
+        let before = text(&run);
+        let mut warm = run.clone();
+        for q in &run.reqs {
+            let mut q = q.clone();
+            (q.t_us, q.op_id) = (q.t_us - 10_000_000, q.op_id + 100_000);
+            warm.reqs.push(q);
+        }
+        for o in &run.ops {
+            let mut o = o.clone();
+            (o.t_us, o.op_id) = (o.t_us - 10_000_000, o.op_id + 100_000);
+            warm.ops.push(o);
+        }
+        assert_eq!(text(&warm), before);
+    }
+
     /// U5 (11.1): a scheduler that lagged with the CPU idle does not switch the queueing form
     /// off; the wait is judged against the lag, as on any run.
     #[test]
     fn a_lagging_scheduler_leaves_a_queue_that_dwarfs_it() {
         let (reqs, ops) = crate::analysis::limits::tests::queueing_bursts(|b| 2 + b % 14);
-        let mut run = with_capacity(base(), reqs, ops);
+        let mut run = base();
         run.report.self_stats.client_saturated = true;
         run.report.self_stats.cpu_ratio = Some(0.08);
         run.report.self_stats.sched_lag_p99_ms = Some(5.04);
+        // Fitted with the client as the report builder sees it (A1, 11.2: a lag alone
+        // selected `ClientBound` in the fit, and only `client_bound` was left).
+        let run = with_capacity(run, reqs, ops);
         let f = derive(&run);
         assert!(f.iter().any(|x| x.code == "throttling"), "{f:#?}");
         assert_ne!(f[0].code, "client_bound", "{f:#?}");
@@ -4387,6 +4517,36 @@ pub(crate) mod tests {
         let q = run.reqs.last_mut().unwrap();
         (q.send_us, q.total_us, q.bytes_up) = (40_000_000, 40_010_000, 1 << 20);
         run.report.self_stats.client_saturated = false;
+        let f = derive(&run);
+        let h = f.iter().find(|x| x.code == "hung_requests").expect("hung");
+        assert_eq!(h.evidence.values["hung_requests_count"], 1.0);
+    }
+
+    /// 11.2: a send ends once the socket buffers take the body, so a large PUT to a slow
+    /// reader shows most of its upload as the wait for the first byte. Its upload is the send
+    /// and that wait together: it is still a slow single PUT, and not hung while it moved at
+    /// the rate of the others.
+    #[test]
+    fn a_large_put_mostly_in_its_first_byte_is_a_slow_write_not_hung() {
+        let mut run = quiet();
+        for i in 0..20u64 {
+            let t = i as i64 * 200_000;
+            let mut q = crate::analysis::outliers::test_req(t, 2_010_000);
+            q.op_id = 2000 + i;
+            q.api = crate::trace::Api::PutObject;
+            q.method = std::borrow::Cow::Borrowed("PUT");
+            (q.send_us, q.ttfb_us, q.bytes_up, q.bytes_down) = (40_000, 1_970_000, 32 << 20, 0);
+            run.reqs.push(q);
+            let mut o = crate::analysis::simulate::tests::op(2000 + i, t, 2_010_000);
+            o.verb = std::borrow::Cow::Borrowed("write");
+            run.ops.push(o);
+        }
+        let f = derive(&run);
+        assert_eq!(codes(&f), ["slow_multipart"], "{f:#?}");
+        assert_eq!(f[0].evidence.values["upload_ms_mean"], 2010.0);
+        // One that waited ten times as long for its first byte after the same send is hung.
+        let q = run.reqs.last_mut().unwrap();
+        (q.ttfb_us, q.total_us) = (60_000_000, 60_040_000);
         let f = derive(&run);
         let h = f.iter().find(|x| x.code == "hung_requests").expect("hung");
         assert_eq!(h.evidence.values["hung_requests_count"], 1.0);

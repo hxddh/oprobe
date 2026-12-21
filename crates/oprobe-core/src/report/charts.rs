@@ -297,8 +297,9 @@ impl Forest {
                 )
             })
             .collect();
-        let wn = names.iter().map(|n| n.chars().count()).max().unwrap_or(0);
-        let wv = numbers.iter().map(|n| n.chars().count()).max().unwrap_or(0);
+        use super::style::{display_width, pad};
+        let wn = names.iter().map(|n| display_width(n)).max().unwrap_or(0);
+        let wv = numbers.iter().map(|n| display_width(n)).max().unwrap_or(0);
         self.rows
             .iter()
             .zip(names.iter().zip(&numbers))
@@ -333,7 +334,9 @@ impl Forest {
                 }
                 bar[e] = '●';
                 format!(
-                    "{name:<wn$}  {num:<wv$}  {}",
+                    "{}  {}  {}",
+                    pad(name, wn),
+                    pad(num, wv),
                     bar.into_iter().collect::<String>().trim_end()
                 )
             })
@@ -376,11 +379,14 @@ impl QueueingView {
     pub fn of(run: &Run) -> Option<Self> {
         let h = hypothesis(&run.report, HypothesisKind::Queueing)?;
         let (service_ms, servers_count) = (h.params.service_ms?, h.params.servers_count?);
-        let levels: Vec<(u64, u64, f64)> =
-            crate::analysis::limits::ttfb_by_level(&run.reqs, window_us(&run.report))
-                .into_iter()
-                .map(|(l, n, ms)| (u64::from(l), n, ms))
-                .collect();
+        let levels: Vec<(u64, u64, f64)> = crate::analysis::limits::ttfb_by_level(
+            &run.reqs,
+            window_us(&run.report),
+            run.report.self_stats.sched_lag_p99_ms.map(|ms| ms * 1e3),
+        )
+        .into_iter()
+        .map(|(l, n, ms)| (u64::from(l), n, ms))
+        .collect();
         (!levels.is_empty()).then_some(Self {
             levels,
             service_ms,

@@ -312,7 +312,10 @@ fn the_release_waits_for_ci_and_fails_without_a_crates_token() {
 
 #[test]
 fn the_release_is_tagged_only_after_it_was_built() {
-    let yml = std::fs::read_to_string(root().join(".github/workflows/release.yml")).unwrap();
+    // A Windows checkout ends its lines with CRLF; the checks below read LF.
+    let yml = std::fs::read_to_string(root().join(".github/workflows/release.yml"))
+        .unwrap()
+        .replace("\r\n", "\n");
     // A job runs from its `  name:` line to the next line indented by exactly two spaces.
     let job = |name: &str| -> String {
         let head = format!("  {name}:");
@@ -357,11 +360,39 @@ fn the_release_is_tagged_only_after_it_was_built() {
     assert!(tag_at > publish.find("attest-build-provenance").unwrap());
     // Without its token the crates.io publish is skipped as a step, never a green no-op.
     let crates = job("crates-io");
-    let publish_step = crates.split("- name: cargo publish").nth(1).unwrap();
+    let (before, publish_step) = crates.split_once("- name: cargo publish").unwrap();
     assert!(
-        publish_step.contains("if: env.CARGO_REGISTRY_TOKEN != ''"),
+        publish_step.contains("if: env.HAS_TOKEN == 'true'"),
         "{publish_step}"
     );
+    // The registry token is the publish step's alone, and only `publish` may write (11.1:
+    // `contents: write` for every job, whose build scripts saw the persisted token).
+    assert!(
+        publish_step.contains("CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}")
+            && !before.contains("CARGO_REGISTRY_TOKEN: ${{"),
+        "{crates}"
+    );
+    let top = yml.split("\njobs:").next().unwrap();
+    assert!(top.contains("permissions:\n  contents: read"), "{top}");
+    for job_name in [
+        "plan",
+        "meta",
+        "ci-gate",
+        "build",
+        "macos-universal",
+        "linux-desktop",
+    ] {
+        assert!(
+            !job(job_name).contains("contents: write"),
+            "the `{job_name}` job may write"
+        );
+    }
+    for job_name in ["meta", "build", "macos-universal", "linux-desktop"] {
+        assert!(
+            job(job_name).contains("persist-credentials: false"),
+            "the `{job_name}` job keeps the checkout's token"
+        );
+    }
 }
 
 /// The `Cargo.toml` line that adds `oprobe-trace` works when pasted: it is not on crates.io,

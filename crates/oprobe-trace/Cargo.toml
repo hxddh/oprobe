@@ -1,6 +1,6 @@
 [package]
 name = "oprobe-trace"
-version = "1.1.0"
+version = "1.1.1"
 edition.workspace = true
 # OpenDAL 0.60's own floor (`opendal-core` declares 1.95), not the workspace's: the workbench needs a
 # newer compiler for its UI toolkit, an embedder of this crate does not.
@@ -33,7 +33,7 @@ opendal-core = { workspace = true }
 # `RetryInterceptor`, for `Handle::retry_notify` (the crate OpenDAL's `RetryLayer` comes from).
 opendal-layer-retry.workspace = true
 await-tree.workspace = true
-hyper-util = { workspace = true, features = ["client-legacy"] }
+hyper-util = { workspace = true, features = ["client-legacy", "client-proxy"] }
 http.workspace = true
 http-body.workspace = true
 httpdate.workspace = true

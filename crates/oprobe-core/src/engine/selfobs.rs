@@ -10,6 +10,12 @@
 //! The recorder adds the measured observer cost per operation. The result is
 //! `report.self` ([`crate::model::SelfStats`]); `client_saturated` flags a run whose
 //! server-side stages cannot be trusted.
+//!
+//! A stored run keeps the `client_saturated` it was built with, also one stored by 11.0 (a
+//! fixed 5 ms lag): the flag is not judged again on load. The report's findings, capacity,
+//! verdict and exit code were derived from it together, and none of them is derived again
+//! when a run is read; a flag judged anew would contradict the findings stored beside it
+//! (a `client_bound` with no saturated client). Run the target again for the 11.1 rule.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -56,6 +62,21 @@ pub(crate) fn saturated(
 ) -> bool {
     lag_p99_ms.is_some_and(|l| l > lag_limit_ms(median_request_ms))
         || cpu_ratio.is_some_and(|c| c >= SATURATED_CPU_RATIO)
+}
+
+/// The client's busy CPU as a share of the cores it can use (1 = all of them busy): the one
+/// definition the capacity fit, the findings and the diagnosis read (11.2; 11.1 fitted the
+/// process's CPU over the whole run against the machine's cores, and judged the findings on
+/// the probe's).
+///
+/// It is the probe's measure (`cpu_ratio`: the process CPU over the measurement window, a
+/// share of the cores in use, which are the runtime's workers bounded by the machine), and
+/// only without a probe the process's CPU over the run as a share of the machine's cores.
+pub(crate) fn cpu_busy_ratio(
+    probe_cpu_ratio: Option<f64>,
+    process: &crate::trace::ClientStats,
+) -> f64 {
+    probe_cpu_ratio.unwrap_or(process.cpu_ratio / process.cpu_cores.max(1) as f64)
 }
 
 /// The median time of the window's successful requests (ms), weighted by what each sampled

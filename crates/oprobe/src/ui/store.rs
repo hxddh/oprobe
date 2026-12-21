@@ -864,50 +864,82 @@ impl Store {
             }
             return;
         }
-        if path.ends_with(".prove.json")
-            || (ext == "json"
-                && std::fs::read(p)
-                    .ok()
-                    .and_then(|b| crate::app::ProveOutput::from_json_slice(&b).ok())
-                    .is_some())
-        {
-            match std::fs::read(p).map_err(anyhow::Error::from).and_then(|b| {
-                crate::app::ProveOutput::from_json_slice(&b).map_err(anyhow::Error::msg)
-            }) {
-                Ok(out) => {
-                    let run_id = out.run_id.clone();
-                    let standalone = data::of_standalone_prove(&out);
-                    let proved =
-                        jobs::Proved::from_output(out.clone()).with_tails(&self.app(), &out);
-                    self.page.set(Page::Operator);
-                    if !run_id.is_empty() && self.app().store().run_path(&run_id).is_file() {
-                        batch(|| {
-                            self.selection.set(vec![run_id.clone()]);
-                            self.cursor.set(Some(run_id.clone()));
-                            self.anchor.set(Some(run_id.clone()));
-                        });
-                        self.load_run_with(&run_id, Some(proved));
-                    } else {
-                        let seq = self.next_load_seq();
-                        let _ = seq;
-                        self.end_loading();
-                        batch(|| {
-                            self.selection.set(Vec::new());
-                            self.compared.set(Vec::new());
-                            self.current.set(Some(Rc::new(standalone)));
-                            self.edits.set(BTreeMap::new());
-                            self.prove_finding.set(None);
-                            self.prove_state.set(Some(State {
-                                outcome: Some(Outcome::Proved(Box::new(proved))),
-                                ..Default::default()
-                            }));
-                        });
-                    }
-                }
-                Err(e) => self.say(format!("{e:#}"), Tone::Crit),
-            }
+        if path.ends_with(".prove.json") || ext == "json" {
+            self.open_prove_file(path);
             return;
         }
+        self.open_run_file(path);
+    }
+
+    /// Open a `.prove.json` (or a `.json` that may be one) off the UI thread: the file is
+    /// read and parsed once, and the tails read only its trials' reports (11.1 U1: twice, and
+    /// every trial's whole run file, froze the app). A `.json` that is no prove opens as a run.
+    fn open_prove_file(&self, path: &str) {
+        let seq = self.next_load_seq();
+        self.begin_loading(seq);
+        let (app, s, path) = (self.app(), *self, path.to_owned());
+        let held = self.reads_held();
+        self.root.run(|| {
+            spawn(async move {
+                let named = path.ends_with(".prove.json");
+                let res = jobs::off_thread({
+                    let path = path.clone();
+                    move || {
+                        held();
+                        data::opened_prove(&app, &path, named)
+                    }
+                })
+                .await;
+                if s.load_seq.with(|g| *g) != seq {
+                    return;
+                }
+                s.end_loading();
+                match res {
+                    Some(Ok(Some(opened))) => s.show_opened_prove(opened),
+                    Some(Ok(None)) => s.open_run_file(&path),
+                    Some(Err(e)) => s.say(e, Tone::Crit),
+                    None => s.say(i18n::tr("app.failed"), Tone::Crit),
+                }
+            })
+        });
+    }
+
+    /// Show a prove read by [`data::opened_prove`]: over its run when the run is stored, else over
+    /// the run core makes of the prove.
+    fn show_opened_prove(&self, o: data::OpenedProve) {
+        let data::OpenedProve {
+            run_id,
+            proved,
+            standalone,
+        } = o;
+        self.page.set(Page::Operator);
+        match standalone {
+            None => {
+                batch(|| {
+                    self.selection.set(vec![run_id.clone()]);
+                    self.cursor.set(Some(run_id.clone()));
+                    self.anchor.set(Some(run_id.clone()));
+                });
+                self.load_run_with(&run_id, Some(proved));
+            }
+            Some(standalone) => {
+                batch(|| {
+                    self.selection.set(Vec::new());
+                    self.compared.set(Vec::new());
+                    self.current.set(Some(Rc::new(standalone)));
+                    self.edits.set(BTreeMap::new());
+                    self.prove_finding.set(None);
+                    self.prove_state.set(Some(State {
+                        outcome: Some(Outcome::Proved(Box::new(proved))),
+                        ..Default::default()
+                    }));
+                });
+            }
+        }
+    }
+
+    /// Open a run file (`.oprobe` or a report `.json`) from outside the store.
+    fn open_run_file(&self, path: &str) {
         // Listed beside the stored runs and selected, so a ⌘-click compares it with them.
         let listed = self.list_opened(path);
         self.selection.set(if listed {

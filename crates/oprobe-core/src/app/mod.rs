@@ -444,7 +444,8 @@ impl App {
 
     /// The latency distributions of a prove's A (baseline) and B (candidate) trials, each
     /// pooled over its stored trial runs (9.9 O5): the whole tail each side had, beside the
-    /// interval on the objective. `None` when a side's trials are not in the store.
+    /// interval on the objective. `None` when a side's trials are not in the store. Only each
+    /// trial's report is read, never its rows (11.1 U1).
     pub fn prove_tails(
         &self,
         out: &ProveOutput,
@@ -455,14 +456,16 @@ impl App {
         use crate::app::prove::TrialKind;
         let store = self.store();
         let pooled = |kind: TrialKind| {
-            let runs: Vec<crate::model::Run> = out
+            let reports: Vec<crate::model::Report> = out
                 .trials
                 .iter()
-                .filter(|t| t.kind == kind)
-                .filter_map(|t| store.load(&t.run_id).ok())
+                .filter(|t| t.kind == kind && !t.run_id.is_empty())
+                .filter_map(|t| {
+                    crate::store::runfile::read_report_file(&store.run_path(&t.run_id)).ok()
+                })
                 .collect();
             let hists: Vec<&crate::trace::LatencyHistogram> =
-                runs.iter().map(|r| &r.report.latency_histogram).collect();
+                reports.iter().map(|r| &r.latency_histogram).collect();
             let cdf = crate::report::view::LatencyCdf::pooled(&hists);
             (!cdf.pts.is_empty()).then_some(cdf)
         };
@@ -546,6 +549,13 @@ impl App {
         if let Some((first, rest)) = resolved.split_first_mut() {
             for r in rest {
                 r.profile.workload = first.profile.workload.clone();
+                // Its layer is measured after the warm-up it needs, as on its own (11.1
+                // measured `tail_cut` cold when it came second).
+                if let Some(need) = r.profile.operator.layer_warmup()
+                    && r.profile.workload.warmup.0 < need
+                {
+                    r.profile.workload.warmup = crate::util::HumanDuration(need);
+                }
                 r.profile.validate()?;
             }
         }
@@ -623,8 +633,9 @@ impl App {
         let ctx = self.ctx(&sink);
         let mut budgets = run::budgets(&ctx, &req.safety)?;
         self.first_contact_budget(&ctx, &resolved, &req.safety, &mut budgets)?;
-        if let Some(first) = resolved.first() {
-            run::refuse_unjudgeable_duration(&first.profile, &budgets)?;
+        // Every operator's (a layer's warm-up lengthens one's): 11.1 checked only the first.
+        for r in &resolved {
+            run::refuse_unjudgeable_duration(&r.profile, &budgets)?;
         }
         let guard = crate::engine::measure::guard_for(&budgets);
         let mut runs = Vec::new();

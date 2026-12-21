@@ -1124,22 +1124,32 @@ fn window_points(r: &Report) -> std::borrow::Cow<'_, [crate::trace::TimelinePoin
     // in a fake surge, 347 retries/s against 56/s).
     let drain_s: f64 = r.timeline[inside..].iter().map(interval_len).sum();
     let share = width / (width + drain_s).max(1e-9);
-    let p = &mut pts[last_i];
+    // The interval's own events stay whole; only the drain's are spread over the interval and
+    // the drain (11.1 R1: scaling its own too drew a fake cliff, and a lone failure rounded
+    // to 0). A drained event never vanishes: its share is at least one.
+    let spread = |drained: u64| {
+        if drained == 0 {
+            0
+        } else {
+            ((drained as f64 * share).round() as u64).clamp(1, drained)
+        }
+    };
+    let mut drain = crate::trace::TimelinePoint::default();
     for s in &r.timeline[inside..] {
-        p.errors += s.errors;
-        p.throttled += s.throttled;
-        p.throttled_ops += s.throttled_ops;
-        p.retries_count += s.retries_count;
-        p.missed_arrivals += s.missed_arrivals;
-        p.new_connections += s.new_connections;
-        p.inflight_peak = p.inflight_peak.max(s.inflight_peak);
-        p.requests_count += s.requests_count;
+        drain.errors += s.errors;
+        drain.throttled += s.throttled;
+        drain.throttled_ops += s.throttled_ops;
+        drain.retries_count += s.retries_count;
+        drain.missed_arrivals += s.missed_arrivals;
+        drain.new_connections += s.new_connections;
+        drain.inflight_peak = drain.inflight_peak.max(s.inflight_peak);
+        drain.requests_count += s.requests_count;
         for v in &s.verbs {
-            if let Some(x) = p.verbs.iter_mut().find(|x| x.verb == v.verb) {
+            if let Some(x) = drain.verbs.iter_mut().find(|x| x.verb == v.verb) {
                 x.errors_count += v.errors_count;
                 x.throttled_count += v.throttled_count;
             } else {
-                p.verbs.push(crate::trace::VerbInterval {
+                drain.verbs.push(crate::trace::VerbInterval {
                     verb: v.verb.clone(),
                     errors_count: v.errors_count,
                     throttled_count: v.throttled_count,
@@ -1148,20 +1158,33 @@ fn window_points(r: &Report) -> std::borrow::Cow<'_, [crate::trace::TimelinePoin
             }
         }
     }
-    let scale = |all: u64| (all as f64 * share).round() as u64;
-    p.errors = scale(p.errors);
-    p.throttled = scale(p.throttled);
-    p.throttled_ops = scale(p.throttled_ops);
-    p.retries_count = scale(p.retries_count);
-    p.missed_arrivals = scale(p.missed_arrivals);
-    p.new_connections = scale(p.new_connections);
-    p.requests_count = scale(p.requests_count);
+    let p = &mut pts[last_i];
+    let own_requests = p.requests_count;
+    p.errors += spread(drain.errors);
+    p.throttled += spread(drain.throttled);
+    p.throttled_ops += spread(drain.throttled_ops);
+    p.retries_count += spread(drain.retries_count);
+    p.missed_arrivals += spread(drain.missed_arrivals);
+    p.new_connections += spread(drain.new_connections);
+    p.inflight_peak = p.inflight_peak.max(drain.inflight_peak);
+    p.requests_count += spread(drain.requests_count);
     // Started operations are the interval's own; only the events are spread.
-    for v in &mut p.verbs {
-        v.errors_count = scale(v.errors_count);
-        v.throttled_count = scale(v.throttled_count);
+    for d in &drain.verbs {
+        let (errors, throttled) = (spread(d.errors_count), spread(d.throttled_count));
+        if let Some(x) = p.verbs.iter_mut().find(|x| x.verb == d.verb) {
+            x.errors_count += errors;
+            x.throttled_count += throttled;
+        } else {
+            p.verbs.push(crate::trace::VerbInterval {
+                verb: d.verb.clone(),
+                errors_count: errors,
+                throttled_count: throttled,
+                ..Default::default()
+            });
+        }
     }
-    p.requests_per_s = p.requests_count as f64 / width.max(1e-9);
+    p.requests_per_s = own_requests as f64 / width.max(1e-9)
+        + drain.requests_count as f64 / (width + drain_s).max(1e-9);
     std::borrow::Cow::Owned(pts)
 }
 
@@ -1322,9 +1345,9 @@ impl TlsView {
     /// `16 handshakes · 0.0% resumed · 0 HelloRetryRequest`.
     pub(crate) fn line(&self) -> String {
         format!(
-            "{} handshakes · {:.1}% resumed · {} HelloRetryRequest",
+            "{} handshakes · {} resumed · {} HelloRetryRequest",
             self.handshakes_count,
-            self.resumption_ratio * 100.0,
+            crate::util::percent(self.resumption_ratio, 1),
             self.hrr_count
         )
     }
@@ -1506,7 +1529,10 @@ impl ConnectionView {
     /// `99.6% of requests warm`; `reuse not observed` when the connections were not.
     pub(crate) fn reuse_line(&self) -> String {
         if self.observed {
-            format!("{:.1}% of requests warm", self.reuse_ratio * 100.0)
+            format!(
+                "{} of requests warm",
+                crate::util::percent(self.reuse_ratio, 1)
+            )
         } else {
             format!("reuse {}", Self::NOT_OBSERVED)
         }
@@ -1726,8 +1752,8 @@ impl CacheView {
 
     pub(crate) fn line(&self) -> String {
         let mut s = format!(
-            "{:.1}% hit ({} of {} lookups, mean {})",
-            self.hit_ratio * 100.0,
+            "{} hit ({} of {} lookups, mean {})",
+            crate::util::percent(self.hit_ratio, 1),
             self.hits_count,
             self.lookups_count,
             crate::util::fmt_ms(self.lookup_mean_ms)
@@ -1809,7 +1835,7 @@ impl ListView {
             fmt_ms(self.page_p99_ms)
         );
         if let Some(r) = self.paginated_ops_ratio.filter(|r| *r > 0.0) {
-            s += &format!(" · {:.1}% multi-page", r * 100.0);
+            s += &format!(" · {} multi-page", crate::util::percent(r, 1));
         }
         s
     }
@@ -2092,6 +2118,17 @@ pub struct CompareRow {
     pub throttled_request_ratio: f64,
     pub failed_ops_count: u64,
     pub error_ratio: f64,
+    /// Failed operations per second of the window. Runs of different lengths (a trace and its
+    /// reproduction) compare these rates, not the counts (9.10 B9: a 10 min trace read
+    /// "retries −95 %" beside 30 s).
+    #[serde(default)]
+    pub failed_ops_per_s: f64,
+    /// Retries per second of the window.
+    #[serde(default)]
+    pub retries_per_s: f64,
+    /// Throttled responses per second of the window.
+    #[serde(default)]
+    pub throttled_responses_per_s: f64,
     /// The top finding's code.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub top_finding: Option<String>,
@@ -2124,6 +2161,7 @@ impl CompareView {
             .iter()
             .map(|r| {
                 let n = NumbersView::of(r);
+                let per_s = |count: u64| crate::util::ratio(count as f64, r.run.window_s);
                 CompareRow {
                     operator: VerdictView::of(r).operator,
                     run_id: r.run.id.clone(),
@@ -2131,12 +2169,15 @@ impl CompareView {
                     p50_ms: n.p50_ms,
                     p99_ms: n.p99_ms,
                     p999_ms: n.p999_ms,
-                    requests_per_s: crate::util::ratio(n.requests_count as f64, r.run.window_s),
+                    requests_per_s: per_s(n.requests_count),
                     retries_count: r.resilience.retries,
                     throttled_responses_count: n.throttled_requests_count,
                     throttled_request_ratio: n.throttled_request_ratio,
                     failed_ops_count: n.failed_ops_count,
                     error_ratio: n.error_ratio,
+                    failed_ops_per_s: per_s(n.failed_ops_count),
+                    retries_per_s: per_s(r.resilience.retries),
+                    throttled_responses_per_s: per_s(n.throttled_requests_count),
                     top_finding: r.findings.first().map(|f| f.code.clone()),
                 }
             })
@@ -3781,6 +3822,27 @@ mod tests {
         assert_eq!(v.apis[1].requests_count, vec![0, 5]);
     }
 
+    /// Runs of different lengths compare rates, in the CLI's JSON as in the app (9.10 B9 was
+    /// fixed in the app alone: `compare -o json` gave counts only).
+    #[test]
+    fn a_comparison_gives_failures_retries_and_throttling_per_second() {
+        let mut a = crate::report::fixture::report();
+        a.run.window_s = 600.0;
+        a.resilience.retries = 600;
+        let mut b = a.clone();
+        b.run.window_s = 30.0;
+        b.resilience.retries = 30;
+        let v = CompareView::of(&[&a, &b]);
+        assert_eq!(v.rows[0].retries_per_s, 1.0);
+        assert_eq!(v.rows[1].retries_per_s, 1.0);
+        let n = NumbersView::of(&b);
+        assert_eq!(v.rows[1].failed_ops_per_s, n.failed_ops_count as f64 / 30.0);
+        assert_eq!(
+            v.rows[1].throttled_responses_per_s,
+            n.throttled_requests_count as f64 / 30.0
+        );
+    }
+
     #[test]
     fn a_comparison_says_whether_the_service_or_the_layers_differ() {
         let mut a = crate::report::fixture::report();
@@ -4530,25 +4592,52 @@ mod tests {
         // No drop to zero at the end: the last interval's goodput is over its 0.98 s.
         assert!((v.goodput_ops_per_s[2] - 100.0).abs() < 1e-6);
         // The drain's events are in the last interval, at their rate over it and the drain
-        // (9.10 B4: all of them over its 0.98 s, a surge that never happened).
-        let rate = |n: u64| n as f64 / v.len_s[2];
+        // (9.10 B4: all of them over its 0.98 s, a surge that never happened); the interval's
+        // own events stay whole (11.1 R1: 98 requests in 0.98 s showed as 36/s, a fake cliff).
+        let share: f64 = 0.98 / 2.98;
+        assert_eq!(v.retries_count[2], (10.0 * share).round() as u64);
+        assert_eq!(v.errors_count[2], 1, "a drained failure never vanishes");
         assert!(
-            (rate(v.retries_count[2]) - 10.0 / 2.98).abs() <= 1.0 / 0.98,
-            "{:?}",
-            v.retries_count
-        );
-        assert!(
-            (rate(v.errors_count[2]) - 3.0 / 2.98).abs() <= 1.0 / 0.98,
-            "{:?}",
-            v.errors_count
-        );
-        assert!(
-            (v.requests_per_s[2] - 108.0 / 2.98).abs() <= 1.0 / 0.98,
+            (v.requests_per_s[2] - (98.0 / 0.98 + 10.0 / 2.98)).abs() < 1e-6,
             "{:?}",
             v.requests_per_s
         );
         let read = TimelineView::for_verb(&r, "x");
         assert!(read.is_none());
+    }
+
+    #[test]
+    fn the_last_intervals_own_failures_are_never_scaled_away() {
+        let mut r = crate::report::fixture::report();
+        r.run.window_s = 1.3;
+        let p = |t: f64, ops: u64, errors: u64| crate::trace::TimelinePoint {
+            t_s: t,
+            len_s: 1.0,
+            ops_count: ops,
+            ok_ops_count: ops - errors,
+            ops_per_s: ops as f64,
+            goodput_ops_per_s: (ops - errors) as f64,
+            requests_count: ops,
+            requests_per_s: ops as f64,
+            errors,
+            ..Default::default()
+        };
+        // One failure in the window's last 0.3 s, a 2 s drain with none.
+        r.timeline = vec![p(0.0, 10, 0), p(1.0, 3, 1), p(2.0, 0, 0), p(3.0, 0, 0)];
+        let v = TimelineView::of(&r);
+        assert_eq!(v.len(), 2);
+        // 1 × 0.3 / 2.3 rounded to 0 (11.1 R1): the failure vanished from the chart.
+        assert_eq!(v.errors_count, vec![0, 1]);
+        assert_eq!(
+            v.errors_count.iter().sum::<u64>(),
+            1,
+            "intervals sum to the total"
+        );
+        assert!(
+            (v.requests_per_s[1] - 3.0 / 0.3).abs() < 1e-6,
+            "{:?}",
+            v.requests_per_s
+        );
     }
 
     /// A verb's distribution is exact when every operation was kept (9.10 B1: the app read

@@ -88,6 +88,14 @@ jobs:
       # The lab tests run in the `lab` job, sharded.
       - shell: bash
         run: cargo nextest run --workspace --locked --all-targets --no-fail-fast -E "not ($LAB_TESTS)"
+      # The app's headless suite on Windows for a pull request too: the Windows lab shards (where
+      # it otherwise runs) run on main and nightly only, so Windows-only app failures surfaced
+      # after the merge. It reuses this job's build (≈ 4 min more); the rest of the Windows lab
+      # (convergence, capacity: ≈ 15 min a shard) stays on main.
+      - name: App suite (headless, Windows, pull request)
+        if: runner.os == 'Windows' && github.event_name == 'pull_request'
+        shell: bash
+        run: cargo nextest run --workspace --locked --all-targets --no-fail-fast -E 'binary(ui)'
       # Each build the release ships, on its own: a workspace build unifies features, so a
       # dependency of the app (nsh) can turn on a windows-sys feature the CLI-only build and
       # oprobe-trace need and never ask for (10.1.0: `Win32_System_IO`, which `WSAIoctl` needs).

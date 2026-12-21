@@ -120,41 +120,25 @@ pub(crate) fn strip_ansi(s: &str) -> String {
     out
 }
 
-/// Visible width of a string ignoring ANSI escape sequences.
-pub(crate) fn visible_width(s: &str) -> usize {
-    let mut w = 0;
-    let mut in_esc = false;
-    for c in s.chars() {
-        if in_esc {
-            if c == 'm' {
-                in_esc = false;
-            }
-        } else if c == '\x1b' {
-            in_esc = true;
-        } else {
-            w += 1;
-        }
-    }
-    w
-}
-
+/// `s` padded to `width` terminal columns on the right.
 pub(crate) fn pad(s: &str, width: usize) -> String {
-    let w = visible_width(s);
+    let w = display_width(s);
     format!("{s}{}", " ".repeat(width.saturating_sub(w)))
 }
 
+/// `s` padded to `width` terminal columns on the left.
 pub(crate) fn rpad(s: &str, width: usize) -> String {
-    let w = visible_width(s);
+    let w = display_width(s);
     format!("{}{s}", " ".repeat(width.saturating_sub(w)))
 }
 
 /// Simple aligned table: first column left-aligned, the rest right-aligned.
 pub(crate) fn table(header: &[&str], rows: &[Vec<String>], indent: usize) -> String {
     let cols = header.len();
-    let mut widths: Vec<usize> = header.iter().map(|h| h.chars().count()).collect();
+    let mut widths: Vec<usize> = header.iter().map(|h| display_width(h)).collect();
     for r in rows {
         for (i, c) in r.iter().enumerate().take(cols) {
-            widths[i] = widths[i].max(visible_width(c));
+            widths[i] = widths[i].max(display_width(c));
         }
     }
     let ind = " ".repeat(indent);
@@ -183,9 +167,13 @@ pub(crate) fn table(header: &[&str], rows: &[Vec<String>], indent: usize) -> Str
 }
 
 /// Columns a character takes in a terminal: 2 for East Asian wide and full-width characters
-/// (CJK ideographs, kana, Hangul, full-width forms), else 1.
+/// (CJK ideographs, kana, Hangul, full-width forms) and emoji, 0 for combining marks, zero-width
+/// joiners and variation selectors, else 1.
 pub(crate) fn char_width(c: char) -> usize {
     let u = c as u32;
+    if matches!(u, 0x0300..=0x036F | 0x200B..=0x200D | 0xFE00..=0xFE0F) {
+        return 0;
+    }
     let wide = matches!(u,
         0x1100..=0x115F
         | 0x2E80..=0x303E
@@ -198,6 +186,10 @@ pub(crate) fn char_width(c: char) -> usize {
         | 0xFE30..=0xFE4F
         | 0xFF00..=0xFF60
         | 0xFFE0..=0xFFE6
+        | 0x1F300..=0x1F64F
+        | 0x1F680..=0x1F6FF
+        | 0x1F900..=0x1F9FF
+        | 0x1FA70..=0x1FAFF
         | 0x20000..=0x3FFFD);
     if wide { 2 } else { 1 }
 }
@@ -363,5 +355,26 @@ mod wrap_tests {
         assert!(long.iter().all(|x| x.len() <= 10));
         assert_eq!(display_width("a中b"), 4);
         assert_eq!(wrap_text("", 10, "> ", ""), vec!["> ".to_owned()]);
+    }
+
+    /// Columns, not characters: a CJK key or an emoji takes two (11.1: `visible_width` counted
+    /// characters, so a table with CJK keys was misaligned).
+    #[test]
+    fn tables_align_wide_keys_by_terminal_columns() {
+        assert_eq!(char_width('🚀'), 2);
+        assert_eq!(char_width('🔥'), 2);
+        assert_eq!(display_width("ok 🚀"), 5);
+        assert_eq!(pad("中文", 6), "中文  ");
+        assert_eq!(rpad("中", 4), "  中");
+        let t = table(
+            &["键", "value"],
+            &[
+                vec!["数据/分区".into(), "1".into()],
+                vec!["data/x".into(), "22".into()],
+            ],
+            0,
+        );
+        let ends: Vec<usize> = strip_ansi(&t).lines().map(display_width).collect();
+        assert_eq!(ends, vec![16, 16, 16], "{t}");
     }
 }

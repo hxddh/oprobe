@@ -230,6 +230,12 @@ pub struct SelfStats {
 }
 
 impl SelfStats {
+    /// The client's busy CPU as a share of the cores it can use
+    /// ([`crate::engine::selfobs::cpu_busy_ratio`]).
+    pub(crate) fn cpu_busy_ratio(&self) -> f64 {
+        crate::engine::selfobs::cpu_busy_ratio(self.cpu_ratio, &self.process)
+    }
+
     /// What 4.x measured (process CPU and peak RSS).
     pub(crate) fn from_process(p: &ClientStats) -> Self {
         Self {

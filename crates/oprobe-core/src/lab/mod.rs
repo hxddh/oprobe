@@ -972,6 +972,15 @@ impl Drop for LabHandle {
     }
 }
 
+/// How long a client has to complete its TLS handshake: a client that connects and says
+/// nothing would otherwise hold its connection, and its slot under the connection cap, forever
+/// (hyper's header-read timeout starts after the handshake).
+const TLS_HANDSHAKE_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_millis(500)
+} else {
+    Duration::from_secs(10)
+};
+
 /// Spawn an ephemeral or bound S3-compatible HTTP/HTTPS chaos server.
 pub struct LabServer;
 
@@ -1041,14 +1050,27 @@ impl LabServer {
         let keep_alive = !faults.close_connections;
 
         tokio::spawn(async move {
+            let mut accept_errors = 0u32;
             loop {
                 tokio::select! {
                     _ = &mut shutdown_rx => {
                         break;
                     }
                     accepted = listener.accept() => {
-                        let Ok((tcp, _peer)) = accepted else {
-                            continue;
+                        let (tcp, _peer) = match accepted {
+                            Ok(a) => {
+                                accept_errors = 0;
+                                a
+                            }
+                            Err(_) => {
+                                // Out of descriptors (EMFILE) or memory: accepting again at
+                                // once fails again, in a busy loop. Back off, longer while it
+                                // lasts, so connections that close free what is missing.
+                                accept_errors = (accept_errors + 1).min(6);
+                                tokio::time::sleep(Duration::from_millis(5 << accept_errors))
+                                    .await;
+                                continue;
+                            }
                         };
                         // Over the connection cap: close it at once.
                         let Ok(permit) = connections.clone().try_acquire_owned() else {
@@ -1074,7 +1096,10 @@ impl LabServer {
                             if !allow_h2 {
                                 let io_plain_or_tls = tls_acc;
                                 if let Some(acc) = io_plain_or_tls {
-                                    if let Ok(tls_s) = acc.accept(tcp).await {
+                                    if let Ok(Ok(tls_s)) =
+                                        tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acc.accept(tcp))
+                                            .await
+                                    {
                                         let _ = hyper::server::conn::http1::Builder::new()
                                             .timer(hyper_util::rt::TokioTimer::new())
                                             .keep_alive(keep_alive)
@@ -1092,7 +1117,9 @@ impl LabServer {
                             }
 
                             if let Some(acc) = tls_acc {
-                                if let Ok(tls_s) = acc.accept(tcp).await {
+                                if let Ok(Ok(tls_s)) =
+                                    tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acc.accept(tcp)).await
+                                {
                                     let _ = builder.serve_connection(TokioIo::new(tls_s), svc).await;
                                 }
                             } else {
@@ -1193,5 +1220,181 @@ mod cert_tests {
         g2.commit();
         assert!(store.usage.try_reserve(&store, 50, 100).is_err());
         assert!(store.usage.try_reserve(&store, 40, 100).is_ok());
+    }
+}
+
+/// The lab's limits on what a client sends, over raw HTTP/1.1 (v11.1 review L1, L2, and the
+/// lab's own robustness).
+#[cfg(test)]
+mod body_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Send `head` and `body` on a new connection, then read the response until the server
+    /// closes or `wait` passes.
+    async fn exchange(addr: SocketAddr, head: &str, body: &[u8], wait: Duration) -> String {
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s.write_all(head.as_bytes()).await.unwrap();
+        let _ = s.write_all(body).await;
+        let mut out = Vec::new();
+        let _ = tokio::time::timeout(wait, s.read_to_end(&mut out)).await;
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    async fn put(addr: SocketAddr, key: &str, data: &[u8]) -> String {
+        let head = format!(
+            "PUT /b/{key} HTTP/1.1\r\nhost: lab\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            data.len()
+        );
+        exchange(addr, &head, data, Duration::from_secs(5)).await
+    }
+
+    async fn get(addr: SocketAddr, key: &str) -> String {
+        let head = format!("GET /b/{key} HTTP/1.1\r\nhost: lab\r\nconnection: close\r\n\r\n");
+        exchange(addr, &head, b"", Duration::from_secs(5)).await
+    }
+
+    /// One chunk of `n` bytes in chunked transfer coding (no terminating chunk).
+    fn chunk(n: usize) -> Vec<u8> {
+        let mut c = format!("{n:x}\r\n").into_bytes();
+        c.extend(std::iter::repeat_n(b'<', n));
+        c.extend_from_slice(b"\r\n");
+        c
+    }
+
+    /// L2: a PUT whose body never fully arrives (a client cancelled by a timeout) stored what
+    /// it had read, empty or truncated, over the object. It must store nothing.
+    #[tokio::test]
+    async fn a_cancelled_put_does_not_overwrite_the_object() {
+        for rate in [None, Some(100_000)] {
+            let lab = LabServer::spawn(
+                "127.0.0.1:0",
+                LabConfig {
+                    upload_stream_kib_s: rate,
+                    ..LabConfig::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert!(
+                put(lab.addr, "k", b"hello")
+                    .await
+                    .starts_with("HTTP/1.1 200")
+            );
+            // 100 bytes promised, 10 sent, then the client goes away.
+            let head = "PUT /b/k HTTP/1.1\r\nhost: lab\r\ncontent-length: 100\r\n\r\n";
+            exchange(lab.addr, head, &[b'x'; 10], Duration::from_millis(1)).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let r = get(lab.addr, "k").await;
+            assert!(r.ends_with("hello"), "rate {rate:?}: {r}");
+        }
+    }
+
+    /// L1: a chunked batch delete (no Content-Length) was collected without a limit.
+    #[tokio::test]
+    async fn a_control_body_over_its_limit_is_refused() {
+        let lab = LabServer::spawn("127.0.0.1:0", LabConfig::default())
+            .await
+            .unwrap();
+        let head = "POST /b?delete HTTP/1.1\r\nhost: lab\r\ntransfer-encoding: chunked\r\n\r\n";
+        let mut body = Vec::new();
+        for _ in 0..(caps::MAX_CONTROL_BODY_BYTES as usize / (64 << 10) + 2) {
+            body.extend(chunk(64 << 10));
+        }
+        body.extend_from_slice(b"0\r\n\r\n");
+        let r = exchange(lab.addr, head, &body, Duration::from_secs(5)).await;
+        assert!(r.starts_with("HTTP/1.1 400"), "{}", &r[..r.len().min(300)]);
+    }
+
+    /// L1: a copy's body (it should have none) was read whole into memory, uncounted.
+    #[tokio::test]
+    async fn a_copy_with_a_body_over_the_control_limit_is_refused() {
+        let lab = LabServer::spawn("127.0.0.1:0", LabConfig::default())
+            .await
+            .unwrap();
+        assert!(
+            put(lab.addr, "src", b"data")
+                .await
+                .starts_with("HTTP/1.1 200")
+        );
+        let head = "PUT /b/dst HTTP/1.1\r\nhost: lab\r\nx-amz-copy-source: /b/src\r\n\
+                    transfer-encoding: chunked\r\n\r\n";
+        let mut body = Vec::new();
+        for _ in 0..(caps::MAX_CONTROL_BODY_BYTES as usize / (64 << 10) + 2) {
+            body.extend(chunk(64 << 10));
+        }
+        body.extend_from_slice(b"0\r\n\r\n");
+        let r = exchange(lab.addr, head, &body, Duration::from_secs(5)).await;
+        assert!(r.starts_with("HTTP/1.1 400"), "{}", &r[..r.len().min(300)]);
+        assert!(get(lab.addr, "dst").await.starts_with("HTTP/1.1 404"));
+    }
+
+    /// L1: a throttled or failed request's body was collected whole before the answer. It is
+    /// read (not kept) up to the limit, and past it the connection closes.
+    #[tokio::test]
+    async fn a_faulted_requests_body_is_not_read_past_its_limit() {
+        let lab = LabServer::spawn(
+            "127.0.0.1:0",
+            LabConfig {
+                throttle_every_n_requests: Some(1),
+                ..LabConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        let head = "POST /b?delete HTTP/1.1\r\nhost: lab\r\ntransfer-encoding: chunked\r\n\r\n";
+        let mut body = Vec::new();
+        for _ in 0..(caps::MAX_CONTROL_BODY_BYTES as usize / (64 << 10) + 2) {
+            body.extend(chunk(64 << 10));
+        }
+        let r = exchange(lab.addr, head, &body, Duration::from_secs(5)).await;
+        assert!(r.starts_with("HTTP/1.1 503"), "{}", &r[..r.len().min(300)]);
+        assert!(r.to_ascii_lowercase().contains("connection: close"), "{r}");
+    }
+
+    /// A malformed or reversed range is ignored (RFC 9110 §14.2, as S3 does): the whole object,
+    /// 200. A range that starts past the end is still 416.
+    #[tokio::test]
+    async fn a_malformed_range_is_ignored() {
+        let lab = LabServer::spawn("127.0.0.1:0", LabConfig::default())
+            .await
+            .unwrap();
+        assert!(
+            put(lab.addr, "k", b"0123456789")
+                .await
+                .starts_with("HTTP/1.1 200")
+        );
+        let ranged = |range: &'static str| async move {
+            let head = format!(
+                "GET /b/k HTTP/1.1\r\nhost: lab\r\nrange: {range}\r\nconnection: close\r\n\r\n"
+            );
+            exchange(lab.addr, &head, b"", Duration::from_secs(5)).await
+        };
+        for bad in ["bytes=5-2", "bytes=x-3", "items=0-3", "bytes=3"] {
+            let r = ranged(bad).await;
+            assert!(r.starts_with("HTTP/1.1 200"), "{bad}: {r}");
+            assert!(r.ends_with("0123456789"), "{bad}: {r}");
+        }
+        assert!(ranged("bytes=2-4").await.starts_with("HTTP/1.1 206"));
+        assert!(ranged("bytes=10-").await.starts_with("HTTP/1.1 416"));
+    }
+
+    /// A TLS client that never says hello held its connection, and its slot under the
+    /// connection cap, forever. The handshake has a deadline.
+    #[tokio::test]
+    async fn a_silent_tls_client_is_dropped() {
+        let lab = LabServer::spawn(
+            "127.0.0.1:0",
+            LabConfig {
+                enable_tls: true,
+                ..LabConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        let mut s = tokio::net::TcpStream::connect(lab.addr).await.unwrap();
+        let mut buf = [0u8; 16];
+        let read = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT * 3, s.read(&mut buf)).await;
+        assert!(matches!(read, Ok(Ok(0)) | Ok(Err(_))), "{read:?}");
     }
 }

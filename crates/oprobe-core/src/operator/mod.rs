@@ -534,7 +534,13 @@ impl OperatorSpec {
     /// Parse an `op.toml` document (validated).
     pub fn parse(toml_text: &str) -> Result<Self, OprobeError> {
         let s: Self = toml::from_str(toml_text).map_err(|e| {
-            OprobeError::new(ErrorCode::ConfigInvalid, format!("invalid operator: {e}"))
+            OprobeError::new(
+                ErrorCode::ConfigInvalid,
+                format!(
+                    "invalid operator: {}",
+                    crate::errors::toml_error(toml_text, e.message(), e.span())
+                ),
+            )
         })?;
         s.validate()?;
         Ok(s)
@@ -792,7 +798,9 @@ impl OperatorSpec {
             return Err(invalid(format!("unknown operator path `{path}`")).with_hint(hint));
         }
         let layer_toggle = parts.len() == 2 && parts[0] == "layers";
-        let parsed = if parts[0] == "options" || path == "url" {
+        let parsed = if parts[0] == "options" {
+            option_value(value).map(|v| toml::Value::String(v.to_owned()))
+        } else if path == "url" {
             Some(toml::Value::String(value.to_owned()))
         } else if path == "http.proxy" {
             // `none` is a value here (no proxy, whatever HTTPS_PROXY says); `unset` or
@@ -968,6 +976,15 @@ pub(crate) fn redacted_edit(path: &str, value: &str) -> String {
     }
 }
 
+/// The value `--set options.KEY=VALUE` gives the option: `None` for `none` or `unset`, which
+/// remove it (11.1 set the string `"none"`, contrary to the documentation).
+fn option_value(v: &str) -> Option<&str> {
+    match v.to_ascii_lowercase().as_str() {
+        "none" | "unset" => None,
+        _ => Some(v),
+    }
+}
+
 /// A `--set` value as TOML: booleans (`on`/`off` too), integers, floats, else a string;
 /// `None` for `none`/`unset` (remove). For a layer key, `off`/`on` are `false`/`true`.
 fn scalar(v: &str, layer_toggle: bool) -> Option<toml::Value> {
@@ -1011,7 +1028,9 @@ pub(crate) fn patch_toml_table(
         OperatorSpec::check_edit(path, value)?;
         let parts: Vec<&str> = path.split('.').collect();
         let layer_toggle = parts.len() == 2 && parts[0] == "layers";
-        let parsed: Option<toml_edit::Value> = if parts[0] == "options" || path == "url" {
+        let parsed: Option<toml_edit::Value> = if parts[0] == "options" {
+            option_value(value).map(toml_edit::Value::from)
+        } else if path == "url" {
             Some(toml_edit::Value::from(value.as_str()))
         } else if path == "http.proxy" {
             match value.to_ascii_lowercase().as_str() {
@@ -1232,6 +1251,61 @@ keep_alive = true
                 .unwrap();
         assert_eq!(on.layers.tail_cut, Some(TailCut::default()));
         assert!(on.layers.retry.is_none());
+    }
+
+    #[test]
+    fn none_removes_an_option() {
+        let mut s = OperatorSpec::from_url("s3://b/x");
+        s.set("options.region", "auto").unwrap();
+        s.set("options.region", "none").unwrap();
+        assert!(!s.options.contains_key("region"), "{:?}", s.options);
+        s.set("options.endpoint", "http://x").unwrap();
+        s.set("options.endpoint", "unset").unwrap();
+        assert!(s.options.is_empty(), "{:?}", s.options);
+        // The same in a file `--save` patches.
+        let mut doc: toml_edit::DocumentMut =
+            "url = \"s3://b/x\"\n\n[options]\nregion = \"auto\"\n"
+                .parse()
+                .unwrap();
+        patch_toml_table(
+            doc.as_table_mut(),
+            &[("options.region".to_owned(), "none".to_owned())],
+        )
+        .unwrap();
+        assert!(!doc.to_string().contains("region"), "{doc}");
+    }
+
+    /// S1 (11.1 review): a TOML error never quotes a secret's value: `toml`'s `Display` prints
+    /// the offending line, so an unquoted key or a number landed on stderr and in `-o json`.
+    #[test]
+    fn a_parse_error_never_quotes_a_secret() {
+        for (src, secret) in [
+            (
+                "url = \"s3://b/x\"\n[options]\naccount_key = abc+/==\n",
+                "abc+/==",
+            ),
+            (
+                "url = \"s3://b/x\"\n[options]\npassword = 123456\n",
+                "123456",
+            ),
+            (
+                "url = \"s3://b/x\"\noptions = { secret_access_key = 987654 }\n",
+                "987654",
+            ),
+        ] {
+            let e = OperatorSpec::parse(src).unwrap_err();
+            assert!(!e.message.contains(secret), "{src:?}: {}", e.message);
+            assert!(
+                e.message.contains("line 3") || e.message.contains("line 2"),
+                "{}",
+                e.message
+            );
+        }
+        // Not a secret: the message says what is wrong, and where.
+        let e =
+            OperatorSpec::parse("url = \"s3://b/x\"\n[read]\nconcurrent = \"many\"\n").unwrap_err();
+        assert!(e.message.contains("line 3"), "{}", e.message);
+        assert!(!e.message.contains('|'), "no source excerpt: {}", e.message);
     }
 
     #[test]
