@@ -1019,13 +1019,24 @@ fn quitting_says_what_was_left_when_it_gives_up() {
 
 /// A run long enough to brush: three seconds of a lab scenario (several verbs).
 fn seed_long(cx: &Ctx, operator: &str) -> String {
+    seed_at(cx, operator, 32)
+}
+
+/// A throttled run whose requests per second have a chart of their own: they do when an interval
+/// holds over 2 % more requests than operations (`TimelineView::layout`). At 32 workers the
+/// retries are 2.1 % of a second, and a slower runner had no chart; at 64 they are 5 %.
+fn seed_retried(cx: &Ctx) -> String {
+    seed_at(cx, "lab://throttle", 64)
+}
+
+fn seed_at(cx: &Ctx, operator: &str, workers: usize) -> String {
     let app = App::new(cx.paths());
     let req = RunRequest {
         operators: vec![operator.to_owned()],
         workload: WorkloadInput {
             duration: Some("3s".into()),
             // Past the throttling lab's limit, so it throttles.
-            concurrency: Some(32),
+            concurrency: Some(workers),
             ..small()
         },
         ..Default::default()
@@ -1047,7 +1058,7 @@ fn right(by: f32) -> nsh_core::Point<Points> {
 #[test]
 fn a_drag_selects_a_range_and_the_profile_recomputes_it() {
     let cx = Ctx::new();
-    let id = seed_long(&cx, "lab://throttle");
+    let id = seed_retried(&cx);
     cx.launch(Some(id.clone()));
     let mut app = cx.start();
     choose(&mut app, "English");
@@ -1081,7 +1092,7 @@ fn a_drag_selects_a_range_and_the_profile_recomputes_it() {
 #[test]
 fn findings_apis_and_the_verb_filter_drill_down() {
     let cx = Ctx::new();
-    let id = seed_long(&cx, "lab://throttle");
+    let id = seed_retried(&cx);
     cx.launch(Some(id.clone()));
     let mut app = cx.start();
     choose(&mut app, "English");
