@@ -712,9 +712,17 @@ fn a_damaged_report_json_is_a_usage_error() {
     for (name, body) in [
         (
             "cut.json",
-            "{\"schema\": \"oprobe.report/11\", \"run\": {\"id\"",
+            b"{\"schema\": \"oprobe.report/11\", \"run\": {\"id\"".as_slice(),
         ),
-        ("odd.json", "{\"schema\": \"oprobe.report/11\", \"run\": 7}"),
+        (
+            "odd.json",
+            b"{\"schema\": \"oprobe.report/11\", \"run\": 7}",
+        ),
+        // Bytes that are not UTF-8 (12.0: `internal`, exit 1).
+        (
+            "bytes.json",
+            b"{\"schema\": \"oprobe.report/11\", \"run\": \"\xff\xfe\"}",
+        ),
     ] {
         let f = env.path(name);
         std::fs::write(&f, body).unwrap();
@@ -2429,4 +2437,122 @@ fn a_dry_run_checks_access() {
     let t = stdout(&o);
     assert!(t.contains("access:") && t.contains("refused"), "{t}");
     assert!(env.runs().is_empty());
+}
+
+/// 12.0: listing the runs sweeps what crashed runs left a day ago, never the file of a run
+/// still going, however long ago it was last written (a slow run writes nothing for long: its
+/// file was deleted, the run could not be saved and everything it measured was lost).
+#[test]
+fn listing_runs_never_deletes_the_file_of_a_live_run() {
+    let env = Env::new();
+    let child = env
+        .cmd()
+        .args(["run", "lab://clean", "-d", "6s", "-c", "1", "--rate", "1"])
+        .args(["--objects", "4", "--object-size", "4KiB"])
+        .args(["--set", "warmup=0s", "-q"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let in_progress = || -> Option<PathBuf> {
+        std::fs::read_dir(env.data().join("runs"))
+            .ok()?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .find(|p| p.to_string_lossy().ends_with(".oprobe.tmp"))
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let tmp = loop {
+        if let Some(p) = in_progress() {
+            break p;
+        }
+        assert!(std::time::Instant::now() < deadline, "the run never began");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    // While the dataset is prepared, and in the window.
+    for _ in 0..3 {
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 86_400);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&tmp)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let o = env.run(&["show", "--list", "-o", "json"]);
+        assert_eq!(code(&o), 0, "{}", stderr(&o));
+        assert!(tmp.exists(), "the live run's file was swept");
+        std::thread::sleep(std::time::Duration::from_millis(700));
+    }
+    let o = child.wait_with_output().unwrap();
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert_eq!(env.runs().len(), 1);
+}
+
+/// 12.0: an operator the spent budget refuses does not discard the runs before it: they are
+/// printed, then the error (exit 4). Before, stdout held the error alone.
+#[test]
+fn a_later_operator_the_budget_refuses_keeps_the_finished_runs() {
+    let env = Env::new();
+    let args = [
+        "run",
+        "memory://a",
+        "memory://b",
+        "--max-requests",
+        "83",
+        "--set",
+        "max_ops=80",
+        "--set",
+        "warmup=0s",
+        "--set",
+        r#"mix=[{"op":"write","size":"1KiB"}]"#,
+    ];
+    let mut a = args.to_vec();
+    a.extend(["-o", "json"]);
+    let o = env.run(&a);
+    assert_eq!(code(&o), 4, "{}", stderr(&o));
+    let v = json(&o);
+    validate("run", &v);
+    assert_eq!(error_code(&o), "safety.budget_exceeded");
+    let runs = v["runs"].as_array().unwrap_or_else(|| panic!("{v:#}"));
+    assert_eq!(runs.len(), 1, "{v:#}");
+    assert!(runs[0]["brief"]["partial"].is_null(), "{v:#}");
+    assert_eq!(runs[0]["brief"]["numbers"]["ops_count"], 80, "{v:#}");
+    let o = env.run(&args);
+    assert_eq!(code(&o), 4, "{}", stderr(&o));
+    assert!(stdout(&o).contains("ops/s"), "the brief: {}", stdout(&o));
+    assert!(
+        stderr(&o).contains("request budget spent"),
+        "{}",
+        stderr(&o)
+    );
+}
+
+/// 12.0: the re-read that verifies a whole run's writes is optional work for the byte budget
+/// too: it stops where the budget ends, and the run is whole (exit 0). It was partial, exit 4.
+#[test]
+fn verification_past_the_byte_budget_leaves_the_run_whole() {
+    let env = Env::new();
+    let o = env.run(&[
+        "run",
+        "memory://",
+        "-c",
+        "1",
+        "--set",
+        "max_ops=80",
+        "--set",
+        "warmup=0s",
+        "--set",
+        r#"mix=[{"op":"write","size":"1KiB"}]"#,
+        // The 80 KiB the window writes, the preflight's probe, and part of the re-read.
+        "--max-bytes",
+        "82001",
+        "-o",
+        "json",
+    ]);
+    assert_eq!(code(&o), 0, "{}\n{}", stdout(&o), stderr(&o));
+    let v = json(&o);
+    assert!(v["error"].is_null(), "{v:#}");
+    let run = &v["runs"][0]["brief"];
+    assert!(run["partial"].is_null(), "{v:#}");
+    assert_eq!(run["numbers"]["ops_count"], 80, "{v:#}");
 }

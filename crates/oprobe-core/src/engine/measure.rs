@@ -466,14 +466,10 @@ pub async fn measure(req: Request) -> Result<Measured> {
             &s.run_path(&rails.run_id.to_string()),
             &header,
             trace_max_requests,
+            reserved.take().and_then(|r| r.keep()),
         );
         let st = match created {
-            Ok(st) => {
-                if let Some(r) = reserved.take() {
-                    r.keep();
-                }
-                st
-            }
+            Ok(st) => st,
             // The session is open: its dataset is on the target. The run cannot be saved, so
             // it is not measured, but what it wrote is removed all the same (9.2 returned
             // here and left the dataset).
