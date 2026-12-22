@@ -2557,8 +2557,14 @@ mod tests {
         {
             let _ = client.try_write(&chunk);
         }
-        let probe = shared.uploading_probe(true).expect("one full send queue");
-        assert!(probe.is_of(sending));
+        // Only Linux says how many written bytes are unsent (`TcpRow::notsent_bytes`):
+        // elsewhere nothing tells the connections apart, and none is guessed.
+        let probe = shared.uploading_probe(true);
+        if cfg!(target_os = "linux") {
+            assert!(probe.expect("one full send queue").is_of(sending));
+        } else {
+            assert!(probe.is_none());
+        }
         // Which of them carries an upload with more to come cannot be told.
         assert!(shared.uploading_probe(false).is_none());
     }

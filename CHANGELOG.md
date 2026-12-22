@@ -79,8 +79,8 @@ The plan for 12.0 set goals that a release cannot meet by itself. They are open,
 
 **oprobe-trace**
 
-- Upload send time and retransmits are attributed after many short-lived connections, and with up
-  to 256 open ones.
+- Upload send time and retransmits are attributed after many short-lived connections, and on
+  Linux with up to 256 open ones.
 - A proxy set only in the operating system is no longer recorded as a direct dial (no test: it
   needs macOS or Windows).
 
