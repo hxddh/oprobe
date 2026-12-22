@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{DatasetSpec, OpKind, OpSpec, Profile};
 use crate::errors::{ErrorCode, OprobeError};
-use crate::trace::{WorkloadLog, WorkloadOp};
+use crate::trace::{RangeAsked, WorkloadLog, WorkloadOp};
 use crate::util::{ByteSize, HumanDuration};
 
 /// The longest part of a log replayed when no `-d` asks for more.
@@ -198,11 +198,7 @@ pub(crate) fn validate(log: &WorkloadLog) -> std::result::Result<(), String> {
             return Err(format!("workload.ops[{i}]: a time is out of range"));
         }
         last = o.t_us;
-        let ends = o
-            .ranges
-            .iter()
-            .map(|(at, n)| at.unwrap_or(0).saturating_add(n.unwrap_or(0)));
-        if ends.chain([o.bytes]).any(|b| b > MAX_OBJECT) {
+        if extent(o).max(o.bytes) > MAX_OBJECT {
             return Err(format!("workload.ops[{i}]: a size is out of range"));
         }
         if o.requests_count > MAX_US {
@@ -210,6 +206,29 @@ pub(crate) fn validate(log: &WorkloadLog) -> std::result::Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// The least size the object of `o` had: how far what was read of it, or written to it, reaches.
+fn extent(o: &WorkloadOp) -> u64 {
+    if matches!(o.verb.as_str(), "read.full" | "write" | "write.multipart") {
+        return o.bytes;
+    }
+    // A range to the object's end says how long it was by the bytes it returned: those the
+    // other ranges did not ask for.
+    let asked = o.ranges.iter().filter_map(|(_, n)| *n);
+    let rest = o.bytes.saturating_sub(asked.fold(0, u64::saturating_add));
+    let end = |(at, n): &RangeAsked| at.unwrap_or(0).saturating_add(n.unwrap_or(rest));
+    o.ranges.iter().map(end).max().unwrap_or(0)
+}
+
+/// What a log that ends early says of the operations it misses, for a hint.
+fn unfinished_note(log: &WorkloadLog) -> String {
+    match log.unfinished_count {
+        0 => String::new(),
+        n => format!(
+            "; it was saved with {n} operations still running, and a log ends where the first operation it misses started: save once they are done"
+        ),
+    }
 }
 
 impl ReplayPlan {
@@ -220,14 +239,8 @@ impl ReplayPlan {
         // The least size each object can have: what was read of it, or written to it.
         let mut known: HashMap<u32, u64> = HashMap::new();
         for o in &used {
-            let ends = o
-                .ranges
-                .iter()
-                .map(|(at, n)| at.unwrap_or(0).saturating_add(n.unwrap_or(0)));
-            let whole = matches!(o.verb.as_str(), "read.full" | "write" | "write.multipart");
-            let size = ends.chain(whole.then_some(o.bytes)).max().unwrap_or(0);
             let k = known.entry(o.key).or_default();
-            *k = (*k).max(size);
+            *k = (*k).max(extent(o));
         }
         let mut objects: HashMap<u32, usize> = HashMap::new();
         let mut sizes: Vec<u64> = Vec::new();
@@ -442,7 +455,10 @@ pub(crate) fn apply(
                     crate::util::fmt_ms(complete.as_secs_f64() * 1000.0),
                     crate::util::fmt_ms(d.as_secs_f64() * 1000.0)
                 ),
-                "pass a shorter -d, or none to replay what the file holds",
+                format!(
+                    "pass a shorter -d, or none to replay what the file holds{}",
+                    unfinished_note(&log)
+                ),
             ));
         }
         Some(d) => d,
@@ -454,7 +470,10 @@ pub(crate) fn apply(
     if plan.ops.is_empty() {
         return Err(bad(
             format!("the replay file `{file}` holds no operation to replay"),
-            "record the reads, writes and stats of a busier period",
+            format!(
+                "record the reads, writes and stats of a busier period{}",
+                unfinished_note(&log)
+            ),
         ));
     }
     let w = &mut p.workload;
@@ -737,6 +756,34 @@ mod tests {
         assert_eq!(p.left_out.len(), 2);
         assert_eq!(p.max_write(), 2000);
         assert_eq!(p.peak_in_flight, 7 - 1);
+    }
+
+    /// #73 review: an object read only to its end was as long as where the read started, and the
+    /// read was left out.
+    #[test]
+    fn a_read_to_the_end_says_how_long_the_object_was() {
+        let read = |key, bytes, ranges: Vec<RangeAsked>| WorkloadOp {
+            ranges,
+            ..op(1, "read.range", key, bytes)
+        };
+        let l = log(
+            vec![
+                read(0, 400, vec![(Some(100), None)]),
+                read(1, 60, vec![(Some(0), Some(10)), (Some(100), None)]),
+                read(2, 0, vec![(Some(100), None)]),
+            ],
+            100,
+        );
+        let p = ReplayPlan::new(&l, Duration::from_millis(50));
+        assert_eq!(*p.sizes, [500, 150, 100]);
+        let ranges: Vec<_> = p.ops.iter().map(|o| o.kind.clone()).collect();
+        let want = |object, ranges: Vec<Range<u64>>| PlannedKind::Read {
+            object,
+            ranges: ranges.into(),
+        };
+        let to_end = std::iter::once(100..500).collect();
+        assert_eq!(ranges, [want(0, to_end), want(1, vec![0..10, 100..150])]);
+        assert_eq!(p.left_out.len(), 1, "a read that returned nothing");
     }
 
     /// The measured window replays the log from where it starts; the warm-up what comes

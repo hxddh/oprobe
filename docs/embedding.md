@@ -342,8 +342,9 @@ ranges it asked for, its bytes, its latency and its number of requests (about 15
 memory until the save). The ranges are those OpenDAL asks the layer for: of one vectored read, those
 closer than the reader's `gap` (1 MiB unless you set it) are already merged. Objects are numbered by first use: the file says that operation 7 read the object
 operation 3 did, never which. The log starts at the window's start, so a `save_and_reset` before
-the busy period, then one after it, records that period. Past the bound the log stops, and is
-replayed up to where it is complete.
+the busy period, then one after it, records that period. The log is replayed up to where it is
+complete: the first operation it misses, because the bound was reached or because it was still
+running at the save. Save once the operations of the period are done.
 
 ```sh
 oprobe show prod.oprobe                                  # what it found

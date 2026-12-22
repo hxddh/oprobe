@@ -54,7 +54,7 @@ fn is_zero(n: &u64) -> bool {
 #[cfg_attr(not(feature = "__internal"), non_exhaustive)]
 pub struct WorkloadLog {
     /// The log is complete up to here (µs from the window start): the window's length, or the
-    /// start of the first operation the bound left out.
+    /// start of the first operation it misses (past the bound, or still running at the save).
     pub complete_us: u64,
     /// Operations that started in the window and were still running when the file was saved
     /// (they are not in `ops`).
@@ -110,8 +110,12 @@ impl WorkloadRecorder {
         128 + self.ops.len() as u64 * 150 + self.ranges as u64 * 32
     }
 
-    pub(crate) fn log(&self, window_us: u64, unfinished_count: u64) -> WorkloadLog {
-        let complete_us = self.left_out_us.unwrap_or(u64::MAX).min(window_us);
+    /// The log of a window of `window_us`; `unfinished_us` holds the starts of its operations
+    /// still running. The slowest are the likeliest to be among them: past the first of them,
+    /// a replay would be of the fast ones alone.
+    pub(crate) fn log(&self, window_us: u64, unfinished_us: &[u64]) -> WorkloadLog {
+        let missed = self.left_out_us.iter().chain(unfinished_us).min();
+        let complete_us = missed.map_or(window_us, |t| window_us.min(*t));
         let mut ops: Vec<WorkloadOp> = self
             .ops
             .iter()
@@ -121,7 +125,7 @@ impl WorkloadRecorder {
         ops.sort_by_key(|o| o.t_us);
         WorkloadLog {
             complete_us,
-            unfinished_count,
+            unfinished_count: unfinished_us.len() as u64,
             ops,
         }
     }
@@ -188,11 +192,16 @@ mod tests {
         for (t, key) in [(9, "b"), (1, "a"), (5, "a"), (20, "a")] {
             w.push(op(t), key);
         }
-        let log = w.log(100, 0);
+        let log = w.log(100, &[]);
         assert_eq!(log.complete_us, 5);
         assert_eq!(log.ops.iter().map(|o| o.t_us).collect::<Vec<_>>(), [1]);
         assert_eq!(log.ops[0].key, 1, "numbered by first use");
+        // An operation still running at the save is missing too.
+        let log = w.log(100, &[3, 0]);
+        assert_eq!((log.complete_us, log.unfinished_count), (0, 2));
+        assert!(log.ops.is_empty());
+        assert_eq!(w.log(100, &[50]).complete_us, 5);
         w.reset();
-        assert_eq!(w.log(100, 0).complete_us, 100);
+        assert_eq!(w.log(100, &[]).complete_us, 100);
     }
 }
