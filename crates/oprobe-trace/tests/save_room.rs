@@ -38,8 +38,10 @@ async fn http_server() -> String {
 #[tokio::test]
 async fn a_save_reserves_about_what_its_file_takes() {
     let endpoint = http_server().await;
-    let (layer, handle) =
-        oprobe_trace::layer(oprobe_trace::Config::default().https(false).proxy(None));
+    // Room for every row: past the default 10 000 a random sample is kept, and two files of
+    // the same traffic differ by more than what this test tells apart.
+    let cfg = oprobe_trace::Config::default().https(false).proxy(None);
+    let (layer, handle) = oprobe_trace::layer(cfg.max_rows(100_000));
     let op = Operator::new(opendal_service_http::Http::default().endpoint(&endpoint))
         .unwrap()
         .layer(layer);
@@ -70,7 +72,10 @@ async fn a_save_reserves_about_what_its_file_takes() {
     let saved = handle.save_and_reset(&path);
     set_limit(libc::RLIM_INFINITY);
     let again = std::fs::metadata(&path).unwrap().len();
+    let text = std::fs::read(&path).unwrap();
     let _ = std::fs::remove_file(&path);
     saved.unwrap_or_else(|e| panic!("a {len}-byte profile did not fit in 1.5 times that: {e}"));
     assert!(again.abs_diff(len) < len / 10, "{again} vs {len}");
+    let doc: serde_json::Value = serde_json::from_slice(&text).unwrap();
+    assert_eq!(doc["rows"]["ops"].as_array().unwrap().len(), 12_000);
 }
