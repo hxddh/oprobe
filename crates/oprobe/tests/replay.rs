@@ -154,11 +154,14 @@ async fn a_recorded_workload_replays_and_proves() {
         .sum();
 
     let f = file.to_str().unwrap();
-    // The trace itself is not proved on: the refusal names the replay.
+    // The trace itself is not proved on: the refusal names the replay (a Windows path is quoted).
     let o = oprobe(dir.path(), &["prove", f]);
     assert_eq!(o.status.code(), Some(2));
     assert!(
-        stderr(&o).contains(&format!("oprobe run OPERATOR --replay {f}")),
+        stderr(&o).contains(&format!(
+            "oprobe run OPERATOR --replay {}",
+            oprobe_core::model::spec::shell_quote(f)
+        )),
         "{}",
         stderr(&o)
     );

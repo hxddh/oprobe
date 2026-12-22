@@ -1643,11 +1643,13 @@ mod tests {
 
     /// A shaped body paces against its start: 2 MiB at 8 MiB/s in 32 KiB chunks takes about
     /// 250 ms. Sleeping each chunk's time after the chunk added every timer overshoot (64 of
-    /// them) and drifted below the cap.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    /// them) and drifted below the cap. On tokio's paused clock, whose timers overshoot to the
+    /// next millisecond and no further: on the real one, a macOS runner that woke the last chunk
+    /// 31 ms late read as drift.
+    #[tokio::test(start_paused = true)]
     async fn a_shaped_body_keeps_its_rate() {
         let payload = Bytes::from(vec![7u8; 2 << 20]);
-        let start = std::time::Instant::now();
+        let start = tokio::time::Instant::now();
         let body = build_shaped_body(payload, Some(8 << 10), None).await;
         let got = body.collect().await.unwrap().to_bytes();
         let took = start.elapsed();
@@ -1656,7 +1658,7 @@ mod tests {
         let due = Duration::from_secs_f64(((2 << 20) - (32 << 10)) as f64 / (8 << 20) as f64);
         assert!(took >= due, "{took:?}");
         assert!(
-            took < due + Duration::from_millis(25),
+            took <= due + Duration::from_millis(1),
             "{took:?} for {due:?}"
         );
     }
