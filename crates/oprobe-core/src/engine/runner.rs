@@ -617,8 +617,6 @@ impl Session {
                 .await?;
                 // A warmup cut at its deadline dropped its operations, and their uploads abort
                 // on their own tasks: they finish before the measured window starts.
-                // A warmup cut at its deadline dropped its operations, and their uploads abort
-                // on their own tasks: they finish before the measured window starts.
                 self.aborts.settle(&self.cancel).await;
                 // The service is still serving the requests the cut dropped.
                 let wait = ctx.service.wait_after_cut();

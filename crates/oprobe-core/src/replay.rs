@@ -730,7 +730,7 @@ mod tests {
             kinds[2],
             &PlannedKind::Read {
                 object: 1,
-                ranges: Box::from([10_000 - 64..10_000])
+                ranges: std::iter::once(10_000 - 64..10_000).collect()
             }
         );
         assert_eq!(p.ops.len(), 4, "the last one starts past the window");

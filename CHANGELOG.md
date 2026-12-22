@@ -4,6 +4,55 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## v12.0.0 — 2026-12-22
+
+A proof on your own workload, and a measured answer to "how often is it wrong". No finding,
+command or chart is new. The design is `docs/design/v12.md`. Files of 11.x open unchanged;
+oprobe-trace 1.2.0 adds one setting and one optional part of the file.
+
+### Not shown yet
+
+The plan for 12.0 set goals that a release cannot meet by itself. They are open, not met:
+
+- No team outside this project has run it on its own workload.
+- The accuracy numbers are from the lab and MinIO. No cloud service (S3, GCS, Azure, R2, OSS)
+  was measured; `docs/accuracy.md` has the command that measures yours.
+- The nightly CI has not been green for 14 days. One symptom of issue #68, a ceiling read at 13
+  to 21 instead of 24 on macOS runners, is not explained.
+- `oprobe-trace` is not on crates.io.
+
+### Added
+
+- **Replay a production workload.** `Config::record_workload(max_ops)` of oprobe-trace (off by
+  default) records what the application asked for: order, times, verbs, sizes and ranges, its
+  objects numbered, no keys. `oprobe run OPERATOR --replay FILE` issues it again on generated
+  objects, and the report's `replay` says whether operations, requests, p50 and p99 came within
+  10 % of the recording. `oprobe prove` proves on such a run, judged on p99, and refuses one that
+  did not match. `prove FILE` on a trace prints the replay command.
+- **Accuracy, measured** (`docs/accuracy.md`): workloads whose cause is known, on the lab with a
+  quiet and a busy client, and on any service through `OPROBE_ACCURACY_TARGET`. CI fails above 5 %
+  of wrong high-confidence findings.
+- `report.recorded_workload`: whether a trace holds a workload, its operations and length.
+
+### Changed
+
+- JSON output and the command line are stable across 12.x: fields and flags are added, never
+  removed or given another meaning.
+
+### Fixed
+
+**Analysis**
+
+- **A cap on requests in flight is no longer told as another limit with high confidence** (issue
+  #68). A client that reads its responses late blurs what it sees above a cap's ceiling, and a
+  limit per key or a rate that changes fitted the blur better: 11 of 40 simulated runs of a cap
+  were a limit per key, with high confidence. A cap rejects nothing well below its ceiling; that
+  signature now decides, and the evidence names the other model and the run that tells them apart.
+- `key_limit` charges the choice of the hottest key against its evidence: the most throttled of
+  many keys exceeds its share by chance.
+
+AGENTFIXES
+
 ## v11.2.0 — 2026-12-21
 
 The review is `docs/design/v11.1-review.md`; every item in it is fixed here, each with a test.
