@@ -1329,6 +1329,83 @@ mod body_tests {
         assert!(get(lab.addr, "dst").await.starts_with("HTTP/1.1 404"));
     }
 
+    /// v11.2 review: an UploadPartCopy (a part with a copy source) was admitted as a copy,
+    /// which carries no object data, and then read whole like an upload: neither the limit of a
+    /// control body nor the store's applied. The lab does not copy parts, and says so.
+    #[tokio::test]
+    async fn an_upload_part_copy_stores_nothing_and_its_body_is_bounded() {
+        let lab = LabServer::spawn("127.0.0.1:0", LabConfig::default())
+            .await
+            .unwrap();
+        let head = "POST /b/dst?uploads HTTP/1.1\r\nhost: lab\r\ncontent-length: 0\r\n\
+                    connection: close\r\n\r\n";
+        let r = exchange(lab.addr, head, b"", Duration::from_secs(5)).await;
+        let id = r.split("<UploadId>").nth(1).unwrap();
+        let id = id.split("</UploadId>").next().unwrap();
+        let head = format!(
+            "PUT /b/dst?uploadId={id}&partNumber=1 HTTP/1.1\r\nhost: lab\r\n\
+             x-amz-copy-source: /b/src\r\nconnection: close\r\n\
+             transfer-encoding: chunked\r\n\r\n"
+        );
+        let body = |chunks: usize| {
+            let mut b: Vec<u8> = (0..chunks).flat_map(|_| chunk(64 << 10)).collect();
+            b.extend_from_slice(b"0\r\n\r\n");
+            b
+        };
+        let over = caps::MAX_CONTROL_BODY_BYTES as usize / (64 << 10) + 2;
+        for (chunks, status) in [(over, "HTTP/1.1 400"), (0, "HTTP/1.1 501")] {
+            let r = exchange(lab.addr, &head, &body(chunks), Duration::from_secs(5)).await;
+            assert!(
+                r.starts_with(status),
+                "{chunks}: {}",
+                &r[..r.len().min(300)]
+            );
+        }
+        assert_eq!(lab.multipart_counts().part_bytes, 0);
+    }
+
+    /// v11.2 review: a response under the per-stream bandwidth cap was due by the time since
+    /// its start, so a reader that paused got everything it had missed at once afterwards.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_paused_reader_banks_no_bandwidth() {
+        const MIB: usize = 1 << 20;
+        const RATE_MIB_S: usize = 32;
+        let lab = LabServer::spawn(
+            "127.0.0.1:0",
+            LabConfig {
+                stream_bandwidth_kib_s: Some((RATE_MIB_S * 1024) as u64),
+                ..LabConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        let r = put(lab.addr, "k", &vec![7u8; 64 * MIB]).await;
+        assert!(r.starts_with("HTTP/1.1 200"));
+        // A small receive buffer, so the server stops writing soon after the reader does.
+        let s = tokio::net::TcpSocket::new_v4().unwrap();
+        s.set_recv_buffer_size(64 << 10).unwrap();
+        let mut s = s.connect(lab.addr).await.unwrap();
+        s.write_all(b"GET /b/k HTTP/1.1\r\nhost: lab\r\nconnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = vec![0u8; 256 << 10];
+        let mut got = s.read(&mut buf).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let resumed = std::time::Instant::now();
+        loop {
+            let n = s.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            got += n;
+        }
+        let took = resumed.elapsed();
+        assert!(got > 64 * MIB, "{got}");
+        // All but what the socket buffers held (at most a few MiB) goes at the rate.
+        let least = Duration::from_secs_f64((64 - 12) as f64 / RATE_MIB_S as f64);
+        assert!(took >= least, "{took:?} for the rest, at least {least:?}");
+    }
+
     /// L1: a throttled or failed request's body was collected whole before the answer. It is
     /// read (not kept) up to the limit, and past it the connection closes.
     #[tokio::test]

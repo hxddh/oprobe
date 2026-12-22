@@ -410,13 +410,14 @@ async fn build_shaped_body(
     let chunk_size = 32 * 1024_usize;
     let bytes_per_s = rate_kib.map(|rate_kib| rate_kib as f64 * 1024.0);
 
-    // The per-stream cap paces against the stream's start, like `read_upload`: chunk `pos` is
-    // due `pos / rate` after the first one. Sleeping a chunk's time after each chunk added
-    // every timer overshoot, and the stream drifted below its cap (v11.1 review:
-    // `lab://lossy` under 4 MiB/s).
+    // The per-stream cap paces against a clock of its own: each chunk is due when the one
+    // before it was, plus that one's time. Sleeping a chunk's time after each chunk added every
+    // timer overshoot, and the stream drifted below its cap (v11.1 review: `lab://lossy` under
+    // 4 MiB/s). A stream whose reader paused banks no credit beyond 50 ms, like the shared
+    // budget ([`faults::LimitState::pace_bytes`]).
     let stream = futures::stream::unfold(
         (payload, 0_usize, None::<tokio::time::Instant>),
-        move |(buf, pos, start)| {
+        move |(buf, pos, next)| {
             let aggregate = aggregate.clone();
             async move {
                 if pos >= buf.len() {
@@ -425,11 +426,10 @@ async fn build_shaped_body(
                 let end = (pos + chunk_size).min(buf.len());
                 let slice = buf.slice(pos..end);
                 let now = tokio::time::Instant::now();
-                let start = start.unwrap_or(now);
-                let mut due = start;
-                if let Some(rate) = bytes_per_s {
-                    due += Duration::from_secs_f64(pos as f64 / rate);
-                }
+                let floor = now.checked_sub(Duration::from_millis(50)).unwrap_or(now);
+                let mut due = next.map_or(now, |t| t.max(floor));
+                let next = bytes_per_s
+                    .map(|rate| due + Duration::from_secs_f64(slice.len() as f64 / rate));
                 if let Some((store, kib)) = &aggregate {
                     // The shared budget paces every stream together: the wait is the later of
                     // the two caps.
@@ -442,10 +442,7 @@ async fn build_shaped_body(
                 if due > now {
                     tokio::time::sleep_until(due).await;
                 }
-                Some((
-                    Ok::<_, Infallible>(Frame::data(slice)),
-                    (buf, end, Some(start)),
-                ))
+                Some((Ok::<_, Infallible>(Frame::data(slice)), (buf, end, next)))
             }
         },
     );
@@ -1088,6 +1085,20 @@ async fn upload_part(
         .get("partNumber")
         .and_then(|s| s.parse().ok())
         .unwrap_or(1);
+    // UploadPartCopy: admitted as a copy ([`caps::admit`]), so its body is a control body and
+    // nothing of it is stored. The lab does not copy parts.
+    if req.headers().contains_key("x-amz-copy-source") {
+        let version = req.version();
+        if let Err(resp) = read_control(req.into_body(), version, req_id).await {
+            return Ok(resp);
+        }
+        return Ok(s3_error(
+            StatusCode::NOT_IMPLEMENTED,
+            "NotImplemented",
+            "The lab does not implement UploadPartCopy.",
+            req_id,
+        ));
+    }
     let Ok(part_bytes) = read_upload(req.into_body(), faults.upload_stream_kib_s).await else {
         return Ok(incomplete_body(req_id));
     };
