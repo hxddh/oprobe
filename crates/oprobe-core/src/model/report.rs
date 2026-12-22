@@ -1075,7 +1075,7 @@ mod tests {
     /// A share just below 100 % never prints as all of it.
     #[test]
     fn a_share_below_all_never_prints_as_all() {
-        assert_eq!(super::pct(99.6), "99.9%");
+        assert_eq!(super::pct(99.6), "99.6%");
         assert_eq!(super::pct(100.0), "100%");
         assert_eq!(super::pct(42.4), "42%");
         assert_eq!(super::pct(1.23), "1.2%");

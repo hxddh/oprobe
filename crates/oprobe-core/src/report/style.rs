@@ -166,32 +166,11 @@ pub(crate) fn table(header: &[&str], rows: &[Vec<String>], indent: usize) -> Str
     out
 }
 
-/// Columns a character takes in a terminal: 2 for East Asian wide and full-width characters
-/// (CJK ideographs, kana, Hangul, full-width forms) and emoji, 0 for combining marks, zero-width
+/// Columns a character takes in a terminal (Unicode's East Asian width): 2 for wide and
+/// full-width characters (CJK, kana, Hangul) and emoji, 0 for combining marks, zero-width
 /// joiners and variation selectors, else 1.
 pub(crate) fn char_width(c: char) -> usize {
-    let u = c as u32;
-    if matches!(u, 0x0300..=0x036F | 0x200B..=0x200D | 0xFE00..=0xFE0F) {
-        return 0;
-    }
-    let wide = matches!(u,
-        0x1100..=0x115F
-        | 0x2E80..=0x303E
-        | 0x3041..=0x33FF
-        | 0x3400..=0x4DBF
-        | 0x4E00..=0x9FFF
-        | 0xA000..=0xA4CF
-        | 0xAC00..=0xD7A3
-        | 0xF900..=0xFAFF
-        | 0xFE30..=0xFE4F
-        | 0xFF00..=0xFF60
-        | 0xFFE0..=0xFFE6
-        | 0x1F300..=0x1F64F
-        | 0x1F680..=0x1F6FF
-        | 0x1F900..=0x1F9FF
-        | 0x1FA70..=0x1FAFF
-        | 0x20000..=0x3FFFD);
-    if wide { 2 } else { 1 }
+    unicode_width::UnicodeWidthChar::width(c).unwrap_or(1)
 }
 
 /// Terminal columns of `s`, ignoring ANSI escapes and counting wide characters as 2.
@@ -376,5 +355,19 @@ mod wrap_tests {
         );
         let ends: Vec<usize> = strip_ansi(&t).lines().map(display_width).collect();
         assert_eq!(ends, vec![16, 16, 16], "{t}");
+    }
+
+    /// 12.0: emoji a terminal draws two columns wide outside the pictograph blocks were
+    /// counted as one, and a table with a `✅` in a label lost its alignment.
+    #[test]
+    fn wide_emoji_take_two_columns() {
+        for c in "✅❌⭐⚡🟢🟥🚀⏳中한".chars() {
+            assert_eq!(char_width(c), 2, "{c}");
+        }
+        for c in "aé·—…✓→│█─≥µ".chars() {
+            assert_eq!(char_width(c), 1, "{c}");
+        }
+        assert_eq!(char_width('\u{301}'), 0);
+        assert_eq!(display_width("✅ ok"), 5);
     }
 }

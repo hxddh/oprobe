@@ -99,7 +99,8 @@ pub fn bytes(b: u64) -> String {
     const U: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
     let mut v = b as f64;
     let mut i = 0;
-    while v >= 1024.0 && i < U.len() - 1 {
+    // Picked by the value as printed (three digits: 1023.6 KiB reads `1.00 MiB`).
+    while v >= if i == 0 { 1024.0 } else { 1023.5 } && i < U.len() - 1 {
         v /= 1024.0;
         i += 1;
     }
@@ -443,6 +444,10 @@ mod tests {
         assert_eq!(sig3(9.996), "10.0");
         assert_eq!(sig3(0.09996), "0.100");
         assert_eq!(compact(999.6), "1.00k");
+        assert_eq!(bytes(1023), "1023 B");
+        assert_eq!(bytes(1_048_575), "1.00 MiB");
+        assert_eq!(bytes((1 << 30) - 1), "1.00 GiB");
+        assert_eq!(bytes(1000 << 10), "1000 KiB");
         assert_eq!(compact(999_600.0), "1.00M");
         assert_eq!(dur_us(999.6), "1.00 ms");
         assert_eq!(dur_us(999_999.0), "1.00 s");
