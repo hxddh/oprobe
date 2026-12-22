@@ -213,10 +213,9 @@ fn extent(o: &WorkloadOp) -> u64 {
     if matches!(o.verb.as_str(), "read.full" | "write" | "write.multipart") {
         return o.bytes;
     }
-    // A range to the object's end says how long it was by the bytes it returned: those the
-    // other ranges did not ask for.
-    let asked = o.ranges.iter().filter_map(|(_, n)| *n);
-    let rest = o.bytes.saturating_sub(asked.fold(0, u64::saturating_add));
+    // A range that kept no length is a stream's, the only one of its operation: its bytes say
+    // how far it got. Those of a failed read may be another range's.
+    let rest = if o.error.is_none() { o.bytes } else { 0 };
     let end = |(at, n): &RangeAsked| at.unwrap_or(0).saturating_add(n.unwrap_or(rest));
     o.ranges.iter().map(end).max().unwrap_or(0)
 }
@@ -769,7 +768,8 @@ mod tests {
         let l = log(
             vec![
                 read(0, 400, vec![(Some(100), None)]),
-                read(1, 60, vec![(Some(0), Some(10)), (Some(100), None)]),
+                // The same range read twice: its bytes count twice, its length does not.
+                read(1, 100, vec![(Some(100), Some(50))]),
                 read(2, 0, vec![(Some(100), None)]),
             ],
             100,
@@ -782,7 +782,13 @@ mod tests {
             ranges: ranges.into(),
         };
         let to_end = std::iter::once(100..500).collect();
-        assert_eq!(ranges, [want(0, to_end), want(1, vec![0..10, 100..150])]);
+        assert_eq!(
+            ranges,
+            [
+                want(0, to_end),
+                want(1, std::iter::once(100..150).collect())
+            ]
+        );
         assert_eq!(p.left_out.len(), 1, "a read that returned nothing");
     }
 

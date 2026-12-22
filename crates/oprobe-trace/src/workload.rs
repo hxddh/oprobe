@@ -11,7 +11,8 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 /// One range of a read as the caller asked for it: `[offset, length]`. No offset: the last
-/// `length` bytes; no length: to the end of the object.
+/// `length` bytes; no length: to the end of the object, by a read whose end only its bytes
+/// tell (a stream, or one that failed).
 pub type RangeAsked = (Option<u64>, Option<u64>);
 
 /// The most ranges one operation records; a read of more is replayed without the rest, and

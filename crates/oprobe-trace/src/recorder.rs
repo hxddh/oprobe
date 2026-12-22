@@ -1090,7 +1090,7 @@ impl Recorder {
         self.workload.get().is_some()
     }
 
-    fn workload(&self) -> Option<std::sync::MutexGuard<'_, crate::workload::WorkloadRecorder>> {
+    pub(crate) fn workload(&self) -> Option<std::sync::MutexGuard<'_, crate::workload::WorkloadRecorder>> {
         let w = self.workload.get()?;
         Some(w.lock().unwrap_or_else(|e| e.into_inner()))
     }
