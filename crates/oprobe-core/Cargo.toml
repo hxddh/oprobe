@@ -91,6 +91,7 @@ hdrhistogram.workspace = true
 foldhash.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+unicode-width = "0.2"
 toml.workspace = true
 toml_edit.workspace = true
 anyhow.workspace = true

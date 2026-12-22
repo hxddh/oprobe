@@ -1045,17 +1045,19 @@ impl RunFileWriter {
     /// Start a run file with its header (tests: the store writes through [`write_run`]).
     #[cfg(test)]
     pub(crate) fn create(path: &Path, header: &RunHeader) -> Result<Self> {
-        Self::create_within(path, header, Limits::default(), false)
+        Self::create_within(path, header, Limits::default(), false, None)
     }
 
-    /// `exclusive`: a stored run's file, whose `<path>.tmp` the caller reserved
-    /// ([`super::runs::RunStore::reserve`]): it is moved into place only when `path` does not
-    /// exist (another run's file). Otherwise `path` is replaced.
+    /// `exclusive`: a stored run's file: it is moved into place only when `path` does not exist
+    /// (another run's file). Otherwise `path` is replaced. `reserved`: its `<path>.tmp`, which
+    /// the caller created and locked ([`super::runs::RunStore::reserve`]); the lock is held
+    /// until the file is complete.
     fn create_within(
         path: &Path,
         header: &RunHeader,
         limits: Limits,
         exclusive: bool,
+        reserved: Option<std::fs::File>,
     ) -> Result<Self> {
         if let Some(dir) = path.parent() {
             super::create_private_dir_all(dir)
@@ -1064,8 +1066,11 @@ impl RunFileWriter {
         let mut tmp_os = path.as_os_str().to_os_string();
         tmp_os.push(".tmp");
         let tmp = PathBuf::from(tmp_os);
-        let file =
-            super::private_file(&tmp).with_context(|| format!("cannot write {}", tmp.display()))?;
+        let file = match reserved {
+            Some(file) => file,
+            None => super::private_file(&tmp)
+                .with_context(|| format!("cannot write {}", tmp.display()))?,
+        };
         let enc = zstd::stream::Encoder::new(BufWriter::new(file), ZSTD_LEVEL)?;
         let mut w = Self {
             path: path.to_owned(),
@@ -1186,6 +1191,8 @@ impl RunFileWriter {
         w.flush()?;
         let file = w.into_inner().map_err(|e| e.into_error())?;
         file.sync_all().ok();
+        // Closed, and its lock released, before it is moved: the report was just written, so
+        // it is too young for a sweep.
         drop(file);
         // Never over another run's file (two processes that minted one id).
         let moved = if self.exclusive {
@@ -1408,10 +1415,20 @@ fn read_exact_or_eof(r: &mut impl Read, buf: &mut [u8]) -> Result<bool> {
 }
 
 /// Write a finished run as `oprobe.run/10` (rows in segments of [`SEGMENT_ROWS`], by time).
-/// `exclusive`: a stored run's reserved file, never moved over an existing one.
-pub(crate) fn write_run(path: &Path, run: &Run, exclusive: bool) -> Result<PathBuf> {
+/// `reserved`: a stored run's reserved file, never moved over an existing one.
+pub(crate) fn write_run(
+    path: &Path,
+    run: &Run,
+    reserved: Option<std::fs::File>,
+) -> Result<PathBuf> {
     let header = RunHeader::new(run.report.run.id.clone(), run.report.spec.clone());
-    let mut w = RunFileWriter::create_within(path, &header, Limits::default(), exclusive)?;
+    let mut w = RunFileWriter::create_within(
+        path,
+        &header,
+        Limits::default(),
+        reserved.is_some(),
+        reserved,
+    )?;
     for p in &run.report.timeline {
         w.write_interval(&IntervalBlock::of(p))?;
     }
@@ -1545,8 +1562,9 @@ impl RunFileStream {
         path: &Path,
         header: &RunHeader,
         max_rows: usize,
+        reserved: Option<std::fs::File>,
     ) -> Result<std::sync::Arc<Self>> {
-        Self::create_within(path, header, max_rows, Limits::default())
+        Self::create_within(path, header, max_rows, Limits::default(), reserved)
     }
 
     fn create_within(
@@ -1554,8 +1572,9 @@ impl RunFileStream {
         header: &RunHeader,
         max_rows: usize,
         limits: Limits,
+        reserved: Option<std::fs::File>,
     ) -> Result<std::sync::Arc<Self>> {
-        let mut w = RunFileWriter::create_within(path, header, limits, true)?;
+        let mut w = RunFileWriter::create_within(path, header, limits, true, reserved)?;
         let json_budget = w.room();
         let (tx, rx) = std::sync::mpsc::sync_channel::<Segment>(STREAM_QUEUE);
         let thread = std::thread::Builder::new()
@@ -2104,7 +2123,7 @@ mod tests {
         println!("report alone {:?}", t.elapsed());
         let dir = tempfile::tempdir().unwrap();
         let new = dir.path().join("new.oprobe");
-        write_run(&new, &run, false).unwrap();
+        write_run(&new, &run, None).unwrap();
         let t = std::time::Instant::now();
         read_report_file(&new).unwrap();
         println!("report alone, indexed {:?}", t.elapsed());
@@ -2203,7 +2222,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("r.oprobe");
         let run = rows();
-        write_run(&path, &run, false).unwrap();
+        write_run(&path, &run, None).unwrap();
         assert!(!path.with_extension("oprobe.tmp").exists());
         let back = read_run(std::fs::File::open(&path).unwrap()).unwrap();
         assert_eq!(back.ops.len(), run.ops.len());
@@ -2256,7 +2275,7 @@ mod tests {
             .unwrap()
             .clone();
         // Rows of 2 (op + request); a cap of 20_000 rows holds 10_000 operations.
-        let st = RunFileStream::create(&path, &header, 20_000).unwrap();
+        let st = RunFileStream::create(&path, &header, 20_000, None).unwrap();
         for i in 0..30_000u64 {
             let mut o = op0.clone();
             o.op_id = i + 1;
@@ -2558,7 +2577,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("r.oprobe");
         let run = rows();
-        write_run(&path, &run, false).unwrap();
+        write_run(&path, &run, None).unwrap();
         let mut f = std::fs::File::open(&path).unwrap();
         let at = report_offset(&mut f).unwrap().expect("an index");
         assert!(at > 0);
@@ -2631,7 +2650,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("r.oprobe");
         let run = rows();
-        write_run(&path, &run, false).unwrap();
+        write_run(&path, &run, None).unwrap();
         let bytes = std::fs::read(&path).unwrap();
         // What this file takes of each limit.
         let mut rd = RunFileReader::new(&bytes[..]).unwrap();
@@ -3169,7 +3188,7 @@ mod tests {
             ..Default::default()
         };
         let path = dir.path().join("bytes.oprobe");
-        let mut w = RunFileWriter::create_within(&path, &header, limits, false).unwrap();
+        let mut w = RunFileWriter::create_within(&path, &header, limits, false, None).unwrap();
         w.write_rows(&ops, &reqs).unwrap();
         w.finish(&report).unwrap();
         let bytes = std::fs::read(&path).unwrap();
@@ -3218,7 +3237,7 @@ mod tests {
         let base = crate::report::fixture::run();
         let header = RunHeader::new("x", base.report.spec.clone());
         // Rows of 2 (op + request); a cap of 1 000 rows.
-        let st = RunFileStream::create(&path, &header, 1_000).unwrap();
+        let st = RunFileStream::create(&path, &header, 1_000, None).unwrap();
         let n = 200_000u64;
         for i in 0..n {
             let (o, r) = failing(i, &base);
@@ -3287,13 +3306,13 @@ mod tests {
         for (i, w) in [0.0, -2.0, 0.5, 1e300, 1e17].into_iter().enumerate() {
             let mut run = crate::report::fixture::run();
             run.ops[0].weight = w;
-            let path = write_run(&dir.path().join(format!("w{i}.oprobe")), &run, false).unwrap();
+            let path = write_run(&dir.path().join(format!("w{i}.oprobe")), &run, None).unwrap();
             let e = read_run(std::fs::File::open(&path).unwrap()).unwrap_err();
             assert!(format!("{e:#}").contains("operation weight"), "{w}: {e:#}");
         }
         let mut run = crate::report::fixture::run();
         run.ops[0].weight = 4.0;
-        let path = write_run(&dir.path().join("ok.oprobe"), &run, false).unwrap();
+        let path = write_run(&dir.path().join("ok.oprobe"), &run, None).unwrap();
         let back = read_run(std::fs::File::open(&path).unwrap()).unwrap();
         assert_eq!(
             back.ops
@@ -3367,7 +3386,8 @@ mod tests {
         ] {
             let path = dir.path().join(format!("{name}.oprobe"));
             // A cap nothing reaches: only the reader's limits stop the stream.
-            let st = RunFileStream::create_within(&path, &header, usize::MAX, limits).unwrap();
+            let st =
+                RunFileStream::create_within(&path, &header, usize::MAX, limits, None).unwrap();
             let n = 20_000u64;
             for i in 0..n {
                 let (o, r) = failing(i, &base);
@@ -3435,7 +3455,7 @@ mod tests {
                 + 100,
             ..roomy
         };
-        let st = RunFileStream::create_within(&path, &header, usize::MAX, tight).unwrap();
+        let st = RunFileStream::create_within(&path, &header, usize::MAX, tight, None).unwrap();
         let (o, r) = failing(0, &base);
         st.on_op(&o, std::slice::from_ref(&r));
         assert_eq!(st.sampling().kept_ops, 0, "no segment fits");
@@ -3458,7 +3478,7 @@ mod tests {
         let path = dir.path().join("u.oprobe");
         let base = crate::report::fixture::run();
         let header = RunHeader::new("x", base.report.spec.clone());
-        let st = RunFileStream::create(&path, &header, 10 * SEGMENT_ROWS).unwrap();
+        let st = RunFileStream::create(&path, &header, 10 * SEGMENT_ROWS, None).unwrap();
         let n = 2 * SEGMENT_ROWS + 10;
         for i in 0..n {
             let mut r = base.reqs[0].clone();

@@ -150,7 +150,7 @@ impl RunSummary {
 pub(crate) fn encode_run(run: &Run) -> Result<Vec<u8>> {
     let dir = tempdir_for_encode()?;
     let path = dir.join("run.oprobe");
-    super::runfile::write_run(&path, run, false)?;
+    super::runfile::write_run(&path, run, None)?;
     let bytes = std::fs::read(&path)?;
     let _ = std::fs::remove_dir_all(&dir);
     Ok(bytes)
@@ -210,7 +210,7 @@ pub(crate) fn decode_run(r: impl Read) -> Result<Run> {
 
 /// Write a run file (streamed in segments, moved into place when complete).
 pub fn write_run_file(path: &Path, run: &Run) -> Result<()> {
-    super::runfile::write_run(path, run, false).map(|_| ())
+    super::runfile::write_run(path, run, None).map(|_| ())
 }
 
 /// Read a run file.
@@ -276,23 +276,37 @@ fn still_linked(f: &std::fs::File, path: &Path) -> bool {
     }
 }
 
+/// Whether a run may still be writing the run file `tmp`: its lock is held, or cannot be tried.
+fn in_use(tmp: &Path) -> bool {
+    !std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(tmp)
+        .is_ok_and(|f| f.try_lock().is_ok())
+}
+
 /// A run id reserved in the store ([`RunStore::reserve`]): its empty `<id>.oprobe.tmp`,
 /// removed when dropped unless [`Reservation::keep`] handed it to the run file's writer.
 #[derive(Debug)]
 pub(crate) struct Reservation {
-    tmp: Option<PathBuf>,
+    /// The file, and its handle: locked for the run's life, which tells
+    /// [`RunStore::sweep_stale_temporaries`] that the run is still going.
+    tmp: Option<(PathBuf, std::fs::File)>,
 }
 
 impl Reservation {
-    /// The run file's writer owns the file now.
-    pub(crate) fn keep(mut self) {
-        self.tmp = None;
+    /// The run file's writer owns the file now. It writes through this handle: on Windows the
+    /// lock refuses every other one.
+    pub(crate) fn keep(mut self) -> Option<std::fs::File> {
+        self.tmp.take().map(|(_, file)| file)
     }
 }
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        if let Some(t) = self.tmp.take() {
+        if let Some((t, file)) = self.tmp.take() {
+            // Closed first: Windows does not remove a file still open.
+            drop(file);
             let _ = std::fs::remove_file(t);
         }
     }
@@ -367,8 +381,12 @@ impl RunStore {
         let mut tmp = self.run_path(id).into_os_string();
         tmp.push(".tmp");
         let tmp = PathBuf::from(tmp);
-        super::private_file_new(&tmp)?;
-        Ok(Reservation { tmp: Some(tmp) })
+        let file = super::private_file_new(&tmp)?;
+        // A file system without locks: the sweep cannot lock the file either, and keeps it.
+        let _ = file.try_lock();
+        Ok(Reservation {
+            tmp: Some((tmp, file)),
+        })
     }
 
     /// Lock `<id>.case.lock` exclusively. A lock taken on a file that [`Self::delete`] has
@@ -398,8 +416,7 @@ impl RunStore {
         let reserved = self.reserve(id).map_err(|e| {
             anyhow::Error::new(e).context(format!("cannot save run `{id}`: its id is taken"))
         })?;
-        super::runfile::write_run(&path, run, true)?;
-        reserved.keep();
+        super::runfile::write_run(&path, run, reserved.keep())?;
         let summary = RunSummary::from(&run.report);
         super::atomic_write(
             &self.sidecar_path(id),
@@ -455,7 +472,8 @@ impl RunStore {
 
     /// Remove what crashed processes left in the store, a day on: the run file of a run that
     /// never finished (`<id>.oprobe.tmp`) and the temporaries of an atomic write
-    /// (`.<name>.tmp-<pid>-<n>`). A run in progress writes its file as it goes, and an atomic
+    /// (`.<name>.tmp-<pid>-<n>`). A run in progress holds a lock on its file, whatever the
+    /// file's age (12.0: a slow run writes nothing for long, and lost its file), and an atomic
     /// write lasts moments. A run file whose run left a pending-cleanup marker is left to the
     /// marker's sweep, which removes it once the run's test data is gone. (11.1 kept them for
     /// good when no marker named them: `lab://`, `memory://`, `--read-only`, `--existing`.)
@@ -485,7 +503,10 @@ impl RunStore {
                 .ok()
                 .and_then(|t| t.elapsed().ok())
                 .is_some_and(|age| age > STALE);
-            if old && e.file_type().is_ok_and(|t| t.is_file()) {
+            if old
+                && e.file_type().is_ok_and(|t| t.is_file())
+                && (run_tmp.is_none() || !in_use(&e.path()))
+            {
                 let _ = std::fs::remove_file(e.path());
             }
         }

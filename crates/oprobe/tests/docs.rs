@@ -542,3 +542,19 @@ fn both_readmes_list_every_finding_and_run_prove() {
         );
     }
 }
+
+/// 12.0: a push to main cancelled the nightly run (the schedule runs on `refs/heads/main` too,
+/// so both had one concurrency group): the nightly has a group of its own.
+#[test]
+fn a_push_to_main_does_not_cancel_the_nightly() {
+    let yml = std::fs::read_to_string(root().join(".github/workflows/ci.yml")).unwrap();
+    let (_, block) = yml.split_once("\nconcurrency:\n").unwrap();
+    let group = block
+        .lines()
+        .find_map(|l| l.trim_start().strip_prefix("group: "))
+        .unwrap();
+    assert!(
+        group.contains("github.event_name == 'schedule' && 'nightly' ||"),
+        "{group}"
+    );
+}

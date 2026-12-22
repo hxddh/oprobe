@@ -649,11 +649,13 @@ impl App {
         }
         let guard = crate::engine::measure::guard_for(&budgets);
         let mut runs = Vec::new();
+        let mut failed = None;
         for r in resolved {
             if cancel.is_cancelled() {
                 break;
             }
-            let mut o = run::measure_guarded(
+            let scheme = r.profile.operator.scheme();
+            let measured = run::measure_guarded(
                 &ctx,
                 r.profile,
                 r.target_name,
@@ -663,7 +665,17 @@ impl App {
                 guard.clone(),
                 &cancel,
             )
-            .await?;
+            .await;
+            let mut o = match measured {
+                Ok(o) => o,
+                // The runs before it stand: they are printed, then this error (12.0: a budget
+                // spent by them refused this operator, and only the error was printed).
+                Err(e) if !runs.is_empty() => {
+                    failed = Some(crate::errors::classify(&e, &scheme));
+                    break;
+                }
+                Err(e) => return Err(e),
+            };
             o.verified = runs::verification(self, &o.report);
             o.settle();
             // The verifying run is stored on the case of the run it verifies (10.0 P4).
@@ -681,7 +693,9 @@ impl App {
                 break;
             }
         }
-        Ok(RunOutcome::Run(Box::new(RunSet::new(runs))))
+        let mut set = RunSet::new(runs);
+        set.error = set.error.or(failed);
+        Ok(RunOutcome::Run(Box::new(set)))
     }
 
     /// First contact: a run on real storage that has never been measured, with no budget given
