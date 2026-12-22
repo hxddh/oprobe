@@ -237,8 +237,11 @@ impl Pending {
         std::fs::rename(&self.tmp, &self.path)?;
         self.tmp = std::path::PathBuf::new();
         // The rename is durable once the directory is: a crash right after a save that
-        // returned must not lose the file (v11.1 review).
-        sync_parent(&self.path)
+        // returned must not lose the file (v11.1 review). The file is in place by now, whole,
+        // and the window it holds may be reset: a directory that cannot be opened (writable but
+        // not readable) or synced does not fail the save.
+        let _ = sync_parent(&self.path);
+        Ok(())
     }
 }
 

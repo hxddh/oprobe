@@ -73,6 +73,11 @@ impl SamplingStats {
     }
 }
 
+/// Operations of a shard serialised to size a save ([`OpSampler::estimated_json_len`]).
+const MEASURED_OPS: usize = 32;
+/// Requests of each of them serialised for it at most.
+const MEASURED_REQS: usize = 8;
+
 /// One operation and its requests.
 #[derive(Clone, Debug)]
 pub struct WholeOp {
@@ -232,6 +237,40 @@ impl OpSampler {
                 .map(whole)
                 .sum::<u64>()
             + crate::file::json_len(&self.unscoped)
+    }
+
+    /// About [`Self::json_len`], from [`MEASURED_OPS`] of the kept operations: what they take
+    /// as JSON against their own [`approx_json_len`] is the scale of the running sum (whose
+    /// every number has 20 digits: 11.2 reserved four times the file of a profile of small
+    /// GETs). Bounded work, however many rows are kept.
+    pub fn estimated_json_len(&self) -> u64 {
+        // `upper` at the scale of its measured part.
+        let scaled = |upper: u64, (measured, of): (u64, u64)| match of {
+            0 => 0,
+            _ => ((upper as f64 * measured as f64 / of as f64).ceil() as u64).min(upper),
+        };
+        // The requests, from at most `MEASURED_REQS` of them (a comma follows each).
+        let reqs_len = |reqs: &[ReqRow]| {
+            let step = reqs.len().div_ceil(MEASURED_REQS).max(1);
+            let part = reqs.iter().step_by(step).fold((0, 0), |(m, of), r| {
+                (m + crate::file::json_len(r) + 1, of + req_json_len(r))
+            });
+            scaled(reqs.iter().map(req_json_len).sum(), part)
+        };
+        let kept = self.strata.values().map(|s| s.items.len()).sum::<usize>()
+            + self.always.len()
+            + self.slow.len();
+        let part = self
+            .always
+            .iter()
+            .chain(self.slow.iter().map(|Reverse(Slow(w))| w))
+            .chain(self.strata.values().flat_map(|s| s.items.iter()))
+            .step_by(kept.div_ceil(MEASURED_OPS).max(1))
+            .fold((0, 0), |(m, of), w| {
+                let len = crate::file::json_len(&w.op) + 1 + reqs_len(&w.reqs);
+                (m + len, of + w.len)
+            });
+        scaled(self.kept_len, part) + reqs_len(&self.unscoped)
     }
 
     /// An upper estimate of [`Self::json_len`], kept as rows come and go (nothing is
@@ -597,6 +636,29 @@ mod tests {
         }
         s.take();
         assert_eq!(s.approx_json_len(), 0);
+    }
+
+    /// What a save reserves for the rows is close to what they take: small requests, one in
+    /// twenty operations failed with a long error and a call stack, one in fifty with many
+    /// requests.
+    #[test]
+    fn the_estimate_of_a_save_is_close_to_the_kept_rows() {
+        for ops in [0, 1, 20, 5_000] {
+            let mut s = OpSampler::default();
+            for i in 1..=ops {
+                let mut o = op(i, i as i64 * 1_000, 500 + i % 300, i % 20 != 0);
+                if i % 20 == 0 {
+                    o.error = Some("connection reset by peer ".repeat(8));
+                    o.await_tree = Some("read [12ms]\n  GetObject [11ms]\n".repeat(30));
+                }
+                let n = if i % 50 == 0 { 200 } else { 1 };
+                s.offer(o, (0..n).map(|_| req(i, 200)).collect());
+                s.offer_unscoped(req(0, 200));
+            }
+            let (exact, est) = (s.json_len(), s.estimated_json_len());
+            let ratio = est as f64 / exact as f64;
+            assert!(ops == 0 || (0.9..=1.2).contains(&ratio), "{ops}: {est} vs {exact}");
+        }
     }
 
     #[test]

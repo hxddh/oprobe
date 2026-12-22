@@ -238,14 +238,15 @@ impl DimAgg {
     }
 
     /// Drop the half of the hot-key table with the least traffic (amortised: once per
-    /// `MAX_KEYS / 2` new keys). The keys dropped count in `untracked_keys_count`.
+    /// `MAX_KEYS / 2` new keys), keys with as much of it by name. The keys dropped count in
+    /// `untracked_keys_count`.
     fn drop_cold_keys(&mut self) {
-        let mut counts: Vec<u64> = self.keys.values().map(|k| k.0).collect();
-        let mid = counts.len() / 2;
-        let (_, &mut threshold, _) = counts.select_nth_unstable(mid);
-        let before = self.keys.len();
-        self.keys.retain(|_, k| k.0 > threshold);
-        self.untracked += (before - self.keys.len()) as u64;
+        let mut keys: Vec<(String, (u64, u64))> = self.keys.drain().collect();
+        let kept = keys.len() / 2;
+        self.untracked += (keys.len() - kept) as u64;
+        keys.select_nth_unstable_by(kept, |a, b| b.1.0.cmp(&a.1.0).then_with(|| a.0.cmp(&b.0)));
+        keys.truncate(kept);
+        self.keys.extend(keys);
     }
 
     /// Whether the key of hash `h` was read recently; remembers it from now on.

@@ -119,9 +119,9 @@ impl TraceLog {
         self.sampler.json_len()
     }
 
-    /// An upper estimate of [`Self::json_len`], without serialising the rows.
-    pub fn approx_json_len(&self) -> u64 {
-        self.sampler.approx_json_len()
+    /// About [`Self::json_len`], from a few of the rows.
+    pub fn estimated_json_len(&self) -> u64 {
+        self.sampler.estimated_json_len()
     }
 
     /// Rows kept now.

@@ -684,6 +684,78 @@ async fn a_failed_save_keeps_what_it_was_saving() {
     );
 }
 
+/// v11.2 review: the directory of a save is synced after the rename, and a directory one may
+/// write but not read (mode 0300) cannot be opened for it: `save_and_reset` returned that error
+/// with the file written and the window reset. Root may open any directory, so as root the
+/// save runs in a child process that gives its privileges up.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_save_into_an_unreadable_directory_succeeds() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    const DIR: &str = "OPROBE_TRACE_TEST_UNREADABLE_DIR";
+    const NOBODY: libc::uid_t = 65_534;
+    let save = |dir: &std::path::Path| {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+        assert!(
+            std::fs::File::open(dir).is_err(),
+            "the directory is unreadable"
+        );
+        let path = dir.join("p.oprobe");
+        let (layer, handle) = oprobe_trace::layer(oprobe_trace::Config::default());
+        let op = Operator::new(Memory::default()).unwrap().layer(layer);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async { op.write("a", "x").await.unwrap() });
+        let saved = handle.save_and_reset(&path);
+        assert!(path.exists(), "the file was written: {saved:?}");
+        saved.unwrap();
+        assert_eq!(handle.snapshot().summary.ops, 0);
+    };
+    if let Some(dir) = std::env::var_os(DIR) {
+        // SAFETY: plain libc calls.
+        let dropped = unsafe {
+            libc::setgroups(0, std::ptr::null()) == 0
+                && libc::setgid(NOBODY) == 0
+                && libc::setuid(NOBODY) == 0
+        };
+        assert!(dropped, "{}", std::io::Error::last_os_error());
+        return save(std::path::Path::new(&dir));
+    }
+    let dir = temp_file("unreadable").parent().unwrap().to_path_buf();
+    if std::fs::metadata(&dir).unwrap().uid() == 0 {
+        std::os::unix::fs::chown(&dir, Some(NOBODY), Some(NOBODY)).unwrap();
+        let o = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "a_save_into_an_unreadable_directory_succeeds"])
+            .env(DIR, &dir)
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&o.stdout);
+        assert!(o.status.success(), "{out}");
+        assert!(out.contains("1 passed"), "the child ran the test: {out}");
+    } else {
+        save(&dir);
+    }
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// v11.2 review: a full hot-key table dropped every key tied at the median, so with keys used
+/// equally often it was emptied, and the keys used most had to be found again from nothing.
+#[tokio::test]
+async fn a_full_hot_key_table_keeps_half_of_its_keys() {
+    const TABLE: usize = 8192;
+    let (layer, handle) = oprobe_trace::layer(oprobe_trace::Config::default());
+    let op = Operator::new(Memory::default()).unwrap().layer(layer);
+    for i in 0..=TABLE {
+        op.write(&format!("k{i}"), "x").await.unwrap();
+    }
+    let dims = handle.snapshot().dimensions.unwrap();
+    assert_eq!(dims.untracked_keys_count, TABLE as u64 / 2);
+    assert_eq!(dims.hot_keys.len(), 20, "{:?}", dims.hot_keys);
+}
+
 /// T3: concurrent saves to one path each write a whole file. 9.3.3 wrote every save through
 /// `<path>.tmp`, and two at once interleaved into files that did not parse.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
