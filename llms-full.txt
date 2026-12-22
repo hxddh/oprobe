@@ -987,7 +987,8 @@ that alone would spend the request budget, or a dataset larger than the byte bud
 
 A budget that stops a run cuts what is in flight, aborts the multipart uploads it interrupted,
 saves the partial run and cleans up. Budgets cover the whole command: every operator of the
-run, and every phase but cleanup (see [concepts](concepts.md)). `[defaults.budgets]` in the
+run, and every phase but cleanup (see [concepts](concepts.md)). When a later operator cannot run
+(a spent budget, a target that fails), the runs before it are printed, then its error. `[defaults.budgets]` in the
 config file sets defaults. Ctrl-C, SIGTERM and SIGHUP stop a run the same way (exit 130).
 
 ```bash
