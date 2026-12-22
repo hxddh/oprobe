@@ -20,6 +20,7 @@ const LLMS_FULL: &[&str] = &[
     "docs/operator.md",
     "docs/cli.md",
     "docs/reading-the-profile.md",
+    "docs/accuracy.md",
     "docs/embedding.md",
     "docs/app.md",
     "docs/install.md",

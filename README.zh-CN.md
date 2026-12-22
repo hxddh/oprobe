@@ -10,7 +10,7 @@
 [English](README.md) · [快速开始](docs/getting-started.md) · [概念](docs/concepts.md) ·
 [op.toml](docs/operator.md) · [命令行](docs/cli.md) · [读懂 profile](docs/reading-the-profile.md) ·
 [嵌入](docs/embedding.md) · [应用](docs/app.md) · [安装](docs/install.md) ·
-[排错](docs/troubleshooting.md)（文档为英文）
+[准确率](docs/accuracy.md) · [排错](docs/troubleshooting.md)（文档为英文）
 
 ## 闭环：Profile → Explain → Prove
 
@@ -135,6 +135,8 @@ let (layer, handle) = oprobe_trace::layer(oprobe_trace::Config::default());
 let op = op.layer(layer);
 handle.save("prod.oprobe")?;          // 之后：oprobe show prod.oprobe
 ```
+
+打开 `Config::record_workload(MAX_OPS)` 后，文件还会记录应用发出了哪些操作，整个流程就能跑在你自己的负载上：`oprobe run s3://test-bucket/x --replay prod.oprobe` 用生成的对象把这些操作重放一遍，并说明表现是否与生产一致；`oprobe prove last` 再在这份负载上证明补救措施。
 
 `oprobe-trace` 是一个 OpenDAL layer 加上一个带观测的 `HttpFetch`（就是 OpenDAL 自己的 reqwest 客户端）。内存有上界，开销有基准测试（预算 ≤ 每个操作 2 µs），`Exporter` 钩子能看到每个请求（`otel` 特性提供 OpenTelemetry 指标）。[嵌入 →](docs/embedding.md)
 

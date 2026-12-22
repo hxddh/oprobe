@@ -14,7 +14,7 @@ and proves that change with an interleaved A/B test on the objective you care ab
 [中文](README.zh-CN.md) · [Getting started](docs/getting-started.md) · [Concepts](docs/concepts.md) ·
 [op.toml](docs/operator.md) · [CLI](docs/cli.md) · [Reading the profile](docs/reading-the-profile.md) ·
 [Embedding](docs/embedding.md) · [App](docs/app.md) · [Install](docs/install.md) ·
-[Troubleshooting](docs/troubleshooting.md)
+[Accuracy](docs/accuracy.md) · [Troubleshooting](docs/troubleshooting.md)
 
 ## The loop: Profile → Explain → Prove
 

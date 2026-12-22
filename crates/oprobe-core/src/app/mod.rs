@@ -224,7 +224,12 @@ impl RunForm {
         let w = &req.workload;
         Self {
             operators: req.operators.clone(),
-            preset: w.preset.clone(),
+            // A replay has no preset: the form shows its default, and picking another one
+            // leaves the replay.
+            preset: w
+                .preset
+                .clone()
+                .or_else(|| w.replay.as_ref().map(|_| "small-files".to_owned())),
             duration: w.duration.clone(),
             concurrency: w.concurrency,
             existing: w.existing.clone(),
@@ -243,7 +248,7 @@ impl RunForm {
     /// - Other operators are another run: nothing of `repeated` is kept.
     pub fn request(&self, repeated: Option<&RunRequest>) -> RunRequest {
         let repeated = repeated.filter(|r| r.operators == self.operators);
-        let same_workload = repeated.is_some_and(|r| r.workload.preset == self.preset);
+        let same_workload = repeated.is_some_and(|r| Self::of(r).preset == self.preset);
         let mut req = RunRequest::new(self.operators.iter().cloned());
         if let Some(r) = repeated {
             req.label = r.label.clone();
@@ -257,7 +262,10 @@ impl RunForm {
                 req.workload = r.workload.clone();
             }
         }
-        req.workload.preset = self.preset.clone();
+        req.workload.preset = match req.workload.replay {
+            Some(_) => None,
+            None => self.preset.clone(),
+        };
         req.workload.duration = self.duration.clone();
         req.workload.concurrency = self.concurrency;
         req.workload.existing = self.existing.clone();
@@ -889,6 +897,45 @@ mod tests {
             data_dir: d.join("data"),
         });
         (app, file.display().to_string())
+    }
+
+    /// A run of a recorded workload is repeated as one: from its spec, as the command it
+    /// prints, and through the app's form, which has no field for it (12.0). Another preset
+    /// picked in the form is another workload.
+    #[tokio::test]
+    async fn a_replay_is_repeated_as_a_replay() {
+        let d = tempfile::tempdir().unwrap();
+        let (app, _) = app_with_operators(d.path());
+        let (layer, handle) =
+            oprobe_trace::layer(oprobe_trace::Config::default().record_workload(10));
+        let op = opendal::Operator::new(opendal::services::Memory::default())
+            .unwrap()
+            .layer(layer);
+        op.write("a", vec![1u8; 10]).await.unwrap();
+        op.read("a").await.unwrap();
+        let file = d.path().join("prod.oprobe");
+        handle.save(&file).unwrap();
+        let req = RunRequest {
+            operators: vec!["prod".into()],
+            workload: WorkloadInput {
+                replay: Some(file.display().to_string()),
+                concurrency: Some(20),
+                ..Default::default()
+            },
+            // The window is a few ms: half of it is no whole number of them.
+            set: vec!["warmup=1ms".into()],
+            ..Default::default()
+        };
+        let spec = app.resolve(&req).unwrap().remove(0).spec();
+        let again = app.replaying(&spec);
+        assert_eq!(app.resolve(&again).unwrap().remove(0).spec(), spec);
+        let command = again.command();
+        assert!(command.contains("--replay"), "{command}");
+        assert!(!command.contains("--preset"), "{command}");
+        let mut form = RunForm::of(&again);
+        assert_eq!(form.request(Some(&again)).command(), command);
+        form.preset = Some("range-reads".into());
+        assert_eq!(form.request(Some(&again)).workload.replay, None);
     }
 
     /// S1: a replay never sends the credentials of an operator other than the run's. 9.3.3

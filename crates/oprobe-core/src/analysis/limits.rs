@@ -75,7 +75,7 @@ const MIN_THROTTLED: u64 = 5;
 pub(crate) const CLIENT_BOUND_RATIO: f64 = 0.85;
 
 /// One request as the models see it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 struct Obs {
     /// Arrival at the server (µs).
     t: i64,
@@ -939,20 +939,6 @@ fn little_matches(rate: f64, service_s: f64, c: f64) -> bool {
     c > 0.0 && l > 0.0 && l / c <= 1.35
 }
 
-/// Design v5 §4: in a saturated closed loop an in-flight cap `c` with service time `S` admits
-/// requests exactly as slots free — ≈ c/S per second, in bursts of ≈ c — which is what a token
-/// bucket of that rate and burst replays. A bucket that only restates the in-flight step adds
-/// no mechanism; it often fits a little better because arrival times are measured more
-/// precisely than the client's in-flight counts (coarse scheduling on Windows blurs the end of
-/// a request, so the step softens while arrivals stay sharp). Such a rate fit (`RateLimit`, or
-/// `TimeVarying` whose every segment obeys Little's law with its own service time) is evidence
-/// for the in-flight limit: the in-flight hypothesis takes its likelihood and, with fewer
-/// parameters, is selected. Returns the best such fit's log-likelihood and recall. A genuine
-/// bucket keeps its lead: throttling happens well below the step, its rate is more than the
-/// cap carries, or the service served bursts at a request rate no cap of `c` carries
-/// ([`peak_served_ratio`]: with OpenDAL's default retry the workers sleep 1 s after a 503 and
-/// wake in step, so a bucket of rate `r` throttles only above ≈ r·S in flight and its fitted
-/// burst sits on the grid's floor — the request rate is what tells it from a cap).
 /// Whether `seg` throttled (almost) nothing at or below `c` requests in flight: at most 3 % of
 /// its (≥ 20) arrivals there, as for the whole run's step. A cap throttles only what exceeds
 /// it, before a change point and after it, whatever the client's back-off does to its rate. A
@@ -1009,6 +995,20 @@ fn drifts_across_change(
     Some((cp, share(&a), share(&b)))
 }
 
+/// Design v5 §4: in a saturated closed loop an in-flight cap `c` with service time `S` admits
+/// requests exactly as slots free — ≈ c/S per second, in bursts of ≈ c — which is what a token
+/// bucket of that rate and burst replays. A bucket that only restates the in-flight step adds
+/// no mechanism; it often fits a little better because arrival times are measured more
+/// precisely than the client's in-flight counts (coarse scheduling on Windows blurs the end of
+/// a request, so the step softens while arrivals stay sharp). Such a rate fit (`RateLimit`, or
+/// `TimeVarying` whose every segment obeys Little's law with its own service time) is evidence
+/// for the in-flight limit: the in-flight hypothesis takes its likelihood and, with fewer
+/// parameters, is selected. Returns the best such fit's log-likelihood and recall. A genuine
+/// bucket keeps its lead: throttling happens well below the step, its rate is more than the
+/// cap carries, or the service served bursts at a request rate no cap of `c` carries
+/// ([`peak_served_ratio`]: with OpenDAL's default retry the workers sleep 1 s after a 503 and
+/// wake in step, so a bucket of rate `r` throttles only above ≈ r·S in flight and its fitted
+/// burst sits on the grid's floor — the request rate is what tells it from a cap).
 fn rate_restatement(obs: &[Obs], fits: &mut [Fit], step: Step) -> Option<(f64, f64)> {
     let (c, step_ll, lo_share, hi_share) = step;
     let cf = f64::from(c);
@@ -1021,19 +1021,17 @@ fn rate_restatement(obs: &[Obs], fits: &mut [Fit], step: Step) -> Option<(f64, f
     let mut best: Option<(f64, f64)> = None;
     for f in fits.iter_mut() {
         let equivalent = match f.kind {
-            HypothesisKind::RateLimit => {
-                true && f
-                    .params
-                    .requests_per_s
-                    .is_some_and(|r| little_matches(r, s_all, cf))
-            }
+            HypothesisKind::RateLimit => f
+                .params
+                .requests_per_s
+                .is_some_and(|r| little_matches(r, s_all, cf)),
             HypothesisKind::TimeVarying => {
                 let cp = f.params.change_points_s.first().copied().unwrap_or(0.0);
                 let cut = t0 + (cp * 1e6) as i64;
                 let (a, b): (Vec<Obs>, Vec<Obs>) = obs.iter().partition(|o| o.t < cut);
                 let segs = &f.params.segment_requests_per_s;
                 let (sa, sb) = (served_service_s(&a), served_service_s(&b));
-                true && segs.len() == 2
+                segs.len() == 2
                     && little_matches(segs[0], sa, cf)
                     && little_matches(segs[1], sb, cf)
                     && same_load(segs[0] * sa, segs[1] * sb)
@@ -1054,6 +1052,78 @@ fn rate_restatement(obs: &[Obs], fits: &mut [Fit], step: Step) -> Option<(f64, f
         }
     }
     best
+}
+
+/// Whether the throttling has a cap's own signature, which a loaded client does not blur: a
+/// client reads its responses late, so the levels it counts are the service's or higher, and
+/// a cap rejects nothing well below its ceiling. A bucket, of the service or of a key,
+/// rejects what comes while it is empty, at any level. So: at or below half of the ceiling
+/// `c`, where throttling that ignores the level would reject at least 5 arrivals, a tenth of
+/// that or less was, and 0.5 % or less in each half of (at least 50) arrivals there.
+fn throttles_only_above(obs: &[Obs], c: u32) -> bool {
+    let thr = obs.iter().filter(|o| o.thr).count();
+    let low: Vec<bool> = obs
+        .iter()
+        .filter(|o| o.level <= c / 2)
+        .map(|o| o.thr)
+        .collect();
+    let rejected = |half: &[bool]| half.iter().filter(|t| **t).count();
+    let expected = thr as f64 * low.len() as f64 / obs.len().max(1) as f64;
+    let (a, b) = low.split_at(low.len() / 2);
+    a.len() >= 50
+        && expected >= 5.0
+        && rejected(&low) as f64 <= 0.1 * expected
+        && [a, b]
+            .iter()
+            .all(|h| rejected(h) as f64 <= 0.005 * h.len() as f64)
+}
+
+/// A model that fits better than a step with a cap's signature ([`throttles_only_above`]) does
+/// so on its freedom (a rate for each side of a change point, a bucket for each key) and on
+/// what the client's delay blurred above the ceiling (issue #68: 80.8 % throttled above 25 in
+/// flight and none of the arrivals below, told as a rate that changed, with high confidence).
+/// The in-flight limit takes the best one's likelihood, and the evidence names what it beat:
+/// the run cannot tell them apart. Returns the confidence left: medium beside a rate, whose
+/// remedy is the same, low beside a limit per key, whose remedy is not.
+fn ambiguous_with_a_cap(obs: &[Obs], fits: &mut [Fit], step: Step) -> Option<Confidence> {
+    let (c, step_ll, ..) = step;
+    if !throttles_only_above(obs, c) {
+        return None;
+    }
+    // A burst that waits for a wave of retries looks like a ceiling too, a little blurred: a
+    // rate gives way only to a step as clean up to `c` itself.
+    let (thr, below) = obs.iter().filter(|o| o.thr).fold((0u64, 0u64), |x, o| {
+        (x.0 + 1, x.1 + u64::from(o.level <= c))
+    });
+    let sharp = below as f64 <= 0.02 * thr as f64;
+    let rival = fits
+        .iter()
+        .filter(|f| {
+            f.ll > step_ll
+                && match f.kind {
+                    HypothesisKind::RateLimit | HypothesisKind::TimeVarying => sharp,
+                    HypothesisKind::KeyLimit => true,
+                    _ => false,
+                }
+        })
+        .max_by(|a, b| a.ll.total_cmp(&b.ll))?;
+    let (kind, ll) = (rival.kind, rival.ll);
+    let cap = fits
+        .iter_mut()
+        .find(|f| f.kind == HypothesisKind::InflightLimit)?;
+    if cap.ll < ll {
+        cap.ll = ll;
+        cap.evidence.push(format!(
+            "a {} fits these arrivals as well, but (almost) nothing was throttled at or below {} in flight, as only a cap leaves it; a run that never has more than that in flight tells them apart: a cap throttles nothing there",
+            kind.label(),
+            c / 2
+        ));
+    }
+    Some(if kind == HypothesisKind::KeyLimit {
+        Confidence::Low
+    } else {
+        Confidence::Medium
+    })
 }
 
 /// The throttle-family fits, and the confidence cap of a selected in-flight limit that
@@ -1164,7 +1234,10 @@ fn throttle_family(
         // two is this fit's due (9.4: without it a global bucket tied with the per-key one,
         // and won on its fewer parameters, on about one `lab://hotkey` run in four).
         let concentration = hot.as_ref().map_or(0.0, |(_, nreq, nthr)| {
-            concentration_ll(*nthr, k, *nreq as f64 / n.max(1) as f64)
+            let ll = concentration_ll(*nthr, k, *nreq as f64 / n.max(1) as f64);
+            // The hot key is the most throttled of them all, so its excess is partly the
+            // choice: `ln` of the keys chosen from is what chance alone gives it.
+            (ll - (names.len() as f64).ln()).max(0.0)
         });
         let fit = Fit {
             kind: HypothesisKind::KeyLimit,
@@ -1320,7 +1393,15 @@ fn throttle_family(
         f.ll = f.ll.max(ll);
         f.explains = f.explains.max(explains);
     }
-    (fits, restated.map(|_| Confidence::Medium))
+    let ambiguous = step
+        .filter(|_| refuted.is_none() && drifted.is_none())
+        .and_then(|st| ambiguous_with_a_cap(obs, &mut fits, st));
+    let cap = match (ambiguous, restated) {
+        (Some(c), _) => Some(c),
+        (None, Some(_)) => Some(Confidence::Medium),
+        (None, None) => None,
+    };
+    (fits, cap)
 }
 
 /// Gaussian log-likelihood at the MLE variance of residuals with sum of squares `sse`.
@@ -3089,6 +3170,146 @@ pub(crate) mod tests {
             }
         }
         assert!(misread.is_empty(), "{misread:#?}");
+    }
+
+    /// A cap of 24 under a client whose load falls in the window: 12 scans of `HEAD`, footer
+    /// and four chunks at once, whose throttled chunks sleep OpenDAL's 1 s, so that fewer and
+    /// fewer scans are awake. `late_ms`: how late the client reads a response at most.
+    fn capped_scans(seed: u64, late_ms: f64, service_ms: f64) -> (Vec<ReqRow>, Vec<OpRow>) {
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
+        let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut rnd = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let us = |ms: f64| (ms * 1000.0) as i64;
+        // (time, kind 0 = the lab is done with a request, 1 = one arrives, scan)
+        let mut heap: BinaryHeap<Reverse<(i64, u8, usize)>> = BinaryHeap::new();
+        let (mut stage, mut left) = ([0u8; 12], [1u8; 12]);
+        for w in 0..12 {
+            heap.push(Reverse((us(rnd()), 1, w)));
+        }
+        let (mut held, mut id) = (0u32, 0u64);
+        let (mut reqs, mut ops) = (Vec::new(), Vec::new());
+        while let Some(Reverse((t, kind, w))) = heap.pop() {
+            match kind {
+                0 => held -= 1,
+                1 => {
+                    if t >= 3_000_000 {
+                        continue;
+                    }
+                    let thr = held >= 24;
+                    let lat = if thr {
+                        0.3
+                    } else {
+                        service_ms * (0.7 + 0.6 * rnd())
+                    };
+                    if !thr {
+                        held += 1;
+                        heap.push(Reverse((t + us(lat), 0, w)));
+                    }
+                    let seen = us(lat + rnd() * late_ms);
+                    id += 1;
+                    let ms = t as f64 / 1000.0;
+                    reqs.push(req(
+                        ms,
+                        seen as f64 / 1000.0,
+                        if thr { 503 } else { 200 },
+                        id,
+                    ));
+                    ops.push(op(id, &format!("k{}", id % 8), ms));
+                    heap.push(Reverse(if thr {
+                        (t + seen + 1_000_000, 1, w)
+                    } else {
+                        (t + seen, 2, w)
+                    }));
+                }
+                _ => {
+                    left[w] -= 1;
+                    if left[w] == 0 {
+                        stage[w] = (stage[w] + 1) % 3;
+                        left[w] = if stage[w] == 2 { 4 } else { 1 };
+                        for _ in 0..left[w] {
+                            heap.push(Reverse((t + us(0.05 + rnd() * 0.1), 1, w)));
+                        }
+                    }
+                }
+            }
+        }
+        (reqs, ops)
+    }
+
+    /// A cap seen by a client that reads its responses 3 to 12 ms late is never another
+    /// mechanism with high confidence. Before 12.0, 11 of 40 runs at 6 ms were a limit per key
+    /// with high confidence: the lateness blurs what is above the ceiling, and a bucket for
+    /// each key has the freedom to fit the blur.
+    #[test]
+    fn a_late_client_never_turns_a_cap_into_a_sure_other_limit() {
+        let mut wrong = Vec::new();
+        for (service, late) in [(5.0, 3.0), (5.0, 6.0), (5.0, 12.0), (8.0, 6.0), (8.0, 12.0)] {
+            for seed in 1..11 {
+                let (reqs, ops) = capped_scans(seed, late, service);
+                let hs = fit(&reqs, &ops, (i64::MIN, i64::MAX), &FitInputs::default());
+                let s = selected(&hs);
+                if s.kind != HypothesisKind::InflightLimit && s.confidence == Confidence::High {
+                    wrong.push(format!(
+                        "{service} ms, late {late}, seed {seed}: {:?}",
+                        s.kind
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Issue #68 (macOS CI, `lab://parquet`), from the numbers its log printed: of 1410
+    /// requests 139 were throttled, none at or below 25 in flight and 80.8 % above, and a rate
+    /// that fell from 1090 to 416/s fitted better (log-likelihood -42.4 against the step's
+    /// -71.4). It was reported as that rate, with high confidence, on a lab that caps at 24.
+    #[test]
+    fn a_step_with_a_caps_signature_beats_a_rate_that_fits_better() {
+        let obs: Vec<Obs> = (0..1410u32)
+            .map(|i| {
+                let above = i % 8 == 7 && i / 8 < 172;
+                Obs {
+                    t: i64::from(i) * 2000,
+                    level: if above { 30 } else { 1 + i % 25 },
+                    thr: above && i / 8 % 5 != 4,
+                    ..Obs::default()
+                }
+            })
+            .collect();
+        let model = |kind, ll, k| Fit {
+            kind,
+            params: HypothesisParams::default(),
+            ll,
+            k,
+            explains: 1.0,
+            evidence: Vec::new(),
+        };
+        let mut fits = vec![
+            model(HypothesisKind::InflightLimit, -71.364, 3.0),
+            model(HypothesisKind::TimeVarying, -42.366, 8.0),
+        ];
+        let before = rank(fits.clone(), 1410.0, true);
+        assert_eq!(selected(&before).kind, HypothesisKind::TimeVarying);
+        assert_eq!(selected(&before).confidence, Confidence::High);
+        let cap = ambiguous_with_a_cap(&obs, &mut fits, (25, -71.364, 0.0, 0.808));
+        assert_eq!(cap, Some(Confidence::Medium));
+        let after = rank(fits.clone(), 1410.0, true);
+        assert_eq!(selected(&after).kind, HypothesisKind::InflightLimit);
+        // A bucket that is empty after a drop rejects at any level: no signature, no change.
+        let mut dropped = obs;
+        for o in dropped.iter_mut().skip(700).step_by(9) {
+            o.thr = true;
+        }
+        assert_eq!(
+            ambiguous_with_a_cap(&dropped, &mut fits, (25, -71.364, 0.0, 0.808)),
+            None
+        );
     }
 
     /// A rate with nothing served to cap it is the grid's, which reads high: its confidence
