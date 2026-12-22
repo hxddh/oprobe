@@ -13,6 +13,7 @@ Commands: `oprobe run OPERATOR…` (profile; several operators run on the same w
 - [op.toml](https://github.com/hxddh/oprobe/blob/main/docs/operator.md): the operator file, `--set` paths, the config file
 - [CLI reference](https://github.com/hxddh/oprobe/blob/main/docs/cli.md): the four commands and every flag
 - [Reading the profile](https://github.com/hxddh/oprobe/blob/main/docs/reading-the-profile.md): the brief, the profile's sections, how it is measured, JSON
+- [Accuracy](https://github.com/hxddh/oprobe/blob/main/docs/accuracy.md): how often a conclusion is wrong, measured, and how to measure it on your service
 - [Embedding](https://github.com/hxddh/oprobe/blob/main/docs/embedding.md): `oprobe-trace` in your own operator, the overhead benchmark
 
 ## Optional

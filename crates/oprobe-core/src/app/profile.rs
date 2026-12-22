@@ -186,6 +186,34 @@ pub(crate) fn run_profile(ctx: &Ctx, a: &ProfileRequest) -> Result<(Profile, Ope
         }
     }
     p.name = label;
+    if let Some(file) = &w.replay {
+        let given = |k: &str| sets.workload.contains_key(k);
+        if let Some(k) = [
+            ("rate", w.rate.is_some()),
+            ("arrivals", w.arrivals.is_some()),
+            ("shape", w.shape.is_some()),
+            ("access", w.access.is_some()),
+            ("objects", w.objects.is_some()),
+            ("object_size", w.object_size.is_some()),
+            ("existing", w.existing.is_some()),
+            ("mix", false),
+            ("preset", false),
+        ]
+        .into_iter()
+        .find_map(|(k, flag)| (flag || given(k)).then_some(k))
+        {
+            return Err(OprobeError::new(
+                ErrorCode::UsageInvalidArgument,
+                format!("`{k}` cannot be set with --replay: the file says what runs, when and on which sizes"),
+            )
+            .with_hint("drop it; -c, -d and warmup still apply")
+            .into());
+        }
+        let duration =
+            (a.workload.duration.is_some() || given("duration")).then(|| p.workload.duration.get());
+        let concurrency = a.workload.concurrency.is_some() || given("concurrency");
+        crate::replay::apply(&mut p, file, duration, concurrency)?;
+    }
     // A warm-up nobody set takes at most half the window (N1): 9.3.3 warmed up its 2 s before
     // a `-d 1s` window, and such a run could not be proved.
     if w.warmup.is_none() && !sets.workload.contains_key("warmup") {
@@ -235,5 +263,6 @@ pub(crate) fn spec_profile(ctx: &Ctx, spec: crate::model::RunSpec) -> Result<Pro
             }
         })
         .collect();
+    crate::replay::load(&mut p)?;
     Ok(p)
 }

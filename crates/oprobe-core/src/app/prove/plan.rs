@@ -58,6 +58,9 @@ pub(super) fn trial_window(
     ))
 }
 
+/// The operations a trial of a replay brings at least, at the log's mean rate.
+const TRIAL_REPLAY_OPS: f64 = 200.0;
+
 /// How long a whole proof takes: its sizing trials and its interleaved A/B pairs, each trial
 /// a short run (`prove --dry-run`, and the first lines of every prove).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1137,6 +1140,13 @@ pub(super) fn proof_budget(
 /// The hint of a refusal to prove a production trace: the run to make instead, on the service
 /// the trace recorded (`oprobe run s3://bucket/root`), when the file names it.
 pub(super) fn trace_hint(r: &crate::model::Report) -> String {
+    if r.recorded_workload.is_some() {
+        return format!(
+            "replay what it recorded on a bucket for tests of the same service with `{}`, then \
+             prove that run",
+            crate::model::trace_file::replay_command(r.run.label.as_deref().unwrap_or("FILE"))
+        );
+    }
     match crate::model::trace_file::run_command(r) {
         // With its endpoint when the trace's requests went to a custom one (K8).
         Some(cmd) => format!(
@@ -1238,6 +1248,20 @@ pub(super) fn plan_step(
         .into());
     }
     refuse_unjudged(run)?;
+    if let Some(c) = run.report.replay.as_ref().filter(|c| !c.matched) {
+        return Err(OprobeError::new(
+            ErrorCode::UsageInvalidArgument,
+            format!(
+                "run {} {}: a remedy proved on it would not be proved for the application",
+                run.id(),
+                c.line()
+            ),
+        )
+        .with_hint(
+            "replay it where the recording ran (the same service, region and operator options, a machine as near), or record a longer trace",
+        )
+        .into());
+    }
     // The boundary is calibrated for 3 to 12 pairs: a plan outside it is refused, not
     // silently replaced by another (9.2 ran `--pairs 40` as 12).
     if !(MIN_DECISIVE_PAIRS..=MAX_PAIRS).contains(&req.pairs) {
@@ -1269,12 +1293,29 @@ pub(super) fn plan_step(
     }
     // The base profile, with credentials resolved again, on a short trial window.
     let mut base = crate::app::profile::spec_profile(ctx, run.report.spec.clone())?;
+    // A trial of a replay is as long as it takes the log to bring enough operations.
+    let replay_window = base.workload.replay.is_some().then(|| {
+        let rate = base
+            .workload
+            .rate
+            .unwrap_or(1.0)
+            .max(crate::config::MIN_RATE);
+        (
+            Duration::from_secs_f64((TRIAL_REPLAY_OPS / rate).ceil()),
+            "the replayed workload brings too few operations in less",
+        )
+    });
+    let min_window = change
+        .min_window
+        .into_iter()
+        .chain(replay_window)
+        .max_by_key(|(d, _)| *d);
     let (trial_window, window_note) = trial_window(
         req.trial_duration.as_deref(),
         defaults.trial_duration.get(),
         base.workload.duration.get(),
         run.report.summary.latency.p50,
-        change.min_window,
+        min_window,
     )?;
     base.workload.duration = crate::util::HumanDuration(trial_window);
     let mut warmup = defaults

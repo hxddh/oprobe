@@ -53,6 +53,7 @@ pub async fn run(operators: Vec<String>, f: RunFlags, ctx: &Ctx) -> Result<u8> {
             warmup: None,
             rate: w.rate,
             existing: w.existing.clone(),
+            replay: w.replay.clone(),
             objects: w.objects,
             object_size: w.object_size.clone(),
             ..Default::default()

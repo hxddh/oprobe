@@ -400,9 +400,59 @@ pub struct TimelinePoint {
     /// Retries issued in the interval (when the retry layer sent the next attempt).
     #[serde(default)]
     pub retries_count: u64,
+    /// The last interval of a closed window: which of its events came after the window closed,
+    /// from operations that started in it. They are in the interval's counts (so the counts add
+    /// up to the totals) and not in `requests_per_s`. Absent when there were none, and before
+    /// 12.0 (whose rate held them too).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drain: Option<DrainPoint>,
     /// The interval's counters per verb (`read`, `stat`, …), so a view can filter by verb.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub verbs: Vec<VerbInterval>,
+}
+
+/// What the operations still running did after the window closed ([`TimelinePoint::drain`]).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[cfg_attr(not(feature = "__internal"), non_exhaustive)]
+#[serde(default)]
+pub struct DrainPoint {
+    /// From the end of the window to the last of these events.
+    pub len_s: f64,
+    /// Requests sent.
+    pub requests_count: u64,
+    /// Retries issued.
+    pub retries_count: u64,
+    /// Throttled responses received.
+    pub throttled_count: u64,
+    /// Operations that failed.
+    pub errors_count: u64,
+    /// Connections dialed.
+    pub new_connections_count: u64,
+    /// `errors_count` and `throttled_count` per verb (the other counters are 0).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub verbs: Vec<VerbInterval>,
+}
+
+impl DrainPoint {
+    /// The events of both.
+    pub(crate) fn add(&mut self, o: DrainPoint) {
+        self.len_s = self.len_s.max(o.len_s);
+        self.requests_count += o.requests_count;
+        self.retries_count += o.retries_count;
+        self.throttled_count += o.throttled_count;
+        self.errors_count += o.errors_count;
+        self.new_connections_count += o.new_connections_count;
+        for v in o.verbs {
+            match self.verbs.iter_mut().find(|x| x.verb == v.verb) {
+                Some(x) => {
+                    x.errors_count += v.errors_count;
+                    x.throttled_count += v.throttled_count;
+                }
+                None => self.verbs.push(v),
+            }
+        }
+    }
 }
 
 /// One verb's part of a [`TimelinePoint`], with the same time conventions: operations,

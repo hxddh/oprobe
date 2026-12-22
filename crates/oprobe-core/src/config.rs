@@ -452,6 +452,21 @@ pub struct DatasetSpec {
     /// re-uploading it every time (remove it with your storage tools).
     #[serde(default)]
     pub persist: bool,
+    /// The size of each object of a replay (it follows from the replay's file).
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub sizes: Option<std::sync::Arc<[u64]>>,
+}
+
+impl DatasetSpec {
+    /// The size of generated object `i`.
+    pub(crate) fn size_at(&self, seed: u64, i: usize) -> u64 {
+        match (&self.sizes, &self.size_dist) {
+            (Some(sizes), _) => sizes.get(i).copied().unwrap_or(1),
+            (None, Some(d)) => d.size_of(seed, i),
+            (None, None) => self.object_size.0.max(1),
+        }
+    }
 }
 
 fn default_objects() -> usize {
@@ -473,6 +488,7 @@ impl Default for DatasetSpec {
             partitions: default_partitions(),
             existing_prefix: None,
             persist: false,
+            sizes: None,
         }
     }
 }
@@ -518,6 +534,10 @@ pub struct WorkloadSpec {
     pub cleanup: bool,
     #[serde(default = "default_seed")]
     pub seed: u64,
+    /// Replay a recorded workload: its operations at their times (`mix`, `rate` and `dataset`
+    /// then describe it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay: Option<crate::replay::ReplaySpec>,
 }
 
 fn default_duration() -> HumanDuration {
@@ -550,6 +570,7 @@ impl Default for WorkloadSpec {
             verify: true,
             cleanup: true,
             seed: default_seed(),
+            replay: None,
         }
     }
 }

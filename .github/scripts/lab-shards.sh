@@ -13,7 +13,7 @@
 set -euo pipefail
 
 # ci.yml's LAB_TESTS (the `test` job runs everything else).
-lab="${LAB_TESTS:-binary(convergence) | binary(capacity) | binary(ui)}"
+lab="${LAB_TESTS:-binary(convergence) | binary(capacity) | binary(ui) | binary(accuracy) | binary(replay)}"
 
 shard1=(
   convergence::hung_gets_are_cut_by_an_io_timeout                  # 79
@@ -24,11 +24,13 @@ shard1=(
   convergence::an_operation_timeout_shorter_than_the_service_is_raised  # 42
   convergence::a_clean_lab_gets_no_invented_limit                  # 4
   convergence::default_workload_shows_its_fault::demo              # ≈ 12
+  accuracy::lab_causes                                             # ≈ 95
   convergence::default_workload_shows_its_fault::throttle          # ≈ 10
 )
 
 shard2=(
   convergence::the_default_throttle_lab_proves_its_next_command    # 40
+  accuracy::lab_causes_on_a_busy_client                            # ≈ 100
   convergence::parquet_scans_over_the_inflight_limit_are_capped    # 34
   convergence::an_inflight_limit_is_capped_at_the_limit            # 32
   convergence::far_apart_small_ranges_are_coalesced                # 23
@@ -47,8 +49,8 @@ shard2=(
   convergence::default_workload_shows_its_fault::stragglers        # ≈ 10
   convergence::default_workload_shows_its_fault::lossy             # ≈ 10
 )
-# Shard 3: the other default workloads (≈ 115), `ui` (≈ 210), `capacity` (16) and the short
-# convergence tests (≈ 20).
+# Shard 3: the other default workloads (≈ 115), `ui` (≈ 210), `capacity` (16), `replay` (≈ 65) and
+# the short convergence tests (≈ 20).
 
 # `binary::test` → `(binary(binary) & test(=test))`, joined by `|`.
 named() {

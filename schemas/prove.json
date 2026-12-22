@@ -827,7 +827,7 @@
       "type": "object"
     }
   },
-  "$id": "https://raw.githubusercontent.com/hxddh/oprobe/v11.2.0/schemas/prove.json",
+  "$id": "https://raw.githubusercontent.com/hxddh/oprobe/v12.0.0/schemas/prove.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "The result of `oprobe prove -o json`: the verdict on the objective and the operator diff",
   "properties": {

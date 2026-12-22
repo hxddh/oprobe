@@ -486,10 +486,11 @@ fn typed_code(err: &anyhow::Error) -> Option<ErrorCode> {
 
 /// A TOML parse error as oprobe prints it: the parser's message and where (`line 3, column
 /// 18`), never the source line `toml`'s `Display` quotes (11.1 printed `password = 123456`
-/// to stderr, and under `-o json` to stdout). When the line sets a secret (an unquoted key or
-/// a number, say), the message is left out too: a type error quotes the value.
+/// to stderr, and under `-o json` to stdout), nor the value a type error quotes
+/// ([`without_value`]). When the line sets a secret (an unquoted key or a number, say), the
+/// message is left out too.
 pub(crate) fn toml_error(src: &str, message: &str, span: Option<std::ops::Range<usize>>) -> String {
-    let message = message.trim().replace('\n', "; ");
+    let message = without_value(message.trim()).replace('\n', "; ");
     let Some(span) = span else {
         return message;
     };
@@ -509,6 +510,28 @@ pub(crate) fn toml_error(src: &str, message: &str, span: Option<std::ops::Range<
         )
     } else {
         format!("line {line_no}, column {column}: {message}")
+    }
+}
+
+/// serde's type errors without the value they quote (`invalid type: integer `123456`, expected
+/// a string` → `invalid type: integer, expected a string`): the value may be a secret whose key
+/// is on another line (12.0). What was expected, and the names other errors quote, stay.
+fn without_value(message: &str) -> String {
+    let quotes = ["invalid type: ", "invalid value: "]
+        .iter()
+        .find_map(|p| message.find(p).map(|at| at + p.len()))
+        .and_then(|from| {
+            let open = from + message[from..].find(['`', '"'])?;
+            let end = message.rfind(", expected ").filter(|end| *end > open);
+            Some((open, end))
+        });
+    match quotes {
+        Some((open, end)) => format!(
+            "{}{}",
+            message[..open].trim_end(),
+            end.map_or("", |end| &message[end..])
+        ),
+        None => message.to_owned(),
     }
 }
 

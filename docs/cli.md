@@ -71,6 +71,7 @@ operator's warm-up is not part of the comparison when one of its layers forces a
 | `--object-size SIZE` | size of each generated object (`16MiB`) |
 | `--rate OPS` | open-loop arrival rate (operations per second, 0.001 to 1 000 000); latency counts from the intended start |
 | `--existing PREFIX` | profile the objects already under `PREFIX`; writes nothing (implies `--read-only`) |
+| `--replay FILE` | replay the workload a trace file recorded ([recording one](embedding.md#recording-the-workload)): its operations at their times, with its object sizes and ranges, on objects generated under the run prefix. `-d` replays the first part of it (default: all of it, at most 60 s); `-c` caps the operations in flight (default: twice the recording's peak). `--preset`, `--objects`, `--object-size`, `--rate` and `--existing` do not go with it |
 | `--seed N` | seed of the workload's random choices |
 | `--set PATH=VALUE` | change one value of the operator or the workload, repeatable (`--set layers.retry.max_times=5`, `--set read.gap=1MiB`, `--set layers.cache=off`; [paths](operator.md#--set)). A workload setting with a flag (`-c`, `-d`, `--objects`, `--object-size`, `--rate`, `--seed`, `--preset`, `--existing`) is given by its flag only |
 
@@ -84,13 +85,22 @@ operator's warm-up is not part of the comparison when one of its layers forces a
 | `--max-bytes SIZE` | transfer at most this many body bytes, up and down, e.g. `10GiB`; a request body that does not fit is not sent, a download is cut where it crosses the budget, and a dataset larger than the budget is refused before it is uploaded (exit 4) |
 | `--max-duration DURATION` | stop after this much wall time, e.g. `5m` (exit 4). The first run on real storage (not `lab://`, `memory://` or `fs://`; no run of that target stored) with no budget given, by flag or `[defaults.budgets]`, gets one: twice the plan's ETA, at least the ETA plus a minute, with a warning. Requests and bytes stay uncapped: a closed loop's count grows with the service's speed |
 
+**A replay is compared with its recording** (`replay` in the report): operations, requests, p50 and
+p99, over the same part of the log. It matches when each is within 10 % (a quantile: beyond what
+its number of operations can tell apart, with 1 ms of slack), at least 100 operations ran, and at most 1 % of the
+recorded ones were left out (lists, copies, renames, and operations on missing objects are not
+replayed). A replay that does not match says why, and `prove` refuses it (exit 2). Its objects, of more than 10 GiB in all, are
+only generated when `--max-bytes` allows them. Run it on a bucket for tests, in the region of the
+recorded one, from a machine as near: a replay writes objects and sends the recorded load again.
+
 A budget too small for the run is refused before anything is sent (exit 4), with the size it
 needs: a duration budget shorter than the warmup and a second of the window, a dataset upload
 that alone would spend the request budget, or a dataset larger than the byte budget.
 
 A budget that stops a run cuts what is in flight, aborts the multipart uploads it interrupted,
 saves the partial run and cleans up. Budgets cover the whole command: every operator of the
-run, and every phase but cleanup (see [concepts](concepts.md)). `[defaults.budgets]` in the
+run, and every phase but cleanup (see [concepts](concepts.md)). When a later operator cannot run
+(a spent budget, a target that fails), the runs before it are printed, then its error. `[defaults.budgets]` in the
 config file sets defaults. Ctrl-C, SIGTERM and SIGHUP stop a run the same way (exit 130).
 
 ```bash
@@ -99,6 +109,7 @@ oprobe run lab://throttle --prove
 oprobe run op.toml --preset range-reads -c 16 -d 1m
 oprobe run s3://a/x 'r2://b/x?account_id=ACCOUNT_ID' --set layers.concurrent_limit.http=32
 oprobe run prod --existing data/2026/ --max-requests 50000
+oprobe run s3://test-bucket/x --replay prod.oprobe
 ```
 
 ## `oprobe demo`
@@ -214,9 +225,11 @@ after the first one's cool-down is left incomplete and out of the result). When 
 part-way, it still prints and saves the partial result (`budget_exceeded: true`, usually
 `inconclusive`) and exits 4; its trials stay attached, so `oprobe show --rm PROVE` removes them.
 
-`RUN` is a run id, an id prefix, `last`, `last~N` or a run's `.oprobe` file. A production trace
-has no workload to replay: `prove` refuses it and prints the `oprobe run` command for the service
-it recorded. `FINDING` is a finding code (`throttling`, `tail_stragglers`, …); a finding whose
+`RUN` is a run id, an id prefix, `last`, `last~N` or a run's `.oprobe` file. `prove` refuses a production trace, and prints the `oprobe run` command to prove on instead:
+`--replay` of the trace when it [recorded its workload](embedding.md#recording-the-workload),
+else a similar workload on the service it recorded. A proof on a replay is judged on p99 whatever
+the objective asked for (a replay's operations start when the recorded ones did, so goodput cannot rise), and each A/B
+pair replays the next part of the log. `FINDING` is a finding code (`throttling`, `tail_stragglers`, …); a finding whose
 remedy is not a layer (`key_limit`, `client_bound`, a bandwidth cap on reads) has nothing to prove,
 and `prove` refuses it with where to look instead. Without `--objective`, a finding is proved on
 its own objective, the one its `next` command names: `p99` for `throttling` and `rate_limit` (a
@@ -269,7 +282,7 @@ A trace from `oprobe-trace` is recognised by its content, whatever its name. Its
 operations are the application's OpenDAL calls (keys hashed), and the findings a trace supports
 are derived: errors, throttling, hung requests, stragglers, cold connections, small ranges, slow
 multipart and repeated reads (not bandwidth cap or client bound). `prove` refuses a trace
-(exit 2): it needs a run oprobe drove.
+(exit 2): it needs a run oprobe drove, such as `run --replay` of that trace.
 
 | Flag | Meaning |
 |---|---|

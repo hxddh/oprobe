@@ -590,6 +590,9 @@ fn render_with(r: &Report, run: Option<&Run>, detail: bool) -> String {
             ),
         );
     }
+    if let Some(c) = &r.replay {
+        kv(&mut out, "replay", &c.line());
+    }
 
     if !view.findings.is_empty() {
         section(&mut out, "FINDINGS");
@@ -1071,6 +1074,22 @@ pub(crate) fn timeline_section(t: &super::view::TimelineView) -> String {
             "errors, throttled, retries, new conns: counts in each row, not rates · cpu: % of one core"
         )
     );
+    if let Some(d) = &t.drain {
+        let _ = writeln!(
+            out,
+            "  {}",
+            dim(&format!(
+                "after the window ({}), in the totals but in no row: requests {}, errors {}, \
+                 throttled {}, retries {}, new conns {}",
+                fmt_ms(d.len_s * 1000.0),
+                d.requests_count,
+                d.errors_count,
+                d.throttled_count,
+                d.retries_count,
+                d.new_connections_count,
+            ))
+        );
+    }
     out
 }
 

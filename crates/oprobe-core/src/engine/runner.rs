@@ -16,7 +16,7 @@ use super::cleanup::{CleanupSummary, delete_prefix, new_run_prefix};
 use super::dataset::{Dataset, PayloadPool, Picker};
 use super::gate::Gate;
 use super::operator::{admin_operator, admin_operator_with, base_operator, measured_operator_with};
-use super::ops::{OpCtx, error_class, execute, verb};
+use super::ops::{OpCtx, error_class, execute, execute_planned, planned_verb, verb};
 use super::upload::Aborts;
 use crate::config::{Knobs, OpKind, OpSpec, Profile, TargetSpec};
 use crate::guard::Guard;
@@ -298,12 +298,13 @@ impl Session {
     }
 
     async fn open_gated(
-        profile: Profile,
+        mut profile: Profile,
         cancel: Cancel,
         progress: ProgressFn,
         opts: SessionOptions,
         aborts: Aborts,
     ) -> Result<Self> {
+        crate::replay::load(&mut profile)?;
         profile.validate()?;
         let mut target = profile.operator.target()?;
         super::operator::prepare_target(&mut target).await?;
@@ -362,10 +363,7 @@ impl Session {
             && let Some(max) = opts.guard.as_ref().and_then(|g| g.max_bytes())
         {
             let planned: u64 = (0..spec.objects.max(1))
-                .map(|i| match &spec.size_dist {
-                    Some(d) => d.size_of(profile.workload.seed, i),
-                    None => spec.object_size.0,
-                })
+                .map(|i| spec.size_at(profile.workload.seed, i))
                 .fold(0u64, u64::saturating_add);
             if planned > max {
                 return Err(crate::errors::OprobeError::new(
@@ -402,10 +400,7 @@ impl Session {
             let part = 8u64 << 20;
             let needs: u64 = (0..spec.objects.max(1))
                 .map(|i| {
-                    let size = match &spec.size_dist {
-                        Some(d) => d.size_of(profile.workload.seed, i),
-                        None => spec.object_size.0,
-                    };
+                    let size = spec.size_at(profile.workload.seed, i);
                     match size.div_ceil(part).max(1) {
                         1 => 1,
                         parts => parts + 2,
@@ -450,7 +445,15 @@ impl Session {
         {
             warnings.push(format!("range size {sz} exceeds the smallest object ({min} B); those reads become whole-object reads"));
         }
-        let max_write = super::ops::max_payload(mix.iter().map(|m| &m.op));
+        let max_write = profile
+            .workload
+            .replay
+            .as_ref()
+            .and_then(|r| r.plan())
+            .map_or_else(
+                || super::ops::max_payload(mix.iter().map(|m| &m.op)),
+                |plan| plan.max_write(),
+            );
         let capability = measured_cap;
         Ok(Self {
             profile,
@@ -612,8 +615,6 @@ impl Session {
                     tree.as_ref(),
                 )
                 .await?;
-                // A warmup cut at its deadline dropped its operations, and their uploads abort
-                // on their own tasks: they finish before the measured window starts.
                 // A warmup cut at its deadline dropped its operations, and their uploads abort
                 // on their own tasks: they finish before the measured window starts.
                 self.aborts.settle(&self.cancel).await;
@@ -819,14 +820,28 @@ impl Session {
                 let wl = &self.profile.workload;
                 let t0 = Instant::now();
                 let horizon = deadline.saturating_duration_since(t0);
-                let mut src = Source {
-                    clock: super::schedule::ArrivalClock::new(
-                        wl.arrivals,
-                        wl.shape.clone(),
+                let replay = wl
+                    .replay
+                    .as_ref()
+                    .and_then(|r| Some((r, r.plan()?.clone())));
+                let mut src = match &replay {
+                    Some((r, plan)) => Source::Log {
                         rate,
-                        horizon,
-                    ),
-                    rng: SmallRng::seed_from_u64(seed ^ 0xA771_7A15),
+                        arrivals: crate::replay::Arrivals::new(
+                            plan.clone(),
+                            r.at.get(),
+                            if measured { Duration::ZERO } else { window },
+                        ),
+                    },
+                    None => Source::Clock {
+                        clock: super::schedule::ArrivalClock::new(
+                            wl.arrivals,
+                            wl.shape.clone(),
+                            rate,
+                            horizon,
+                        ),
+                        rng: SmallRng::seed_from_u64(seed ^ 0xA771_7A15),
+                    },
                 };
                 // Bounded backlog: an arrival more than `timeout` behind schedule could only
                 // time out; such arrivals are dropped (missed, censored) instead of queued.
@@ -841,6 +856,7 @@ impl Session {
                 // shaped schedules keep their own bursts.
                 let mut pacer = (wl.arrivals == super::schedule::Arrivals::Constant
                     && wl.shape.is_none()
+                    && replay.is_none()
                     && rate.is_finite()
                     && rate > 0.0)
                     .then(|| Duration::try_from_secs_f64(1.0 / rate).ok())
@@ -861,10 +877,10 @@ impl Session {
                         );
                     }
                 };
-                let mut pending = src.next(horizon).map(|d| t0 + d);
+                let mut pending = src.next(horizon).map(|(d, op)| (t0 + d, op));
                 // `pending` holds the next arrival until it is dispatched, so the arrivals still
                 // due when the loop stops are counted as missed below.
-                'arrivals: while let Some(mut next) = pending {
+                'arrivals: while let Some((mut next, mut planned)) = pending {
                     if next >= deadline
                         || self.cancel.is_cancelled()
                         || max_ops.is_some_and(|m| issued >= m)
@@ -879,7 +895,18 @@ impl Session {
                             break;
                         }
                         let wake = next.min(deadline).min(now + Duration::from_millis(100));
-                        tokio::time::sleep_until(wake.into()).await;
+                        let left = wake - now;
+                        if replay.is_some() && left < PRECISE_WAIT {
+                            // The runtime's timer wakes on whole milliseconds, up to one late:
+                            // a lateness the recorded application did not have. The system's
+                            // does not.
+                            let sleep = move || std::thread::sleep(left);
+                            let _ = tokio::task::spawn_blocking(sleep).await;
+                        } else if replay.is_some() {
+                            tokio::time::sleep_until((wake - PRECISE_WAIT).into()).await;
+                        } else {
+                            tokio::time::sleep_until(wake.into()).await;
+                        }
                         // (An arrival due before the deadline still starts when the timer wakes
                         // a little after it.)
                         if self.cancel.is_cancelled() {
@@ -940,9 +967,11 @@ impl Session {
                         missed += 1;
                         missed_arrival(next, now);
                         match src.next(horizon) {
-                            Some(d) if t0 + d < deadline => next = t0 + d,
-                            Some(d) => {
-                                pending = Some(t0 + d);
+                            Some((d, op)) if t0 + d < deadline => {
+                                (next, planned) = (t0 + d, op);
+                            }
+                            Some((d, op)) => {
+                                pending = Some((t0 + d, op));
                                 break 'arrivals;
                             }
                             None => {
@@ -954,7 +983,10 @@ impl Session {
                     max_lag = max_lag.max(next.elapsed());
                     started.fetch_add(1, Ordering::Relaxed);
                     issued += 1;
-                    let job = Job::Mix(pick_kind(&mut rng, &cum));
+                    let job = match (&replay, planned) {
+                        (Some((_, plan)), Some(i)) => Job::Replay(plan.clone(), i),
+                        _ => Job::Mix(pick_kind(&mut rng, &cum)),
+                    };
                     let mut op_rng = SmallRng::seed_from_u64(rng.random());
                     let lease = slots.take();
                     let ctx = ctx.clone();
@@ -984,7 +1016,7 @@ impl Session {
                         drop(lease);
                         drop(permit);
                     });
-                    pending = src.next(horizon).map(|d| t0 + d);
+                    pending = src.next(horizon).map(|(d, op)| (t0 + d, op));
                 }
                 if pending.is_some() {
                     cut_short();
@@ -1012,10 +1044,10 @@ impl Session {
                 // Arrivals that were due inside the window but never started: censored at
                 // (window end − intended start).
                 if !max_ops.is_some_and(|m| issued >= m) {
-                    while let Some(at) = pending.filter(|t| *t < window_end) {
+                    while let Some((at, _)) = pending.filter(|(t, _)| *t < window_end) {
                         missed += 1;
                         missed_arrival(at, window_end);
-                        pending = src.next(horizon).map(|d| t0 + d);
+                        pending = src.next(horizon).map(|(d, op)| (t0 + d, op));
                     }
                 }
                 join_workers(set).await?;
@@ -1151,12 +1183,16 @@ async fn run_one(
     let measured = scope.measured;
     let name = match job {
         Job::Mix(kind) => verb(kind),
+        Job::Replay(plan, i) => planned_verb(&plan.ops[*i].kind),
     };
     rec.op_started_at(scope.id, started);
     let mut key = String::new();
     let fut = scope.run(async {
         match job {
             Job::Mix(kind) => execute(ctx, kind, rng, slot, &mut key).await,
+            Job::Replay(plan, i) => {
+                execute_planned(ctx, &plan.ops[*i].kind, rng, slot, &mut key).await
+            }
         }
     });
     let fut = async {
@@ -1243,41 +1279,64 @@ enum Outcome {
     Censored,
 }
 
-/// What one arrival runs: an operation of the mix.
+/// What one arrival runs: an operation of the mix, or one of a recorded workload.
 enum Job {
     Mix(OpKind),
+    Replay(Arc<crate::replay::ReplayPlan>, usize),
 }
 
-/// Where open-loop arrivals come from: a rate (constant, Poisson, shaped); the operation is
-/// picked from the mix at dispatch.
-struct Source {
-    clock: super::schedule::ArrivalClock,
-    rng: SmallRng,
+/// Where open-loop arrivals come from: a rate (constant, Poisson, shaped), the operation
+/// picked from the mix at dispatch; or a recorded workload, whose arrivals name theirs.
+enum Source {
+    Clock {
+        clock: super::schedule::ArrivalClock,
+        rng: SmallRng,
+    },
+    Log {
+        arrivals: crate::replay::Arrivals,
+        rate: f64,
+    },
 }
 
 impl Source {
-    /// The next arrival (offset from the window start) before `horizon`.
-    fn next(&mut self, horizon: Duration) -> Option<Duration> {
-        self.clock.next(&mut self.rng, horizon)
+    /// The next arrival (offset from the window start, and the operation it names) before
+    /// `horizon`.
+    fn next(&mut self, horizon: Duration) -> Option<(Duration, Option<usize>)> {
+        match self {
+            Self::Clock { clock, rng } => clock.next(rng, horizon).map(|d| (d, None)),
+            Self::Log { arrivals, .. } => arrivals.next(horizon).map(|(d, i)| (d, Some(i))),
+        }
     }
 
     fn label(&self) -> String {
-        self.clock.label()
+        match self {
+            Self::Clock { clock, .. } => clock.label(),
+            Self::Log { .. } => "replay".into(),
+        }
     }
 
     /// The mean intended rate over the window (the target rate of a shaped schedule).
-    fn mean_rate(&self, window: Duration, _intended: u64) -> f64 {
+    fn mean_rate(&self, window: Duration, intended: u64) -> f64 {
+        let clock = match self {
+            Self::Clock { clock, .. } => clock,
+            Self::Log { rate, .. } if window.is_zero() => return *rate,
+            Self::Log { .. } => return intended as f64 / window.as_secs_f64(),
+        };
         let steps = 200u32;
         if window.is_zero() {
-            return self.clock.rate_at(Duration::ZERO);
+            return clock.rate_at(Duration::ZERO);
         }
         let dt = window / steps;
         (0..steps)
-            .map(|i| self.clock.rate_at(dt * i + dt / 2))
+            .map(|i| clock.rate_at(dt * i + dt / 2))
             .sum::<f64>()
             / f64::from(steps)
     }
 }
+
+/// How long before an arrival of a replay its wait moves from the runtime's timer to the
+/// system's.
+const PRECISE_WAIT: Duration = Duration::from_millis(2);
 
 /// Arrivals that fell behind a constant pace go out at most this many at once.
 const CATCH_UP_BURST: u32 = 4;

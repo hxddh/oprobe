@@ -1235,3 +1235,41 @@ fn a_prove_shares_one_dataset_and_leaves_nothing() {
     let markers = std::fs::read_dir(&pending).map_or(0, |d| d.count());
     assert_eq!(markers, 0, "a pending-cleanup marker was left");
 }
+
+/// 12.0: whole reads of existing objects smaller than the plan's nominal size are repeats, not
+/// ranges of a larger object: ten objects of 100 KiB read 100 times save 900 requests per
+/// 1 000 reads. They were taken for ranges of 32 MiB objects, and `repeated_reads` was lost.
+#[test]
+fn whole_reads_of_small_existing_objects_are_repeats() {
+    let (_rt, h) = background_lab(LabConfig::default());
+    let read = r#"mix=[{"op":"read"}]"#;
+    let endpoint = format!("options.endpoint={}", h.endpoint_url);
+    let run = |extra: &[&str]| {
+        oprobe_cmd()
+            .args(["run", "s3://bkt/x", "--set", &endpoint])
+            .args(["--set", "http.proxy=none", "--set", read])
+            .args(["--set", "options.access_key_id=x"])
+            .args(["--set", "options.secret_access_key=x"])
+            .args(["--set", "options.region=us-east-1"])
+            .args(["-c", "2", "--set", "warmup=0s", "--set", "max_ops=100"])
+            .args(["-q", "--color", "never", "-o", "json", "--detail"])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let small = ["--objects", "10", "--object-size", "100KiB"];
+    let seed = run(&[&small[..], &["--set", "persist=on"]].concat());
+    assert!(seed.status.success(), "{seed:?}");
+    let o = run(&["--existing", "oprobe-dataset/", "--object-size", "32MiB"]);
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert!(o.status.success(), "{v:#}");
+    let findings = v["runs"][0]["report"]["findings"].as_array().unwrap();
+    let f = findings
+        .iter()
+        .find(|f| f["code"] == "repeated_reads")
+        .unwrap_or_else(|| panic!("{findings:#?}"));
+    let saved = f["evidence"]["values"]["saved_requests_per_1k_ops_mean"]
+        .as_f64()
+        .unwrap();
+    assert!((850.0..=950.0).contains(&saved), "{saved}");
+}

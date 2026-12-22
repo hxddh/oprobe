@@ -217,28 +217,44 @@ pub(crate) fn tail_cut(
     })
 }
 
+/// The size of each object `reads` read. A `read.full` returned the whole object, so its bytes
+/// are the size (12.0: the dataset's nominal size made a small existing object's whole read a
+/// range of a larger one); an object read by ranges only has the nominal size, or its largest
+/// read when that is larger.
+fn object_sizes<'a>(reads: impl Iterator<Item = &'a OpRow>, nominal: u64) -> HashMap<&'a str, u64> {
+    let mut sizes: HashMap<&str, (Option<u64>, u64)> = HashMap::new();
+    for o in reads {
+        let (whole, largest) = sizes.entry(o.key()).or_default();
+        if o.ok() && o.verb() == "read.full" {
+            *whole = (*whole).max(Some(o.bytes()));
+        }
+        *largest = (*largest).max(o.bytes());
+    }
+    sizes
+        .into_iter()
+        .map(|(k, (whole, largest))| (k, whole.unwrap_or(nominal).max(largest)))
+        .collect()
+}
+
 /// The cache `layers.cache` would need for the reads of `run`, or why a whole-object cache does
 /// not fit them ([`Cache::fit`], [`Cache::sized_for`]). The one rule the `repeated_reads`
 /// finding and `prove` share: a finding never offers a proof `prove` would refuse.
 pub(crate) fn sized_cache(run: &Run) -> Result<crate::operator::Cache, String> {
     let r = &run.report;
     let obj_bytes = r.workload.dataset.object_size_bytes;
-    // Per object: its size and its largest read; what `CacheLayer` fetches of it is the read
-    // in whole chunks (`cache_fetch_bytes`).
-    let mut objects: std::collections::HashMap<&str, (u64, u64)> = std::collections::HashMap::new();
-    for o in run
-        .ops
-        .iter()
-        .filter(|o| o.t_us() >= 0 && (o.verb().starts_with("read") || o.verb().contains("parquet")))
-    {
-        let e = objects.entry(o.key()).or_insert((0, 0));
-        e.0 = e.0.max(o.bytes()).max(obj_bytes);
-        e.1 = e.1.max(o.bytes());
+    let reads = || {
+        run.ops.iter().filter(|o| {
+            o.t_us() >= 0 && (o.verb().starts_with("read") || o.verb().contains("parquet"))
+        })
+    };
+    let sizes = object_sizes(reads(), obj_bytes);
+    // Per object, what `CacheLayer` fetches of it: its largest read in whole chunks.
+    let mut seen: HashMap<&str, u64> = HashMap::new();
+    for o in reads() {
+        let got = crate::operator::build::cache_fetch_bytes(sizes[o.key()], o.bytes());
+        let e = seen.entry(o.key()).or_default();
+        *e = (*e).max(got);
     }
-    let seen: std::collections::HashMap<&str, u64> = objects
-        .iter()
-        .map(|(k, (size, got))| (*k, crate::operator::build::cache_fetch_bytes(*size, *got)))
-        .collect();
     let mut set: u64 = seen.values().sum();
     if r.run.sampled && r.sampling.kept_ratio > 0.0 && r.sampling.kept_ratio < 1.0 {
         let kept = r.sampling.kept_ratio.max(0.05);
@@ -278,13 +294,10 @@ pub(crate) fn cache(run: &Run, capacity_bytes: u64) -> Option<Prediction> {
     reads.sort_by_key(|o| o.t_us());
     let w = run.op_weights();
     let weight = |id: u64| w.get(&id).copied().unwrap_or(1.0);
-    // Each object's size: the dataset's, or its largest read when that is larger.
-    let obj_bytes = run.report.workload.dataset.object_size_bytes;
-    let mut size: HashMap<&str, u64> = HashMap::new();
-    for o in &reads {
-        let e = size.entry(o.key()).or_insert(obj_bytes);
-        *e = (*e).max(o.bytes());
-    }
+    let size = object_sizes(
+        reads.iter().copied(),
+        run.report.workload.dataset.object_size_bytes,
+    );
     // A fixed seed: the same trace always gives the same estimate.
     let mut rng = Rng::new(0xcac4_e5ed);
     const SCALE: usize = 1 << 20;
@@ -347,9 +360,9 @@ pub(crate) fn cache(run: &Run, capacity_bytes: u64) -> Option<Prediction> {
         requests_per_1k_ops_delta: -saved_reqs * 1000.0 / all.max(1.0),
         replayed_ops_count: reads.len() as u64,
         note: format!(
-            "estimate: replayed {} reads through an LRU; {:.0}% would hit (by object and range; CacheLayer caches the 1 MiB chunks a read touches)",
+            "estimate: replayed {} reads through an LRU; {} would hit (by object and range; CacheLayer caches the 1 MiB chunks a read touches)",
             reads.len(),
-            hits * 100.0 / all.max(1.0)
+            crate::util::percent(hits / all.max(1.0), 0)
         ),
     }
     .bounded())

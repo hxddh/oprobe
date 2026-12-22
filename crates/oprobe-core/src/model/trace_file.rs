@@ -611,7 +611,10 @@ pub(crate) fn trace_run(
 ) -> Result<Run, crate::errors::OprobeError> {
     let has_rows = file.has_rows();
     let rows = file.take_rows();
-    validate(&file.snapshot, &rows).map_err(|why| {
+    let workload = file.workload.take();
+    let valid = validate(&file.snapshot, &rows)
+        .and_then(|()| workload.as_ref().map_or(Ok(()), crate::replay::validate));
+    valid.map_err(|why| {
         crate::errors::OprobeError::new(
             crate::errors::ErrorCode::UsageInvalidArgument,
             format!("trace file `{}` is corrupt: {why}", path.display()),
@@ -694,6 +697,10 @@ pub(crate) fn trace_run(
     });
     let r = &mut run.report;
     r.run.source = RunSource::Trace;
+    r.recorded_workload = workload.map(|w| super::RecordedWorkload {
+        ops_count: w.ops.len() as u64,
+        window_s: w.complete_us as f64 / 1e6,
+    });
     // The file as it was given: what `oprobe show` takes to open it again (`show_ref`).
     r.run.label = Some(path.display().to_string());
     r.run.oprobe_version = file.oprobe_trace_version.clone();
@@ -735,7 +742,10 @@ pub(crate) fn trace_run(
             || (has_ops && OP_TRACE_FINDINGS.contains(&f.code.as_str()))
     });
     let file_ref = super::spec::shell_quote(&path.display().to_string());
-    let run_cmd = run_command(&run.report);
+    let run_cmd = match run.report.recorded_workload {
+        Some(_) => Some(replay_command(&path.display().to_string())),
+        None => run_command(&run.report),
+    };
     for f in &mut findings {
         f.remedy.next = Some(next_command(&file_ref, run_cmd.as_deref(), f));
     }
@@ -759,6 +769,15 @@ pub(crate) fn trace_run(
         r.run.sampled = true;
     }
     Ok(run)
+}
+
+/// `oprobe run OPERATOR --replay FILE`: the recorded workload on an operator the user names. A
+/// bucket for tests, not the one recorded: a replay writes, and sends the load again.
+pub(crate) fn replay_command(file: &str) -> String {
+    format!(
+        "oprobe run OPERATOR --replay {}",
+        super::spec::shell_quote(file)
+    )
 }
 
 /// The next command of a finding of a trace: a remedy is proven on a run oprobe drives

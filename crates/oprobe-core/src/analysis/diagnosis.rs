@@ -194,14 +194,14 @@ pub(crate) fn diagnose(s: &Snapshot, network: bool) -> Diagnosis {
     let headline = match bottleneck {
         Bottleneck::None => "No operations completed in the measurement window.".to_owned(),
         Bottleneck::Throttling => format!(
-            "Throttling-bound: {:.0}% of operation time is retry backoff after 429/503 ({:.1}% of requests rejected).",
-            shares.retry * 100.0,
-            thr as f64 / requests * 100.0
+            "Throttling-bound: {} of operation time is retry backoff after 429/503 ({} of requests rejected).",
+            crate::util::percent(shares.retry, 0),
+            crate::util::percent(thr as f64 / requests, 1)
         ),
         b => format!(
-            "{}-bound: {:.0}% of operation time is spent in {} (p50 {} / p99 {}).",
+            "{}-bound: {} of operation time is spent in {} (p50 {} / p99 {}).",
             capitalize(b.label()),
-            top_share * 100.0,
+            crate::util::percent(top_share, 0),
             b.label(),
             fmt_ms(lat.p50),
             fmt_ms(lat.p99)
@@ -303,6 +303,21 @@ mod problem_tests {
             !run_problems(&snap(0, 0)).is_empty(),
             "no operation completed"
         );
+    }
+
+    /// 12.0: a headline never rounds a stage's share up to all of the time.
+    #[test]
+    fn a_headline_never_claims_all_of_the_time() {
+        let mut s = snap(1000, 0);
+        s.verbs = vec![VerbStats {
+            verb: "read.full".into(),
+            count: 1000,
+            ..Default::default()
+        }];
+        s.verbs[0].breakdown.backend_ms = 99.6;
+        s.verbs[0].breakdown.client_ms = 0.4;
+        let h = diagnose(&s, true).headline;
+        assert!(h.contains("-bound: 99.6% of operation time"), "{h}");
     }
 
     /// An open-loop run against a target that stalls: the operations that completed were

@@ -11,7 +11,7 @@
 lab-measurements = { max-threads = 1 }
 
 [[profile.default.overrides]]
-filter = 'binary(convergence) | binary(capacity) | binary(ui)'
+filter = 'binary(convergence) | binary(capacity) | binary(ui) | binary(accuracy) | binary(replay)'
 test-group = 'lab-measurements'
 # Alone, not only one at a time: a CPU-heavy unit test beside a lab test (oprobe-trace's
 # month-long timeline, a runner test with 64 workers) lagged its scheduler on the 3-core macOS

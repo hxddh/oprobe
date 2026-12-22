@@ -23,6 +23,10 @@ you run them.
   saved. Every text loses the credentials it carries, in an operator, an option, a proxy
   setting or the text of an error ([what is removed](#what-is-removed-from-a-text)). Errors,
   warnings and log events are printed the same way.
+- **A recorded workload** (`Config::record_workload` of oprobe-trace, off by default) is the order,
+  times, sizes and byte ranges of the application's operations, with its objects numbered: no
+  key, name or content. The ranges an application reads can still tell which format its files
+  have, and its times how busy it is. A run that replays it stores the trace's path, not the log.
 - **The host** is recorded as OS, architecture, CPU count and a hash of the host name, never the
   name itself.
 - **Pending-cleanup markers** in `<data dir>/oprobe/pending/`: while a run that writes is going,

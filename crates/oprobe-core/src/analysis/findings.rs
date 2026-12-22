@@ -763,7 +763,10 @@ fn errors(c: &Ctx, random_throttle: bool) -> Option<Finding> {
         } else {
             r.stages.shares.retry_ratio - throttle_backoff_ratio(r)
         };
-        text += &format!("; {:.0}% of operation time in retry backoff", own * 100.0);
+        text += &format!(
+            "; {} of operation time in retry backoff",
+            crate::util::percent(own, 0)
+        );
     }
     let error_ratio = failed as f64 / r.summary.ops.max(1) as f64;
     let retried_ratio = retried as f64 / requests as f64;
@@ -910,9 +913,9 @@ fn throttle_family(c: &Ctx) -> (Option<Finding>, bool) {
     let out_of_retries = throttled_out_of_retries(r);
     let backoff_ratio = throttle_backoff_ratio(r);
     let mut text = format!(
-        "{thr} throttled responses (429/503) in {requests} requests ({:.2}%); {:.0}% of operation time in retry backoff after them",
-        req_ratio * 100.0,
-        backoff_ratio * 100.0,
+        "{thr} throttled responses (429/503) in {requests} requests ({}); {} of operation time in retry backoff after them",
+        crate::util::percent(req_ratio, 2),
+        crate::util::percent(backoff_ratio, 0),
     );
     if out_of_retries > 0 {
         text += &format!("; {out_of_retries} operations failed when their retries ran out");
@@ -929,9 +932,9 @@ fn throttle_family(c: &Ctx) -> (Option<Finding>, bool) {
             )
     }) {
         text += &format!(
-            " (the {} explains {:.0}% of the throttled requests)",
+            " (the {} explains {} of the throttled requests)",
             h.kind.label(),
-            h.explains_ratio * 100.0
+            crate::util::percent(h.explains_ratio, 0)
         );
     }
     let backoff_share = backoff_ratio;
@@ -979,8 +982,8 @@ fn throttle_family(c: &Ctx) -> (Option<Finding>, bool) {
     };
     let cause = if backoff_ratio >= 0.005 {
         format!(
-            "{:.0}% of operation time is spent in retry backoff after 429/503: {what}{failed}.",
-            backoff_ratio * 100.0
+            "{} of operation time is spent in retry backoff after 429/503: {what}{failed}.",
+            crate::util::percent(backoff_ratio, 0)
         )
     } else {
         let mut s = what;
@@ -1151,8 +1154,8 @@ fn queueing(c: &Ctx) -> Option<Finding> {
         severity: Severity::Warning,
         confidence,
         cause: format!(
-            "The service serves about {servers} requests at once and queues the rest: {:.0}% of request time waits in its queue (no request was rejected).",
-            cost * 100.0
+            "The service serves about {servers} requests at once and queues the rest: {} of request time waits in its queue (no request was rejected).",
+            crate::util::percent(cost, 0)
         ),
         evidence: Evidence {
             text,
@@ -1243,8 +1246,8 @@ fn bandwidth_cap(c: &Ctx) -> Option<(Finding, Direction)> {
         cause: cause.into(),
         evidence: Evidence {
             text: format!(
-                "{:.0}% of request time is {stage}; a stream's rate falls as more run beside it, the aggregate stays flat at {:.1} MiB/s",
-                moving * 100.0 / total,
+                "{} of request time is {stage}; a stream's rate falls as more run beside it, the aggregate stays flat at {:.1} MiB/s",
+                crate::util::percent(moving / total, 0),
                 cap_bps / (1024.0 * 1024.0)
             ),
             values: values(&[
@@ -1498,6 +1501,12 @@ const HUNG_FACTOR: f64 = 20.0;
 /// A request body at least this large is sent at the link's rate, not the socket buffer's:
 /// [`hung_requests`] reads a long send against the rate of such sends.
 const LARGE_SEND_BYTES: u64 = 1 << 20;
+/// The most of a body the socket buffers and the proxies on the way hold once the client's
+/// send has ended.
+const BUFFERED_SEND_BYTES: u64 = 8 << 20;
+/// A link slower than this (4 Mbit/s) carries no storage workload: an upload whose send has
+/// ended and that waits longer than its buffered bytes take at this rate is stuck.
+const SEND_FLOOR_BYTES_PER_S: f64 = 512.0 * 1024.0;
 
 /// The time a request took to upload its body (µs). A send ends once the socket buffers take
 /// the body, and the server reads the rest while the client waits for the first byte: for a
@@ -1555,9 +1564,32 @@ fn hung_requests(c: &Ctx, capped: Option<Direction>) -> Option<Finding> {
         .map(send_rate)
         .collect();
     let typical_send = (!send_rates.is_empty()).then(|| super::stats::median(&send_rates));
+    // Uploads that hang must not be their own baseline (12.0: one alone, or as many as moved,
+    // were never hung). So each is read, too, against the uploads of about its size that did
+    // not take long, or, with too few of those, against what a slow link needs for the bytes
+    // still in the buffers after the send.
+    let moved: Vec<(u64, f64)> = c
+        .reqs()
+        .filter(|q| q.total_us() < bound && upload_us(q) > 0 && q.bytes_up() >= LARGE_SEND_BYTES)
+        .map(|q| (q.bytes_up(), send_rate(q)))
+        .collect();
     let stuck_send = |q: &ReqRow| {
-        q.bytes_up() < LARGE_SEND_BYTES
+        if q.bytes_up() < LARGE_SEND_BYTES
             || typical_send.is_none_or(|r| send_rate(q) * HUNG_FACTOR < r)
+        {
+            return true;
+        }
+        let peers: Vec<f64> = moved
+            .iter()
+            .filter(|(bytes, _)| *bytes >= q.bytes_up() / 4)
+            .map(|(_, rate)| *rate)
+            .collect();
+        if peers.len() >= 3 {
+            return send_rate(q) * HUNG_FACTOR < super::stats::median(&peers);
+        }
+        let buffered = q.bytes_up().min(BUFFERED_SEND_BYTES) as f64;
+        // A send the layer did not see (a kept transport) is inside the wait: no floor there.
+        q.send_us() > 0 && q.ttfb_us() as f64 / 1e6 > buffered / SEND_FLOOR_BYTES_PER_S
     };
     let hung: Vec<&ReqRow> = c
         .reqs()
@@ -1709,9 +1741,9 @@ fn small_ranges(c: &Ctx, have_cap: bool) -> Option<Finding> {
             cause: "Each read is many small range requests, each paying a full round trip.".into(),
             evidence: Evidence {
                 text: format!(
-                    "{per_op:.1} range requests per read operation, {} on average; {:.0}% of their time waits for the first byte",
+                    "{per_op:.1} range requests per read operation, {} on average; {} of their time waits for the first byte",
                     crate::util::fmt_bytes(mean as u64),
-                    ttfb * 100.0 / total
+                    crate::util::percent(ttfb / total, 0)
                 ),
                 values: values(&[
                     ("requests_per_op_mean", per_op),
@@ -1738,9 +1770,9 @@ fn small_ranges(c: &Ctx, have_cap: bool) -> Option<Finding> {
                     .into(),
             evidence: Evidence {
                 text: format!(
-                    "{per_op:.1} range requests per read operation, {} on average, fetched sequentially (read.concurrent is 1); {:.0}% of their time waits for the first byte",
+                    "{per_op:.1} range requests per read operation, {} on average, fetched sequentially (read.concurrent is 1); {} of their time waits for the first byte",
                     crate::util::fmt_bytes(mean as u64),
-                    ttfb * 100.0 / total
+                    crate::util::percent(ttfb / total, 0)
                 ),
                 values: values(&[
                     ("requests_per_op_mean", per_op),
@@ -1781,9 +1813,9 @@ fn small_ranges(c: &Ctx, have_cap: bool) -> Option<Finding> {
             cause: "Each large read streams through one request at one stream's rate.".into(),
             evidence: Evidence {
                 text: format!(
-                    "reads of {} on average spend {:.0}% of their time on the body at ~{:.1} MiB/s per stream; reads are not split (read.concurrent is 1)",
+                    "reads of {} on average spend {} of their time on the body at ~{:.1} MiB/s per stream; reads are not split (read.concurrent is 1)",
                     crate::util::fmt_bytes(mean as u64),
-                    body * 100.0 / total,
+                    crate::util::percent(body / total, 0),
                     per_stream / (1024.0 * 1024.0)
                 ),
                 values: values(&[
@@ -1838,9 +1870,9 @@ fn single_put(c: &Ctx) -> Option<Finding> {
         cause: "Large writes go up as one PUT, on one stream.".into(),
         evidence: Evidence {
             text: format!(
-                "{} writes of {mean_mib:.0} MiB on average sent in one request each; {:.0}% of their time is the upload",
+                "{} writes of {mean_mib:.0} MiB on average sent in one request each; {} of their time is the upload",
                 puts.len(),
-                up * 100.0 / total
+                crate::util::percent(up / total, 0)
             ),
             values: values(&[
                 ("single_put_mib_mean", mean_mib),
@@ -1903,8 +1935,8 @@ fn slow_multipart(c: &Ctx) -> Option<Finding> {
         cause: "Multipart writes upload their parts one after another.".into(),
         evidence: Evidence {
             text: format!(
-                "{per_op:.1} parts per write uploaded sequentially (write.concurrent is 1); {:.0}% of part time is the upload",
-                up * 100.0 / total
+                "{per_op:.1} parts per write uploaded sequentially (write.concurrent is 1); {} of part time is the upload",
+                crate::util::percent(up / total, 0)
             ),
             values: values(&[
                 ("parts_per_op_mean", per_op),
@@ -1940,23 +1972,24 @@ fn ops_with<'a>(c: &Ctx<'a>, api: crate::trace::Api) -> HashMap<u64, Vec<&'a Req
     m
 }
 
-/// The keys a service returns in one list page when the client sets no limit: Azure's 5 000,
-/// and the 1 000 of S3 and the services that follow it (GCS, OSS, COS, OBS) elsewhere.
-fn service_list_page_count(scheme: &str) -> usize {
+/// The keys a service returns in one list page when the client sets no limit, as its API
+/// reference documents it (OpenDAL sends no page size then): `None` for a service whose
+/// default is not known here, which is never advised to use it. OSS and B2 return 100
+/// (`max-keys`, `maxFileCount`), though both take 1 000 or more when asked.
+fn service_list_page_count(scheme: &str) -> Option<usize> {
     match scheme {
-        "azblob" | "azdls" => 5000,
-        _ => 1000,
+        "azblob" | "azdls" => Some(5000),
+        "s3" | "lab" | "gcs" | "cos" | "obs" => Some(1000),
+        "oss" | "b2" => Some(100),
+        _ => None,
     }
 }
 
 fn list_pages(c: &Ctx) -> Option<Finding> {
     // At or above the service's own page, `list.limit` costs no request (11.2: 1 000 over
     // 5 000 keys fired, and its prove could only be inconclusive).
-    let limit = c
-        .spec()
-        .list
-        .limit
-        .filter(|l| *l < service_list_page_count(&c.r.target.scheme))?;
+    let page = service_list_page_count(&c.r.target.scheme)?;
+    let limit = c.spec().list.limit.filter(|l| *l < page)?;
     let pages = ops_with(c, crate::trace::Api::ListObjects);
     let lists: Vec<&crate::model::OpRow> = c
         .run
@@ -2033,9 +2066,9 @@ fn stat_before_read(c: &Ctx) -> Option<Finding> {
         cause: "Reads stat each object before they read it.".into(),
         evidence: Evidence {
             text: format!(
-                "{} reads sent a HEAD before their GET; the HEAD took {:.0}% of their time",
+                "{} reads sent a HEAD before their GET; the HEAD took {} of their time",
                 reads.len(),
-                share * 100.0
+                crate::util::percent(share, 0)
             ),
             values: values(&[
                 ("stat_reads_count", reads.len() as f64),
@@ -2172,14 +2205,16 @@ fn cold_connections(c: &Ctx) -> Option<Finding> {
         },
         confidence: Confidence::High,
         cause: format!(
-            "Connection setup takes {share:.0}% of request time ({} new connections).",
+            "Connection setup takes {} of request time ({} new connections).",
+            crate::util::percent(share / 100.0, 0),
             cold.len()
         ),
         evidence: Evidence {
             text: format!(
-                "{} of {} requests opened a connection (reuse {reuse:.0}%, warmup included); DNS p50 {} · TCP p50 {} · TLS p50 {}",
+                "{} of {} requests opened a connection (reuse {}, warmup included); DNS p50 {} · TCP p50 {} · TLS p50 {}",
                 cold.len(),
                 reqs.len(),
+                crate::util::percent(reuse / 100.0, 0),
                 fmt_ms(dns),
                 fmt_ms(tcp),
                 fmt_ms(tls)
@@ -2263,8 +2298,8 @@ fn client_bound(c: &Ctx, growth: Option<&TtfbGrowth>) -> Option<Finding> {
         crate::engine::selfobs::median_request_ms(&c.run.reqs, &c.run.ops),
     );
     let mut text = format!(
-        "client CPU {:.0}% of its cores; scheduling lag p99 {}",
-        cpu * 100.0,
+        "client CPU {} of its cores; scheduling lag p99 {}",
+        crate::util::percent(cpu, 0),
         fmt_ms(lag)
     );
     if let Some(ol) = backlog {
@@ -2812,6 +2847,8 @@ pub(crate) mod tests {
             findings: vec![],
             slowest: vec![],
             cleanup: Default::default(),
+            replay: None,
+            recorded_workload: None,
             warnings: vec![],
         };
         serde_json::to_value(r).unwrap()
@@ -4441,6 +4478,17 @@ pub(crate) mod tests {
         run.report.target.scheme = "azblob".into();
         assert!(pages(&run, 1000));
         assert!(!pages(&run, 5000));
+        // OSS and B2 list 100 keys when no limit is set: `limit = none` from 500 would send five
+        // times the requests (12.0 took them for services of 1 000).
+        for scheme in ["oss", "b2"] {
+            run.report.target.scheme = scheme.into();
+            assert!(!pages(&run, 500), "{scheme}");
+            assert!(!pages(&run, 100), "{scheme}");
+            assert!(pages(&run, 50), "{scheme}");
+        }
+        // A service whose page is not known is never advised to use it.
+        run.report.target.scheme = "tos".into();
+        assert!(!pages(&run, 50));
     }
 
     /// 11.2: stragglers of the warm-up are not the window's: the finding counts and weighs
@@ -4550,6 +4598,82 @@ pub(crate) mod tests {
         let f = derive(&run);
         let h = f.iter().find(|x| x.code == "hung_requests").expect("hung");
         assert_eq!(h.evidence.values["hung_requests_count"], 1.0);
+    }
+
+    /// 12.0: uploads that hang are not their own baseline. Beside 1 000 GETs of 10 ms, one to
+    /// three PUTs of 32 MiB that wait 60 s after a 40 ms send are hung, alone or with as many
+    /// that moved (11.2 compared them with a median they made themselves); PUTs that are just
+    /// slow are not.
+    #[test]
+    fn hung_uploads_are_not_their_own_baseline() {
+        let hung = |puts: &[(u64, u64)]| {
+            let mut run = quiet();
+            for (i, &(ttfb_us, bytes)) in puts.iter().enumerate() {
+                let (id, t) = (2000 + i as u64, i as i64 * 200_000);
+                let mut q = crate::analysis::outliers::test_req(t, 40_000 + ttfb_us);
+                q.op_id = id;
+                q.api = crate::trace::Api::PutObject;
+                q.method = std::borrow::Cow::Borrowed("PUT");
+                (q.send_us, q.ttfb_us, q.bytes_up, q.bytes_down) = (40_000, ttfb_us, bytes, 0);
+                let mut o = crate::analysis::simulate::tests::op(id, t, q.total_us);
+                o.verb = std::borrow::Cow::Borrowed("write");
+                run.reqs.push(q);
+                run.ops.push(o);
+            }
+            derive(&run)
+                .iter()
+                .find(|x| x.code == "hung_requests")
+                .map_or(0.0, |h| h.evidence.values["hung_requests_count"])
+        };
+        const MIB: u64 = 1 << 20;
+        let stuck = (60_000_000, 32 * MIB);
+        let moved = (300_000, 32 * MIB);
+        assert_eq!(hung(&[stuck]), 1.0);
+        assert_eq!(hung(&[stuck; 3]), 3.0);
+        assert_eq!(hung(&[stuck, stuck, stuck, moved, moved, moved]), 3.0);
+        assert_eq!(hung(&[stuck, stuck, moved]), 2.0);
+        // Beside enough that moved, a shorter hang shows too.
+        let short = (10_000_000, 32 * MIB);
+        assert_eq!(hung(&[short, short, short, moved, moved, moved]), 3.0);
+        // Slow, not hung: 16 MiB/s, and small bodies that sat in the socket buffers of a slow
+        // link while it sent them.
+        assert_eq!(hung(&[(2_000_000, 32 * MIB)]), 0.0);
+        assert_eq!(hung(&[(4_000_000, 4 * MIB), (300_000, MIB)]), 0.0);
+        // Large slow uploads beside small fast ones are no more hung than alone.
+        assert_eq!(
+            hung(&[
+                (4_000_000, 32 * MIB),
+                (4_000_000, 32 * MIB),
+                (4_000_000, 32 * MIB),
+                (4_000_000, 32 * MIB),
+                (5_000, MIB),
+                (5_000, MIB),
+                (5_000, MIB),
+            ]),
+            0.0
+        );
+    }
+
+    /// 12.0: a share below all of it never reads `100%` in a finding.
+    #[test]
+    fn a_finding_never_rounds_a_share_up_to_all() {
+        let mut run = quiet();
+        for i in 0..20u64 {
+            let t = i as i64 * 200_000;
+            let mut q = crate::analysis::outliers::test_req(t, 2_015_000);
+            q.op_id = 2000 + i;
+            q.api = crate::trace::Api::PutObject;
+            q.method = std::borrow::Cow::Borrowed("PUT");
+            (q.send_us, q.ttfb_us, q.bytes_up, q.bytes_down) = (2_000_000, 10_000, 32 << 20, 0);
+            run.reqs.push(q);
+            let mut o = crate::analysis::simulate::tests::op(2000 + i, t, 2_015_000);
+            o.verb = std::borrow::Cow::Borrowed("write");
+            run.ops.push(o);
+        }
+        let f = derive(&run);
+        let text = &f.iter().find(|x| x.code == "slow_multipart").unwrap();
+        let text = &text.evidence.text;
+        assert!(text.contains("99.7% of their time is the upload"), "{text}");
     }
 
     /// C4 (11.1): `hung_requests` raised by timeouts alone says so, not "0 requests took …",

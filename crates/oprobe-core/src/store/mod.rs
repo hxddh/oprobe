@@ -134,10 +134,6 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Replace the existing file `path` names as [`atomic_write`] does, but through a symlink, in
-/// the file it points to, and keeping that file's permissions. 9.3.3's `--save` replaced a
-/// symlinked `op.toml` (the one under version control was never updated) with a file of its
-/// own, and reset the mode of every file it edited to `0600`.
 /// Lock `<path>.lock` exclusively (created beside `path`, through a link to the file it
 /// names): a read-modify-write of `path` that another process may make at the same time.
 /// Released when the returned handle closes, a crashed process's included.
@@ -207,6 +203,10 @@ pub(crate) fn atomic_write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Replace the existing file `path` names as [`atomic_write`] does, but through a symlink, in
+/// the file it points to, and keeping that file's permissions. 9.3.3's `--save` replaced a
+/// symlinked `op.toml` (the one under version control was never updated) with a file of its
+/// own, and reset the mode of every file it edited to `0600`.
 pub(crate) fn atomic_replace(path: &Path, bytes: &[u8]) -> Result<()> {
     let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let perms = std::fs::metadata(&target).ok().map(|m| m.permissions());

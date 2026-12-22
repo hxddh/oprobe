@@ -23,6 +23,8 @@ pub struct TraceRows {
     pub info: TraceInfo,
     /// What the whole-operation sampler kept (`report.sampling`).
     pub sampling: SamplingStats,
+    /// The recorded workload, when the layer records it.
+    pub workload: Option<crate::workload::WorkloadLog>,
 }
 
 impl TraceRows {
@@ -119,9 +121,9 @@ impl TraceLog {
         self.sampler.json_len()
     }
 
-    /// An upper estimate of [`Self::json_len`], without serialising the rows.
-    pub fn approx_json_len(&self) -> u64 {
-        self.sampler.approx_json_len()
+    /// About [`Self::json_len`], from a few of the rows.
+    pub fn estimated_json_len(&self) -> u64 {
+        self.sampler.estimated_json_len()
     }
 
     /// Rows kept now.
@@ -156,6 +158,7 @@ impl TraceLog {
             reqs,
             info,
             sampling,
+            workload: None,
         }
     }
 }

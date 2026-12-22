@@ -50,6 +50,7 @@ oprobe prove last --with layers.tail_cut=on --objective p99 -o json   # a change
 oprobe run lab://throttle --prove -o json              # run, then prove its remedy: `prove` beside `runs`
 oprobe show --list -o json                            # history (prove trials hidden)
 oprobe show prod.oprobe -o json                       # a profile written by oprobe-trace
+oprobe run s3://test-bucket/x --replay prod.oprobe -o json   # the workload it recorded, on generated objects
 ```
 
 `OPERATOR` is a URL (`s3://bucket/prefix`, `gcs://…`, `azblob://…`, `fs:///path`, `memory://`,
@@ -108,3 +109,7 @@ oprobe prove last --with layers.retry.max_times=5 --max-duration 5m -o json > pr
 To profile a service's real traffic, add the `oprobe-trace` layer to its operator
 (`let (layer, handle) = oprobe_trace::layer(oprobe_trace::Config::default());`), save with
 `handle.save("prod.oprobe")`, then `oprobe show prod.oprobe -o json`.
+`Config::record_workload(MAX_OPS)` also records what the application asked for: `oprobe run
+OPERATOR --replay prod.oprobe` issues it again on generated objects (give it a bucket for tests,
+not the production one), its `replay.matched` says whether it behaved as recorded, and
+`oprobe prove last` proves a remedy on it.

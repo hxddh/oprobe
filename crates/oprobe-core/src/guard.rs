@@ -160,7 +160,8 @@ impl Guard {
 
     /// The requests from now on are optional work: a refused one is not work the budget cut
     /// short (11.1 marked a whole run partial, exit 4, when its verification read was
-    /// refused). The next measurement's [`Guard::arm`] ends it.
+    /// refused), and one that ends past the byte or the duration budget exceeds nothing. The
+    /// next measurement's [`Guard::arm`] ends it.
     pub(crate) fn optional_work(&self) {
         self.optional.store(true, Ordering::Release);
     }
@@ -271,6 +272,12 @@ impl Guard {
     /// the overshoot is at most the chunks in flight.
     pub(crate) fn add_bytes(&self, bytes: u64) -> Result<(), BudgetBreach> {
         let b = self.bytes.fetch_add(bytes, Ordering::AcqRel) + bytes;
+        // No sampler ticks beside optional work: its stream checks the clock itself.
+        if self.optional.load(Ordering::Acquire)
+            && let Some(over) = self.over_duration()
+        {
+            return Err(self.trip(over, true, true));
+        }
         if let Some(max) = self.budgets.max_bytes
             && b >= max
         {
@@ -316,7 +323,12 @@ impl Guard {
     /// exactly. Returns the breach on record: the first one, which `breach` is when no budget
     /// was spent before.
     fn trip(&self, breach: BudgetBreach, exceeded: bool, stop: bool) -> BudgetBreach {
-        if exceeded {
+        // Optional work past a budget ends there, each request refused or cut by its own error:
+        // the work the run had to do was within the budget, and nothing of it is cancelled
+        // (12.0: a byte or duration budget the verification ran past made a whole run partial,
+        // and the cancelled command skipped the operators after it without an error).
+        let optional = self.optional.load(Ordering::Acquire);
+        if exceeded && !optional {
             self.exceeded.store(true, Ordering::Release);
         }
         let on_record = {
@@ -326,6 +338,7 @@ impl Guard {
             first.get_or_insert(breach).clone()
         };
         if stop
+            && !optional
             && let Some(c) = self
                 .cancel
                 .lock()
@@ -530,6 +543,10 @@ pub(crate) fn plan(
             write_share += f;
         }
     }
+    let replay = w.replay.as_ref().and_then(|r| r.plan());
+    if let Some(plan) = replay {
+        (req_per_op, bytes_per_op) = (plan.requests_per_op(), plan.bytes_per_op());
+    }
     let mut assumptions = Vec::new();
     let op_latency_s = if network {
         let transfer = bytes_per_op / (100.0 * 1024.0 * 1024.0);
@@ -564,7 +581,10 @@ pub(crate) fn plan(
 
     let needs_dataset = ds.existing_prefix.is_none() && mix.iter().any(|m| !m.op.is_write());
     let dataset_objects = if needs_dataset { ds.objects as u64 } else { 0 };
-    let dataset_bytes = dataset_objects * obj;
+    let dataset_bytes = match replay {
+        Some(plan) if needs_dataset => plan.dataset_bytes(),
+        _ => dataset_objects * obj,
+    };
     let dataset_requests = dataset_objects * obj.div_ceil(8 * 1024 * 1024).max(1);
     let scratch = if write_share > 0.0 {
         ((ops as f64 * write_share) as u64).min(k.concurrency as u64 * 4)
@@ -599,7 +619,7 @@ pub(crate) fn plan(
     };
     Plan {
         target: profile.target().display(),
-        preset: w.preset.slug().to_owned(),
+        preset: crate::model::build::workload_info(profile).preset,
         run_prefix: run_prefix.to_owned(),
         read_only,
         concurrency_count: k.concurrency as u64,

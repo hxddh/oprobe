@@ -17,9 +17,9 @@ pub use crate::model::{Report, Run};
 
 /// Load a report from a JSON file (a bare report or a `-o json` command result).
 pub fn load_json(path: &Path) -> Result<Report> {
-    let raw = std::fs::read_to_string(path)
-        .with_context(|| format!("cannot read report `{}`", path.display()))?;
-    let v: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
+    let raw =
+        std::fs::read(path).with_context(|| format!("cannot read report `{}`", path.display()))?;
+    let v: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| {
         crate::errors::OprobeError::new(
             crate::errors::ErrorCode::UsageInvalidArgument,
             format!("`{}` is not valid JSON: {e}", path.display()),
@@ -183,6 +183,8 @@ pub mod fixture {
             }],
             slowest: vec![2, 1],
             cleanup: Default::default(),
+            replay: None,
+            recorded_workload: None,
             warnings: vec![],
         };
         r.summary.ops = 1000;

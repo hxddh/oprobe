@@ -357,6 +357,14 @@ impl Trials<'_> {
         } else {
             p.workload.warmup = crate::util::HumanDuration(self.short_warmup);
         }
+        // Both trials of a pair replay one part of the log, and each pair the next.
+        if let Some(r) = &mut p.workload.replay {
+            r.at = crate::util::HumanDuration(replay_part(
+                r.window.get(),
+                p.workload.duration.get(),
+                pair.unwrap_or(0),
+            ));
+        }
         p.name = Some(format!("prove {} {}", self.prove_id, kind_label(kind)));
         p.validate()?;
         let rails = crate::app::run::rails(self.ctx, &p, &self.safety)?;
@@ -456,6 +464,13 @@ impl Trials<'_> {
         self.out.push(t.clone());
         Ok(t)
     }
+}
+
+/// Where pair `pair`'s part of a `window` long log starts, each `trial` long: one after the
+/// other, from the start again when the log ends.
+fn replay_part(window: Duration, trial: Duration, pair: u64) -> Duration {
+    let parts = (window.as_nanos() / trial.as_nanos().max(1)).max(1);
+    trial * (u128::from(pair) % parts) as u32
 }
 
 /// Deletes the trial runs of prove `prove_id` when dropped armed: a prove that ends before its

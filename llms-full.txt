@@ -21,7 +21,7 @@ and proves that change with an interleaved A/B test on the objective you care ab
 [中文](README.zh-CN.md) · [Getting started](docs/getting-started.md) · [Concepts](docs/concepts.md) ·
 [op.toml](docs/operator.md) · [CLI](docs/cli.md) · [Reading the profile](docs/reading-the-profile.md) ·
 [Embedding](docs/embedding.md) · [App](docs/app.md) · [Install](docs/install.md) ·
-[Troubleshooting](docs/troubleshooting.md)
+[Accuracy](docs/accuracy.md) · [Troubleshooting](docs/troubleshooting.md)
 
 ## The loop: Profile → Explain → Prove
 
@@ -67,7 +67,7 @@ each with its remedy as an `op.toml` path, and the next command:
         one had started its body
       next: oprobe prove 20261130-102347-bb72 tail_stragglers
   1001.7 ops/s · 56.4 MiB/s · p50 9.71ms · p99 261ms · errors 0.00%
-  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v11.2.0/docs/concepts.md#glossary
+  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v12.0.0/docs/concepts.md#glossary
 ```
 
 `prove last` runs trials of the current operator (A) and of the remedy (B), interleaved, and ends
@@ -150,7 +150,7 @@ Add one layer to your own operator and save a profile the workbench opens like a
 
 ```toml
 [dependencies]
-oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v11.2.0" }   # not on crates.io yet
+oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v12.0.0" }   # not on crates.io yet
 ```
 
 ```rust
@@ -158,6 +158,11 @@ let (layer, handle) = oprobe_trace::layer(oprobe_trace::Config::default());
 let op = op.layer(layer);
 handle.save("prod.oprobe")?;          // later: oprobe show prod.oprobe
 ```
+
+With `Config::record_workload(MAX_OPS)` the file also records what your application asked for, so
+the whole loop runs on your own workload: `oprobe run s3://test-bucket/x --replay prod.oprobe`
+issues it again on generated objects and says whether it behaved as production did, and
+`oprobe prove last` proves the remedy on it.
 
 `oprobe-trace` is an OpenDAL layer plus an instrumented `HttpFetch` (OpenDAL's own reqwest client,
 observed). Memory stays bounded, the overhead is benchmarked (budget ≤ 2 µs per operation), and an
@@ -198,7 +203,7 @@ oprobe prove last --with layers.retry.max_times=5 --max-duration 5m -o json > pr
 | macOS / Linux | `curl -fsSL https://github.com/hxddh/oprobe/releases/latest/download/install.sh \| sh` (`-s -- --cli` for the CLI without the app) |
 | Windows | `irm https://github.com/hxddh/oprobe/releases/latest/download/install.ps1 \| iex` or the `.msi` |
 | Debian / Ubuntu, Fedora / RHEL | `.deb` / `.rpm` from the release page |
-| Rust (from source) | `cargo install --locked --git https://github.com/hxddh/oprobe --tag v11.2.0 oprobe` (`--no-default-features --features cli` for the CLI only, `--features gui` for native windows on Linux) |
+| Rust (from source) | `cargo install --locked --git https://github.com/hxddh/oprobe --tag v12.0.0 oprobe` (`--no-default-features --features cli` for the CLI only, `--features gui` for native windows on Linux) |
 
 The macOS and Windows packages are **not code-signed**: the first open needs one confirmation
 ([how](docs/install.md#first-open-of-unsigned-packages)). Every asset has a SHA-256 in `SHA256SUMS`
@@ -252,7 +257,7 @@ with 16 workers for 8 seconds:
         one had started its body
       next: oprobe prove 20261130-102347-bb72 tail_stragglers
   1001.7 ops/s · 56.4 MiB/s · p50 9.71ms · p99 261ms · errors 0.00%
-  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v11.2.0/docs/concepts.md#glossary
+  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v12.0.0/docs/concepts.md#glossary
 ```
 
 The brief that `run` prints has three parts:
@@ -968,6 +973,7 @@ operator's warm-up is not part of the comparison when one of its layers forces a
 | `--object-size SIZE` | size of each generated object (`16MiB`) |
 | `--rate OPS` | open-loop arrival rate (operations per second, 0.001 to 1 000 000); latency counts from the intended start |
 | `--existing PREFIX` | profile the objects already under `PREFIX`; writes nothing (implies `--read-only`) |
+| `--replay FILE` | replay the workload a trace file recorded ([recording one](embedding.md#recording-the-workload)): its operations at their times, with its object sizes and ranges, on objects generated under the run prefix. `-d` replays the first part of it (default: all of it, at most 60 s); `-c` caps the operations in flight (default: twice the recording's peak). `--preset`, `--objects`, `--object-size`, `--rate` and `--existing` do not go with it |
 | `--seed N` | seed of the workload's random choices |
 | `--set PATH=VALUE` | change one value of the operator or the workload, repeatable (`--set layers.retry.max_times=5`, `--set read.gap=1MiB`, `--set layers.cache=off`; [paths](operator.md#--set)). A workload setting with a flag (`-c`, `-d`, `--objects`, `--object-size`, `--rate`, `--seed`, `--preset`, `--existing`) is given by its flag only |
 
@@ -981,13 +987,22 @@ operator's warm-up is not part of the comparison when one of its layers forces a
 | `--max-bytes SIZE` | transfer at most this many body bytes, up and down, e.g. `10GiB`; a request body that does not fit is not sent, a download is cut where it crosses the budget, and a dataset larger than the budget is refused before it is uploaded (exit 4) |
 | `--max-duration DURATION` | stop after this much wall time, e.g. `5m` (exit 4). The first run on real storage (not `lab://`, `memory://` or `fs://`; no run of that target stored) with no budget given, by flag or `[defaults.budgets]`, gets one: twice the plan's ETA, at least the ETA plus a minute, with a warning. Requests and bytes stay uncapped: a closed loop's count grows with the service's speed |
 
+**A replay is compared with its recording** (`replay` in the report): operations, requests, p50 and
+p99, over the same part of the log. It matches when each is within 10 % (a quantile: beyond what
+its number of operations can tell apart, with 1 ms of slack), at least 100 operations ran, and at most 1 % of the
+recorded ones were left out (lists, copies, renames, and operations on missing objects are not
+replayed). A replay that does not match says why, and `prove` refuses it (exit 2). Its objects, of more than 10 GiB in all, are
+only generated when `--max-bytes` allows them. Run it on a bucket for tests, in the region of the
+recorded one, from a machine as near: a replay writes objects and sends the recorded load again.
+
 A budget too small for the run is refused before anything is sent (exit 4), with the size it
 needs: a duration budget shorter than the warmup and a second of the window, a dataset upload
 that alone would spend the request budget, or a dataset larger than the byte budget.
 
 A budget that stops a run cuts what is in flight, aborts the multipart uploads it interrupted,
 saves the partial run and cleans up. Budgets cover the whole command: every operator of the
-run, and every phase but cleanup (see [concepts](concepts.md)). `[defaults.budgets]` in the
+run, and every phase but cleanup (see [concepts](concepts.md)). When a later operator cannot run
+(a spent budget, a target that fails), the runs before it are printed, then its error. `[defaults.budgets]` in the
 config file sets defaults. Ctrl-C, SIGTERM and SIGHUP stop a run the same way (exit 130).
 
 ```bash
@@ -996,6 +1011,7 @@ oprobe run lab://throttle --prove
 oprobe run op.toml --preset range-reads -c 16 -d 1m
 oprobe run s3://a/x 'r2://b/x?account_id=ACCOUNT_ID' --set layers.concurrent_limit.http=32
 oprobe run prod --existing data/2026/ --max-requests 50000
+oprobe run s3://test-bucket/x --replay prod.oprobe
 ```
 
 ## `oprobe demo`
@@ -1111,9 +1127,11 @@ after the first one's cool-down is left incomplete and out of the result). When 
 part-way, it still prints and saves the partial result (`budget_exceeded: true`, usually
 `inconclusive`) and exits 4; its trials stay attached, so `oprobe show --rm PROVE` removes them.
 
-`RUN` is a run id, an id prefix, `last`, `last~N` or a run's `.oprobe` file. A production trace
-has no workload to replay: `prove` refuses it and prints the `oprobe run` command for the service
-it recorded. `FINDING` is a finding code (`throttling`, `tail_stragglers`, …); a finding whose
+`RUN` is a run id, an id prefix, `last`, `last~N` or a run's `.oprobe` file. `prove` refuses a production trace, and prints the `oprobe run` command to prove on instead:
+`--replay` of the trace when it [recorded its workload](embedding.md#recording-the-workload),
+else a similar workload on the service it recorded. A proof on a replay is judged on p99 whatever
+the objective asked for (a replay's operations start when the recorded ones did, so goodput cannot rise), and each A/B
+pair replays the next part of the log. `FINDING` is a finding code (`throttling`, `tail_stragglers`, …); a finding whose
 remedy is not a layer (`key_limit`, `client_bound`, a bandwidth cap on reads) has nothing to prove,
 and `prove` refuses it with where to look instead. Without `--objective`, a finding is proved on
 its own objective, the one its `next` command names: `p99` for `throttling` and `rate_limit` (a
@@ -1166,7 +1184,7 @@ A trace from `oprobe-trace` is recognised by its content, whatever its name. Its
 operations are the application's OpenDAL calls (keys hashed), and the findings a trace supports
 are derived: errors, throttling, hung requests, stragglers, cold connections, small ranges, slow
 multipart and repeated reads (not bandwidth cap or client bound). `prove` refuses a trace
-(exit 2): it needs a run oprobe drove.
+(exit 2): it needs a run oprobe drove, such as `run --replay` of that trace.
 
 | Flag | Meaning |
 |---|---|
@@ -1292,7 +1310,7 @@ The app's Profile view shows the same sections with charts ([app](app.md)).
         peers, after a short retry backoff (TailCutLayer + RetryLayer::with_min_delay)
       next: oprobe prove 20261123-135409-4b57 tail_stragglers
   1733.6 ops/s · 97.6 MiB/s · p50 9.65ms · p99 261ms · errors 0.00%
-  full profile: oprobe show 20261123-135409-4b57 --detail · terms: https://github.com/hxddh/oprobe/blob/v11.2.0/docs/concepts.md#glossary
+  full profile: oprobe show 20261123-135409-4b57 --detail · terms: https://github.com/hxddh/oprobe/blob/v12.0.0/docs/concepts.md#glossary
 ```
 
 (`oprobe demo`; your numbers differ from run to run.)
@@ -1335,7 +1353,9 @@ the configuration and the five slowest operations):
 `--detail` also adds, per interval of the timeline, retries, new connections and the client's
 CPU (percent of one core), and the first read and re-reads of a key to SPREAD (object sizes as
 ranges; a column no row has, such as a hot key's errors, is left out). The timeline ends with
-the measured window: what draining operations did after it counts in its last interval.
+the measured window. What the operations still running did after it is in no row but on a line
+below them (in the JSON report, the last interval's `drain`: its counts hold these events, so
+the timeline adds up to the totals, and its rates do not).
 
 `--by stage` sums the requests' time per stage, `--by api` per storage API, `--by conn` per
 connection (cold and warm, per remote address). A request belongs to the stage it spent most of
@@ -1432,7 +1452,8 @@ Each operation's wall time is split exactly; an instant counts once even when re
   `client_bound`); when it stayed put from half the requests in flight to all of them, the
   service had room and the workers are the bound (`client_bound`: raise `-c`).
 - **Percentiles** are exact when every operation was kept, otherwise from histograms with three
-  significant digits. Counts always agree with the totals. The report keeps the run's whole
+  significant digits (within 0.1 %); the timeline's per-interval percentiles are from histograms
+  with two (within 1 %). Counts always agree with the totals. The report keeps the run's whole
   latency distribution (`latency_histogram`, 20 bins per decade), and the latency distribution
   (in the app a tail plot: the share of operations slower than each latency, on log axes) is
   drawn from it whenever the trace rows are sampled.
@@ -1484,6 +1505,101 @@ and whatever it met, the file stays within what `show` and the app read (4 GiB o
 that reaches that keeps its aggregates exact and stops keeping rows.
 
 
+<!-- source: docs/accuracy.md -->
+
+# How often is a conclusion right?
+
+A profiler that is sure and wrong costs more than one that says it cannot tell. So oprobe is
+measured on workloads whose cause of slowness is known, because the measurement made it, and the
+count that matters is the last column: findings at **high** confidence that the cause does not
+produce. The test fails when more than 5 % of the high-confidence findings are wrong.
+
+- **Right**: the cause's finding, at high or medium confidence.
+- **Unsure**: the cause's finding at low confidence. The run says it cannot tell, and what would.
+- **Missed**: no such finding.
+
+## 12.0
+
+Release build, Linux, 4 cores, five runs of 2 s for each lab case and of 10 s for each MinIO case.
+**None of 109 high-confidence findings was wrong** (at 95 % confidence, fewer than 3 in 100 are, on
+these cases). Of 165 runs with a known cause, 163 named it, 2 were unsure and none missed it.
+
+### The lab, on a quiet client
+
+| Case | Cause | Right | Unsure | Missed | Sure findings | Of them wrong |
+|---|---|---|---|---|---|---|
+| lab://clean | none | – | – | – | 0 | 0 |
+| lab://throttle | `throttling` | 4 | 1 | 0 | 0 | 0 |
+| lab://ratelimit | `rate_limit` | 5 | 0 | 0 | 5 | 0 |
+| lab://timevarying | `rate_limit` | 5 | 0 | 0 | 2 | 0 |
+| lab://hotkey | `key_limit` | 5 | 0 | 0 | 1 | 0 |
+| lab://bandwidth | `bandwidth_cap` | 5 | 0 | 0 | 0 | 0 |
+| lab://stragglers | `tail_stragglers` | 5 | 0 | 0 | 5 | 0 |
+| lab://hang | `hung_requests` | 5 | 0 | 0 | 5 | 0 |
+| lab://flaky | `errors` | 5 | 0 | 0 | 5 | 0 |
+| lab://noisy | `errors` | 5 | 0 | 0 | 5 | 0 |
+| lab://uplink | `slow_multipart` | 5 | 0 | 0 | 0 | 0 |
+| lab://dial | `cold_connections` | 5 | 0 | 0 | 5 | 0 |
+| lab://churn | `cold_connections` | 5 | 0 | 0 | 5 | 0 |
+| lab://parquet | `small_ranges` | 5 | 0 | 0 | 5 | 0 |
+| lab://parquet -c 48 | `throttling` | 5 | 0 | 0 | 0 | 0 |
+| lab://listing | `metadata_cost` | 5 | 0 | 0 | 5 | 0 |
+
+### The lab, on a client whose CPUs are all busy
+
+| Case | Cause | Right | Unsure | Missed | Sure findings | Of them wrong |
+|---|---|---|---|---|---|---|
+| lab://clean | none | – | – | – | 0 | 0 |
+| lab://throttle | `throttling` | 5 | 0 | 0 | 0 | 0 |
+| lab://ratelimit | `rate_limit` | 5 | 0 | 0 | 4 | 0 |
+| lab://timevarying | `rate_limit` | 5 | 0 | 0 | 4 | 0 |
+| lab://hotkey | `key_limit` | 5 | 0 | 0 | 3 | 0 |
+| lab://bandwidth | `bandwidth_cap` | 5 | 0 | 0 | 0 | 0 |
+| lab://stragglers | `tail_stragglers` | 5 | 0 | 0 | 5 | 0 |
+| lab://hang | `hung_requests` | 5 | 0 | 0 | 5 | 0 |
+| lab://flaky | `errors` | 5 | 0 | 0 | 5 | 0 |
+| lab://noisy | `errors` | 5 | 0 | 0 | 5 | 0 |
+| lab://uplink | `slow_multipart` | 5 | 0 | 0 | 0 | 0 |
+| lab://dial | `cold_connections` | 5 | 0 | 0 | 5 | 0 |
+| lab://churn | `cold_connections` | 5 | 0 | 0 | 5 | 0 |
+| lab://parquet | `small_ranges` | 5 | 0 | 0 | 5 | 0 |
+| lab://parquet -c 48 | `throttling` | 4 | 1 | 0 | 0 | 0 |
+| lab://listing | `metadata_cost` | 5 | 0 | 0 | 5 | 0 |
+
+### MinIO, causes the client makes
+
+| Case | Cause | Right | Unsure | Missed | Sure findings | Of them wrong |
+|---|---|---|---|---|---|---|
+| a small, plain load | none | – | – | – | 0 | 0 |
+| keep-alive off | `cold_connections` | 5 | 0 | 0 | 5 | 0 |
+| lists of 16 keys a page | `metadata_cost` | 5 | 0 | 0 | 5 | 0 |
+| column chunks 2 MiB apart, one by one | `small_ranges` | 5 | 0 | 0 | 0 | 0 |
+
+`lab://lossy` and `lab://queueing` are not in the tables: the first has two true descriptions, and
+the second's cause (a service that queues) has no finding of its own.
+
+## What these numbers do not say
+
+They come from oprobe's own lab and from MinIO on one machine. No cloud service was measured: S3,
+GCS, Azure Blob, R2 and OSS have limits, tails and noise the lab only imitates. A cause a service
+makes on its own (its throttling, its stragglers) is unknown to a measurement from outside, so on a
+real service only causes the client makes are counted.
+
+## Measure your own service
+
+From a checkout, against a bucket for tests (it writes about 1 GiB under a run prefix, and deletes
+it):
+
+```sh
+OPROBE_ACCURACY_TARGET='s3://test-bucket/accuracy?region=eu-west-1' OPROBE_ACCURACY_ROUNDS=5 \
+  cargo test --release -p oprobe --test accuracy real_service_causes -- --nocapture --exact
+```
+
+The target is any [OPERATOR](operator.md): a URL, or an `op.toml` with `${ENV}` credentials. The
+lab's tables: `lab_causes` and `lab_causes_on_a_busy_client` in place of `real_service_causes`,
+without the target. Numbers from a real service are welcome in an issue.
+
+
 <!-- source: docs/embedding.md -->
 
 # Profiling production: `oprobe-trace`
@@ -1508,7 +1624,7 @@ With `opendal-core` alone (no `opendal` facade), install an executor before buil
 
 ```toml
 [dependencies]
-oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v11.2.0" }
+oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v12.0.0" }
 ```
 
 `oprobe-trace` is not on crates.io yet: the git dependency above is the one that resolves today
@@ -1644,6 +1760,9 @@ future) is recorded as `cancelled`. Keys are recorded hashed: see [The file](#th
   without room for the file) fails before it takes anything: the rows and the window stay in
   memory for the next save. The file's room is reserved first, and the file appears whole or
   not at all.
+- **`Config::record_workload(max_ops)`** (off by default): the file also records the workload
+  itself, so that [`oprobe run OPERATOR --replay FILE`](#recording-the-workload) can issue it
+  again.
 - **`Exporter`**: called for every request as it completes, on the request path (keep it cheap).
 
 ```rust
@@ -1812,6 +1931,32 @@ its format, and oprobe reads its own and the one before: oprobe-trace 1.x writes
 (a checked-in 10.1 trace is tested), and refuses older formats with a hint. Public structs and enums are `#[non_exhaustive]`,
 so read fields freely but build `Config` with its methods. The `__internal` feature exists for the
 oprobe binary and has no semver promise; do not enable it.
+
+## Recording the workload
+
+A sample of operations explains a profile; it is not a workload. To prove a remedy on what your
+application really does, record it:
+
+```rust
+let cfg = oprobe_trace::Config::default().record_workload(200_000);
+```
+
+Every operation of the window, up to that many, is kept in order: when it started, its verb, the
+ranges it asked for, its bytes, its latency and its number of requests (about 150 bytes each, in
+memory until the save). The ranges are those OpenDAL asks the layer for: of one vectored read, those
+closer than the reader's `gap` (1 MiB unless you set it) are already merged. Objects are numbered by first use: the file says that operation 7 read the object
+operation 3 did, never which. The log starts at the window's start, so a `save_and_reset` before
+the busy period, then one after it, records that period. Past the bound the log stops, and is
+replayed up to where it is complete.
+
+```sh
+oprobe show prod.oprobe                                  # what it found
+oprobe run s3://test-bucket/x --replay prod.oprobe       # the same operations, on generated objects
+oprobe prove last                                        # its remedy, on that workload
+```
+
+The replay says whether it behaved as the recording did, and `prove` refuses one that did not
+([CLI](cli.md#oprobe-run-operator)).
 
 ## The file
 
@@ -2037,7 +2182,7 @@ The window works like other professional tools on your platform (design:
 
   Throughput, requests, problems and in-flight are not split by verb: with a verb chosen they
   say "all verbs". Every chart ends where the measured window ends, as the tiles do: what
-  operations did while draining after the window counts in its last interval. A legend lists
+  operations did while draining after the window is in the totals, not in a chart. A legend lists
   only the series that are not zero throughout.
 - **Latency distribution**: a tail plot, the share of operations slower than each latency on
   log axes (latency across, 100 % down to 0.01 % up the side), with p50, p99 and p99.9 marked,
@@ -2205,7 +2350,7 @@ JSON.
 | macOS, Linux (CLI only) | `curl -fsSL https://github.com/hxddh/oprobe/releases/latest/download/install.sh \| sh -s -- --cli` |
 | Windows | `irm https://github.com/hxddh/oprobe/releases/latest/download/install.ps1 \| iex`, or the `.msi` |
 | Debian, Ubuntu, Fedora, RHEL | the `.deb` / `.rpm` from the release page |
-| Rust ≥ 1.97 (from source) | `cargo install --locked --git https://github.com/hxddh/oprobe --tag v11.2.0 oprobe` |
+| Rust ≥ 1.97 (from source) | `cargo install --locked --git https://github.com/hxddh/oprobe --tag v12.0.0 oprobe` |
 
 Then try it with no account: `oprobe demo` ([getting started](getting-started.md)).
 
@@ -2294,9 +2439,9 @@ sudo dnf install ./oprobe-<ver>-1.x86_64.rpm
 ## From source
 
 ```bash
-cargo install --locked --git https://github.com/hxddh/oprobe --tag v11.2.0 oprobe                                         # the app in the terminal
-cargo install --locked --git https://github.com/hxddh/oprobe --tag v11.2.0 oprobe --features gui                          # plus native windows (Linux: libgtk-4-dev)
-cargo install --locked --git https://github.com/hxddh/oprobe --tag v11.2.0 oprobe --no-default-features --features cli    # the CLI only
+cargo install --locked --git https://github.com/hxddh/oprobe --tag v12.0.0 oprobe                                         # the app in the terminal
+cargo install --locked --git https://github.com/hxddh/oprobe --tag v12.0.0 oprobe --features gui                          # plus native windows (Linux: libgtk-4-dev)
+cargo install --locked --git https://github.com/hxddh/oprobe --tag v12.0.0 oprobe --no-default-features --features cli    # the CLI only
 ```
 
 oprobe is not on crates.io. To embed oprobe's instrumentation in your own program use
@@ -2595,6 +2740,10 @@ you run them.
   saved. Every text loses the credentials it carries, in an operator, an option, a proxy
   setting or the text of an error ([what is removed](#what-is-removed-from-a-text)). Errors,
   warnings and log events are printed the same way.
+- **A recorded workload** (`Config::record_workload` of oprobe-trace, off by default) is the order,
+  times, sizes and byte ranges of the application's operations, with its objects numbered: no
+  key, name or content. The ranges an application reads can still tell which format its files
+  have, and its times how busy it is. A run that replays it stores the trace's path, not the log.
 - **The host** is recorded as OS, architecture, CPU count and a hash of the host name, never the
   name itself.
 - **Pending-cleanup markers** in `<data dir>/oprobe/pending/`: while a run that writes is going,

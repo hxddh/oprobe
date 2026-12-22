@@ -139,7 +139,8 @@ impl ViaKind {
 /// when the layer was built, ignored `NO_PROXY`, and dropped any proxy but `http://`).
 ///
 /// reqwest's own matcher: `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` (and their lowercase
-/// forms) by default, the one proxy of `Config::proxy` for every request otherwise.
+/// forms), then the operating system's settings where reqwest reads them, by default; the one
+/// proxy of `Config::proxy` for every request otherwise.
 struct ProxyRoutes {
     matcher: hyper_util::client::proxy::matcher::Matcher,
     /// The proxy of each target scheme (`http`, `https`), once a request went through it.
@@ -156,17 +157,10 @@ impl ProxyRoutes {
             // `reqwest::Proxy::all`: every request, `NO_PROXY` not applied; a URL without a
             // scheme is `http://` for both.
             Some(Some(p)) => Matcher::builder().all(p.clone()).build(),
-            None => {
-                let set = ["ALL_PROXY", "HTTPS_PROXY", "HTTP_PROXY"].iter().any(|k| {
-                    [k.to_string(), k.to_ascii_lowercase()]
-                        .iter()
-                        .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
-                });
-                if !set {
-                    return None;
-                }
-                Matcher::from_system()
-            }
+            // Built as reqwest builds its own, whatever the environment says: with reqwest's
+            // `system-proxy` feature both also read the operating system's settings (Windows,
+            // macOS), and a proxy set only there was recorded as a direct dial until 12.0.
+            None => Matcher::from_system(),
         };
         Some(Self::of(matcher))
     }
@@ -295,6 +289,22 @@ impl Default for ConnEntry {
     }
 }
 
+impl ConnEntry {
+    /// No request uses the connection, none waits for its dial, and the last to do so ended
+    /// more than `time` ago.
+    fn idle_past(&self, time: Duration) -> bool {
+        self.dial.is_none()
+            && self.active_streams.load(Ordering::Relaxed) == 0
+            && self
+                .recent_ends
+                .iter()
+                .chain([&self.dial_end])
+                .flatten()
+                .max()
+                .is_none_or(|last| last.elapsed() > time)
+    }
+}
+
 /// What a dial measured.
 struct DialTimes {
     dns_us: u64,
@@ -323,6 +333,15 @@ const MAX_TRACKED_CONNS: usize = 8192;
 /// with more, which one carries the upload is too ambiguous to guess, and the scan only
 /// forgets the closed ones among the next few.
 const MAX_PROBED_CONNS: usize = 32;
+
+/// The same once the upload's last bytes wait in the kernel: the one connection with unsent
+/// bytes is told from any number of idle ones, so the bound is only what the scan costs (three
+/// system calls each: about a millisecond at most, once per upload).
+const MAX_PROBED_CONNS_QUEUED: usize = 256;
+
+/// How long the client's pool keeps an idle connection (reqwest's default, which
+/// [`client_builder`] keeps): one idle for longer is closed.
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 
 #[derive(Default)]
 struct Conns {
@@ -510,20 +529,32 @@ impl Shared {
     /// three system calls, which 9.2 made under the lock that every request takes. A
     /// connection found closed is forgotten, so the table the next upload scans holds the live
     /// ones (v11.1 review: with keep-alive off every upload read up to 8192 closed ones). With
-    /// more than [`MAX_PROBED_CONNS`] connections the guess is not made: the scan only reads
-    /// the next few, in turn, to forget the closed ones.
+    /// more than [`MAX_PROBED_CONNS`] connections that can be read
+    /// ([`MAX_PROBED_CONNS_QUEUED`] when `queued`) the guess is not made: the scan only reads
+    /// the next few, in turn, to forget the closed ones. A connection whose socket was not
+    /// found cannot be read: it does not count, and is forgotten once it has been idle for
+    /// longer than the client keeps one.
     fn uploading_probe(&self, queued: bool) -> Option<Arc<TcpProbe>> {
         if self.active_uploads.load(Ordering::Acquire) > 1 {
             return None;
         }
         let (probes, whole): (Vec<(ConnAddr, Arc<TcpProbe>)>, bool) = {
             let mut c = self.conns.lock().ok()?;
+            let mut n = 0;
+            c.by_addr.retain(|_, e| {
+                n += usize::from(matches!(e.sock, Sock::Found(_)));
+                !(matches!(e.sock, Sock::Missing) && e.idle_past(POOL_IDLE_TIMEOUT))
+            });
             let found = c.by_addr.iter().filter_map(|(a, e)| match &e.sock {
                 Sock::Found(p) => Some((*a, p.clone())),
                 Sock::Unknown | Sock::Missing | Sock::Finding(_) => None,
             });
-            let n = c.by_addr.len();
-            if n <= MAX_PROBED_CONNS {
+            let most = if queued {
+                MAX_PROBED_CONNS_QUEUED
+            } else {
+                MAX_PROBED_CONNS
+            };
+            if n <= most {
                 (found.collect(), true)
             } else {
                 let from = c.probe_cursor % n;
@@ -2448,6 +2479,94 @@ mod tests {
         assert!(row.total_us >= row.ttfb_us && row.ttfb_us > 0, "{row:?}");
         let api = &snapshot.apis[0];
         assert_eq!((api.count, api.errors), (1, 1), "{api:?}");
+    }
+
+    /// Connection `addr`, dialed `ago`, its socket looked up as a dial's is.
+    async fn dialed_and_found(shared: &Arc<Shared>, addr: ConnAddr, ago: Duration) -> bool {
+        let Sock::Finding(lookup) = shared.find_socket(addr, false) else {
+            panic!("the lookup starts");
+        };
+        let times = DialTimes {
+            end: Instant::now().checked_sub(ago).unwrap(),
+            ..dial_times()
+        };
+        shared.dialed(None, addr, times, Sock::Finding(lookup.clone()));
+        let found = answered(&lookup).await.is_some();
+        // The lookup's task puts its answer into the table right after.
+        while matches!(
+            shared.conns.lock().unwrap().by_addr[&addr].sock,
+            Sock::Finding(_)
+        ) {
+            tokio::task::yield_now().await;
+        }
+        found
+    }
+
+    /// v11.2 review: connections whose socket was never found (closed before the lookup) counted
+    /// against the most an upload probes, and no scan could read or forget them: after 32 such
+    /// dials no upload was told its connection again.
+    #[tokio::test]
+    async fn connections_without_a_socket_do_not_stop_the_probing() {
+        if !tcpinfo::SUPPORTED {
+            return;
+        }
+        let shared = probing(None);
+        let mut gone = Vec::new();
+        for i in 0..2 * MAX_PROBED_CONNS {
+            let (client, server, addr) = socket_pair().await;
+            drop((client, server));
+            // Half of them were dialed longer ago than a pool keeps an idle connection.
+            let ago = Duration::from_secs(if i % 2 == 0 { 3_600 } else { 0 });
+            assert!(!dialed_and_found(&shared, addr, ago).await);
+            gone.push(addr);
+        }
+        let (_client, _server, live) = socket_pair().await;
+        assert!(dialed_and_found(&shared, live, Duration::ZERO).await);
+        for queued in [false, true] {
+            let probe = shared.uploading_probe(queued).expect("the only one alive");
+            assert!(probe.is_of(live));
+        }
+        // The old ones are forgotten; the others may still be in use, and keep their ids.
+        let c = shared.conns.lock().unwrap();
+        for (i, addr) in gone.iter().enumerate() {
+            assert_eq!(c.by_addr.contains_key(addr), i % 2 == 1, "connection {i}");
+        }
+    }
+
+    /// v11.2 review: with one connection more than 32 alive, an upload whose bytes wait in the
+    /// only full send queue was not told its connection.
+    #[tokio::test]
+    async fn the_one_full_send_queue_is_found_among_many_idle_connections() {
+        if !tcpinfo::SUPPORTED {
+            return;
+        }
+        let shared = probing(None);
+        let mut open = Vec::new();
+        for _ in 0..MAX_PROBED_CONNS {
+            let (client, server, addr) = socket_pair().await;
+            assert!(dialed_and_found(&shared, addr, Duration::ZERO).await);
+            open.push((client, server));
+        }
+        let (client, _server, sending) = socket_pair().await;
+        assert!(dialed_and_found(&shared, sending, Duration::ZERO).await);
+        // Nobody reads the other end: write until both buffers are full.
+        let chunk = vec![0u8; 1 << 20];
+        while tokio::time::timeout(Duration::from_millis(100), client.writable())
+            .await
+            .is_ok()
+        {
+            let _ = client.try_write(&chunk);
+        }
+        // Only Linux says how many written bytes are unsent (`TcpRow::notsent_bytes`):
+        // elsewhere nothing tells the connections apart, and none is guessed.
+        let probe = shared.uploading_probe(true);
+        if cfg!(target_os = "linux") {
+            assert!(probe.expect("one full send queue").is_of(sending));
+        } else {
+            assert!(probe.is_none());
+        }
+        // Which of them carries an upload with more to come cannot be told.
+        assert!(shared.uploading_probe(false).is_none());
     }
 
     /// The upload in flight is told its connection while it sends, and its retransmit stream

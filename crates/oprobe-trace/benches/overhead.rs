@@ -189,6 +189,15 @@ fn main() {
             "the layer did not record every operation"
         );
 
+        // Recording the workload too (`Config::record_workload`), within the same budget.
+        let cfg = oprobe_trace::Config::default().record_workload(o.rounds * n * 2);
+        let (layer, _handle) = oprobe_trace::layer(cfg);
+        let recording = Operator::new(Memory::default()).unwrap().layer(layer);
+        recording.write("obj", vec![7u8; 4096]).await.unwrap();
+        round(&recording, n / 5).await;
+        let [_, _, rd, ..] = compare(&plain, &recording, o.rounds, n).await;
+        println!("  recording as well  {rd:8.3} µs/op");
+
         // The same against a local HTTP server: OpenDAL's client against the traced one.
         opendal_http_transport_reqwest::install_default();
         let endpoint = http_server().await;
@@ -215,6 +224,7 @@ fn main() {
             ops >= (o.rounds * n) as u64,
             "the layer did not record every HTTP operation"
         );
+        let d = d.max(rd);
         if d > BUDGET_US {
             eprintln!("overhead {d:.3} µs/op is over the {BUDGET_US} µs budget");
             std::process::exit(1);

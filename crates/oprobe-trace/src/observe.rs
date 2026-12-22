@@ -1084,12 +1084,33 @@ fn read_verb(range: &BytesRange) -> &'static str {
     }
 }
 
+/// Note the range `st`'s read asks for, when the workload is recorded.
+fn note_range(obs: &Observer, scope: &OpScope, range: &BytesRange) {
+    if !obs.recorder.records_workload() {
+        return;
+    }
+    let asked = match (range.is_suffix(), range.offset(), range.size()) {
+        (true, _, size) => (None, size),
+        (false, offset, size) => (Some(offset), size),
+    };
+    scope.with(|d| {
+        if d.ranges.len() < crate::workload::MAX_RANGES_PER_OP {
+            d.ranges.push(asked);
+        } else {
+            d.ranges_truncated = true;
+        }
+    });
+}
+
 impl oio::Read for OpReader {
     async fn open(&self, range: BytesRange) -> Result<(RpRead, Box<dyn oio::ReadStreamDyn>)> {
         if OpScope::current().is_some() {
             return self.inner.open(range).await;
         }
         let mut g = OpGuard::new(&self.obs, read_verb(&range), &self.path);
+        if let Some(st) = &g.st {
+            note_range(&self.obs, &st.scope, &range);
+        }
         match in_scope(&g.st, self.inner.open(range)).await {
             Ok((rp, stream)) => {
                 let st = g.st.take();
@@ -1181,6 +1202,9 @@ impl oio::Read for OpReader {
         };
         if let Some(prev) = flushed {
             prev.finish(&self.obs);
+        }
+        if !retry && let Some(s) = &scope {
+            note_range(&self.obs, s, &range);
         }
         let rkey = range_key(&range);
         let mut active = scope.as_ref().map(|_| ActiveRead {

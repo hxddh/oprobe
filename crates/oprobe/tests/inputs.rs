@@ -192,3 +192,28 @@ fn a_refused_web_address_never_echoes_its_secrets() {
         "{e}"
     );
 }
+
+/// 12.0: a TOML error never prints the value of a secret, wherever the value stands: on the
+/// line after its key, in an array, or in a table of the wrong type.
+#[test]
+fn a_toml_error_never_prints_a_secrets_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let op = dir.path().join("op.toml");
+    for body in [
+        "options = {\n password =\n 123456\n}",
+        "options = {\n password = [\n \"a=b\",\n 123456\n ]\n}",
+        "options = \"password=123456\"",
+        "[options]\npassword = 123456",
+        "[layers]\nretry = 123456",
+    ] {
+        std::fs::write(&op, format!("url = \"memory://\"\n{body}\n")).unwrap();
+        let args = ["run", op.to_str().unwrap(), "--dry-run"];
+        let o = cmd(dir.path()).args(args).output().unwrap();
+        let text = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert_eq!(o.status.code(), Some(2), "{body}: {text}");
+        assert!(!text.contains("123456"), "{body}: {text}");
+        assert!(text.contains("line "), "{body}: {text}");
+        let (_, _, e) = cli_error(dir.path(), &args);
+        assert!(!e.to_string().contains("123456"), "{body}: {e}");
+    }
+}

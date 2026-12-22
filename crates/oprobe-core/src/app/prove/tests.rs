@@ -852,19 +852,30 @@ fn the_config_budget_paces_the_proof() {
 #[test]
 fn a_proof_is_judged_on_its_findings_objective_unless_told() {
     let req = ProveRequest::default();
-    assert_eq!(objective_of(&req, Some("throttling")), ProveObjective::P99);
-    assert_eq!(objective_of(&req, Some("rate_limit")), ProveObjective::P99);
     assert_eq!(
-        objective_of(&req, Some("tail_stragglers")),
+        objective_of(&req, Some("throttling"), false),
+        ProveObjective::P99
+    );
+    assert_eq!(
+        objective_of(&req, Some("rate_limit"), false),
+        ProveObjective::P99
+    );
+    assert_eq!(
+        objective_of(&req, Some("tail_stragglers"), false),
         ProveObjective::Goodput
     );
-    assert_eq!(objective_of(&req, None), ProveObjective::Goodput);
+    assert_eq!(objective_of(&req, None, false), ProveObjective::Goodput);
+    assert_eq!(
+        objective_of(&req, None, true),
+        ProveObjective::P99,
+        "a replay's arrivals are given: its goodput cannot rise"
+    );
     let told = ProveRequest {
         objective: Some(ProveObjective::Goodput),
         ..ProveRequest::default()
     };
     assert_eq!(
-        objective_of(&told, Some("throttling")),
+        objective_of(&told, Some("throttling"), false),
         ProveObjective::Goodput
     );
 }
@@ -1977,8 +1988,8 @@ fn the_rate_limit_start_reads_the_measured_window() {
 /// E1 (11.1 review): the prove's shared dataset is deleted with the profile its trials ran
 /// with — secrets restored — never the stored spec, whose secrets are `<redacted>` (11.1 got
 /// a 403 there and left the dataset billed).
-#[test]
-fn the_shared_dataset_is_deleted_with_the_trials_credentials() {
+#[tokio::test(flavor = "multi_thread")]
+async fn the_shared_dataset_is_deleted_with_the_trials_credentials() {
     let d = tempfile::tempdir().unwrap();
     let ctx = Ctx::new(
         crate::app::EventSink::silent(),
@@ -1987,16 +1998,71 @@ fn the_shared_dataset_is_deleted_with_the_trials_credentials() {
             data_dir: d.path().join("data"),
         },
     );
-    let mut op = crate::operator::OperatorSpec::from_url("memory://");
-    op.options
-        .insert("secret_access_key".to_owned(), "hunter2".to_owned());
-    let p = Profile::from_operator(op);
-    let shared = SharedDataset::new("01TESTPROVE".to_owned());
-    assert!(shared.root_for(&ctx, &p, false).is_some());
-    let held = shared.held.lock().unwrap();
-    let used = &held.as_ref().expect("held after the first trial").profile;
-    assert_eq!(
-        used.operator.options.get("secret_access_key").unwrap(),
-        "hunter2"
-    );
+    let lab = crate::lab::LabServer::spawn("127.0.0.1:0", Default::default())
+        .await
+        .unwrap();
+    let (gate, refused) = signed_by("AKIDTRIALS", &lab.endpoint_url).await;
+    let mut p = lab.profile("bkt");
+    for (k, v) in [("endpoint", gate.as_str()), ("access_key_id", "AKIDTRIALS")] {
+        p.operator.options.insert(k.to_owned(), v.to_owned());
+    }
+    let shared = SharedDataset::new(RunId::new().to_string());
+    let root = shared.root_for(&ctx, &p, false).expect("shared");
+    let target = p.operator.target().unwrap();
+    let op = crate::engine::operator::base_operator(&target).unwrap();
+    let op = crate::engine::operator::admin_operator(&op, &target).unwrap();
+    for i in 0..3 {
+        op.write(&format!("{root}{i}"), "x").await.unwrap();
+    }
+    assert_eq!(lab.stored_object_count(), 3);
+    let pending = crate::store::pending::dir(&d.path().join("data"));
+    assert_eq!(std::fs::read_dir(&pending).unwrap().count(), 1);
+    shared.delete(&ctx).await;
+    assert_eq!(refused.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(lab.stored_object_count(), 0, "{:?}", lab.stored_keys());
+    assert_eq!(std::fs::read_dir(&pending).unwrap().count(), 0);
+    // The gate does refuse what a stored spec would sign with.
+    let mut stored = p.clone();
+    stored.operator = stored.operator.redacted();
+    let r = crate::engine::cleanup::delete_prefix_of(&stored, &shared.prefix()).await;
+    assert!(!r.is_ok_and(|c| c.verified));
+    assert!(refused.load(std::sync::atomic::Ordering::Relaxed) > 0);
+}
+
+/// A service that checks who signs, in front of `lab` (which checks nothing): a connection
+/// whose first request is not signed with `key` gets a 403, any other reaches the lab.
+/// Returns its endpoint and the count of refusals.
+async fn signed_by(key: &str, lab: &str) -> (String, std::sync::Arc<std::sync::atomic::AtomicU64>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let refused = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let (signed, count) = (format!("Credential={key}/"), refused.clone());
+    let lab = lab.trim_start_matches("http://").to_owned();
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            let (signed, lab, count) = (signed.clone(), lab.clone(), count.clone());
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    if client.read_buf(&mut head).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                }
+                if !String::from_utf8_lossy(&head).contains(&signed) {
+                    count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let _ = client
+                        .write_all(
+                            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    return;
+                }
+                let mut server = tokio::net::TcpStream::connect(&lab).await.unwrap();
+                server.write_all(&head).await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+            });
+        }
+    });
+    (endpoint, refused)
 }

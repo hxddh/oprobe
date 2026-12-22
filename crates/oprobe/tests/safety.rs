@@ -1093,3 +1093,44 @@ fn a_first_run_on_real_storage_gets_a_duration_budget() {
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert!(!v["warnings"].to_string().contains("first run"), "{v}");
 }
+
+/// 12.0: verification is optional work for the duration budget too. The first run's window
+/// ends within the budget and its re-read (two objects of 1 MiB, 4 s each) does not: that run
+/// is whole, the second operator is refused, and the first is printed (exit 4).
+#[cfg(unix)]
+#[test]
+fn a_duration_budget_that_ends_in_the_verification_keeps_the_whole_run() {
+    let rt = binary::runtime();
+    let lab = rt.block_on(lab_with(LabConfig {
+        stream_bandwidth_kib_s: Some(256),
+        ..Default::default()
+    }));
+    let home = tempfile::tempdir().unwrap();
+    let write = OpSpec {
+        weight: 1,
+        op: OpKind::Write {
+            size: ByteSize(MIB),
+        },
+    };
+    // One worker in 16 has its last object verified: 17 workers, two objects.
+    let run = |second: &[&str]| {
+        let mut c = binary::run(home.path(), &lab, std::slice::from_ref(&write));
+        c.args(second)
+            .args(["-c", "17", "--set", "max_ops=68", "-o", "json"])
+            .args(["--max-duration", "3s"]);
+        let o = c.output().unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        (o.status.code(), v)
+    };
+    let (code, v) = run(&[]);
+    assert_eq!(code, Some(0), "{v:#}");
+    let (code, v) = run(&["s3://bkt/y"]);
+    assert_eq!(code, Some(4), "{v:#}");
+    assert_eq!(v["error"]["code"], "safety.budget_exceeded", "{v:#}");
+    let msg = v["error"]["message"].as_str().unwrap();
+    assert!(msg.contains("duration budget"), "{msg}");
+    let runs = v["runs"].as_array().unwrap_or_else(|| panic!("{v:#}"));
+    assert_eq!(runs.len(), 1, "{v:#}");
+    assert!(runs[0]["brief"]["partial"].is_null(), "{v:#}");
+    assert_eq!(runs[0]["brief"]["numbers"]["ops_count"], 68, "{v:#}");
+}

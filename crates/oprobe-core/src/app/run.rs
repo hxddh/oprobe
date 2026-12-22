@@ -248,8 +248,9 @@ pub struct RunSet {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub comparison: Option<crate::report::view::CompareView>,
     /// The command's error: a spent budget stopped it (`safety.budget_exceeded`, exit 4) and
-    /// `runs` holds what finished and the partial run it cut short, all saved; or, under
-    /// `run --prove -o json`, the proof failed after the runs, which stand.
+    /// `runs` holds what finished and the partial run it cut short, all saved; or a later
+    /// operator could not run, or, under `run --prove -o json`, the proof failed after the
+    /// runs, which stand.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<crate::errors::ErrorBody>,
     /// `run --prove`: the proof of the run's top provable remedy (absent when there was none).
@@ -628,12 +629,24 @@ pub(crate) fn budgets(ctx: &Ctx, s: &Safety) -> Result<Budgets> {
 
 /// The safety rails of one measurement (a new run id each call).
 pub(crate) fn rails(ctx: &Ctx, profile: &Profile, s: &Safety) -> Result<Rails> {
-    Rails::new(
-        profile,
-        s.read_only,
-        s.idempotency_key.as_deref(),
-        budgets(ctx, s)?,
-    )
+    let budgets = budgets(ctx, s)?;
+    // The user chose no object size of a replay: a log of large objects is not generated
+    // without a word.
+    if let Some(plan) = profile.workload.replay.as_ref().and_then(|r| r.plan())
+        && budgets.max_bytes.is_none()
+        && plan.dataset_bytes() > crate::replay::MAX_DATASET_BYTES
+    {
+        return Err(OprobeError::new(
+            ErrorCode::SafetyRefused,
+            format!(
+                "the replay reads objects of {} in all, which it would generate first",
+                crate::util::fmt_bytes(plan.dataset_bytes())
+            ),
+        )
+        .with_hint("replay a shorter part with -d, or allow it with --max-bytes")
+        .into());
+    }
+    Rails::new(profile, s.read_only, s.idempotency_key.as_deref(), budgets)
 }
 
 /// Progress for this output mode: a live line on a terminal, messages on stderr otherwise.
@@ -695,7 +708,7 @@ pub(crate) async fn measure_guarded(
             profile.target().display(),
             dim(&format!(
                 "· {} · {} · run {}",
-                profile.workload.preset.slug(),
+                crate::model::build::workload_info(&profile).preset,
                 operator_summary(&profile.operator),
                 rails.run_id
             ))

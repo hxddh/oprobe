@@ -20,7 +20,7 @@ With `opendal-core` alone (no `opendal` facade), install an executor before buil
 
 ```toml
 [dependencies]
-oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v11.2.0" }
+oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v12.0.0" }
 ```
 
 `oprobe-trace` is not on crates.io yet: the git dependency above is the one that resolves today
@@ -156,6 +156,9 @@ future) is recorded as `cancelled`. Keys are recorded hashed: see [The file](#th
   without room for the file) fails before it takes anything: the rows and the window stay in
   memory for the next save. The file's room is reserved first, and the file appears whole or
   not at all.
+- **`Config::record_workload(max_ops)`** (off by default): the file also records the workload
+  itself, so that [`oprobe run OPERATOR --replay FILE`](#recording-the-workload) can issue it
+  again.
 - **`Exporter`**: called for every request as it completes, on the request path (keep it cheap).
 
 ```rust
@@ -324,6 +327,32 @@ its format, and oprobe reads its own and the one before: oprobe-trace 1.x writes
 (a checked-in 10.1 trace is tested), and refuses older formats with a hint. Public structs and enums are `#[non_exhaustive]`,
 so read fields freely but build `Config` with its methods. The `__internal` feature exists for the
 oprobe binary and has no semver promise; do not enable it.
+
+## Recording the workload
+
+A sample of operations explains a profile; it is not a workload. To prove a remedy on what your
+application really does, record it:
+
+```rust
+let cfg = oprobe_trace::Config::default().record_workload(200_000);
+```
+
+Every operation of the window, up to that many, is kept in order: when it started, its verb, the
+ranges it asked for, its bytes, its latency and its number of requests (about 150 bytes each, in
+memory until the save). The ranges are those OpenDAL asks the layer for: of one vectored read, those
+closer than the reader's `gap` (1 MiB unless you set it) are already merged. Objects are numbered by first use: the file says that operation 7 read the object
+operation 3 did, never which. The log starts at the window's start, so a `save_and_reset` before
+the busy period, then one after it, records that period. Past the bound the log stops, and is
+replayed up to where it is complete.
+
+```sh
+oprobe show prod.oprobe                                  # what it found
+oprobe run s3://test-bucket/x --replay prod.oprobe       # the same operations, on generated objects
+oprobe prove last                                        # its remedy, on that workload
+```
+
+The replay says whether it behaved as the recording did, and `prove` refuses one that did not
+([CLI](cli.md#oprobe-run-operator)).
 
 ## The file
 

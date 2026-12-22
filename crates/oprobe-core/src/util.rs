@@ -98,6 +98,9 @@ impl HumanDuration {
     pub(crate) fn get(self) -> Duration {
         self.0
     }
+    pub(crate) fn is_zero(&self) -> bool {
+        self.0.is_zero()
+    }
 }
 
 impl FromStr for HumanDuration {
@@ -217,12 +220,13 @@ pub fn parse_duration(raw: &str) -> Result<Duration> {
     Ok(crate::input::duration(raw)?)
 }
 
-/// Format bytes in binary units with one decimal (`"12.5 MiB"`).
+/// Format bytes in binary units with one decimal (`"12.5 MiB"`). The unit is picked by the
+/// value as printed: a byte short of 1 MiB is `1.0 MiB`, not `1024.0 KiB`.
 pub fn fmt_bytes(v: u64) -> String {
     let f = v as f64;
-    if f >= 1024.0 * 1024.0 * 1024.0 {
+    if f >= (1024.0 - 0.05) * 1024.0 * 1024.0 {
         format!("{:.2} GiB", f / (1024.0 * 1024.0 * 1024.0))
-    } else if f >= 1024.0 * 1024.0 {
+    } else if f >= (1024.0 - 0.05) * 1024.0 {
         format!("{:.1} MiB", f / (1024.0 * 1024.0))
     } else if f >= 1024.0 {
         format!("{:.1} KiB", f / 1024.0)
@@ -249,8 +253,9 @@ pub(crate) fn fmt_ms(ms: f64) -> String {
 }
 
 /// A share (0–1) as a percentage with `decimals` decimals (`12.3%`). Rounding never makes a
-/// share below 1 read `100%`: 99.96 % is `99.9%` (99.99 % with two decimals), as kept rows,
-/// warm requests and hits must not claim all of them.
+/// share below 1 read `100%`: such a share is cut, not rounded, at one decimal at least
+/// (99.6 % is `99.6%`, 99.96 % is `99.9%`), as kept rows, warm requests and hits must not
+/// claim all of them.
 pub(crate) fn percent(ratio: f64, decimals: usize) -> String {
     let p = ratio * 100.0;
     if !p.is_finite() {
@@ -259,7 +264,10 @@ pub(crate) fn percent(ratio: f64, decimals: usize) -> String {
     let s = format!("{p:.decimals$}");
     if p < 100.0 && s.parse::<f64>().is_ok_and(|v| v >= 100.0) {
         let d = decimals.max(1);
-        return format!("{:.d$}%", 100.0 - 10f64.powi(-(d as i32)));
+        let unit = 10f64.powi(d as i32);
+        // 0.996 × 100 may be a hair under 99.6: the nudge keeps its digit.
+        let cut = (p * unit + 1e-6).floor().min(100.0 * unit - 1.0) / unit;
+        return format!("{cut:.d$}%");
     }
     format!("{s}%")
 }
@@ -486,12 +494,20 @@ mod tests {
         assert_eq!(fmt_ms(99.96), "100ms");
         assert_eq!(fmt_ms(9.996), "10.0ms");
         assert_eq!(fmt_ms(12.34), "12.3ms");
-        assert_eq!(percent(0.996, 0), "99.9%");
+        // Cut to what is true, never above it (12.0: 99.51 % read `99.9%`).
+        assert_eq!(percent(0.996, 0), "99.6%");
+        assert_eq!(percent(0.9951, 0), "99.5%");
+        assert_eq!(percent(0.99999, 0), "99.9%");
+        assert_eq!(percent(0.994, 0), "99%");
         assert_eq!(percent(0.9996, 1), "99.9%");
         assert_eq!(percent(0.99996, 2), "99.99%");
         assert_eq!(percent(1.0, 0), "100%");
         assert_eq!(percent(0.123, 1), "12.3%");
         assert_eq!(percent(0.0, 2), "0.00%");
+        assert_eq!(fmt_bytes(1023), "1023 B");
+        assert_eq!(fmt_bytes(1_048_524), "1023.9 KiB");
+        assert_eq!(fmt_bytes(1_048_575), "1.0 MiB");
+        assert_eq!(fmt_bytes((1 << 30) - 1), "1.00 GiB");
     }
 
     #[test]

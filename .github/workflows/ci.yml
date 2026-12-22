@@ -23,7 +23,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  # The nightly runs on main too: a group of its own, or a push to main cancels it.
+  group: ${{ github.workflow }}-${{ github.event_name == 'schedule' && 'nightly' || github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -33,7 +34,7 @@ env:
   CARGO_INCREMENTAL: 0
   # The lab tests (.config/nextest.toml `lab-measurements`): each runs alone, so serialized they
   # took 783 of the test job's 898 s.
-  LAB_TESTS: binary(convergence) | binary(capacity) | binary(ui)
+  LAB_TESTS: binary(convergence) | binary(capacity) | binary(ui) | binary(accuracy) | binary(replay)
 
 jobs:
   lint:
@@ -349,6 +350,13 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --locked --test backends -- --nocapture
+      # Causes the client makes, on a service that is not oprobe's own (docs/accuracy.md).
+      - name: Accuracy on MinIO
+        env:
+          OPROBE_ACCURACY_TARGET: s3://bench/accuracy?endpoint=http://127.0.0.1:9000&region=us-east-1
+          AWS_ACCESS_KEY_ID: minioadmin
+          AWS_SECRET_ACCESS_KEY: minioadmin
+        run: cargo test --locked --test accuracy real_service_causes -- --nocapture --exact
       - name: Container logs on failure
         if: failure()
         run: |

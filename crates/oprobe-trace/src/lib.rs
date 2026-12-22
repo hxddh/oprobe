@@ -112,7 +112,7 @@ macro_rules! internal_use {
 
 internal_mods!(
     dims, file, layer, log, net, observe, quantile, record, recorder, rows, sample, scope,
-    snapshot, util
+    snapshot, util, workload
 );
 
 #[cfg(feature = "otel")]
@@ -131,6 +131,7 @@ pub use snapshot::Snapshot;
 
 internal_use!(dims::{DimensionStats, HotKeyStats, SliceStats});
 internal_use!(snapshot::{ApiStats, ByteStats, CacheStats, ClientStats, ColdStartStats, ConnStats,
+    DrainPoint,
     IntegrityStats, LatencyHistogram, OpBreakdown, OpenLoopStats, Phase, Quantiles,
     RequestStageMeans, ResilienceStats, RetryLinking, SelfObservation, SlowOp, 
     StageStats, Summary, TimelinePoint, VerbInterval, VerbStats,});
@@ -142,6 +143,7 @@ internal_use!(record::classify_http);
 internal_use!(recorder::{Budget, DialRecord, InflightGuard, OpCompletion, Recorder, RowSink});
 internal_use!(rows::{OpBreakdownUs, OpRow, ReqRow, TraceInfo, WireProtocol});
 internal_use!(sample::{OpSampler, SampleConfig, SamplingStats});
+internal_use!(workload::{RangeAsked, WorkloadLog, WorkloadOp});
 internal_use!(scope::{OpScope, ScopePropagatingExecutor});
 
 /// How [`layer`] instruments an operator. Start from [`Config::default`] and change what you
@@ -157,6 +159,7 @@ internal_use!(scope::{OpScope, ScopePropagatingExecutor});
 #[non_exhaustive]
 pub struct Config {
     max_rows: usize,
+    workload_ops: usize,
     transport: net::TransportConfig,
     https: bool,
     keep_http_transport: bool,
@@ -167,6 +170,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             max_rows: 10_000,
+            workload_ops: 0,
             transport: net::TransportConfig::default(),
             https: true,
             keep_http_transport: false,
@@ -179,6 +183,7 @@ impl std::fmt::Debug for Config {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Config")
             .field("max_rows", &self.max_rows)
+            .field("record_workload", &self.workload_ops)
             .field("http_version", &self.transport.http)
             .field("keep_alive", &self.transport.keep_alive)
             .field("https", &self.https)
@@ -194,6 +199,18 @@ impl Config {
     /// 10 000.
     pub fn max_rows(mut self, rows: usize) -> Self {
         self.max_rows = rows;
+        self
+    }
+
+    /// Record the workload itself, so `oprobe run OPERATOR --replay FILE` can issue it again:
+    /// for the first `max_ops` operations of the window, when each started, its verb, sizes
+    /// and the ranges it asked for. Default 0: nothing is recorded.
+    ///
+    /// Off by default because it says more about your data than the rest of a trace does: the
+    /// order, sizes and offsets of what the application reads. Object keys are numbered, never
+    /// named or hashed. It takes about 150 bytes of memory per operation.
+    pub fn record_workload(mut self, max_ops: usize) -> Self {
+        self.workload_ops = max_ops;
         self
     }
 
@@ -498,7 +515,7 @@ impl Handle {
     /// now, with a margin for what is recorded until the save takes it).
     fn prepare_save(&self, path: &Path) -> std::io::Result<file::Pending> {
         let mut pending = file::Pending::create(path)?;
-        // Estimates, both: neither a snapshot nor the rows are serialised to size the file.
+        // Estimates, both: neither a snapshot nor all the rows are serialised to size the file.
         let now = self.recorder.snapshot_json_len() + self.recorder.trace_json_len();
         pending.reserve(now + now / 4 + (1 << 20))?;
         Ok(pending)
@@ -561,6 +578,7 @@ pub fn layer(cfg: Config) -> (TraceLayer, Handle) {
     let recorder = Recorder::always_on(cfg.max_rows);
     // Unlinked until `Handle::retry_notify` makes a notifier (the snapshot says which).
     recorder.set_retries_linked(false);
+    recorder.record_workload(cfg.workload_ops);
     if let Some(e) = cfg.exporter {
         recorder.set_exporter(e);
     }
