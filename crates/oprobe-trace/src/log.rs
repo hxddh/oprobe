@@ -23,6 +23,8 @@ pub struct TraceRows {
     pub info: TraceInfo,
     /// What the whole-operation sampler kept (`report.sampling`).
     pub sampling: SamplingStats,
+    /// The recorded workload, when the layer records it.
+    pub workload: Option<crate::workload::WorkloadLog>,
 }
 
 impl TraceRows {
@@ -156,6 +158,7 @@ impl TraceLog {
             reqs,
             info,
             sampling,
+            workload: None,
         }
     }
 }

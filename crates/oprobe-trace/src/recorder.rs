@@ -815,6 +815,8 @@ pub struct Recorder {
     /// Per-request / per-operation rows of the measurement window, sharded by operation id so
     /// concurrent completions rarely contend.
     trace: Vec<Mutex<TraceLog>>,
+    /// The workload, when it is recorded ([`crate::Config::record_workload`]).
+    workload: OnceLock<Mutex<crate::workload::WorkloadRecorder>>,
     /// Safety rails fed with every completed operation (all phases).
     guard: OnceLock<Arc<dyn Budget>>,
     /// The exporter hook (all phases).
@@ -874,6 +876,7 @@ impl Recorder {
             observer_ns: AtomicU64::new(0),
             observer_samples: AtomicU64::new(0),
             completions: AtomicU64::new(0),
+            workload: OnceLock::new(),
             cold: Mutex::new((hist(), hist())),
         })
     }
@@ -886,6 +889,25 @@ impl Recorder {
         r.set_trace_limit(max_rows);
         r.set_phase(Phase::Measure);
         r
+    }
+
+    /// Record the workload: up to `max_ops` operations of the window (0: not).
+    pub fn record_workload(&self, max_ops: usize) {
+        if max_ops > 0 {
+            let _ = self
+                .workload
+                .set(Mutex::new(crate::workload::WorkloadRecorder::new(max_ops)));
+        }
+    }
+
+    /// Whether the workload is recorded: operations then note the ranges they ask for.
+    pub fn records_workload(&self) -> bool {
+        self.workload.get().is_some()
+    }
+
+    fn workload(&self) -> Option<std::sync::MutexGuard<'_, crate::workload::WorkloadRecorder>> {
+        let w = self.workload.get()?;
+        Some(w.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Retries are linked by a `RetryNotify` (`true`), or an embedded layer has none
@@ -989,7 +1011,8 @@ impl Recorder {
         self.trace
             .iter()
             .map(|t| t.lock().unwrap_or_else(|e| e.into_inner()).approx_json_len())
-            .sum()
+            .sum::<u64>()
+            + self.workload().map_or(0, |w| w.json_len())
     }
 
     /// Take the trace rows recorded in the measurement window.
@@ -1653,6 +1676,26 @@ impl Recorder {
             a.record_request(r);
         }
         a.ops += 1;
+        // An operation that started before the window (a reset while it ran) is not the
+        // window's to replay.
+        if c.started >= window_start
+            && let Some(mut w) = self.workload()
+        {
+            w.push(
+                crate::workload::WorkloadOp {
+                    t_us: c.started.duration_since(window_start).as_micros() as u64,
+                    verb: c.verb.to_owned(),
+                    key: 0,
+                    bytes,
+                    latency_us: c.latency_us,
+                    requests_count: req_count,
+                    error: c.error.clone(),
+                    ranges: c.data.ranges.clone(),
+                    truncated: c.data.ranges_truncated,
+                },
+                &c.key,
+            );
+        }
         a.dims.record(&crate::dims::DimOp {
             verb: c.verb,
             key: &c.key,
@@ -2293,6 +2336,15 @@ impl Recorder {
             // Under the aggregate lock: a completion counted above holds its trace shard until
             // its row is in (see `complete_op_inner`), so taking every shard waits for it.
             *rows = self.take_trace();
+            if self.records_workload() {
+                let start = self.window_start();
+                let unfinished = {
+                    let live = self.live_ops.lock().unwrap_or_else(|e| e.into_inner());
+                    live.values().filter(|t| **t >= start).count() as u64
+                };
+                let window_us = start.elapsed().as_micros() as u64;
+                rows.workload = self.workload().map(|w| w.log(window_us, unfinished));
+            }
         }
         if reset {
             // Under the aggregate lock: nothing recorded between the snapshot and the reset is
@@ -2304,6 +2356,9 @@ impl Recorder {
                 failures: 0,
                 ..conn
             };
+            if let Some(mut w) = self.workload() {
+                w.reset();
+            }
             self.interval_peak.store(0, Ordering::Release);
             *self.window_start.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
             self.wire_rx.store(0, Ordering::Relaxed);

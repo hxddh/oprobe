@@ -237,6 +237,11 @@ pub struct OpScopeData {
     /// Requests already handed to the exporter as they were captured (the first ones of
     /// `requests`): its completion exports only the others.
     pub exported_requests: usize,
+    /// The ranges a read asked for, when the workload is recorded
+    /// ([`crate::Config::record_workload`]).
+    pub ranges: Vec<crate::workload::RangeAsked>,
+    /// It asked for more than [`crate::workload::MAX_RANGES_PER_OP`].
+    pub ranges_truncated: bool,
 }
 
 /// The most paths one operation remembers to hide (a batch delete names many).

@@ -12,7 +12,8 @@
 //!   "service": { "scheme": "s3", "name": "my-bucket", "root": "/data/",
 //!                "http_version": "auto", "keep_alive": true },              // optional
 //!   "snapshot": { … the aggregates: per API and stage, connections, bytes, timeline … },
-//!   "rows": { "ops": [ … ], "reqs": [ … ], "info": { … }, "sampling": { … } }   // optional
+//!   "rows": { "ops": [ … ], "reqs": [ … ], "info": { … }, "sampling": { … } },   // optional
+//!   "workload": { … every operation, to replay … }                              // optional
 //! }
 //! ```
 //!
@@ -103,6 +104,8 @@ struct FileRef<'a> {
     snapshot: &'a Snapshot,
     #[serde(skip_serializing_if = "Option::is_none")]
     rows: Option<RowsRef<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workload: Option<&'a crate::workload::WorkloadLog>,
 }
 
 #[derive(Serialize)]
@@ -224,6 +227,7 @@ impl Pending {
                 info: &r.info,
                 sampling: &r.sampling,
             }),
+            workload: rows.and_then(|r| r.workload.as_ref()),
         };
         let file = self.file.take().expect("finished once");
         let mut w = BufWriter::new(file);
@@ -288,6 +292,9 @@ pub struct TraceFile {
     pub snapshot: Snapshot,
     #[serde(default)]
     rows: Option<OwnedRows>,
+    /// The recorded workload ([`crate::Config::record_workload`]).
+    #[serde(default)]
+    pub workload: Option<crate::workload::WorkloadLog>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -361,6 +368,7 @@ impl TraceFile {
                 reqs: r.reqs.clone(),
                 info: r.info.clone(),
                 sampling: r.sampling,
+                workload: None,
             },
             None => TraceRows::default(),
         }
@@ -374,6 +382,7 @@ impl TraceFile {
                 reqs: r.reqs,
                 info: r.info,
                 sampling: r.sampling,
+                workload: None,
             },
             None => TraceRows::default(),
         }
