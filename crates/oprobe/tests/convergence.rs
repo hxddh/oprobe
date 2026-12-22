@@ -45,7 +45,18 @@ impl Env {
         self.dir.path().join(name)
     }
 
+    /// `oprobe ARGS -o json`. A prove that could not tell, and whose client stalled under one
+    /// of its trials, is repeated once ([`stalled`]).
     fn json(&self, args: &[&str]) -> Value {
+        let v = self.json_once(args);
+        if args.first() != Some(&"prove") || v["verdict"] != "inconclusive" || !stalled(&v) {
+            return v;
+        }
+        eprintln!("a stalled trial, proving again: {:#}", v["trials"]);
+        self.json_once(args)
+    }
+
+    fn json_once(&self, args: &[&str]) -> Value {
         let o: Output = Command::new(env!("CARGO_BIN_EXE_oprobe"))
             .env("OPROBE_DATA_DIR", self.path("data"))
             .env("OPROBE_CONFIG", self.path("config.toml"))
@@ -107,6 +118,22 @@ impl Env {
         a.extend_from_slice(extra);
         self.json(&a)
     }
+}
+
+/// A judged trial of `p` did under 80 % of its arm's median goodput: the client stood still for
+/// part of its window. One such trial of 24 hides a gain of 40 % (a macOS runner: 28
+/// ops/s among trials of 60 to 80). An effect too small for the prove has no such trial.
+fn stalled(p: &Value) -> bool {
+    let trials = p["trials"].as_array().unwrap();
+    ["baseline", "candidate"].iter().any(|arm| {
+        let mut v: Vec<f64> = trials
+            .iter()
+            .filter(|t| t["kind"] == *arm)
+            .map(|t| t["goodput_ops_per_s"].as_f64().unwrap())
+            .collect();
+        v.sort_by(f64::total_cmp);
+        v.first().is_some_and(|lo| *lo < 0.8 * v[v.len() / 2])
+    })
 }
 
 fn finding<'a>(report: &'a Value, code: &str) -> Option<&'a Value> {
