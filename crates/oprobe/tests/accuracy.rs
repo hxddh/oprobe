@@ -179,7 +179,14 @@ impl Drop for Busy {
 /// The lab's faults (`docs/cli.md`, `oprobe lab`), each on the workload that shows it.
 fn lab_cases() -> Vec<Case> {
     vec![
-        lab("lab://clean", None, &["repeated_reads"]),
+        // Nothing is wrong only while the client has room: the lab answers in about a
+        // millisecond from the same process, and at the default 16 workers the two take 83 % of
+        // 4 cores, beside the 85 % at which the client is the bound (a Windows runner passed it,
+        // and the run said so). Two workers take 45 %.
+        Case {
+            args: vec!["lab://clean", "-c", "2"],
+            ..lab("lab://clean -c 2", None, &["repeated_reads"])
+        },
         lab("lab://throttle", "throttling", &["repeated_reads"]),
         lab("lab://ratelimit", "rate_limit", &["repeated_reads"]),
         lab("lab://timevarying", "rate_limit", &["repeated_reads"]),

@@ -1528,7 +1528,7 @@ these cases). Of 165 runs with a known cause, 163 named it, 2 were unsure and no
 
 | Case | Cause | Right | Unsure | Missed | Sure findings | Of them wrong |
 |---|---|---|---|---|---|---|
-| lab://clean | none | – | – | – | 0 | 0 |
+| lab://clean -c 2 | none | – | – | – | 0 | 0 |
 | lab://throttle | `throttling` | 4 | 1 | 0 | 0 | 0 |
 | lab://ratelimit | `rate_limit` | 5 | 0 | 0 | 5 | 0 |
 | lab://timevarying | `rate_limit` | 5 | 0 | 0 | 2 | 0 |
@@ -1549,7 +1549,7 @@ these cases). Of 165 runs with a known cause, 163 named it, 2 were unsure and no
 
 | Case | Cause | Right | Unsure | Missed | Sure findings | Of them wrong |
 |---|---|---|---|---|---|---|
-| lab://clean | none | – | – | – | 0 | 0 |
+| lab://clean -c 2 | none | – | – | – | 0 | 0 |
 | lab://throttle | `throttling` | 5 | 0 | 0 | 0 | 0 |
 | lab://ratelimit | `rate_limit` | 5 | 0 | 0 | 4 | 0 |
 | lab://timevarying | `rate_limit` | 5 | 0 | 0 | 4 | 0 |
@@ -1575,6 +1575,8 @@ these cases). Of 165 runs with a known cause, 163 named it, 2 were unsure and no
 | lists of 16 keys a page | `metadata_cost` | 5 | 0 | 0 | 5 | 0 |
 | column chunks 2 MiB apart, one by one | `small_ranges` | 5 | 0 | 0 | 0 | 0 |
 
+`lab://clean` runs with 2 workers: at the default 16, the lab and the client in one process take
+about 83 % of these 4 cores, and on a slower machine the client is the bound.
 `lab://lossy` and `lab://queueing` are not in the tables: the first has two true descriptions, and
 the second's cause (a service that queues) has no finding of its own.
 
