@@ -37,7 +37,10 @@ The plan for 12.0 set goals that a release cannot meet by itself. They are open,
 ### Changed
 
 - JSON output and the command line are stable across 12.x: fields and flags are added, never
-  removed or given another meaning.
+  removed or given another meaning. Run, prove, report and trace files are read by the major that
+  wrote them and by the next one (`docs/releasing.md`).
+- A timeline's last interval no longer counts what operations did after the window in its rates:
+  that is in the new `timeline[].drain`, and on a line of its own in `show --detail`.
 
 ### Fixed
 
@@ -51,7 +54,41 @@ The plan for 12.0 set goals that a release cannot meet by itself. They are open,
 - `key_limit` charges the choice of the hottest key against its evidence: the most throttled of
   many keys exceeds its share by chance.
 
-AGENTFIXES
+- `hung_requests` finds hung large uploads when they are alone, or as many as the healthy ones.
+- `repeated_reads` recognises whole reads of objects smaller than the nominal size.
+- `metadata_cost` no longer advises the service's own list page on OSS and B2 (100 keys), nor on
+  a service whose default is unknown.
+- The hot-key table keeps its hottest half when it is full; keys used equally often emptied it.
+- A timeline interval's p50 to p99.9 include operations that outlived it by many intervals.
+
+**Runs and files**
+
+- Listing runs could delete the file of a slow run still in progress, losing the run.
+- When a later operator of `run A B` cannot run, the finished runs are printed, then the error.
+- Verification that reaches a byte or duration budget no longer makes a whole run partial, and
+  later operators are no longer skipped silently.
+- Saving a trace no longer reserves several times the size of its file, and `save_and_reset` no
+  longer reports an error after the file was written (a directory that cannot be read).
+- A TOML type error never prints the value it refused, which could be a secret.
+- A report `.json` that is not UTF-8 is a usage error with a hint.
+
+**Output**
+
+- 99.6 % reads `99.6%`, never `99.9%` or `100%`; a byte short of 1 MiB reads `1.0 MiB`; tables
+  align beside emoji.
+
+**oprobe-trace**
+
+- Upload send time and retransmits are attributed after many short-lived connections, and with up
+  to 256 open ones.
+- A proxy set only in the operating system is no longer recorded as a direct dial (no test: it
+  needs macOS or Windows).
+
+**Lab and CI**
+
+- UploadPartCopy answers 501 and its body is bounded; a paused reader gets no burst above the
+  per-stream bandwidth cap.
+- A push to main no longer cancels the nightly.
 
 ## v11.2.0 — 2026-12-21
 

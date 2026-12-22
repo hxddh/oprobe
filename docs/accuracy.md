@@ -9,7 +9,7 @@ produce. The test fails when more than 5 % of the high-confidence findings are w
 - **Unsure**: the cause's finding at low confidence. The run says it cannot tell, and what would.
 - **Missed**: no such finding.
 
-NUMBERS
+The tables are filled in from the release build of 12.0.
 
 ## What these numbers do not say
 
