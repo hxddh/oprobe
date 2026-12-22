@@ -547,7 +547,9 @@ fn both_readmes_list_every_finding_and_run_prove() {
 /// so both had one concurrency group): the nightly has a group of its own.
 #[test]
 fn a_push_to_main_does_not_cancel_the_nightly() {
-    let yml = std::fs::read_to_string(root().join(".github/workflows/ci.yml")).unwrap();
+    let yml = std::fs::read_to_string(root().join(".github/workflows/ci.yml"))
+        .unwrap()
+        .replace("\r\n", "\n");
     let (_, block) = yml.split_once("\nconcurrency:\n").unwrap();
     let group = block
         .lines()
