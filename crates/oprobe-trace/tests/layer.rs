@@ -931,3 +931,31 @@ async fn a_recorded_workload_says_what_was_asked_for() {
     assert_eq!(ops[6]["error"], "not_found");
     assert_eq!(seen.len(), 7);
 }
+
+/// #73 review: an operation still running at the save is not in the log, so the log is
+/// complete only up to its start. A replay of what came after would be of the fast ones alone.
+#[tokio::test]
+async fn a_recorded_workload_ends_where_an_unfinished_operation_starts() {
+    let (layer, handle) = oprobe_trace::layer(oprobe_trace::Config::default().record_workload(100));
+    let op = Operator::new(Memory::default()).unwrap().layer(layer);
+    let ms = std::time::Duration::from_millis;
+    op.write("a", vec![7u8; 10]).await.unwrap();
+    tokio::time::sleep(ms(20)).await;
+    let mut slow = op.writer("slow").await.unwrap();
+    slow.write(vec![7u8; 10]).await.unwrap();
+    tokio::time::sleep(ms(20)).await;
+    op.stat("a").await.unwrap();
+    let path = temp_file("workload-unfinished");
+    handle.save(&path).unwrap();
+    let w = &read_json(&path)["workload"];
+    assert_eq!(w["unfinished_count"], 1);
+    assert_eq!(w["ops"].as_array().unwrap().len(), 1, "{w}");
+    let at = w["complete_us"].as_u64().unwrap();
+    assert!((20_000..).contains(&at), "{at}");
+    slow.close().await.unwrap();
+    let path = temp_file("workload-finished");
+    handle.save(&path).unwrap();
+    let w = &read_json(&path)["workload"];
+    assert_eq!(w["unfinished_count"], 0);
+    assert_eq!(w["ops"].as_array().unwrap().len(), 3, "{w}");
+}

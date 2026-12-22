@@ -1090,7 +1090,7 @@ impl Recorder {
         self.workload.get().is_some()
     }
 
-    fn workload(&self) -> Option<std::sync::MutexGuard<'_, crate::workload::WorkloadRecorder>> {
+    pub(crate) fn workload(&self) -> Option<std::sync::MutexGuard<'_, crate::workload::WorkloadRecorder>> {
         let w = self.workload.get()?;
         Some(w.lock().unwrap_or_else(|e| e.into_inner()))
     }
@@ -2569,12 +2569,15 @@ impl Recorder {
             *rows = self.take_trace();
             if self.records_workload() {
                 let start = self.window_start();
-                let unfinished = {
+                let unfinished: Vec<u64> = {
                     let live = self.live_ops.lock().unwrap_or_else(|e| e.into_inner());
-                    live.values().filter(|t| **t >= start).count() as u64
+                    live.values()
+                        .filter(|t| **t >= start)
+                        .map(|t| t.duration_since(start).as_micros() as u64)
+                        .collect()
                 };
                 let window_us = start.elapsed().as_micros() as u64;
-                rows.workload = self.workload().map(|w| w.log(window_us, unfinished));
+                rows.workload = self.workload().map(|w| w.log(window_us, &unfinished));
             }
         }
         if reset {

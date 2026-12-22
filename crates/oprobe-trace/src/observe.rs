@@ -1102,6 +1102,20 @@ fn note_range(obs: &Observer, scope: &OpScope, range: &BytesRange) {
     });
 }
 
+/// A whole read of `range` returned `len` bytes: a range to the object's end is noted as long
+/// as it was. The bytes of its operation could not say it: they count a range read twice twice.
+fn note_returned(obs: &Observer, scope: &OpScope, range: &BytesRange, len: u64) {
+    if range.is_suffix() || range.size().is_some() || !obs.recorder.records_workload() {
+        return;
+    }
+    let asked = (Some(range.offset()), None);
+    scope.with(|d| {
+        if let Some(r) = d.ranges.iter_mut().find(|r| **r == asked) {
+            r.1 = Some(len);
+        }
+    });
+}
+
 impl oio::Read for OpReader {
     async fn open(&self, range: BytesRange) -> Result<(RpRead, Box<dyn oio::ReadStreamDyn>)> {
         if OpScope::current().is_some() {
@@ -1217,6 +1231,9 @@ impl oio::Read for OpReader {
             None => self.inner.read(range).await,
         };
         let end = Instant::now();
+        if let (Some(s), Ok((_, b))) = (&scope, &r) {
+            note_returned(&self.obs, s, &range, b.len() as u64);
+        }
         if let Some(a) = active.as_mut() {
             a.returned = true;
         }
@@ -1881,6 +1898,42 @@ mod tests {
                 s.resilience.error_classes
             );
         }
+    }
+
+    /// #76 review: a range to the object's end is as long as what it returned, also when one
+    /// operation read it twice.
+    #[tokio::test]
+    async fn a_recorded_read_to_the_end_keeps_its_length() {
+        struct Thousand;
+        impl oio::Read for Thousand {
+            async fn open(&self, _: BytesRange) -> Result<(RpRead, Box<dyn oio::ReadStreamDyn>)> {
+                Err(Error::new(ErrorKind::Unsupported, "no streams"))
+            }
+            async fn read(&self, range: BytesRange) -> Result<(RpRead, Buffer)> {
+                let len = 1000 - range.offset() as usize;
+                Ok((RpRead::default(), Buffer::from(vec![0u8; len])))
+            }
+        }
+        let (rec, obs, _) = linked();
+        rec.record_workload(10);
+        let reader = OpReader {
+            inner: Box::new(Thousand),
+            obs: obs.clone(),
+            path: "a/b".into(),
+            slot: std::sync::OnceLock::new(),
+        };
+        let rest = BytesRange::new(100, None);
+        let (a, b) = tokio::join!(
+            oio::Read::read(&reader, rest),
+            oio::Read::read(&reader, rest)
+        );
+        a.unwrap();
+        b.unwrap();
+        drop(reader);
+        let log = rec.workload().unwrap().log(u64::MAX, &[]);
+        assert_eq!(log.ops.len(), 1);
+        assert_eq!(log.ops[0].bytes, 1800);
+        assert_eq!(log.ops[0].ranges, [(Some(100), Some(900))]);
     }
 
     /// 9.8 T4: a chunk that starts while a failed chunk backs off is not that chunk's retry
