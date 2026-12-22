@@ -849,6 +849,68 @@
         }
       ]
     },
+    "DrainPoint": {
+      "description": "What the operations still running did after the window closed ([`TimelinePoint::drain`]).",
+      "properties": {
+        "errors_count": {
+          "default": 0,
+          "description": "Operations that failed.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "len_s": {
+          "default": 0.0,
+          "description": "From the end of the window to the last of these events.",
+          "format": "double",
+          "type": "number"
+        },
+        "new_connections_count": {
+          "default": 0,
+          "description": "Connections dialed.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "requests_count": {
+          "default": 0,
+          "description": "Requests sent.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "retries_count": {
+          "default": 0,
+          "description": "Retries issued.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "throttled_count": {
+          "default": 0,
+          "description": "Throttled responses received.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "verbs": {
+          "description": "`errors_count` and `throttled_count` per verb (the other counters are 0).",
+          "items": {
+            "$ref": "#/$defs/VerbInterval"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "len_s",
+        "requests_count",
+        "retries_count",
+        "throttled_count",
+        "errors_count",
+        "new_connections_count"
+      ],
+      "type": "object"
+    },
     "EffectiveKnobs": {
       "description": "Knob values as OpenDAL applies them, which can differ from what was requested.",
       "properties": {
@@ -3479,6 +3541,17 @@
             "number",
             "null"
           ]
+        },
+        "drain": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DrainPoint"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The last interval of a closed window: which of its events came after the window closed,\nfrom operations that started in it. They are in the interval's counts (so the counts add\nup to the totals) and not in `requests_per_s`. Absent when there were none, and before\n12.0 (whose rate held them too)."
         },
         "errors_count": {
           "description": "Operations that failed in the interval (counted when they ended).",

@@ -189,7 +189,7 @@ The window works like other professional tools on your platform (design:
 
   Throughput, requests, problems and in-flight are not split by verb: with a verb chosen they
   say "all verbs". Every chart ends where the measured window ends, as the tiles do: what
-  operations did while draining after the window counts in its last interval. A legend lists
+  operations did while draining after the window is in the totals, not in a chart. A legend lists
   only the series that are not zero throughout.
 - **Latency distribution**: a tail plot, the share of operations slower than each latency on
   log axes (latency across, 100 % down to 0.01 % up the side), with p50, p99 and p99.9 marked,

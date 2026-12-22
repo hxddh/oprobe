@@ -455,7 +455,7 @@ pub struct DatasetSpec {
     /// The size of each object of a replay (it follows from the replay's file).
     #[serde(skip)]
     #[schemars(skip)]
-    pub(crate) sizes: Option<std::sync::Arc<[u64]>>,
+    pub sizes: Option<std::sync::Arc<[u64]>>,
 }
 
 impl DatasetSpec {

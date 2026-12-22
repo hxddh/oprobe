@@ -171,7 +171,8 @@ fn bucket_index(secs: u64) -> usize {
 
 /// The interval of an event `us` after the window start. Once the window closed (`frozen` is
 /// its length), events of draining operations land in its last interval: the timeline never
-/// grows past the window.
+/// grows past the window. They are also counted apart ([`Agg::drained`]), so that interval's
+/// rates are its own.
 fn event_bucket(us: u64, frozen: u64) -> usize {
     let us = if frozen == WINDOW_OPEN {
         us
@@ -186,7 +187,7 @@ fn event_bucket(us: u64, frozen: u64) -> usize {
 /// operation, and would draw as a drop to zero. Such a sliver (under 5 % of its length inside
 /// the window, with no operation started in it) is folded into the interval before it; its
 /// rates are over the previous interval's length. So is every interval that starts after the
-/// close (operations still draining a second or more later).
+/// close (operations still draining a second or more later), as part of the drain.
 fn fold_end_sliver(mut t: Vec<TimelinePoint>, elapsed_s: f64) -> Vec<TimelinePoint> {
     while t.len() >= 2 {
         let last = &t[t.len() - 1];
@@ -194,21 +195,49 @@ fn fold_end_sliver(mut t: Vec<TimelinePoint>, elapsed_s: f64) -> Vec<TimelinePoi
         if last.ops_count > 0 || covered >= 0.05 * last.len_s.max(1e-9) {
             break;
         }
-        t = fold_last(t);
+        t = fold_last(t, elapsed_s);
     }
     t
 }
 
 /// The last interval folded into the one before it.
-fn fold_last(mut t: Vec<TimelinePoint>) -> Vec<TimelinePoint> {
-    let s = t.pop().expect("two intervals");
+fn fold_last(mut t: Vec<TimelinePoint>, elapsed_s: f64) -> Vec<TimelinePoint> {
+    let mut s = t.pop().expect("two intervals");
+    let events =
+        s.requests_count + s.retries_count + s.throttled + s.errors + s.new_connections;
+    if s.t_s >= elapsed_s && events > 0 {
+        // All of it happened after the window closed.
+        s.drain = Some(DrainPoint {
+            len_s: s.t_s + s.len_s - elapsed_s,
+            requests_count: s.requests_count,
+            retries_count: s.retries_count,
+            throttled_count: s.throttled,
+            errors_count: s.errors,
+            new_connections_count: s.new_connections,
+            verbs: s
+                .verbs
+                .iter()
+                .filter(|v| v.errors_count + v.throttled_count > 0)
+                .map(|v| VerbInterval {
+                    verb: v.verb.clone(),
+                    errors_count: v.errors_count,
+                    throttled_count: v.throttled_count,
+                    ..Default::default()
+                })
+                .collect(),
+        });
+    }
     let p = t.last_mut().expect("one interval");
     let width = p.len_s.max(1e-9);
     p.errors += s.errors;
     p.throttled += s.throttled;
     p.throttled_ops += s.throttled_ops;
     p.requests_count += s.requests_count;
-    p.requests_per_s = p.requests_count as f64 / width;
+    if let Some(d) = s.drain {
+        p.drain.get_or_insert_default().add(d);
+    }
+    let drained = p.drain.as_ref().map_or(0, |d| d.requests_count);
+    p.requests_per_s = p.requests_count.saturating_sub(drained) as f64 / width;
     p.retries_count += s.retries_count;
     p.missed_arrivals += s.missed_arrivals;
     p.new_connections += s.new_connections;
@@ -243,10 +272,72 @@ const MAX_OPEN_INTERVALS: usize = MAX_INTERVALS / 4;
 
 /// Intervals an operation still running can hold open with a latency histogram (an
 /// [`IntervalHist`] each): an interval older than this closes even if one of its operations has
-/// not finished, and that operation's latency then counts only in the interval's maximum. A
-/// writer left open for hours costs at most this many histograms (under 1 MiB; v11.1 review
-/// T1: 500 histograms of 180 KiB, about 90 MiB per layer).
+/// not finished, and that operation's latency then joins the interval's quantiles through a
+/// small sketch ([`Late`]). A writer left open for hours costs at most this many histograms
+/// (under 1 MiB; v11.1 review T1: 500 histograms of 180 KiB, about 90 MiB per layer).
 const MAX_TIMED_INTERVALS: usize = 64;
+
+/// The operations that completed after their interval closed (they ran for more than
+/// [`MAX_TIMED_INTERVALS`] intervals): their latencies in bins 2 % wide, so within 1 %, beside
+/// the quantiles the interval closed with. Only a closed interval of the live timeline that one
+/// landed in has it, an entry per distinct latency (from the minute or more they took to
+/// [`HIST_MAX_US`] there are about 200); archiving the interval folds it into the quantiles.
+struct Late {
+    /// The operations in the interval when it closed.
+    on_time: u64,
+    /// Their p50, p90, p99, p99.9 and maximum (µs).
+    on_time_us: [u64; 5],
+    bins: BTreeMap<u16, u64>,
+}
+
+impl Late {
+    /// The width of a bin.
+    const BASE: f64 = 1.02;
+    const QS: [f64; 5] = [0.5, 0.9, 0.99, 0.999, 1.0];
+
+    fn record(&mut self, us: u64) {
+        let bin = (us.max(1) as f64).log(Self::BASE) as u16;
+        *self.bins.entry(bin).or_default() += 1;
+    }
+
+    /// The latency at `rank` (1-based) of the operations on time: between two of the kept
+    /// quantiles, read on the line between them (by the latency's logarithm). `None` past them.
+    fn on_time_at(&self, rank: u64) -> Option<f64> {
+        let at = |i: usize| {
+            let r = crate::quantile::rank(self.on_time, Self::QS[i]);
+            (r, self.on_time_us[i].max(1) as f64)
+        };
+        if rank > self.on_time {
+            return None;
+        }
+        let i = (0..Self::QS.len()).find(|i| rank <= at(*i).0)?;
+        let (r1, v1) = at(i);
+        if i == 0 || rank == r1 {
+            return Some(v1);
+        }
+        let (r0, v0) = at(i - 1);
+        Some(v0 * (v1 / v0).powf((rank - r0) as f64 / (r1 - r0) as f64))
+    }
+
+    /// The nearest-rank quantile `q` of both: the smallest latency with that many operations
+    /// at or below it.
+    fn quantile(&self, q: f64) -> Option<f64> {
+        let n = self.on_time + self.bins.values().sum::<u64>();
+        let mut rank = crate::quantile::rank(n, q);
+        for (bin, count) in &self.bins {
+            let late = Self::BASE.powf(f64::from(*bin) + 0.5);
+            let on_time = self.on_time_at(rank);
+            if on_time.is_some_and(|v| v <= late) {
+                return on_time;
+            }
+            if rank <= *count || self.on_time_at(rank - count).is_some_and(|v| v <= late) {
+                return Some(late);
+            }
+            rank -= count;
+        }
+        self.on_time_at(rank)
+    }
+}
 
 /// Start and length (s) of interval `idx`.
 fn bucket_span(idx: usize) -> (f64, f64) {
@@ -360,6 +451,8 @@ struct Bucket {
     /// p50, p90, p99, p99.9 (µs) of a closed interval, at the histogram's precision, and the
     /// exact maximum of the interval (kept as operations complete, open or closed).
     q_us: [u64; 5],
+    /// The operations that completed after the interval closed.
+    late: Option<Box<Late>>,
     /// Operations per heatmap latency row ([`HEAT_BOUNDS_MS`]).
     heat: [u32; 20],
     /// Peak requests in flight seen by the series probe.
@@ -386,6 +479,7 @@ impl Bucket {
             open: true,
             latency: None,
             q_us: [0; 5],
+            late: None,
             heat: [0; 20],
             inflight_peak: 0,
             dials: 0,
@@ -411,10 +505,44 @@ impl Bucket {
     }
 
     fn quantiles(&self) -> [u64; 5] {
-        match &self.latency {
-            Some(h) => Self::qs(h, self.q_us[4]),
-            None => self.q_us,
+        let max_us = self.q_us[4];
+        match (&self.latency, &self.late) {
+            (Some(h), _) => Self::qs(h, max_us),
+            (None, Some(late)) => {
+                let q = |q| late.quantile(q).map_or(max_us, |v| (v as u64).min(max_us));
+                [q(0.5), q(0.9), q(0.99), q(0.999), max_us]
+            }
+            (None, None) => self.q_us,
         }
+    }
+
+    /// The latency of an operation that started in this interval (counted in `ops`) and just
+    /// completed. The maximum stays exact, also once the interval closed.
+    fn record_latency(&mut self, us: u64) {
+        let us = us.clamp(1, HIST_MAX_US);
+        if self.open {
+            let _ = self.latency.get_or_insert_with(interval_hist).record(us);
+        } else {
+            let (on_time, on_time_us) = (self.ops - 1, self.q_us);
+            self.late
+                .get_or_insert_with(|| {
+                    Box::new(Late {
+                        on_time,
+                        on_time_us,
+                        bins: BTreeMap::new(),
+                    })
+                })
+                .record(us);
+        }
+        self.q_us[4] = self.q_us[4].max(us);
+    }
+
+    /// The interval as the archive keeps it: closed, no operation lands in it any more.
+    fn archived(mut self) -> Self {
+        self.close();
+        self.q_us = self.quantiles();
+        self.late = None;
+        self
     }
 
     fn verb(&mut self, verb: &'static str) -> &mut VerbBucket {
@@ -447,6 +575,45 @@ struct ConnInfo {
     remote_addrs: Vec<String>,
 }
 
+/// What happened after the window closed, while the operations that started in it finished.
+/// All of it is in the last interval's counts too ([`event_bucket`]).
+#[derive(Default)]
+struct Drain {
+    /// From the window's end to the last event.
+    len_us: u64,
+    requests: u64,
+    retries: u64,
+    dials: u64,
+    /// Failed operations and throttled responses, per verb (`""`: outside any operation, or
+    /// past the requests one keeps).
+    verbs: BTreeMap<&'static str, (u64, u64)>,
+}
+
+impl Drain {
+    fn point(&self) -> DrainPoint {
+        let sum = |f: fn(&(u64, u64)) -> u64| self.verbs.values().map(f).sum();
+        DrainPoint {
+            len_s: self.len_us as f64 / 1e6,
+            requests_count: self.requests,
+            retries_count: self.retries,
+            throttled_count: sum(|v| v.1),
+            errors_count: sum(|v| v.0),
+            new_connections_count: self.dials,
+            verbs: self
+                .verbs
+                .iter()
+                .filter(|(verb, _)| !verb.is_empty())
+                .map(|(verb, (errors, throttled))| VerbInterval {
+                    verb: (*verb).to_owned(),
+                    errors_count: *errors,
+                    throttled_count: *throttled,
+                    ..Default::default()
+                })
+                .collect(),
+        }
+    }
+}
+
 struct Agg {
     all_latency: Histogram<u64>,
     /// Keyed by the static verb name: no allocation per operation (X6).
@@ -459,6 +626,8 @@ struct Agg {
     /// Closed intervals moved out of `buckets`, oldest first, merged in pairs as the timeline
     /// grows ([`MAX_INTERVALS`]).
     archive: Vec<Archived>,
+    /// The events after the window closed (`None`: there was none).
+    drain: Option<Drain>,
     slow: Vec<SlowOp>,
     dns: Histogram<u64>,
     tcp: Histogram<u64>,
@@ -498,6 +667,7 @@ impl Agg {
             buckets: Vec::new(),
             base: 0,
             archive: Vec::new(),
+            drain: None,
             slow: Vec::new(),
             dns: hist(),
             tcp: hist(),
@@ -532,6 +702,17 @@ impl Agg {
         &mut self.buckets[i]
     }
 
+    /// The drain's counters for an event `us` after the window start, when the window (`frozen`
+    /// its length) was closed by then.
+    fn drained(&mut self, us: u64, frozen: u64) -> Option<&mut Drain> {
+        if frozen == WINDOW_OPEN || us < frozen {
+            return None;
+        }
+        let d = self.drain.get_or_insert_default();
+        d.len_us = d.len_us.max(us - frozen);
+        Some(d)
+    }
+
     /// Keep the timeline within [`MAX_INTERVALS`]: archive the closed intervals at the front,
     /// then merge the oldest half of the archive in pairs until it fits.
     fn compact(&mut self) {
@@ -548,7 +729,11 @@ impl Agg {
         self.archive
             .extend(self.buckets.drain(..closed).enumerate().map(|(i, b)| {
                 let (t_s, len_s) = bucket_span(base + i);
-                Archived { t_s, len_s, b }
+                Archived {
+                    t_s,
+                    len_s,
+                    b: b.archived(),
+                }
             }));
         self.base += closed;
         while self.archive.len() + self.buckets.len() > MAX_INTERVALS && self.archive.len() >= 2 {
@@ -1005,12 +1190,12 @@ impl Recorder {
             + dims
     }
 
-    /// About how many bytes the kept trace rows take as JSON (an upper estimate kept as rows
-    /// are sampled: nothing is serialised).
+    /// About how many bytes the kept trace rows take as JSON (a few rows of each shard are
+    /// serialised, not every one).
     pub fn trace_json_len(&self) -> u64 {
         self.trace
             .iter()
-            .map(|t| t.lock().unwrap_or_else(|e| e.into_inner()).approx_json_len())
+            .map(|t| t.lock().unwrap_or_else(|e| e.into_inner()).estimated_json_len())
             .sum::<u64>()
             + self.workload().map_or(0, |w| w.json_len())
     }
@@ -1378,14 +1563,21 @@ impl Recorder {
             if r.is_throttle() || dialed(r) {
                 let now_us = window_start.elapsed().as_micros() as u64;
                 let frozen = self.frozen_elapsed_us.load(Ordering::Acquire);
+                let sent_us = now_us.saturating_sub(r.timing.total_us);
                 let ended = event_bucket(now_us, frozen);
-                let sent = event_bucket(now_us.saturating_sub(r.timing.total_us), frozen);
+                let sent = event_bucket(sent_us, frozen);
                 self.ensure_bucket(&mut a, ended.max(sent), window_start);
                 if dialed(r) {
                     a.bucket(sent).dials += 1;
+                    if let Some(d) = a.drained(sent_us, frozen) {
+                        d.dials += 1;
+                    }
                 }
                 if r.is_throttle() {
                     a.bucket(ended).throttled += 1;
+                    if let Some(d) = a.drained(now_us, frozen) {
+                        d.verbs.entry("").or_default().1 += 1;
+                    }
                 }
             }
         }
@@ -1425,8 +1617,9 @@ impl Recorder {
                 // Unscoped: its offset is not relative to an operation; it ended just now.
                 now_us = window_start.elapsed().as_micros() as i64;
                 let frozen = self.frozen_elapsed_us.load(Ordering::Acquire);
+                let sent_us = (now_us as u64).saturating_sub(r.timing.total_us);
                 let ended = event_bucket(now_us as u64, frozen);
-                let sent = event_bucket((now_us as u64).saturating_sub(r.timing.total_us), frozen);
+                let sent = event_bucket(sent_us, frozen);
                 a.record_request(r);
                 self.ensure_bucket(&mut a, ended.max(sent), window_start);
                 a.bucket(sent).requests += 1;
@@ -1435,6 +1628,15 @@ impl Recorder {
                 }
                 if r.is_throttle() {
                     a.bucket(ended).throttled += 1;
+                }
+                if let Some(d) = a.drained(sent_us, frozen) {
+                    d.requests += 1;
+                    d.dials += u64::from(dialed(r));
+                }
+                if r.is_throttle()
+                    && let Some(d) = a.drained(now_us as u64, frozen)
+                {
+                    d.verbs.entry("").or_default().1 += 1;
                 }
             }
             let mut row = req_row(r.clone(), 0, 0, 1);
@@ -1459,12 +1661,15 @@ impl Recorder {
         }
         let (mut a, window_start) = self.agg_at();
         let frozen = self.frozen_elapsed_us.load(Ordering::Acquire);
-        let issued = window_start.elapsed() + backoff;
-        let idx = event_bucket(issued.as_micros() as u64, frozen);
+        let issued = (window_start.elapsed() + backoff).as_micros() as u64;
+        let idx = event_bucket(issued, frozen);
         a.res.retries += 1;
         a.res.retry_backoff_ms += backoff.as_secs_f64() * 1000.0;
         self.ensure_bucket(&mut a, idx, window_start);
         a.bucket(idx).retries += 1;
+        if let Some(d) = a.drained(issued, frozen) {
+            d.retries += 1;
+        }
     }
 
     pub fn record_integrity(&self, ok: bool) {
@@ -1788,15 +1993,7 @@ impl Recorder {
             }
             // Requests whose rows were dropped (more than the scope keeps) count at the start.
             b.requests += c.data.dropped_requests;
-            if b.open {
-                let _ = b
-                    .latency
-                    .get_or_insert_with(interval_hist)
-                    .record(c.latency_us.clamp(1, HIST_MAX_US));
-            }
-            // The maximum stays exact, also for a late completion in an interval closed while
-            // it ran.
-            b.q_us[4] = b.q_us[4].max(c.latency_us.min(HIST_MAX_US));
+            b.record_latency(c.latency_us);
             b.heat[heat] += 1;
             let v = b.verb(c.verb);
             v.ops += 1;
@@ -1809,35 +2006,56 @@ impl Recorder {
             let b = a.bucket(end_idx);
             b.errors += 1;
             b.verb(c.verb).errors += 1;
+            if let Some(d) = a.drained(end_us, frozen) {
+                d.verbs.entry(c.verb).or_default().0 += 1;
+            }
         }
         for r in &c.data.requests {
-            let i = at(since(r.start_offset_us));
+            let us = since(r.start_offset_us);
+            let i = at(us);
             self.ensure_bucket(&mut a, i, window_start);
             a.bucket(i).requests += 1;
             // A new connection lands where the request that dialed it was sent.
             if dialed(r) {
                 a.bucket(i).dials += 1;
             }
+            if let Some(d) = a.drained(us, frozen) {
+                d.requests += 1;
+                d.dials += u64::from(dialed(r));
+            }
             if r.is_throttle() {
-                let i = at(since(r.start_offset_us + r.timing.total_us));
+                let us = since(r.start_offset_us + r.timing.total_us);
+                let i = at(us);
                 self.ensure_bucket(&mut a, i, window_start);
                 let b = a.bucket(i);
                 b.throttled += 1;
                 b.verb(c.verb).throttled += 1;
+                if let Some(d) = a.drained(us, frozen) {
+                    d.verbs.entry(c.verb).or_default().1 += 1;
+                }
             }
         }
         // Retries: when the next attempt was issued (the end of its backoff); retries beyond
         // the kept backoff intervals count when the operation ended.
         for &(_, issued) in &c.data.retry_waits {
-            let i = at(since(issued));
+            let us = since(issued);
+            let i = at(us);
             self.ensure_bucket(&mut a, i, window_start);
             a.bucket(i).retries += 1;
+            if let Some(d) = a.drained(us, frozen) {
+                d.retries += 1;
+            }
         }
         let rest = c
             .data
             .retries
             .saturating_sub(c.data.retry_waits.len() as u64);
         a.bucket(end_idx).retries += rest;
+        if rest > 0
+            && let Some(d) = a.drained(end_us, frozen)
+        {
+            d.retries += rest;
+        }
 
         // Keep the slowest operations with their full request timelines.
         let lat_ms = c.latency_us as f64 / 1000.0;
@@ -1931,7 +2149,8 @@ impl Recorder {
         // A long-lived operation (a writer or lister open for hours, a stream never drained)
         // holds at most `MAX_TIMED_INTERVALS` open: older intervals close anyway, so the
         // timeline can still be archived and stays bounded. Its completion then lands in the
-        // closed (or archived) interval's counters and maximum, without its latency histogram.
+        // closed interval's counters and sketch ([`Late`]; the oldest live one's when its own was
+        // archived), not in its latency histogram.
         let first_open = oldest_live
             .map(|t| bucket_index(t.saturating_duration_since(window_start).as_secs()))
             .unwrap_or(idx)
@@ -1951,10 +2170,13 @@ impl Recorder {
         if keep_from > end {
             let base = a.base;
             a.archive
-                .extend(a.buckets.drain(..).enumerate().map(|(i, mut b)| {
-                    b.close();
+                .extend(a.buckets.drain(..).enumerate().map(|(i, b)| {
                     let (t_s, len_s) = bucket_span(base + i);
-                    Archived { t_s, len_s, b }
+                    Archived {
+                        t_s,
+                        len_s,
+                        b: b.archived(),
+                    }
                 }));
             let (t_s, _) = bucket_span(end);
             let (t_end, _) = bucket_span(keep_from);
@@ -2213,7 +2435,7 @@ impl Recorder {
             let (t_s, len_s) = bucket_span(a.base + i);
             (t_s, len_s, i + 1 == nb, b)
         });
-        let timeline = archived
+        let mut timeline: Vec<TimelinePoint> = archived
             .chain(live)
             .map(|(t_s, len_s, last, b)| {
                 let width = if last {
@@ -2250,6 +2472,7 @@ impl Recorder {
                     requests_count: b.requests,
                     requests_per_s: b.requests as f64 / width,
                     retries_count: b.retries,
+                    drain: None,
                     verbs: b
                         .verbs
                         .iter()
@@ -2272,6 +2495,14 @@ impl Recorder {
             .collect();
         // Only a closed window has an end to fold a sliver into.
         let closed = self.frozen_elapsed_us.load(Ordering::Acquire) != WINDOW_OPEN;
+        // The drain is in the counts of the interval the window closed in, not in its rate.
+        if let Some(d) = &a.drain
+            && let Some(p) = timeline.iter_mut().rev().find(|p| p.t_s < elapsed)
+        {
+            let width = (elapsed - p.t_s).clamp(0.05, p.len_s);
+            p.requests_per_s = p.requests_count.saturating_sub(d.requests) as f64 / width;
+            p.drain = Some(d.point());
+        }
         let timeline = if closed {
             fold_end_sliver(timeline, elapsed)
         } else {
@@ -2653,6 +2884,65 @@ mod tests {
         // The intervals still report their latency.
         let t = rec.snapshot().timeline;
         assert!(t.iter().filter(|p| p.ops_count > 0).all(|p| p.max_ms >= 1.0));
+    }
+
+    /// v11.2 review: an operation that ran past the intervals kept open
+    /// ([`MAX_TIMED_INTERVALS`]) was in its interval's maximum but not in its quantiles, so a
+    /// second whose slowest tenth hung for minutes reported the p99 of the others.
+    #[test]
+    fn an_intervals_quantiles_hold_the_operations_that_outlived_it() {
+        let rec = Recorder::always_on(0);
+        let start = rec.window_start();
+        let at = |s: u64| start + std::time::Duration::from_secs(s);
+        let done = |id: u64, s: u64, latency_us: u64| {
+            rec.complete_op(
+                true,
+                OpCompletion {
+                    verb: "stat",
+                    op_id: id,
+                    started: at(s),
+                    latency_us,
+                    logical_read: 0,
+                    logical_write: 0,
+                    error: None,
+                    key: String::new(),
+                    data: Default::default(),
+                    schedule_us: None,
+                },
+            );
+        };
+        // 100 operations start in the first second: 90 take 1 to 90 ms, ten 200 to 290 s.
+        // One more starts, alone, in the next second and takes 200 s.
+        for id in 1..=100 {
+            rec.op_started_at(id, at(0));
+        }
+        rec.op_started_at(101, at(1));
+        for id in 1..=90 {
+            done(id, 0, id * 1_000);
+        }
+        // Traffic goes on for 300 s: the interval closes on the way.
+        for s in 2..300 {
+            rec.op_started_at(1_000 + s, at(s));
+            done(1_000 + s, s, 1_000);
+        }
+        assert!(!rec.agg().buckets[0].open);
+        for id in 91..=100 {
+            done(id, 0, (200 + (id - 91) * 10) * 1_000_000);
+        }
+        done(101, 1, 200_000_000);
+        let t = rec.snapshot().timeline;
+        let near = |got: f64, want: f64| (got / want - 1.0).abs() <= 0.011;
+        let p = &t[0];
+        assert_eq!(p.ops_count, 100);
+        assert_eq!(p.max_ms, 290_000.0);
+        assert!(near(p.p99_ms, 280_000.0), "p99 {}", p.p99_ms);
+        assert!(near(p.p999_ms, 290_000.0), "p99.9 {}", p.p999_ms);
+        assert!(near(p.p90_ms, 90.0), "p90 {}", p.p90_ms);
+        // The 50th of 100 lies between two kept quantiles of the 90: read between them.
+        assert!((45.0..=55.0).contains(&p.p50_ms), "p50 {}", p.p50_ms);
+        let alone = &t[1];
+        assert!(near(alone.p50_ms, 200_000.0), "{}", alone.p50_ms);
+        assert!(near(alone.p99_ms, 200_000.0), "{}", alone.p99_ms);
     }
 
     /// v11.1 review T1: a save took a whole snapshot only to size its file. The estimate
@@ -3210,6 +3500,52 @@ mod tests {
         assert_eq!(s.timeline.len(), 3);
         assert_eq!(s.timeline[2].errors, 1);
         assert_eq!(s.timeline[2].ops_count, 1);
+    }
+
+    /// v11.2 review: every event of the drain (after the window closed) was counted in the last
+    /// interval's rate, a surge at the end of every timeline.
+    #[test]
+    fn the_last_intervals_rates_are_without_the_drain() {
+        let r = Recorder::new();
+        r.set_phase(Phase::Measure);
+        let t0 = r.window_start();
+        r.close_window(t0 + std::time::Duration::from_millis(1_100));
+        let at = |ms: u64| t0 + std::time::Duration::from_millis(ms);
+        // Started at 1.05 s, throttled twice: at once, and at 1.55 s, after the window. The
+        // second retry, on a new connection, was sent at 2.05 s; the operation failed at 2.55 s.
+        for id in 1..=10 {
+            let attempt = |start: u64, status: u16| {
+                let mut a = req(start, 0, 500);
+                a.status = status;
+                a
+            };
+            let mut last = attempt(1_000_000, 500);
+            last.reused = false;
+            let data = OpScopeData {
+                requests: vec![attempt(0, 503), attempt(500_000, 503), last],
+                retries: 2,
+                retry_waits: vec![(500, 500_000), (500_500, 1_000_000)],
+                throttled: true,
+                ..Default::default()
+            };
+            completion(&r, id, at(1_050), 1_500_000, Some("server_error"), data);
+        }
+        let s = r.snapshot();
+        assert_eq!(s.timeline.len(), 2);
+        let p = &s.timeline[1];
+        assert!((p.requests_per_s - 100.0).abs() < 1e-6, "{}", p.requests_per_s);
+        // The counts hold the drain: the timeline adds up to the totals.
+        assert_eq!(p.requests_count, s.connections.requests);
+        assert_eq!(p.throttled, s.resilience.throttled_responses);
+        assert_eq!(p.retries_count, s.resilience.retries);
+        assert_eq!(p.new_connections, s.connections.dialed);
+        assert_eq!(p.errors, 10);
+        let d = p.drain.as_ref().expect("the window drained");
+        assert!((d.len_s - 1.45).abs() < 1e-6, "{}", d.len_s);
+        assert_eq!((d.requests_count, d.retries_count), (20, 20));
+        assert_eq!((d.throttled_count, d.errors_count), (10, 10));
+        assert_eq!(d.new_connections_count, 10);
+        assert!(s.timeline[0].drain.is_none());
     }
 
     /// An operation's error text is captured without the credentials of a URL in it.

@@ -684,6 +684,78 @@ async fn a_failed_save_keeps_what_it_was_saving() {
     );
 }
 
+/// v11.2 review: the directory of a save is synced after the rename, and a directory one may
+/// write but not read (mode 0300) cannot be opened for it: `save_and_reset` returned that error
+/// with the file written and the window reset. Root may open any directory, so as root the
+/// save runs in a child process that gives its privileges up.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_save_into_an_unreadable_directory_succeeds() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    const DIR: &str = "OPROBE_TRACE_TEST_UNREADABLE_DIR";
+    const NOBODY: libc::uid_t = 65_534;
+    let save = |dir: &std::path::Path| {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+        assert!(
+            std::fs::File::open(dir).is_err(),
+            "the directory is unreadable"
+        );
+        let path = dir.join("p.oprobe");
+        let (layer, handle) = oprobe_trace::layer(oprobe_trace::Config::default());
+        let op = Operator::new(Memory::default()).unwrap().layer(layer);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async { op.write("a", "x").await.unwrap() });
+        let saved = handle.save_and_reset(&path);
+        assert!(path.exists(), "the file was written: {saved:?}");
+        saved.unwrap();
+        assert_eq!(handle.snapshot().summary.ops, 0);
+    };
+    if let Some(dir) = std::env::var_os(DIR) {
+        // SAFETY: plain libc calls.
+        let dropped = unsafe {
+            libc::setgroups(0, std::ptr::null()) == 0
+                && libc::setgid(NOBODY) == 0
+                && libc::setuid(NOBODY) == 0
+        };
+        assert!(dropped, "{}", std::io::Error::last_os_error());
+        return save(std::path::Path::new(&dir));
+    }
+    let dir = temp_file("unreadable").parent().unwrap().to_path_buf();
+    if std::fs::metadata(&dir).unwrap().uid() == 0 {
+        std::os::unix::fs::chown(&dir, Some(NOBODY), Some(NOBODY)).unwrap();
+        let o = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "a_save_into_an_unreadable_directory_succeeds"])
+            .env(DIR, &dir)
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&o.stdout);
+        assert!(o.status.success(), "{out}");
+        assert!(out.contains("1 passed"), "the child ran the test: {out}");
+    } else {
+        save(&dir);
+    }
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// v11.2 review: a full hot-key table dropped every key tied at the median, so with keys used
+/// equally often it was emptied, and the keys used most had to be found again from nothing.
+#[tokio::test]
+async fn a_full_hot_key_table_keeps_half_of_its_keys() {
+    const TABLE: usize = 8192;
+    let (layer, handle) = oprobe_trace::layer(oprobe_trace::Config::default());
+    let op = Operator::new(Memory::default()).unwrap().layer(layer);
+    for i in 0..=TABLE {
+        op.write(&format!("k{i}"), "x").await.unwrap();
+    }
+    let dims = handle.snapshot().dimensions.unwrap();
+    assert_eq!(dims.untracked_keys_count, TABLE as u64 / 2);
+    assert_eq!(dims.hot_keys.len(), 20, "{:?}", dims.hot_keys);
+}
+
 /// T3: concurrent saves to one path each write a whole file. 9.3.3 wrote every save through
 /// `<path>.tmp`, and two at once interleaved into files that did not parse.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -802,4 +874,60 @@ async fn no_path_an_operation_names_reaches_the_file() {
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     assert!(text.contains("send http request"), "the error text is kept");
     assert!(!text.contains("payroll"), "the key in the file");
+}
+
+/// The recorded workload: each operation once, in order, with what it asked for; keys are
+/// numbers; a save that starts a fresh window starts a fresh log.
+#[tokio::test]
+async fn a_recorded_workload_says_what_was_asked_for() {
+    let (layer, handle) = oprobe_trace::layer(oprobe_trace::Config::default().record_workload(100));
+    let op = Operator::new(Memory::default()).unwrap().layer(layer);
+    op.write("dir/first", vec![7u8; 1000]).await.unwrap();
+    let setup = temp_file("workload-setup");
+    handle.save_and_reset(&setup).unwrap();
+    assert_eq!(
+        read_json(&setup)["workload"]["ops"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    op.write("dir/second", vec![7u8; 500]).await.unwrap();
+    op.read("dir/first").await.unwrap();
+    op.read_with("dir/first").range(10..30).await.unwrap();
+    let chunked = op.reader_with("dir/first").chunk(100);
+    chunked.await.unwrap().read(200..700).await.unwrap();
+    // OpenDAL merges ranges closer than its gap above the layer: what it asks for is recorded.
+    let r = op.reader_with("dir/second").gap(10).await.unwrap();
+    r.fetch(vec![0..5, 400..410]).await.unwrap();
+    op.stat("dir/first").await.unwrap();
+    assert!(op.stat("dir/missing").await.is_err());
+    let path = temp_file("workload");
+    handle.save(&path).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("dir/first"));
+    let doc = read_json(&path);
+    let ops = doc["workload"]["ops"].as_array().unwrap();
+    let seen: Vec<_> = ops
+        .iter()
+        .map(|o| {
+            (
+                o["verb"].as_str().unwrap(),
+                o["key"].as_u64().unwrap(),
+                o["bytes"].as_u64().unwrap_or(0),
+                o["ranges"].to_string(),
+            )
+        })
+        .collect();
+    let none = || "null".to_owned();
+    assert_eq!(seen[0], ("write", 0, 500, none()));
+    assert_eq!((seen[1].0, seen[1].1, seen[1].2), ("read.full", 1, 1000));
+    assert_eq!(seen[2], ("read.range", 1, 20, "[[10,20]]".into()));
+    assert_eq!(seen[3], ("read.range", 1, 500, "[[200,500]]".into()));
+    assert_eq!(seen[4], ("read.range", 0, 15, "[[0,5],[400,10]]".into()));
+    assert_eq!(seen[5], ("stat", 1, 0, none()));
+    assert_eq!((seen[6].0, seen[6].1), ("stat", 2));
+    assert_eq!(ops[6]["error"], "not_found");
+    assert_eq!(seen.len(), 7);
 }

@@ -69,7 +69,9 @@ the configuration and the five slowest operations):
 `--detail` also adds, per interval of the timeline, retries, new connections and the client's
 CPU (percent of one core), and the first read and re-reads of a key to SPREAD (object sizes as
 ranges; a column no row has, such as a hot key's errors, is left out). The timeline ends with
-the measured window: what draining operations did after it counts in its last interval.
+the measured window. What the operations still running did after it is in no row but on a line
+below them (in the JSON report, the last interval's `drain`: its counts hold these events, so
+the timeline adds up to the totals, and its rates do not).
 
 `--by stage` sums the requests' time per stage, `--by api` per storage API, `--by conn` per
 connection (cold and warm, per remote address). A request belongs to the stage it spent most of
@@ -166,7 +168,8 @@ Each operation's wall time is split exactly; an instant counts once even when re
   `client_bound`); when it stayed put from half the requests in flight to all of them, the
   service had room and the workers are the bound (`client_bound`: raise `-c`).
 - **Percentiles** are exact when every operation was kept, otherwise from histograms with three
-  significant digits. Counts always agree with the totals. The report keeps the run's whole
+  significant digits (within 0.1 %); the timeline's per-interval percentiles are from histograms
+  with two (within 1 %). Counts always agree with the totals. The report keeps the run's whole
   latency distribution (`latency_histogram`, 20 bins per decade), and the latency distribution
   (in the app a tail plot: the share of operations slower than each latency, on log axes) is
   drawn from it whenever the trace rows are sampled.

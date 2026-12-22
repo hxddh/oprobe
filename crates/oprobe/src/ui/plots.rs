@@ -1280,6 +1280,7 @@ mod tests {
             new_connections_count: vec![0; n],
             cpu_ratio: Vec::new(),
             missed_arrivals_count: vec![0; n],
+            drain: None,
             verb: None,
         }
     }

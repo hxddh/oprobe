@@ -796,7 +796,8 @@ pub fn waterfall(run: &Run, op_id: u64) -> Option<WaterfallOp> {
 /// **When things count** (as `report.timeline`): operations, goodput, bytes and the latency
 /// quantiles by the interval the operation started in; `throttled_count` (throttled
 /// responses), `requests_per_s`, `retries_count` and `errors_count` (failed operations) by the
-/// interval they happened in.
+/// interval they happened in; what the operations still running did after the window closed is
+/// in no interval but in `drain`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TimelineView {
     pub t_s: Vec<f64>,
@@ -830,6 +831,8 @@ pub struct TimelineView {
     pub cpu_ratio: Vec<Option<f64>>,
     /// Open-loop arrivals due in each interval that never started.
     pub missed_arrivals_count: Vec<u64>,
+    /// The events after the window closed (reports since 12.0).
+    pub drain: Option<crate::trace::DrainPoint>,
     /// The verb the series are filtered to ([`TimelineView::for_verb`]); `None`: every verb.
     pub verb: Option<String>,
 }
@@ -863,6 +866,7 @@ impl TimelineView {
             v.cpu_ratio.push(p.cpu_ratio);
             v.missed_arrivals_count.push(p.missed_arrivals);
         }
+        v.drain = r.timeline.last().and_then(|p| p.drain.clone());
         v
     }
 
@@ -896,6 +900,7 @@ impl TimelineView {
         }
         let mut v = Self {
             verb: self.verb.clone(),
+            drain: self.drain.clone(),
             ..Self::default()
         };
         let mut i = 0;
@@ -1110,7 +1115,30 @@ pub enum ThroughputChart {
 /// window's end (the drain, where operations started in the window finish) holds no started
 /// operation, only events — its requests, retries, throttled responses and failures are folded
 /// into the window's last interval, so no chart runs past the window or drops to zero there.
+///
+/// Since 12.0 the recorder says which events of the last interval came after the window
+/// (`TimelinePoint::drain`): they are left out, so every value is over the interval's own time.
+/// The report's totals and [`TimelineView::drain`] hold them.
 fn window_points(r: &Report) -> std::borrow::Cow<'_, [crate::trace::TimelinePoint]> {
+    if let Some((last, before)) = r.timeline.split_last()
+        && let Some(d) = &last.drain
+    {
+        let mut p = last.clone();
+        p.errors = p.errors.saturating_sub(d.errors_count);
+        p.throttled = p.throttled.saturating_sub(d.throttled_count);
+        p.retries_count = p.retries_count.saturating_sub(d.retries_count);
+        p.requests_count = p.requests_count.saturating_sub(d.requests_count);
+        p.new_connections = p.new_connections.saturating_sub(d.new_connections_count);
+        for v in &d.verbs {
+            if let Some(x) = p.verbs.iter_mut().find(|x| x.verb == v.verb) {
+                x.errors_count = x.errors_count.saturating_sub(v.errors_count);
+                x.throttled_count = x.throttled_count.saturating_sub(v.throttled_count);
+            }
+        }
+        let mut pts = before.to_vec();
+        pts.push(p);
+        return std::borrow::Cow::Owned(pts);
+    }
     let w = r.run.window_s;
     let inside = r.timeline.iter().take_while(|p| p.t_s < w - 1e-6).count();
     if w <= 0.0 || inside == 0 || inside == r.timeline.len() {
@@ -4604,6 +4632,68 @@ mod tests {
         );
         let read = TimelineView::for_verb(&r, "x");
         assert!(read.is_none());
+    }
+
+    /// v11.2 review: the recorder counted what the operations still running did after the window
+    /// closed at its last instant, so a run of 3.1 s ended in a surge that never happened
+    /// (about 1 200 requests/s, then 2 200).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_run_does_not_end_in_a_false_surge() {
+        use crate::app::{App, Cancel, EventSink, RunOutcome, RunRequest};
+        let dir = tempfile::tempdir().unwrap();
+        let app = App::new(crate::store::Paths {
+            config_file: dir.path().join("config.toml"),
+            data_dir: dir.path().join("data"),
+        });
+        let mut req = RunRequest::new(["lab://throttle"]);
+        req.workload.concurrency = Some(64);
+        req.workload.duration = Some("3100ms".into());
+        let out = app.run(req, EventSink::silent(), Cancel::new()).await;
+        let RunOutcome::Run(set) = out.unwrap() else {
+            unreachable!("not a dry run")
+        };
+        let file = app.store().run_path(&set.runs[0].run_id);
+        let run = crate::store::read_run_file(&file).unwrap();
+        let r = &run.report;
+        // The timeline still adds up to the run.
+        let sum =
+            |f: fn(&crate::trace::TimelinePoint) -> u64| -> u64 { r.timeline.iter().map(f).sum() };
+        assert_eq!(sum(|p| p.requests_count), r.connections.requests);
+        assert_eq!(sum(|p| p.throttled), r.resilience.throttled_responses);
+        assert_eq!(sum(|p| p.retries_count), r.resilience.retries);
+        assert_eq!(sum(|p| p.new_connections), r.connections.dialed);
+        assert_eq!(sum(|p| p.errors), r.summary.failed_ops);
+        // The last interval has the events of its 0.1 s inside the window, as the rows tell
+        // (but for an operation or two that ended before the window was seen to be over).
+        let v = TimelineView::of(r);
+        let last = v.len() - 1;
+        assert_eq!(v.t_s[last], 3.0);
+        assert!((v.len_s[last] - 0.1).abs() < 0.01, "{:?}", v.len_s);
+        let end = r.run.window_s * 1e6;
+        let within = |us: i64| (3e6..end).contains(&(us as f64));
+        let sent = run.reqs.iter().filter(|q| within(q.t_us())).count() as f64;
+        let ended = |q: &crate::trace::ReqRow| q.t_us() + q.total_us() as i64;
+        let throttled = run
+            .reqs
+            .iter()
+            .filter(|q| q.is_throttle() && within(ended(q)))
+            .count() as f64;
+        assert!(sent > 0.0);
+        let shown = v.requests_per_s[last] * v.len_s[last];
+        assert!((shown - sent).abs() <= 8.0, "{shown} requests for {sent}");
+        let shown = v.throttled_count[last] as f64;
+        assert!(
+            (shown - throttled).abs() <= 8.0,
+            "{shown} throttled for {throttled}"
+        );
+        // What came later is told apart.
+        let after = run.reqs.iter().filter(|q| q.t_us() as f64 >= end).count() as f64;
+        let drained = v.drain.as_ref().map_or(0, |d| d.requests_count) as f64;
+        assert!(after > 8.0, "the run drained: {after}");
+        assert!(
+            (drained - after).abs() <= 8.0,
+            "{drained} drained for {after}"
+        );
     }
 
     #[test]
