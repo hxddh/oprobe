@@ -162,6 +162,10 @@ fn fingerprint(spec: &DatasetSpec, seed: u64) -> String {
     if let Some(d) = &spec.size_dist {
         s.push_str(&format!("|{d}"));
     }
+    if let Some(sizes) = &spec.sizes {
+        let bytes: Vec<u8> = sizes.iter().flat_map(|n| n.to_le_bytes()).collect();
+        s.push_str(&format!("|sizes:{:08x}", crate::util::crc32c(&bytes)));
+    }
     format!("{:08x}", crate::util::crc32c(s.as_bytes()))
 }
 
@@ -308,7 +312,6 @@ impl Dataset {
             });
         }
 
-        let size = spec.object_size.as_usize().max(1);
         let n = spec.objects.max(1);
         let t0 = Instant::now();
         let parts: Vec<String> = (0..partitions)
@@ -316,17 +319,14 @@ impl Dataset {
             .collect();
         progress(format!(
             "uploading dataset: {n} × {} to {base}",
-            crate::util::fmt_bytes(size as u64)
+            crate::util::fmt_bytes(spec.object_size.0)
         ));
         let uploaded = std::sync::Mutex::new(Vec::<String>::new());
         let upload = futures::stream::iter(0..n)
             .map(|i| {
                 let path = format!("{}obj-{i:05}.bin", parts[i % partitions]);
                 let admin = admin.clone();
-                let size = match &spec.size_dist {
-                    Some(d) => d.size_of(seed, i) as usize,
-                    None => size,
-                };
+                let size = spec.size_at(seed, i) as usize;
                 let uploaded = &uploaded;
                 async move {
                     if cancel.is_cancelled() {

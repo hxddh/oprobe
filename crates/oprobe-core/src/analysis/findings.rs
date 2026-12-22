@@ -2812,6 +2812,8 @@ pub(crate) mod tests {
             findings: vec![],
             slowest: vec![],
             cleanup: Default::default(),
+            replay: None,
+            recorded_workload: None,
             warnings: vec![],
         };
         serde_json::to_value(r).unwrap()

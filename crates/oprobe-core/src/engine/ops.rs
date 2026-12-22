@@ -14,6 +14,7 @@ use super::upload::{Aborts, Upload};
 use super::workloads::WorkloadState;
 use crate::config::OpKind;
 use crate::operator::OperatorSpec;
+use crate::replay::PlannedKind;
 use crate::trace::Recorder;
 
 /// Shared context for workers.
@@ -382,6 +383,67 @@ pub(crate) async fn execute(
         | OpKind::PresignedRead
         | OpKind::ConditionalWrite { .. }
         | OpKind::MetadataWrite { .. } => execute_more(ctx, kind, rng, slot, key).await,
+    }
+}
+
+/// The verb a planned operation is recorded under.
+pub(crate) fn planned_verb(op: &PlannedKind) -> &'static str {
+    match op {
+        PlannedKind::Read { ranges, .. } if ranges.is_empty() => "read.full",
+        PlannedKind::Read { .. } => "read.range",
+        PlannedKind::Stat { .. } => "stat",
+        PlannedKind::Scratch(kind) => verb(kind),
+    }
+}
+
+/// Execute one operation of a recorded workload: the object, the ranges and the sizes are the
+/// recording's, how they are read and written is the operator's.
+pub(crate) async fn execute_planned(
+    ctx: &OpCtx,
+    op: &PlannedKind,
+    rng: &mut (impl Rng + Send),
+    slot: u64,
+    key: &mut String,
+) -> Result<OpOutcome> {
+    let object = |i: usize| {
+        ctx.dataset
+            .objects
+            .get(i)
+            .ok_or_else(|| anyhow::anyhow!("the dataset has no object {i} to replay"))
+    };
+    let read = |n: usize| OpOutcome {
+        logical_read: n as u64,
+        logical_write: 0,
+    };
+    match op {
+        PlannedKind::Scratch(kind) => execute(ctx, kind, rng, slot, key).await,
+        PlannedKind::Stat { object: i } => {
+            let obj = object(*i)?;
+            key.clone_from(&obj.path);
+            ctx.op.stat(&obj.path).await?;
+            Ok(read(0))
+        }
+        PlannedKind::Read { object: i, ranges } => {
+            let obj = object(*i)?;
+            key.clone_from(&obj.path);
+            let reader = reader(ctx, &obj.path).await?;
+            match &**ranges {
+                [] => {
+                    let buf = reader.read(0..obj.size).await?;
+                    if ctx.verify
+                        && let Some(expected) = obj.crc
+                    {
+                        ctx.recorder.record_integrity(crc_of(&buf) == expected);
+                    }
+                    Ok(read(buf.len()))
+                }
+                [one] => Ok(read(reader.read(one.clone()).await?.len())),
+                many => {
+                    let chunks = reader.fetch(many.to_vec()).await?;
+                    Ok(read(chunks.iter().map(|c| c.len()).sum()))
+                }
+            }
+        }
     }
 }
 

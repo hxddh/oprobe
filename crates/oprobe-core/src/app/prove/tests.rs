@@ -852,19 +852,30 @@ fn the_config_budget_paces_the_proof() {
 #[test]
 fn a_proof_is_judged_on_its_findings_objective_unless_told() {
     let req = ProveRequest::default();
-    assert_eq!(objective_of(&req, Some("throttling")), ProveObjective::P99);
-    assert_eq!(objective_of(&req, Some("rate_limit")), ProveObjective::P99);
     assert_eq!(
-        objective_of(&req, Some("tail_stragglers")),
+        objective_of(&req, Some("throttling"), false),
+        ProveObjective::P99
+    );
+    assert_eq!(
+        objective_of(&req, Some("rate_limit"), false),
+        ProveObjective::P99
+    );
+    assert_eq!(
+        objective_of(&req, Some("tail_stragglers"), false),
         ProveObjective::Goodput
     );
-    assert_eq!(objective_of(&req, None), ProveObjective::Goodput);
+    assert_eq!(objective_of(&req, None, false), ProveObjective::Goodput);
+    assert_eq!(
+        objective_of(&req, None, true),
+        ProveObjective::P99,
+        "a replay's arrivals are given: its goodput cannot rise"
+    );
     let told = ProveRequest {
         objective: Some(ProveObjective::Goodput),
         ..ProveRequest::default()
     };
     assert_eq!(
-        objective_of(&told, Some("throttling")),
+        objective_of(&told, Some("throttling"), false),
         ProveObjective::Goodput
     );
 }

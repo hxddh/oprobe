@@ -2317,6 +2317,26 @@
       },
       "type": "object"
     },
+    "RecordedWorkload": {
+      "description": "The workload a trace file records ([`oprobe_trace::Config::record_workload`]).",
+      "properties": {
+        "ops_count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "window_s": {
+          "description": "The log is complete up to here.",
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "ops_count",
+        "window_s"
+      ],
+      "type": "object"
+    },
     "Remedy": {
       "description": "The one remedy of a finding: an `OperatorSpec` path (design v6 §8 \"Findings → remedies\").",
       "properties": {
@@ -2397,6 +2417,104 @@
         "down_bytes",
         "p50_ms",
         "p99_ms"
+      ],
+      "type": "object"
+    },
+    "ReplayCheck": {
+      "description": "How a replay compares with its recording, over the same part of the log.",
+      "properties": {
+        "file": {
+          "description": "The trace file replayed.",
+          "type": "string"
+        },
+        "left_out_count": {
+          "description": "Recorded operations that were not replayed (lists, copies, reads of missing objects).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "matched": {
+          "description": "The replay behaved as the recording did: `prove` can stand on it.",
+          "type": "boolean"
+        },
+        "reasons": {
+          "description": "Why it did not (empty when it did).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "recorded": {
+          "$ref": "#/$defs/ReplayNumbers"
+        },
+        "replayed": {
+          "$ref": "#/$defs/ReplayNumbers"
+        }
+      },
+      "required": [
+        "file",
+        "matched",
+        "recorded",
+        "replayed",
+        "left_out_count"
+      ],
+      "type": "object"
+    },
+    "ReplayNumbers": {
+      "description": "One side of a [`ReplayCheck`].",
+      "properties": {
+        "ops_count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "p50_ms": {
+          "format": "double",
+          "type": "number"
+        },
+        "p99_ms": {
+          "format": "double",
+          "type": "number"
+        },
+        "requests_count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "ops_count",
+        "requests_count",
+        "p50_ms",
+        "p99_ms"
+      ],
+      "type": "object"
+    },
+    "ReplaySpec": {
+      "additionalProperties": false,
+      "description": "The recorded workload a run replays, as its spec stores it.",
+      "properties": {
+        "at": {
+          "$ref": "#/$defs/HumanDuration",
+          "description": "Where in it the measured window starts (a prove's pairs each replay their own part)."
+        },
+        "file": {
+          "description": "The trace file (absolute path).",
+          "type": "string"
+        },
+        "fingerprint": {
+          "description": "`crc32c` of the log replayed: another log under the same name is refused.",
+          "type": "string"
+        },
+        "window": {
+          "$ref": "#/$defs/HumanDuration",
+          "description": "The part of the log replayed, from its start."
+        }
+      },
+      "required": [
+        "file",
+        "fingerprint",
+        "window"
       ],
       "type": "object"
     },
@@ -4024,6 +4142,17 @@
             "null"
           ]
         },
+        "replay": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReplaySpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Replay a recorded workload: its operations at their times (`mix`, `rate` and `dataset`\nthen describe it)."
+        },
         "seed": {
           "default": 42,
           "format": "uint64",
@@ -4187,6 +4316,28 @@
           "type": "null"
         }
       ]
+    },
+    "recorded_workload": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RecordedWorkload"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "A trace: the workload it records, which `run --replay` replays."
+    },
+    "replay": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ReplayCheck"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "A replay (`run --replay`): how it compares with its recording."
     },
     "resilience": {
       "$ref": "#/$defs/ResilienceStats"

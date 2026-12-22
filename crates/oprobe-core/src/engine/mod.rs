@@ -17,5 +17,6 @@ pub mod upload;
 pub(crate) mod workloads;
 
 pub use cleanup::CleanupSummary;
+pub(crate) use ops::{payload_size as ops_payload, verb as ops_verb};
 pub(crate) use runner::SessionOptions;
 pub use runner::{Cancel, Progress, ProgressFn, RunOptions, Session};

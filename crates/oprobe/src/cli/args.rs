@@ -160,6 +160,9 @@ pub struct WorkloadArgs {
     /// Profile existing objects under this prefix (read-only)
     #[arg(long, value_name = "PREFIX")]
     pub existing: Option<String>,
+    /// Replay the workload a trace file recorded (oprobe-trace's Config::record_workload)
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["preset", "objects", "object_size", "rate", "existing"])]
+    pub replay: Option<String>,
     /// Seed of the workload's random choices
     #[arg(long)]
     pub seed: Option<u64>,

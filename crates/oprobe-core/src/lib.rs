@@ -17,6 +17,7 @@ pub mod lab;
 pub mod model;
 pub mod operator;
 pub mod output;
+pub mod replay;
 pub mod report;
 pub(crate) mod service_options;
 pub mod store;

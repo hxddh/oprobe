@@ -168,6 +168,20 @@ pub struct Report {
     pub cleanup: CleanupSummary,
     #[serde(default)]
     pub warnings: Vec<String>,
+    /// A replay (`run --replay`): how it compares with its recording.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay: Option<crate::replay::ReplayCheck>,
+    /// A trace: the workload it records, which `run --replay` replays.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_workload: Option<RecordedWorkload>,
+}
+
+/// The workload a trace file records ([`oprobe_trace::Config::record_workload`]).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RecordedWorkload {
+    pub ops_count: u64,
+    /// The log is complete up to here.
+    pub window_s: f64,
 }
 
 impl Report {
@@ -270,6 +284,9 @@ impl Report {
             }
         }
         let mut s = ops.join(" + ");
+        if w.replay.is_some() {
+            s = format!("replay: {s}");
+        }
         if w.mix.iter().any(|m| m.weight > 0 && m.op.needs_dataset()) {
             let ds = w.effective_dataset();
             if ds.existing_prefix.is_none() {

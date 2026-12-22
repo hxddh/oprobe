@@ -79,6 +79,8 @@ pub struct WorkloadInput {
     pub arrivals: Option<String>,
     /// Time-varying open-loop rate: ramp:FROM..TO/D, step:R1,R2,…/D, diurnal[:MIN..MAX/P]
     pub shape: Option<String>,
+    /// Replay the workload a trace file recorded (`Config::record_workload`)
+    pub replay: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, Default)]

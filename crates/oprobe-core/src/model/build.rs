@@ -342,7 +342,10 @@ pub(crate) fn workload_info(p: &Profile) -> WorkloadInfo {
     let w = &p.workload;
     let ds = w.effective_dataset();
     WorkloadInfo {
-        preset: w.preset.slug().to_owned(),
+        preset: match w.replay {
+            Some(_) => "replay".to_owned(),
+            None => w.preset.slug().to_owned(),
+        },
         duration_s: w.duration.get().as_secs_f64(),
         warmup_s: w.warmup.get().as_secs_f64(),
         max_ops_count: w.max_ops,
@@ -588,6 +591,8 @@ pub fn build_run(i: ReportInput<'_>) -> Run {
         slowest: snapshot.slow_ops.iter().map(|s| s.op_id).collect(),
         cleanup,
         warnings,
+        replay: None,
+        recorded_workload: None,
     };
     let mut run = Run {
         report,
@@ -596,6 +601,16 @@ pub fn build_run(i: ReportInput<'_>) -> Run {
     };
     // Findings read the finished report and the trace rows (stream B3: analysis::findings).
     run.report.findings = crate::analysis::findings::derive(&run);
+    run.report.replay = crate::replay::check(profile, &run.report);
+    if let Some(c) = run.report.replay.as_ref().filter(|c| !c.matched) {
+        // Nothing found on another workload than the recorded one is proved for it.
+        run.report.warnings.push(format!("the replay {}", c.line()));
+        for f in &mut run.report.findings {
+            if f.remedy.provable() {
+                f.remedy.next = None;
+            }
+        }
+    }
     finish(&mut run);
     run
 }

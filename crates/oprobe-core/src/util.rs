@@ -98,6 +98,9 @@ impl HumanDuration {
     pub(crate) fn get(self) -> Duration {
         self.0
     }
+    pub(crate) fn is_zero(&self) -> bool {
+        self.0.is_zero()
+    }
 }
 
 impl FromStr for HumanDuration {

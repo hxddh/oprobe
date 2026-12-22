@@ -183,6 +183,8 @@ pub mod fixture {
             }],
             slowest: vec![2, 1],
             cleanup: Default::default(),
+            replay: None,
+            recorded_workload: None,
             warnings: vec![],
         };
         r.summary.ops = 1000;

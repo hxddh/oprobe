@@ -473,7 +473,11 @@ async fn prove_run(
         target_name,
         breach: None,
     };
-    let obj = objective_of(&req, change.finding.as_deref());
+    let obj = objective_of(
+        &req,
+        change.finding.as_deref(),
+        base.workload.replay.is_some(),
+    );
     ctx.out.info(format!(
         "{} {} · {} · run {} · prove {}",
         bold("prove"),
@@ -489,6 +493,9 @@ async fn prove_run(
     // Step 2: size.
     let mut notes = change.notes.clone();
     notes.extend(window_note);
+    if base.workload.replay.is_some() && req.objective == Some(ProveObjective::Goodput) {
+        notes.push("a replay starts its operations when the recorded ones started, so no change can raise its goodput: judged on p99".to_owned());
+    }
     let (sizing, value) = size_step(
         &mut t,
         &change,
@@ -588,7 +595,12 @@ async fn prove_run(
 }
 
 /// What a proof is judged on: the request's, else the finding's own (9.7 P1).
-fn objective_of(req: &ProveRequest, finding: Option<&str>) -> ProveObjective {
-    req.objective
-        .unwrap_or_else(|| ProveObjective::of_finding(finding.unwrap_or("")))
+fn objective_of(req: &ProveRequest, finding: Option<&str>, replay: bool) -> ProveObjective {
+    match req.objective {
+        // A replay starts its operations when the recording did, whatever the operator: only
+        // how long they take can improve.
+        _ if replay => ProveObjective::P99,
+        Some(o) => o,
+        None => ProveObjective::of_finding(finding.unwrap_or("")),
+    }
 }

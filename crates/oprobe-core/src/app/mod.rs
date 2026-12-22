@@ -330,7 +330,9 @@ impl RunRequest {
         let mut a: Vec<String> = vec!["run".into()];
         a.extend(self.operators.iter().cloned());
         let flags = [
-            ("--preset", w.preset.clone()),
+            // A replay brings its own mix: the preset has no say.
+            ("--preset", w.preset.clone().filter(|_| w.replay.is_none())),
+            ("--replay", w.replay.clone()),
             ("-c", w.concurrency.map(|c| c.to_string())),
             ("-d", w.duration.clone()),
             ("--rate", w.rate.map(|r| r.to_string())),

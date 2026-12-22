@@ -230,6 +230,7 @@ impl RunSpec {
             duration: Some(w.duration.to_string()),
             rate: w.rate,
             existing: ds.existing_prefix.clone(),
+            replay: w.replay.as_ref().map(|r| r.file.clone()),
             objects: (ds.objects != pre_ds.objects).then_some(ds.objects),
             object_size: match &ds.size_dist {
                 Some(d) => Some(d.to_string()),
@@ -237,6 +238,16 @@ impl RunSpec {
             },
             seed: (w.seed != dw.seed).then_some(w.seed),
             ..Default::default()
+        };
+        // What a replay's file says is not repeated.
+        let flags = match &flags.replay {
+            Some(_) => crate::app::WorkloadInput {
+                rate: None,
+                objects: None,
+                object_size: None,
+                ..flags
+            },
+            None => flags,
         };
         let mut sets: Vec<(String, String)> = Vec::new();
         if w.warmup != dw.warmup {
@@ -248,7 +259,7 @@ impl RunSpec {
         if w.access != dw.access {
             sets.push(("access".into(), w.access.to_string()));
         }
-        if ds.partitions != pre_ds.partitions {
+        if ds.partitions != pre_ds.partitions && w.replay.is_none() {
             sets.push(("partitions".into(), ds.partitions.to_string()));
         }
         if ds.persist {
@@ -267,7 +278,7 @@ impl RunSpec {
             sets.push(("shape".into(), sh.to_string()));
         }
         let mix = w.effective_mix();
-        if mix != pre_mix {
+        if mix != pre_mix && w.replay.is_none() {
             sets.push((
                 "mix".into(),
                 serde_json::to_string(&mix).unwrap_or_default(),
@@ -387,6 +398,9 @@ struct WorkloadKey {
     warmup: HumanDuration,
     duration: HumanDuration,
     max_ops: Option<u64>,
+    /// The log replayed (its fingerprint and the part of it).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replay: Option<String>,
 }
 
 impl WorkloadKey {
@@ -409,6 +423,10 @@ impl WorkloadKey {
             warmup: w.warmup,
             duration: w.duration,
             max_ops: w.max_ops,
+            replay: w
+                .replay
+                .as_ref()
+                .map(|r| format!("{} {} {}", r.fingerprint, r.window, r.at)),
         }
     }
 }

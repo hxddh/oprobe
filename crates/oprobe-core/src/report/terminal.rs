@@ -590,6 +590,9 @@ fn render_with(r: &Report, run: Option<&Run>, detail: bool) -> String {
             ),
         );
     }
+    if let Some(c) = &r.replay {
+        kv(&mut out, "replay", &c.line());
+    }
 
     if !view.findings.is_empty() {
         section(&mut out, "FINDINGS");

@@ -152,6 +152,11 @@ let op = op.layer(layer);
 handle.save("prod.oprobe")?;          // later: oprobe show prod.oprobe
 ```
 
+With `Config::record_workload(MAX_OPS)` the file also records what your application asked for, so
+the whole loop runs on your own workload: `oprobe run s3://test-bucket/x --replay prod.oprobe`
+issues it again on generated objects and says whether it behaved as production did, and
+`oprobe prove last` proves the remedy on it.
+
 `oprobe-trace` is an OpenDAL layer plus an instrumented `HttpFetch` (OpenDAL's own reqwest client,
 observed). Memory stays bounded, the overhead is benchmarked (budget ≤ 2 µs per operation), and an
 `Exporter` hook (with OpenTelemetry metrics behind the `otel` feature) sees every request.
