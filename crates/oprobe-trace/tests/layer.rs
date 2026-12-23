@@ -1016,3 +1016,32 @@ async fn a_recorded_workload_ends_where_an_unfinished_operation_starts() {
     assert_eq!(w["unfinished_count"], 0);
     assert_eq!(w["ops"].as_array().unwrap().len(), 3, "{w}");
 }
+
+/// The stall watch ticks on a timer, and a runtime without timers panics on one: an application
+/// that only needs IO (or nothing) of Tokio must not see it.
+#[test]
+fn a_runtime_without_timers_runs_the_layer() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static HIT: AtomicBool = AtomicBool::new(false);
+    let before = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |p| {
+        if p.to_string().contains("timers are disabled") {
+            HIT.store(true, Ordering::SeqCst);
+        }
+        before(p);
+    }));
+    let (layer, handle) = oprobe_trace::layer(oprobe_trace::Config::default());
+    let op = Operator::new(Memory::default()).unwrap().layer(layer);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        op.write("a", "x").await.unwrap();
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+    });
+    assert!(!HIT.load(Ordering::SeqCst));
+    assert_eq!(handle.snapshot().summary.ops, 1);
+}

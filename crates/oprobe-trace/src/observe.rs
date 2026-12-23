@@ -638,7 +638,6 @@ impl Observer {
                 return Some(p.op);
             }
         }
-        self.recorder.watch_client();
         let started = Instant::now();
         let scope = OpScope::new_at(true, started, Some(self.recorder.clone()));
         scope.add_key(path);

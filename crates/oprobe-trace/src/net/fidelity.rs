@@ -968,6 +968,9 @@ pub struct FidelityTransport {
     client: reqwest::Client,
     shared: Arc<Shared>,
     limiter: Option<Arc<Semaphore>>,
+    /// The client pools connections, so its runtime has timers (hyper's pool panics without):
+    /// the stall watch can tick there.
+    timers: bool,
 }
 
 impl FidelityTransport {
@@ -999,6 +1002,7 @@ impl FidelityTransport {
             client: b.build()?,
             shared,
             limiter: cfg.max_inflight.map(|n| Arc::new(Semaphore::new(n.max(1)))),
+            timers: cfg.keep_alive,
         })
     }
 }
@@ -1546,6 +1550,11 @@ impl HttpTransport for FidelityTransport {
     async fn fetch(&self, req: Request<Buffer>) -> Result<Response<HttpBody>> {
         let now = Instant::now();
         let recorder = self.shared.recorder.clone();
+        if self.timers
+            && let Some(r) = &recorder
+        {
+            r.watch_client();
+        }
 
         // --- identical to opendal-http-transport-reqwest ---------------------------------
         let uri = req.uri().clone();

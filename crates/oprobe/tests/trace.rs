@@ -764,6 +764,48 @@ async fn a_trace_of_the_operators_own_client_says_its_connections_were_not_obser
     );
 }
 
+/// 13.0: an application whose runtime stood still says so in its trace, and the profile warns that
+/// its latencies are the client's.
+#[tokio::test]
+async fn a_trace_says_when_its_application_stood_still() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("prod.oprobe");
+    let lab = LabServer::spawn("127.0.0.1:0", LabConfig::default())
+        .await
+        .unwrap();
+    let opts = [
+        ("bucket", "app-bucket"),
+        ("region", "us-east-1"),
+        ("endpoint", lab.endpoint_url.as_str()),
+        ("access_key_id", "oprobe-lab"),
+        ("secret_access_key", "oprobe-lab-secret"),
+        ("disable_config_load", "true"),
+    ];
+    let (layer, handle) = oprobe::trace::layer(oprobe::trace::Config::default().proxy(None));
+    opendal::install_default();
+    let op = opendal::Operator::via_iter("s3", opts.map(|(k, v)| (k.to_owned(), v.to_owned())))
+        .unwrap()
+        .layer(layer);
+    op.write("k", vec![7u8; 4096]).await.unwrap();
+    std::thread::sleep(Duration::from_millis(600));
+    op.read("k").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    handle.save(&file).unwrap();
+    let o = oprobe(
+        dir.path(),
+        &["show", file.to_str().unwrap(), "--detail", "-o", "json"],
+    );
+    let v = json(&o);
+    validate("show", &v);
+    let ms = v["report"]["self"]["client_stalled_ms"].as_f64().unwrap();
+    assert!(ms >= 550.0, "{}", v["report"]["self"]);
+    assert!(
+        v["report"]["warnings"].to_string().contains("stood still"),
+        "{}",
+        v["report"]["warnings"]
+    );
+}
+
 /// 13.0: the application's own names for its work. `show --by label` splits the operations and
 /// their requests by them, and a file whose operations carry none is refused with what to add.
 #[tokio::test(flavor = "multi_thread")]

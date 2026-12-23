@@ -3,8 +3,11 @@
 //! nothing in the requests tells it from a slow service.
 //!
 //! A task ticks every [`TICK`]; a wake-up late by [`MIN_STALL`] or more is a stall, as long as
-//! it was late. The task starts with the first operation on a Tokio runtime, holds the recorder
-//! weakly and ends with it (or with its runtime; the next operation starts another).
+//! it was late. The task starts with the first request of the layer's own HTTP client, holds the recorder
+//! weakly and ends with it (or with its runtime; the next request starts another).
+//!
+//! Not with an operation of any service: a runtime without timers would panic on the tick, and an
+//! application that only uses `memory` or `fs` may have one. A pooling HTTP client needs them.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,7 +36,7 @@ impl Drop for Running {
 
 impl Recorder {
     /// Watch this process for stalls while the recorder lives. Cheap when it already does; does
-    /// nothing outside a Tokio runtime with a timer.
+    /// nothing outside a Tokio runtime. The runtime must have its timers enabled.
     pub fn watch_client(self: &Arc<Self>) {
         let flag = &self.watching.0;
         if flag.load(Ordering::Relaxed) || flag.swap(true, Ordering::AcqRel) {
