@@ -529,16 +529,20 @@ fn a_frozen_client_is_not_a_change_that_failed() {
     );
     let shown = json(&oprobe(dir.path(), &["show", &id, "-o", "json"]));
     assert_eq!(shown["case"]["state"], "proved", "{:#}", shown["case"]);
-    // Run again, as it says: the frozen baseline is not in the way.
+    // Run again, as it says: the frozen baseline is not in the way. One run of a change that
+    // holds is outside its 95 % prediction interval on the short side 1 time in 40, so one
+    // `short` of three is allowed; two are not.
     let mut ver = serde_json::Value::Null;
+    let mut short = 0;
     for _ in 0..3 {
         ver = json(&oprobe(dir.path(), &run))["runs"][0]["verified"].take();
-        if ver["held"] != "unclear" {
+        assert!(ver["baseline_trials_count"].as_u64() >= Some(2), "{ver:#}");
+        short += usize::from(ver["held"] == "short");
+        if short > 1 || ["within", "beyond"].contains(&ver["held"].as_str().unwrap()) {
             break;
         }
-        eprintln!("cannot tell: {ver:#}");
+        eprintln!("not confirmed: {ver:#}");
     }
-    assert!(ver["baseline_trials_count"].as_u64() >= Some(2), "{ver:#}");
     assert!(
         ["within", "beyond"].contains(&ver["held"].as_str().unwrap()),
         "{ver:#}"
