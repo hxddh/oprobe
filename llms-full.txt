@@ -1819,7 +1819,8 @@ future) is recorded as `cancelled`. Keys are recorded hashed: see [The file](#th
 - **Client stalls**: the layer notices when the process itself stood still for 100 ms or more (a
   frozen container, a paused VM, a blocked runtime): `client.stalled_ms` in the snapshot, a
   warning in the profile, and the stall on the timeline. Latencies measured across one are the
-  client's, not the service's.
+  client's, not the service's. The layer's own HTTP client is what watches: not `memory`, `fs`, an
+  operator that keeps its own transport, or `keep_alive(false)`.
 - **`Exporter`**: called for every request as it completes, on the request path (keep it cheap).
 
 ```rust
