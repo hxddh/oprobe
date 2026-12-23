@@ -545,7 +545,7 @@
         },
         {
           "const": "unclear",
-          "description": "This run cannot tell (13.0): the client itself stood still in it or in its baseline, or\nit fell short of the interval by no more than one run varies.",
+          "description": "This run cannot tell (13.0): the client itself stood still in it, or it fell short of\nthe interval by no more than one run varies.",
           "type": "string"
         }
       ]
@@ -1619,8 +1619,17 @@
       "description": "`run`: this run used the operator a stored prove proved (improved or a trade-off), on the\nsame workload, so it is checked against the proof (10.0 P2.3: the loop has an end).",
       "properties": {
         "baseline_run_id": {
-          "description": "The prove's baseline run, which `observed_ratio` is relative to.",
+          "description": "The prove's baseline run, which `observed_ratio` is relative to (but see\n`baseline_trials_count`).",
           "type": "string"
+        },
+        "baseline_trials_count": {
+          "description": "The client itself stood still in the baseline run: `observed_ratio` is relative to the\ngeometric mean of this many baseline trials of the prove instead.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "expected": {
           "$ref": "#/$defs/Interval",

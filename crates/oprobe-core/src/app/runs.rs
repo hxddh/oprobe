@@ -921,7 +921,7 @@ pub(crate) fn expectations(app: &App, reports: &[&crate::model::Report]) -> Vec<
         };
         let pct = |v: f64| format!("{:+.1} %", v * 100.0);
         out.push(format!(
-            "{}: prove {} expected {} {} [{}, {}]; this run observed {} ({held})",
+            "{}: prove {} expected {} {} [{}, {}]; this run observed {}{} ({held})",
             b.run.id,
             p.prove_id,
             p.objective.label(),
@@ -929,6 +929,7 @@ pub(crate) fn expectations(app: &App, reports: &[&crate::model::Report]) -> Vec<
             pct(d.low),
             pct(d.high),
             pct(j.observed),
+            against_trials(j.trials),
         ));
     }
     out
@@ -945,8 +946,8 @@ pub enum Held {
     /// Short of the interval, by more than one run varies: another load, or the gain did not
     /// hold here.
     Short,
-    /// This run cannot tell (13.0): the client itself stood still in it or in its baseline, or
-    /// it fell short of the interval by no more than one run varies.
+    /// This run cannot tell (13.0): the client itself stood still in it, or it fell short of
+    /// the interval by no more than one run varies.
     Unclear,
 }
 
@@ -962,8 +963,13 @@ impl Held {
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct Verification {
     pub prove_id: String,
-    /// The prove's baseline run, which `observed_ratio` is relative to.
+    /// The prove's baseline run, which `observed_ratio` is relative to (but see
+    /// `baseline_trials_count`).
     pub baseline_run_id: String,
+    /// The client itself stood still in the baseline run: `observed_ratio` is relative to the
+    /// geometric mean of this many baseline trials of the prove instead.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub baseline_trials_count: Option<u64>,
     pub objective: super::prove::ProveObjective,
     /// The proven change of the objective (as the prove's `objective_delta`).
     pub expected: crate::analysis::stats::Interval,
@@ -988,14 +994,15 @@ impl Verification {
         let pct = |v: f64| format!("{:+.1} %", v * 100.0);
         let d = &self.expected;
         let proof = format!(
-            "prove {} expected {} {} [{}, {}] against run {}, and this run observed {}",
+            "prove {} expected {} {} [{}, {}] against run {}, and this run observed {}{}",
             self.prove_id,
             self.objective.label(),
             pct(d.estimate),
             pct(d.low),
             pct(d.high),
             self.baseline_run_id,
-            pct(self.observed_ratio)
+            pct(self.observed_ratio),
+            against_trials(self.baseline_trials_count)
         );
         match self.held {
             Held::Within => format!("verified: matches the proof ({proof})"),
@@ -1012,6 +1019,15 @@ impl Verification {
             ),
         }
     }
+}
+
+/// What an observed change is relative to when it is not the baseline run.
+fn against_trials(count: Option<u64>) -> String {
+    count.map_or_else(String::new, |n| {
+        format!(
+            " against the prove's {n} baseline trials (the client itself stood still in that run)"
+        )
+    })
 }
 
 /// Run `run` measured the workload of `base`, but for the warm-up a layer of its operator
@@ -1039,6 +1055,8 @@ struct Judged {
     held: Held,
     short_by: Option<f64>,
     unclear: Option<String>,
+    /// Against this many baseline trials of the prove, not its baseline run.
+    trials: Option<u64>,
 }
 
 /// Where run `b` of the operator prove `p` proved landed against the proof, from its baseline
@@ -1049,6 +1067,9 @@ struct Judged {
 /// say one more pair can be (Student's prediction interval at 95 %), and `Unclear` between.
 /// (12.0 called every run short of the interval short: an operator whose gain held was "not
 /// holding" when its machine hiccupped.)
+///
+/// A baseline run whose client stood still is no baseline, and no later run would change that:
+/// the prove measured the same operator again and again, so its baseline trials stand in.
 fn judge_against(
     p: &super::prove::ProveOutput,
     a: &crate::model::Report,
@@ -1066,21 +1087,28 @@ fn judge_against(
     if base <= 0.0 || now <= 0.0 {
         return None;
     }
+    let pairs = super::prove::ab_pairs(p.objective, &p.trials);
+    let (base, trials) = if a.self_stats.stalled(a.run.window_s) && !pairs.is_empty() {
+        let logs: f64 = pairs.iter().map(|x| x.baseline.ln()).sum();
+        let n = pairs.len();
+        ((logs / n as f64).exp(), Some(n as u64))
+    } else {
+        (base, None)
+    };
     let observed = now / base - 1.0;
     let judged = |held, short_by, unclear| Judged {
         observed,
         held,
         short_by,
         unclear,
+        trials,
     };
-    for (who, r) in [("this run", b), ("the baseline run", a)] {
-        if r.self_stats.stalled(r.run.window_s) {
-            let why = format!(
-                "the client itself stood still for {:.1} s of {who}",
-                r.self_stats.client_stalled_ms / 1000.0
-            );
-            return Some(judged(Held::Unclear, None, Some(why)));
-        }
+    if b.self_stats.stalled(b.run.window_s) {
+        let why = format!(
+            "the client itself stood still for {:.1} s of this run",
+            b.self_stats.client_stalled_ms / 1000.0
+        );
+        return Some(judged(Held::Unclear, None, Some(why)));
     }
     let d = &p.objective_delta;
     let (lo, hi) = (d.low.min(d.high), d.low.max(d.high));
@@ -1156,6 +1184,7 @@ pub(crate) fn verification(app: &App, b: &crate::model::Report) -> Option<Verifi
         return Some(Verification {
             prove_id: p.prove_id.clone(),
             baseline_run_id: p.run_id.clone(),
+            baseline_trials_count: j.trials,
             objective: p.objective,
             expected: p.objective_delta,
             observed_ratio: j.observed,

@@ -471,7 +471,9 @@ fn frozen(
 
 /// 13.0: a client that stood still is not a change that failed. The verifying run is frozen for
 /// 1.5 s of its 4 s: it cannot tell, says so, and the case stays where it was (12.0: "short of
-/// the proof", and the case was "not holding"). A frozen trial of a prove is measured again.
+/// the proof", and the case was "not holding"). A frozen trial of a prove is measured again. And
+/// a frozen baseline run does not leave every later run unable to tell: the prove's own baseline
+/// trials replace it.
 #[cfg(unix)]
 #[test]
 fn a_frozen_client_is_not_a_change_that_failed() {
@@ -486,7 +488,8 @@ fn a_frozen_client_is_not_a_change_that_failed() {
         "-o",
         "json",
     ];
-    let o = oprobe(dir.path(), &base);
+    let ms = Duration::from_millis;
+    let o = frozen(dir.path(), &base, "dataset ready", ms(1_000), ms(600), 1);
     let id = json(&o)["runs"][0]["run_id"].as_str().unwrap().to_owned();
     let cap = "layers.concurrent_limit.http=8";
     let prove = [
@@ -502,7 +505,6 @@ fn a_frozen_client_is_not_a_change_that_failed() {
         "json",
     ];
     // Frozen while its trials run: the ones it hit do not count.
-    let ms = Duration::from_millis;
     let o = frozen(dir.path(), &prove, "ETA", ms(900), ms(400), 5);
     let p = json(&o);
     assert_eq!(p["verdict"], "improved", "{}{p:#}", stderr(&o));
@@ -527,6 +529,20 @@ fn a_frozen_client_is_not_a_change_that_failed() {
     );
     let shown = json(&oprobe(dir.path(), &["show", &id, "-o", "json"]));
     assert_eq!(shown["case"]["state"], "proved", "{:#}", shown["case"]);
+    // Run again, as it says: the frozen baseline is not in the way.
+    let mut ver = serde_json::Value::Null;
+    for _ in 0..3 {
+        ver = json(&oprobe(dir.path(), &run))["runs"][0]["verified"].take();
+        if ver["held"] != "unclear" {
+            break;
+        }
+        eprintln!("cannot tell: {ver:#}");
+    }
+    assert!(ver["baseline_trials_count"].as_u64() >= Some(2), "{ver:#}");
+    assert!(
+        ["within", "beyond"].contains(&ver["held"].as_str().unwrap()),
+        "{ver:#}"
+    );
 }
 
 /// A service that is not the one recorded: the replay says so, and `prove` refuses it.

@@ -976,10 +976,11 @@ proof" (inside the proven interval) or "better than the proof", and no further p
 suggested: a finding whose remedy the proven change makes says `applied in this run (…): what is
 left is the service's`, with no `next`. "Short of the proof by N points" means more than one run
 varies by (the spread of the prove's own pairs). Less than that, or a run whose client itself
-stood still, is "not verified yet: … run it again", which changes nothing about the case. The
+stood still, is "not verified yet: … run it again", which changes nothing about the case. When it
+was the baseline run whose client stood still, the prove's own baseline trials are the baseline. The
 operator's warm-up is not part of the comparison when one of its layers forces a longer one
 (`layers.tail_cut` warms up 2 s). `-o json`: the run's `verified`
-(`prove_id`, `baseline_run_id`, `objective`, `expected`, `observed_ratio`, `held`: `within`,
+(`prove_id`, `baseline_run_id`, `baseline_trials_count` when they replace that run, `objective`, `expected`, `observed_ratio`, `held`: `within`,
 `beyond`, `short` or `unclear`, with `short_by_ratio` and `unclear_because`); `show` of that run carries the same `verified`.
 
 **Workload** ([concepts](concepts.md#workload))
