@@ -328,6 +328,7 @@ async fn cache_layer_isolates_concurrent_hits_and_misses_and_counts_stat() {
         type Lister = oio::Lister;
         type Deleter = oio::Deleter;
         type Copier = oio::Copier;
+        #[cfg(not(feature = "opendal-0-58"))]
         type Composer = oio::Composer;
 
         fn info(&self) -> ServiceInfo {
@@ -337,6 +338,7 @@ async fn cache_layer_isolates_concurrent_hits_and_misses_and_counts_stat() {
             self.inner.capability()
         }
 
+        #[cfg(feature = "opendal-0-60")]
         fn hints(&self) -> opendal_core::Hints {
             self.inner.hints()
         }
@@ -386,9 +388,14 @@ async fn cache_layer_isolates_concurrent_hits_and_misses_and_counts_stat() {
             from: &str,
             to: &str,
             args: OpCopy,
+            #[cfg(feature = "opendal-0-58")] opts: OpCopier,
         ) -> Result<Self::Copier> {
+            #[cfg(feature = "opendal-0-58")]
+            return self.inner.copy(ctx, from, to, args, opts);
+            #[cfg(not(feature = "opendal-0-58"))]
             self.inner.copy(ctx, from, to, args)
         }
+        #[cfg(not(feature = "opendal-0-58"))]
         fn compose(
             &self,
             ctx: &OperationContext,
@@ -406,6 +413,7 @@ async fn cache_layer_isolates_concurrent_hits_and_misses_and_counts_stat() {
         ) -> Result<RpRename> {
             self.inner.rename(ctx, from, to, args).await
         }
+        #[cfg(not(feature = "opendal-0-58"))]
         async fn restore(
             &self,
             ctx: &OperationContext,
@@ -492,6 +500,55 @@ async fn cache_layer_isolates_concurrent_hits_and_misses_and_counts_stat() {
     assert!(
         reqs.iter().all(|r| r["op_id"].as_u64().unwrap() != 0),
         "{reqs:#?}"
+    );
+}
+
+/// 13.0: every operation started in `label` carries it, in its row and in the aggregates; one
+/// outside carries none, and a spawned task is labelled by itself.
+#[tokio::test]
+async fn operations_carry_the_label_of_what_the_application_was_doing() {
+    let (layer, handle) = oprobe_trace::layer(oprobe_trace::Config::default());
+    let op = Operator::new(Memory::default()).unwrap().layer(layer);
+    op.write("a", vec![1u8; 8]).await.unwrap();
+    oprobe_trace::label("query", async {
+        op.read("a").await.unwrap();
+        oprobe_trace::label("compaction".to_owned(), op.read("a"))
+            .await
+            .unwrap();
+        let op = op.clone();
+        tokio::spawn(oprobe_trace::label("x".repeat(100), async move {
+            op.stat("a").await.unwrap();
+        }))
+        .await
+        .unwrap();
+    })
+    .await;
+    for i in 0..70 {
+        oprobe_trace::label(format!("n{i}"), op.stat("a"))
+            .await
+            .unwrap();
+    }
+    let path = temp_file("labels");
+    handle.save(&path).unwrap();
+    let doc = read_json(&path);
+    let label = |i: usize| doc["rows"]["ops"][i]["label"].as_str().map(str::to_owned);
+    let mut got: Vec<_> = (0..4).map(label).collect();
+    got.sort();
+    assert_eq!(
+        got,
+        [
+            None,
+            Some("compaction".into()),
+            Some("query".into()),
+            Some("x".repeat(64))
+        ]
+    );
+    let slices = doc["snapshot"]["dimensions"]["labels"].as_array().unwrap();
+    assert_eq!(slices.len(), 65);
+    let other = slices.last().unwrap();
+    assert_eq!(
+        (other["key"].as_str(), other["ops_count"].as_u64()),
+        (Some("(other)"), Some(9))
     );
 }
 
@@ -958,4 +1015,33 @@ async fn a_recorded_workload_ends_where_an_unfinished_operation_starts() {
     let w = &read_json(&path)["workload"];
     assert_eq!(w["unfinished_count"], 0);
     assert_eq!(w["ops"].as_array().unwrap().len(), 3, "{w}");
+}
+
+/// The stall watch ticks on a timer, and a runtime without timers panics on one: an application
+/// that only needs IO (or nothing) of Tokio must not see it.
+#[test]
+fn a_runtime_without_timers_runs_the_layer() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static HIT: AtomicBool = AtomicBool::new(false);
+    let before = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |p| {
+        if p.to_string().contains("timers are disabled") {
+            HIT.store(true, Ordering::SeqCst);
+        }
+        before(p);
+    }));
+    let (layer, handle) = oprobe_trace::layer(oprobe_trace::Config::default());
+    let op = Operator::new(Memory::default()).unwrap().layer(layer);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        op.write("a", "x").await.unwrap();
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+    });
+    assert!(!HIT.load(Ordering::SeqCst));
+    assert_eq!(handle.snapshot().summary.ops, 1);
 }

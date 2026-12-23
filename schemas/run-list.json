@@ -15,7 +15,7 @@
         },
         {
           "const": "not_holding",
-          "description": "The prove found no gain, or the verifying run fell short of the proof.",
+          "description": "The prove found no gain, the verifying run fell short of the proof, or production did\nnot get better with the change.",
           "type": "string"
         },
         {
@@ -30,7 +30,7 @@
         },
         {
           "const": "observed",
-          "description": "A production trace was taken with the change deployed.",
+          "description": "Production got better: a trace saved after the change was deployed against the one the\nproof replayed.",
           "type": "string"
         }
       ]
@@ -295,7 +295,7 @@
       ]
     }
   },
-  "$id": "https://raw.githubusercontent.com/hxddh/oprobe/v12.0.0/schemas/run-list.json",
+  "$id": "https://raw.githubusercontent.com/hxddh/oprobe/v13.0.0/schemas/run-list.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "The result of `oprobe show --list -o json`: the stored runs",
   "properties": {

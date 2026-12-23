@@ -7,8 +7,8 @@ timed by stage and aggregated in bounded memory. Save a `.oprobe` file and open 
 
 It is the only crate oprobe publishes, and it has a semver promise.
 
-**Requirements.** OpenDAL 0.60 (`opendal` or `opendal-core`; another minor shows up as trait
-errors about `Layer` or `Service`), the Tokio runtime, Rust 1.95 or later (OpenDAL 0.60's own
+**Requirements.** OpenDAL 0.60, 0.59 or 0.58 (`opendal` or `opendal-core`;
+[choose the feature](#your-opendal-version)), the Tokio runtime, Rust 1.95 or later (OpenDAL 0.60's own
 minimum; the oprobe workbench itself needs 1.97), and, for the `otel` feature, `opentelemetry`
 0.33. It is the version OpenDAL 0.60's `opendal-layer-otelmetrics` uses, so one meter provider
 feeds both layers. Each OpenTelemetry 0.x minor is a separate crate with its own provider types and
@@ -20,7 +20,7 @@ With `opendal-core` alone (no `opendal` facade), install an executor before buil
 
 ```toml
 [dependencies]
-oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v12.0.0" }
+oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v13.0.0" }
 ```
 
 `oprobe-trace` is not on crates.io yet: the git dependency above is the one that resolves today
@@ -54,6 +54,19 @@ so cache hits, hit bytes and lookup latency are recorded in `snapshot.cache` and
 ```rust
 let op = op.layer(cache_layer).layer(handle.cache_layer());
 ```
+
+## Your OpenDAL version
+
+oprobe-trace builds against one OpenDAL minor, 0.60 by default. For another, turn the default off:
+
+```toml
+oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v13.0.0", default-features = false, features = ["opendal-0-59"] }
+```
+
+`opendal-0-58`, `opendal-0-59` and `opendal-0-60` are exclusive: with none or two of them the build
+stops and says so. The wrong one shows up as trait errors about `Layer` or `Service`. The same
+tests run on all three. (Redirects are followed as each OpenDAL does it: 0.58 leaves them to the
+HTTP client.)
 
 ## Where the layer goes
 
@@ -159,6 +172,22 @@ future) is recorded as `cancelled`. Keys are recorded hashed: see [The file](#th
 - **`Config::record_workload(max_ops)`** (off by default): the file also records the workload
   itself, so that [`oprobe run OPERATOR --replay FILE`](#recording-the-workload) can issue it
   again.
+- <a id="labels"></a>**`oprobe_trace::label(name, future)`**: every operation the future starts carries the label:
+
+  ```rust
+  let rows = oprobe_trace::label("compaction", compact(&op, &files)).await?;
+  ```
+
+  `oprobe show FILE --by label` then says which part of the application the storage time went to.
+  An inner label replaces the outer one; a task spawned inside starts without one, so label its
+  future too. A label is part of the file as you wrote it (at most 64 characters): name a kind
+  of work, not a customer or a key. A profile tells 64 labels apart and counts the rest as
+  `(other)`.
+- **Client stalls**: the layer notices when the process itself stood still for 100 ms or more (a
+  frozen container, a paused VM, a blocked runtime): `client.stalled_ms` in the snapshot, a
+  warning in the profile, and the stall on the timeline. Latencies measured across one are the
+  client's, not the service's. The layer's own HTTP client is what watches: not `memory`, `fs`, an
+  operator that keeps its own transport, or `keep_alive(false)`.
 - **`Exporter`**: called for every request as it completes, on the request path (keep it cheap).
 
 ```rust
@@ -173,8 +202,8 @@ impl oprobe_trace::Exporter for Slow {
 let cfg = oprobe_trace::Config::default().exporter(std::sync::Arc::new(Slow));
 ```
 
-- **OpenTelemetry** (feature `otel`, `opentelemetry` 0.32): `oprobe_trace::otel::config(&meter)`
-  records seven instruments (durations in seconds, sizes in bytes). The set is fixed (9.7): it
+- **OpenTelemetry** (feature `otel`, `opentelemetry` 0.33): `oprobe_trace::otel::config(&meter)`
+  records eight instruments (durations in seconds, sizes in bytes). The set is fixed (9.7): it
   covers the HTTP requests beneath OpenDAL, and the rest of monitoring is OpenDAL's own metrics
   layers'.
   - `http.client.request.duration`, the standard metric of the HTTP semantic conventions:
@@ -204,6 +233,9 @@ let cfg = oprobe_trace::Config::default().exporter(std::sync::Arc::new(Slow));
     flight yet (9.7: it was counted while it queued). Your own `Exporter` hears each request's
     start and end in `on_request_start` and `on_request_end` (exactly one end per start, however
     the request ends), with a record already redacted, as every hook's is (9.7).
+  - `oprobe.client.stall.duration` (seconds, 13.0): each time the process itself stood still for
+    100 ms or more, without attributes. Your own `Exporter` hears it in `on_client_stall`. Set it
+    beside a latency spike before you look at the service.
 
   Backend calls of `memory` and `fs` are not HTTP requests and are in neither. Operation
   durations and cache metrics are not repeated: use OpenDAL's own metrics layers for them.

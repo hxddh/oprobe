@@ -47,7 +47,7 @@ oprobe                           # 应用：运行记录、Profile、Operator、
         one had started its body
       next: oprobe prove 20261130-102347-bb72 tail_stragglers
   1001.7 ops/s · 56.4 MiB/s · p50 9.71ms · p99 261ms · errors 0.00%
-  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v12.0.0/docs/concepts.md#glossary
+  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v13.0.0/docs/concepts.md#glossary
 ```
 
 `prove last` 交替运行当前 operator（A）与补救后的 operator（B）的试验，最后给出 diff（这次用时 31 秒）：
@@ -127,7 +127,7 @@ version = "auto"                # auto | h1 | h2
 
 ```toml
 [dependencies]
-oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v12.0.0" }   # 尚未发布到 crates.io
+oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v13.0.0" }   # 尚未发布到 crates.io
 ```
 
 ```rust
@@ -136,7 +136,7 @@ let op = op.layer(layer);
 handle.save("prod.oprobe")?;          // 之后：oprobe show prod.oprobe
 ```
 
-打开 `Config::record_workload(MAX_OPS)` 后，文件还会记录应用发出了哪些操作，整个流程就能跑在你自己的负载上：`oprobe run s3://test-bucket/x --replay prod.oprobe` 用生成的对象把这些操作重放一遍，并说明表现是否与生产一致；`oprobe prove last` 再在这份负载上证明补救措施。
+打开 `Config::record_workload(MAX_OPS)` 后，文件还会记录应用发出了哪些操作，整个流程就能跑在你自己的负载上：`oprobe run s3://test-bucket/x --replay prod.oprobe` 用生成的对象把这些操作重放一遍，并说明表现是否与生产一致；`oprobe prove last` 再在这份负载上证明补救措施。上线之后再录一份，`oprobe show prod.oprobe after.oprobe` 会告诉你生产是变好、没变、变差，还是两份录制不可比。
 
 `oprobe-trace` 是一个 OpenDAL layer 加上一个带观测的 `HttpFetch`（就是 OpenDAL 自己的 reqwest 客户端）。内存有上界，开销有基准测试（预算 ≤ 每个操作 2 µs），`Exporter` 钩子能看到每个请求（`otel` 特性提供 OpenTelemetry 指标）。[嵌入 →](docs/embedding.md)
 
@@ -165,7 +165,7 @@ oprobe prove last --with layers.retry.max_times=5 --max-duration 5m -o json > pr
 | macOS / Linux | `curl -fsSL https://github.com/hxddh/oprobe/releases/latest/download/install.sh \| sh`（`-s -- --cli` 只装命令行，不含应用） |
 | Windows | `irm https://github.com/hxddh/oprobe/releases/latest/download/install.ps1 \| iex` 或 `.msi` |
 | Debian / Ubuntu、Fedora / RHEL | 发布页上的 `.deb` / `.rpm` |
-| Rust（从源码） | `cargo install --locked --git https://github.com/hxddh/oprobe --tag v12.0.0 oprobe`（`--no-default-features --features cli` 只装命令行；Linux 上 `--features gui` 启用原生窗口） |
+| Rust（从源码） | `cargo install --locked --git https://github.com/hxddh/oprobe --tag v13.0.0 oprobe`（`--no-default-features --features cli` 只装命令行；Linux 上 `--features gui` 启用原生窗口） |
 
 macOS 和 Windows 安装包**没有代码签名**：首次打开需要确认一次（[方法](docs/install.md#first-open-of-unsigned-packages)）。每个文件在 `SHA256SUMS` 中都有 SHA-256，并带有 SLSA 构建来源证明；安装脚本会校验 SHA-256，并在 GitHub CLI 已登录时校验来源证明（[校验方法](docs/install.md#verifying-a-download)）。
 

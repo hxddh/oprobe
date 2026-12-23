@@ -380,7 +380,8 @@ fn estimate_ceiling(all: &[ReqRow], ops: &[OpRow], window: Window, inputs: &FitI
         );
         return cap;
     }
-    let (ceiling, errors) = match find_ceiling(&levels) {
+    let waves = throttle_waves(&reqs, &iv);
+    let (ceiling, errors) = match find_ceiling(&levels, waves) {
         Some(c) => c,
         None => {
             cap.confidence = Confidence::Low;
@@ -437,23 +438,49 @@ const PLAUSIBLE_SPLIT_LL: f64 = 2.0;
 /// ceiling kernel's ([`super::limits::inflight_ceiling`]): `(lowest, highest)` of the levels
 /// whose split is within [`PLAUSIBLE_SPLIT_LL`] of the likeliest (`best`) by the same
 /// likelihood.
-fn plausible_splits(lv: &[(u64, u64, u64)], best: u64) -> (u64, u64) {
+///
+/// `waves` is how many times the service throttled ([`throttle_waves`]). The throttles of one
+/// wave are one event, seen in an order that need not be the server's: they do not count as
+/// many (issue #68: two macOS runs whose throttles all came from a wave or two of 48 requests,
+/// spread over a client that was held up, bracketed a limit of 24 at 13–21 and 15–19).
+fn plausible_splits(lv: &[(u64, u64, u64)], best: u64, waves: u64) -> (u64, u64) {
     let lls: Vec<(u64, f64)> = super::limits::level_splits(lv)
         .map(|(l, s)| (l, s.ll()))
         .collect();
+    let throttled: u64 = lv.iter().map(|x| x.2).sum();
+    let per_wave = (throttled as f64 / waves.max(1) as f64).max(1.0);
     let Some(top) = lls.iter().find(|(l, _)| *l == best).map(|x| x.1) else {
         return (best, best);
     };
     let plausible = lls
         .iter()
-        .filter(|(_, ll)| *ll >= top - PLAUSIBLE_SPLIT_LL)
+        .filter(|(_, ll)| *ll >= top - PLAUSIBLE_SPLIT_LL * per_wave)
         .map(|(l, _)| *l);
     let low = plausible.clone().min().unwrap_or(best);
     let high = plausible.max().unwrap_or(best);
     (low, high)
 }
 
-fn find_ceiling(levels: &BTreeMap<u64, (u64, u64)>) -> Option<(Ceiling, u64)> {
+/// How many times the service throttled: the throttled requests in flight together with the
+/// first of them are one wave (never a chain of them: steady throttling is many).
+fn throttle_waves(reqs: &[&ReqRow], iv: &[(i64, i64)]) -> u64 {
+    let mut t: Vec<(i64, i64)> = reqs
+        .iter()
+        .zip(iv)
+        .filter(|(q, _)| q.is_throttle())
+        .map(|(_, x)| *x)
+        .collect();
+    t.sort_unstable();
+    let (mut n, mut end) = (0, i64::MIN);
+    for (s, e) in t {
+        if s > end {
+            (n, end) = (n + 1, e);
+        }
+    }
+    n
+}
+
+fn find_ceiling(levels: &BTreeMap<u64, (u64, u64)>, waves: u64) -> Option<(Ceiling, u64)> {
     let lv: Vec<(u64, u64, u64)> = levels.iter().map(|(l, (n, t))| (*l, n - t, *t)).collect();
     let total_clean: u64 = lv.iter().map(|x| x.1).sum();
     let total_thr: u64 = lv.iter().map(|x| x.2).sum();
@@ -494,7 +521,7 @@ fn find_ceiling(levels: &BTreeMap<u64, (u64, u64)>) -> Option<(Ceiling, u64)> {
     // One kernel with the in-flight hypothesis (11.0 D5): its split `k` and its ceiling, `k`
     // moved past the clean levels just above it.
     let (k, ceiling, _) = super::limits::inflight_ceiling(&lv)?;
-    let (k_low, k_high) = plausible_splits(&lv, k);
+    let (k_low, k_high) = plausible_splits(&lv, k, waves);
     // The client's in-flight count is a level or so off the server's now and then (coarse
     // scheduling on Windows and macOS, a loaded machine), both ways: a few throttles land below
     // the limit, a few clean arrivals above it. Near the limit, levels have few arrivals, so
@@ -968,6 +995,123 @@ mod tests {
         assert!(c.confidence >= Confidence::Medium, "{c:#?}");
     }
 
+    /// Issue #68: the level tables two macOS CI runs printed (`(level, throttled, arrivals)`),
+    /// on a lab limited at 24. Above the levels the workload reaches by itself, each holds an
+    /// arrival or a few: the evidence is a wave or two of 48 requests, whose throttles the
+    /// client saw at any level from 10 on. Counted as independent, they read as a ceiling at
+    /// 13–21 and at 15–19.
+    #[test]
+    fn a_wave_of_throttles_is_one_event() {
+        let first: &[(u64, u64)] = &[
+            (0, 68),
+            (0, 118),
+            (0, 102),
+            (0, 140),
+            (0, 151),
+            (0, 96),
+            (0, 112),
+            (0, 127),
+            (0, 111),
+            (1, 123),
+            (2, 134),
+            (1, 74),
+            (1, 69),
+            (1, 77),
+            (1, 12),
+            (1, 6),
+            (1, 5),
+            (1, 4),
+            (1, 3),
+            (2, 3),
+            (1, 2),
+            (1, 2),
+            (1, 2),
+            (1, 2),
+            (2, 2),
+            (2, 3),
+            (1, 3),
+            (1, 2),
+            (1, 2),
+            (1, 2),
+            (1, 2),
+            (1, 2),
+            (0, 1),
+            (0, 1),
+            (0, 1),
+            (0, 1),
+            (0, 1),
+            (0, 1),
+            (0, 1),
+            (0, 1),
+            (0, 1),
+            (0, 1),
+            (0, 1),
+            (1, 2),
+            (1, 1),
+            (1, 1),
+            (1, 1),
+            (1, 1),
+        ];
+        let second: &[(u64, u64)] = &[
+            (0, 160),
+            (0, 189),
+            (0, 87),
+            (0, 90),
+            (0, 68),
+            (0, 63),
+            (0, 71),
+            (1, 73),
+            (0, 19),
+            (0, 23),
+            (0, 17),
+            (0, 18),
+            (0, 20),
+            (0, 14),
+            (0, 16),
+            (0, 18),
+            (2, 9),
+            (4, 7),
+            (2, 7),
+            (3, 12),
+            (2, 10),
+            (1, 11),
+            (0, 9),
+            (1, 9),
+            (2, 6),
+            (4, 8),
+            (1, 5),
+            (2, 5),
+            (2, 5),
+            (2, 4),
+            (2, 4),
+            (3, 5),
+            (3, 4),
+            (1, 2),
+            (2, 2),
+            (2, 2),
+            (1, 1),
+            (1, 1),
+            (1, 1),
+            (1, 1),
+            (1, 1),
+            (1, 1),
+            (1, 1),
+            (1, 1),
+            (1, 1),
+            (1, 1),
+            (1, 1),
+            (1, 1),
+        ];
+        for (table, waves) in [(first, 2), (second, 3)] {
+            let levels: BTreeMap<u64, (u64, u64)> =
+                (1..).zip(table).map(|(l, (t, n))| (l, (*n, *t))).collect();
+            let (independent, _) = find_ceiling(&levels, u64::MAX).unwrap();
+            assert!(independent.hi <= 24.0, "as CI read it: {independent:?}");
+            let (c, _) = find_ceiling(&levels, waves).unwrap();
+            assert!(c.lo <= 24.0 && 24.0 < c.hi, "{c:?}");
+        }
+    }
+
     #[test]
     fn parquet_shape_peaks_at_its_parallel_reads() {
         // HEAD, footer, then 4 parallel column reads: 6 requests per op, peak 4.
@@ -1018,7 +1162,7 @@ mod tests {
             levels.insert(l, (20 + 3, 3));
         }
         levels.insert(29, (2, 2));
-        let (c, _) = find_ceiling(&levels).expect("a ceiling");
+        let (c, _) = find_ceiling(&levels, u64::MAX).expect("a ceiling");
         assert!(c.lo <= 24.0 && 24.0 < c.hi, "{c:?}");
     }
 
@@ -1050,7 +1194,7 @@ mod tests {
             let thr = if l == 27 { 2 } else { n };
             levels.insert(l, (n, thr));
         }
-        let (c, _) = find_ceiling(&levels).expect("a ceiling");
+        let (c, _) = find_ceiling(&levels, u64::MAX).expect("a ceiling");
         assert!(c.lo <= 24.0 && 24.0 < c.hi, "{c:?}");
     }
 
@@ -1075,7 +1219,7 @@ mod tests {
             with_low.insert(l, (200, 0));
         }
         for levels in [exactly, with_low] {
-            let (c, _) = find_ceiling(&levels).expect("a ceiling");
+            let (c, _) = find_ceiling(&levels, u64::MAX).expect("a ceiling");
             assert!(c.lo <= 24.0 && 24.0 < c.hi, "{c:?}");
         }
     }
@@ -1112,7 +1256,7 @@ mod tests {
         ] {
             levels.insert(l, (n, t));
         }
-        let (c, _) = find_ceiling(&levels).expect("a ceiling");
+        let (c, _) = find_ceiling(&levels, u64::MAX).expect("a ceiling");
         assert!(c.lo <= 24.0 && 24.0 < c.hi, "{c:?}");
         // 24 × 0.85 / 4 parquet requests per op → 4 or 5 workers, not 3.
         assert!(c.lo >= 22.0, "{c:?}");
@@ -1135,7 +1279,7 @@ mod tests {
         ] {
             levels.insert(l, (n, t));
         }
-        let (c, _) = find_ceiling(&levels).expect("a ceiling");
+        let (c, _) = find_ceiling(&levels, u64::MAX).expect("a ceiling");
         assert!(c.lo <= 24.0 && 24.0 < c.hi, "{c:?}");
         assert!(c.lo >= 19.0, "{c:?}");
     }
@@ -1175,7 +1319,7 @@ mod tests {
         ];
         let levels: BTreeMap<u64, (u64, u64)> =
             win.iter().map(|(l, n, t)| (*l, (*n, *t))).collect();
-        let (c, _) = find_ceiling(&levels).expect("a ceiling");
+        let (c, _) = find_ceiling(&levels, u64::MAX).expect("a ceiling");
         assert!(c.lo <= 24.0 && 24.0 < c.hi, "{c:?}");
     }
 
@@ -1230,7 +1374,7 @@ mod tests {
         for sample in [ubu, mac] {
             let levels: BTreeMap<u64, (u64, u64)> =
                 sample.iter().map(|(l, n, t)| (*l, (*n, *t))).collect();
-            let (c, _) = find_ceiling(&levels).expect("a ceiling");
+            let (c, _) = find_ceiling(&levels, u64::MAX).expect("a ceiling");
             assert!(c.lo <= 24.0 && 24.0 < c.hi, "{c:?}");
         }
     }
@@ -1252,7 +1396,7 @@ mod tests {
         ]);
         let levels: BTreeMap<u64, (u64, u64)> =
             sample.iter().map(|(l, n, t)| (*l, (*n, *t))).collect();
-        let (c, _) = find_ceiling(&levels).expect("a ceiling");
+        let (c, _) = find_ceiling(&levels, u64::MAX).expect("a ceiling");
         assert!(c.lo <= 28.0 && 28.0 < c.hi, "{c:?}");
         // Sparse levels pool until they hold three arrivals: 28–30 (2 of 3 throttled).
         assert_eq!(c.hi, 31.0, "{c:?}");
@@ -1261,7 +1405,7 @@ mod tests {
         sample.extend([(25, 10, 3), (26, 10, 3), (27, 1, 1)]);
         let levels: BTreeMap<u64, (u64, u64)> =
             sample.iter().map(|(l, n, t)| (*l, (*n, *t))).collect();
-        let (c, _) = find_ceiling(&levels).expect("a ceiling");
+        let (c, _) = find_ceiling(&levels, u64::MAX).expect("a ceiling");
         assert_eq!(c.hi, 28.0, "{c:?}");
     }
 

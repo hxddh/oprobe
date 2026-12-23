@@ -20,6 +20,16 @@ pub(crate) fn by_stage(run: &str) -> NextStep {
     )
 }
 
+/// What follows a verified change of a replayed production workload: deploy it, and compare the
+/// trace the run replayed with one saved after. `None` for a run that replayed none.
+pub(crate) fn deploy(report: &crate::model::Report) -> Option<NextStep> {
+    let before = &report.spec.profile.workload.replay.as_ref()?.file;
+    Some(NextStep::new(
+        "deploy it, save a new trace, then see whether production got better",
+        format!("oprobe show {} AFTER.oprobe", shell_quote(before)),
+    ))
+}
+
 /// `oprobe show --list`.
 pub(crate) fn list_runs() -> NextStep {
     NextStep::new("list stored runs", "oprobe show --list")

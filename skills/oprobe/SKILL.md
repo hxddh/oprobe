@@ -50,6 +50,8 @@ oprobe prove last --with layers.tail_cut=on --objective p99 -o json   # a change
 oprobe run lab://throttle --prove -o json              # run, then prove its remedy: `prove` beside `runs`
 oprobe show --list -o json                            # history (prove trials hidden)
 oprobe show prod.oprobe -o json                       # a profile written by oprobe-trace
+oprobe show prod.oprobe --by label -o json            # storage time per `oprobe_trace::label`
+oprobe show before.oprobe after.oprobe -o json        # did production get better: `comparison.change`
 oprobe run s3://test-bucket/x --replay prod.oprobe -o json   # the workload it recorded, on generated objects
 ```
 
@@ -112,4 +114,8 @@ To profile a service's real traffic, add the `oprobe-trace` layer to its operato
 `Config::record_workload(MAX_OPS)` also records what the application asked for: `oprobe run
 OPERATOR --replay prod.oprobe` issues it again on generated objects (give it a bucket for tests,
 not the production one), its `replay.matched` says whether it behaved as recorded, and
-`oprobe prove last` proves a remedy on it.
+`oprobe prove last` proves a remedy on it. Once the saved change is verified and deployed, save a
+new trace and run `oprobe show prod.oprobe AFTER.oprobe -o json`: `comparison.change.verdict` is
+`improved`, `unchanged`, `worse` or `not_comparable` (with `reasons`). Report it as observed, never
+as proven; on `unchanged` or `worse` advise a rollback, or a new replay and prove.
+`runs[].verified.held` = `unclear` means the run could not tell: run it again.

@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 
+use crate::analysis::change::ProductionChange;
 use crate::analysis::diagnosis::Severity;
 use crate::app::{App, RunRef};
 use crate::model::{Finding, Report, Run, VerdictLevel};
@@ -920,6 +921,33 @@ pub fn compare_differences(app: &App, ps: &[ProfileModel]) -> Vec<String> {
     let mut d = view::CompareView::of(&reports).differences;
     d.extend(app.expectations(&reports));
     d
+}
+
+/// Whether production got better between two traces (`App::production_change`, as `oprobe show
+/// BEFORE AFTER` says and records it); `None` for anything else, and while rows are being read.
+pub fn compare_change(app: &App, ps: &[ProfileModel]) -> Option<ProductionChange> {
+    use std::sync::Weak;
+    type Last = Option<([Weak<Run>; 2], Option<ProductionChange>)>;
+    thread_local! {
+        // Of the pair on screen: it resamples every row, and the page is drawn many times.
+        static LAST: std::cell::RefCell<Last> = const { std::cell::RefCell::new(None) };
+    }
+    let [a, b] = ps else { return None };
+    if a.rows_pending || b.rows_pending {
+        return None;
+    }
+    let pair = [&a.rows.0, &b.rows.0];
+    let is = |w: &Weak<Run>, r: &Arc<Run>| w.upgrade().is_some_and(|w| Arc::ptr_eq(&w, r));
+    let known = LAST.with_borrow(|l| {
+        l.as_ref()
+            .filter(|(w, _)| is(&w[0], pair[0]) && is(&w[1], pair[1]))
+            .map(|(_, c)| c.clone())
+    });
+    known.unwrap_or_else(|| {
+        let c = app.production_change(&[&**pair[0], &**pair[1]]);
+        LAST.set(Some((pair.map(Arc::downgrade), c.clone())));
+        c
+    })
 }
 
 /// The runs as the sidebar lists them: grouped under their operator, the group of the newest

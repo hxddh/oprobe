@@ -328,7 +328,11 @@ impl ByTable {
         let reqs: Vec<&crate::model::ReqRow> =
             run.reqs.iter().filter(|q| inside(q.t_us())).collect();
         let weights = run.op_weights();
-        let mut groups = slice::group_weighted(&reqs, by, &weights);
+        let mut groups = if by == slice::By::Label {
+            slice::group_by_label(&reqs, &run.ops, &weights)
+        } else {
+            slice::group_weighted(&reqs, by, &weights)
+        };
         if by == slice::By::Stage {
             let ops: Vec<&crate::model::OpRow> =
                 run.ops.iter().filter(|o| inside(o.t_us())).collect();
@@ -479,11 +483,7 @@ impl CommandOutput for Profile {
             v.insert(0, step.clone());
         }
         // A verified run ends the loop, as `run` said (11.1 U2).
-        if self
-            .verified
-            .as_ref()
-            .is_some_and(|x| x.held != Held::Short)
-        {
+        if self.verified.as_ref().is_some_and(|x| x.held.confirmed()) {
             v.retain(|n| !n.cli.starts_with("oprobe prove"));
         }
         v
@@ -525,10 +525,10 @@ impl CommandOutput for Profile {
             let line = v.line();
             o += &format!(
                 "{}\n",
-                if v.held == Held::Short {
-                    crate::report::style::yellow(&line)
-                } else {
+                if v.held.confirmed() {
                     crate::report::style::green(&line)
+                } else {
+                    crate::report::style::yellow(&line)
                 }
             );
         }
@@ -562,6 +562,14 @@ impl Profile {
             .with_hint(no_rows_hint(&self.run.report, "--by"))
             .into());
         };
+        if b == crate::analysis::slice::By::Label && run.ops.iter().all(|o| o.label().is_none()) {
+            return Err(OprobeError::new(
+                ErrorCode::UsageInvalidArgument,
+                "no operation in this file carries a label",
+            )
+            .with_hint("wrap the application's work in `oprobe_trace::label(\"NAME\", FUTURE)` and save the next trace")
+            .into());
+        }
         let range = self.range.as_ref().map(|v| (v.since_s, v.until_s));
         self.by = Some(ByTable::of(run, b, range));
         Ok(self)
@@ -778,6 +786,18 @@ impl CommandOutput for Comparison {
         for d in &cmp.differences {
             o += &format!("  {}\n", dim(d));
         }
+        if let Some(c) = &cmp.change {
+            use crate::analysis::change::ChangeVerdict;
+            let line = c.line();
+            o += &format!(
+                "  {}\n",
+                match c.verdict {
+                    ChangeVerdict::Improved => crate::report::style::green(&line),
+                    ChangeVerdict::Unchanged => line,
+                    _ => crate::report::style::yellow(&line),
+                }
+            );
+        }
         for r in &self.set.runs {
             if let Some(f) = r.report.findings.first() {
                 let next = f.remedy.next.clone().unwrap_or_default();
@@ -810,10 +830,38 @@ pub(crate) fn compare(app: &App, refs: &[RunRef], detail: bool) -> Result<Compar
     let mut set = super::run::RunSet::new(runs);
     let reports: Vec<&crate::model::Report> = set.runs.iter().map(|r| &r.report).collect();
     let lines = expectations(app, &reports);
+    let full: Vec<&Run> = set.runs.iter().filter_map(|r| r.full.as_deref()).collect();
+    let change = production_change(app, &full);
     if let Some(cmp) = set.comparison.as_mut() {
         cmp.differences.extend(lines);
+        cmp.change = change;
     }
     Ok(Comparison { set, detail })
+}
+
+/// Whether production got better between two traces ([`crate::analysis::change`]; `None` for
+/// anything but two traces), recorded on the case whose proof stands on the earlier one: the
+/// run that replayed it. A comparison that cannot tell records nothing.
+pub(crate) fn production_change(
+    app: &App,
+    runs: &[&Run],
+) -> Option<crate::analysis::change::ProductionChange> {
+    let [a, b] = runs else { return None };
+    if !a.report.is_trace() || !b.report.is_trace() {
+        return None;
+    }
+    let mut change = crate::analysis::change::between(a, b);
+    let (before, after) = if a.report.show_ref() == change.before {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    if let Err(e) = super::case::observed(app, &before.report, &after.report, &change) {
+        change
+            .reasons
+            .push(format!("not recorded on its case: {e:#}"));
+    }
+    Some(change)
 }
 
 /// The proof behind a compared run (9.10, the loop's last step): for each run after the first
@@ -858,39 +906,30 @@ pub(crate) fn expectations(app: &App, reports: &[&crate::model::Report]) -> Vec<
         let Some(a) = reports.iter().find(|r| r.run.id == p.run_id) else {
             continue;
         };
-        let (na, nb) = (
-            crate::report::view::NumbersView::of(a),
-            crate::report::view::NumbersView::of(b),
-        );
-        let (base, now) = match p.objective {
-            super::prove::ProveObjective::Goodput => (na.goodput_ops_per_s, nb.goodput_ops_per_s),
-            super::prove::ProveObjective::P99 => (na.p99_ms, nb.p99_ms),
-        };
-        if base <= 0.0 || now <= 0.0 {
+        let Some(j) = judge_against(p, a, b) else {
             continue;
-        }
-        let observed = now / base - 1.0;
+        };
         let d = &p.objective_delta;
-        // The proven direction: goodput up, p99 down (the estimate's sign).
-        let (lo, hi) = (d.low.min(d.high), d.low.max(d.high));
-        let up = d.estimate >= 0.0;
-        let held = if (lo..=hi).contains(&observed) {
-            "within the proven interval"
-        } else if (up && observed > hi) || (!up && observed < lo) {
-            "beyond the proven interval"
-        } else {
-            "short of the proven interval: another load, or the gain did not hold here"
+        let held = match j.held {
+            Held::Within => "within the proven interval".to_owned(),
+            Held::Beyond => "beyond the proven interval".to_owned(),
+            Held::Short => {
+                "short of the proven interval: another load, or the gain did not hold here"
+                    .to_owned()
+            }
+            Held::Unclear => j.unclear.unwrap_or_default(),
         };
         let pct = |v: f64| format!("{:+.1} %", v * 100.0);
         out.push(format!(
-            "{}: prove {} expected {} {} [{}, {}]; this run observed {} ({held})",
+            "{}: prove {} expected {} {} [{}, {}]; this run observed {}{} ({held})",
             b.run.id,
             p.prove_id,
             p.objective.label(),
             pct(d.estimate),
             pct(d.low),
             pct(d.high),
-            pct(observed),
+            pct(j.observed),
+            against_trials(j.trials),
         ));
     }
     out
@@ -904,8 +943,19 @@ pub enum Held {
     Within,
     /// Better than the whole interval.
     Beyond,
-    /// Short of the interval: another load, or the gain did not hold here.
+    /// Short of the interval, by more than one run varies: another load, or the gain did not
+    /// hold here.
     Short,
+    /// This run cannot tell (13.0): the client itself stood still in it, or it fell short of
+    /// the interval by no more than one run varies.
+    Unclear,
+}
+
+impl Held {
+    /// The run confirms the proof.
+    pub fn confirmed(self) -> bool {
+        matches!(self, Self::Within | Self::Beyond)
+    }
 }
 
 /// `run`: this run used the operator a stored prove proved (improved or a trade-off), on the
@@ -913,8 +963,13 @@ pub enum Held {
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct Verification {
     pub prove_id: String,
-    /// The prove's baseline run, which `observed_ratio` is relative to.
+    /// The prove's baseline run, which `observed_ratio` is relative to (but see
+    /// `baseline_trials_count`).
     pub baseline_run_id: String,
+    /// The client itself stood still in the baseline run: `observed_ratio` is relative to the
+    /// geometric mean of this many baseline trials of the prove instead.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub baseline_trials_count: Option<u64>,
     pub objective: super::prove::ProveObjective,
     /// The proven change of the objective (as the prove's `objective_delta`).
     pub expected: crate::analysis::stats::Interval,
@@ -924,6 +979,9 @@ pub struct Verification {
     /// Short of the interval: how far from its nearer edge (a ratio, as `observed_ratio`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub short_by_ratio: Option<f64>,
+    /// `held` is `unclear`: why.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unclear_because: Option<String>,
     /// The proven change (`PATH=VALUE`), which this run's operator carries (not serialized).
     #[serde(skip)]
     #[schemars(skip)]
@@ -936,14 +994,15 @@ impl Verification {
         let pct = |v: f64| format!("{:+.1} %", v * 100.0);
         let d = &self.expected;
         let proof = format!(
-            "prove {} expected {} {} [{}, {}] against run {}, and this run observed {}",
+            "prove {} expected {} {} [{}, {}] against run {}, and this run observed {}{}",
             self.prove_id,
             self.objective.label(),
             pct(d.estimate),
             pct(d.low),
             pct(d.high),
             self.baseline_run_id,
-            pct(self.observed_ratio)
+            pct(self.observed_ratio),
+            against_trials(self.baseline_trials_count)
         );
         match self.held {
             Held::Within => format!("verified: matches the proof ({proof})"),
@@ -952,8 +1011,23 @@ impl Verification {
                 "short of the proof by {:.1} points ({proof}): another load, or the gain did not hold here",
                 self.short_by_ratio.unwrap_or(0.0) * 100.0
             ),
+            Held::Unclear => format!(
+                "not verified yet: {} ({proof}): run it again",
+                self.unclear_because
+                    .as_deref()
+                    .unwrap_or("this run cannot tell")
+            ),
         }
     }
+}
+
+/// What an observed change is relative to when it is not the baseline run.
+fn against_trials(count: Option<u64>) -> String {
+    count.map_or_else(String::new, |n| {
+        format!(
+            " against the prove's {n} baseline trials (the client itself stood still in that run)"
+        )
+    })
 }
 
 /// Run `run` measured the workload of `base`, but for the warm-up a layer of its operator
@@ -975,10 +1049,110 @@ fn same_workload(base: &crate::config::Profile, run: &crate::config::Profile) ->
     }
 }
 
+/// A run against the proof of its operator ([`judge_against`]).
+struct Judged {
+    observed: f64,
+    held: Held,
+    short_by: Option<f64>,
+    unclear: Option<String>,
+    /// Against this many baseline trials of the prove, not its baseline run.
+    trials: Option<u64>,
+}
+
+/// Where run `b` of the operator prove `p` proved landed against the proof, from its baseline
+/// run `a`: `None` when either has no objective to compare.
+///
+/// The proven interval is that of the mean of many pairs; one run against one run varies as one
+/// pair does. So a run short of the interval is `Short` only past what the proof's own pairs
+/// say one more pair can be (Student's prediction interval at 95 %), and `Unclear` between.
+/// (12.0 called every run short of the interval short: an operator whose gain held was "not
+/// holding" when its machine hiccupped.)
+///
+/// A baseline run whose client stood still is no baseline, and no later run would change that:
+/// the prove measured the same operator again and again, so its baseline trials stand in.
+fn judge_against(
+    p: &super::prove::ProveOutput,
+    a: &crate::model::Report,
+    b: &crate::model::Report,
+) -> Option<Judged> {
+    use super::prove::ProveObjective;
+    let (na, nb) = (
+        crate::report::view::NumbersView::of(a),
+        crate::report::view::NumbersView::of(b),
+    );
+    let (base, now) = match p.objective {
+        ProveObjective::Goodput => (na.goodput_ops_per_s, nb.goodput_ops_per_s),
+        ProveObjective::P99 => (na.p99_ms, nb.p99_ms),
+    };
+    if base <= 0.0 || now <= 0.0 {
+        return None;
+    }
+    let pairs = super::prove::ab_pairs(p.objective, &p.trials);
+    let (base, trials) = if a.self_stats.stalled(a.run.window_s) && !pairs.is_empty() {
+        let logs: f64 = pairs.iter().map(|x| x.baseline.ln()).sum();
+        let n = pairs.len();
+        ((logs / n as f64).exp(), Some(n as u64))
+    } else {
+        (base, None)
+    };
+    let observed = now / base - 1.0;
+    let judged = |held, short_by, unclear| Judged {
+        observed,
+        held,
+        short_by,
+        unclear,
+        trials,
+    };
+    if b.self_stats.stalled(b.run.window_s) {
+        let why = format!(
+            "the client itself stood still for {:.1} s of this run",
+            b.self_stats.client_stalled_ms / 1000.0
+        );
+        return Some(judged(Held::Unclear, None, Some(why)));
+    }
+    let d = &p.objective_delta;
+    let (lo, hi) = (d.low.min(d.high), d.low.max(d.high));
+    // The proven direction: goodput up, p99 down (the estimate's sign).
+    let up = d.estimate >= 0.0;
+    if (lo..=hi).contains(&observed) {
+        return Some(judged(Held::Within, None, None));
+    }
+    if (up && observed > hi) || (!up && observed < lo) {
+        return Some(judged(Held::Beyond, None, None));
+    }
+    let short_by = (observed - if up { lo } else { hi }).abs();
+    let one_run = one_run_varies(p);
+    let off = ((1.0 + observed).ln() - (1.0 + d.estimate).max(1e-9).ln()).abs();
+    if off <= one_run {
+        let why = format!(
+            "it is short of the proof by {:.1} points, within what one run varies by here",
+            short_by * 100.0
+        );
+        return Some(judged(Held::Unclear, Some(short_by), Some(why)));
+    }
+    Some(judged(Held::Short, Some(short_by), None))
+}
+
+/// How far one more run's log ratio can be from the proof's estimate, 95 times in 100, by the
+/// spread of the proof's own pairs; 0 when it kept fewer than two.
+fn one_run_varies(p: &super::prove::ProveOutput) -> f64 {
+    let v: Vec<f64> = super::prove::ab_pairs(p.objective, &p.trials)
+        .iter()
+        .map(|x| (x.candidate / x.baseline).ln())
+        .collect();
+    let n = v.len() as f64;
+    if v.len() < 2 {
+        return 0.0;
+    }
+    let mean = v.iter().sum::<f64>() / n;
+    let var = v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0);
+    crate::analysis::verdict::t975(n - 1.0) * (var * (1.0 + 1.0 / n)).sqrt()
+}
+
 /// The check of `b` against the newest stored prove (improved or a trade-off) whose proven
 /// operator `b` used, on the workload of the prove's baseline run; `None` when there is none.
 pub(crate) fn verification(app: &App, b: &crate::model::Report) -> Option<Verification> {
-    use super::prove::{ProveObjective, ProveOutput, ProveVerdict};
+    use super::prove::{ProveOutput, ProveVerdict};
     let used = crate::model::spec::redact_operator(&b.spec.profile.operator);
     let store = app.store();
     let proves = store.proves().ok()?;
@@ -1004,38 +1178,19 @@ pub(crate) fn verification(app: &App, b: &crate::model::Report) -> Option<Verifi
         if !same_workload(&a.spec.profile, &b.spec.profile) {
             continue;
         }
-        let (na, nb) = (
-            crate::report::view::NumbersView::of(&a),
-            crate::report::view::NumbersView::of(b),
-        );
-        let (base, now) = match p.objective {
-            ProveObjective::Goodput => (na.goodput_ops_per_s, nb.goodput_ops_per_s),
-            ProveObjective::P99 => (na.p99_ms, nb.p99_ms),
-        };
-        if base <= 0.0 || now <= 0.0 {
+        let Some(j) = judge_against(&p, &a, b) else {
             continue;
-        }
-        let observed = now / base - 1.0;
-        let d = &p.objective_delta;
-        let (lo, hi) = (d.low.min(d.high), d.low.max(d.high));
-        // The proven direction: goodput up, p99 down (the estimate's sign).
-        let up = d.estimate >= 0.0;
-        let (held, short_by_ratio) = if (lo..=hi).contains(&observed) {
-            (Held::Within, None)
-        } else if (up && observed > hi) || (!up && observed < lo) {
-            (Held::Beyond, None)
-        } else {
-            let edge = if up { lo } else { hi };
-            (Held::Short, Some((observed - edge).abs()))
         };
         return Some(Verification {
             prove_id: p.prove_id.clone(),
             baseline_run_id: p.run_id.clone(),
+            baseline_trials_count: j.trials,
             objective: p.objective,
             expected: p.objective_delta,
-            observed_ratio: observed,
-            held,
-            short_by_ratio,
+            observed_ratio: j.observed,
+            held: j.held,
+            short_by_ratio: j.short_by,
+            unclear_because: j.unclear,
             change: p.change.clone(),
         });
     }
@@ -1065,7 +1220,7 @@ pub(crate) fn show(app: &App, r: &RunRef) -> Result<Profile> {
     };
     let case = case.filter(|c| {
         c.state != super::CaseState::Found
-            || verified.as_ref().is_none_or(|v| v.held == Held::Short)
+            || verified.as_ref().is_none_or(|v| !v.held.confirmed())
             || open(&run.report)
     });
     Ok(Profile {
@@ -1112,7 +1267,7 @@ fn covers(change: &str, path: &str) -> bool {
 /// matches the proof", for the change the run carried). Its remedy says it is applied, and
 /// that what is left is the service's.
 pub(crate) fn settle_verified(report: &mut crate::model::Report, v: &Verification) {
-    if v.held == Held::Short {
+    if !v.held.confirmed() {
         return;
     }
     let changed: Vec<&str> = v
@@ -1155,6 +1310,11 @@ fn settle_case(
             .into_iter()
             .next()
             .filter(|n| n.cli.starts_with("oprobe run"))?,
+        // The loop's last step: the trace this run replayed, against one saved with the change
+        // deployed.
+        CaseState::Verified if report.spec.profile.workload.replay.is_some() => {
+            super::next::deploy(report)?
+        }
         _ => {
             let q = crate::model::spec::shell_quote;
             crate::output::NextStep::new(

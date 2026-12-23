@@ -1657,50 +1657,6 @@ impl Store {
         });
     }
 
-    /// Ask for a production trace taken after the change was deployed, and mark the selected
-    /// run's case observed in production by it (`App::observe`, 10.0 Theme C).
-    pub fn pick_trace_to_observe(&self) {
-        use nsh_core::file_dialog::{FileFilter, OpenDialog};
-        let s = *self;
-        let dialog =
-            OpenDialog::files().filter(FileFilter::new(i18n::tr("open.filter"), ["oprobe"]));
-        self.root.run(|| {
-            spawn(async move {
-                if let Ok(Some(paths)) = pick_paths(dialog).await
-                    && let Some(p) = paths.first()
-                {
-                    s.observe_trace(&p.to_string_lossy());
-                }
-            })
-        });
-    }
-
-    /// Mark the selected run's case observed in production by trace file `path`.
-    pub fn observe_trace(&self, path: &str) {
-        let Some(cur) = self.current.get_untracked() else {
-            return;
-        };
-        match self
-            .app()
-            .observe(&RunRef::from(cur.id.as_str()), &RunRef::from(path))
-        {
-            Ok(case) => {
-                self.current.update(|c| {
-                    if let Some(m) = c
-                        && m.id == cur.id
-                    {
-                        let mut next = (**m).clone();
-                        next.case = Some(case);
-                        *c = Some(Rc::new(next));
-                    }
-                });
-                self.refresh();
-                self.say(i18n::tr("case.observed_done"), Tone::Ok);
-            }
-            Err(e) => self.say(format!("{e:#}"), Tone::Crit),
-        }
-    }
-
     /// Ask for an operator file (`op.toml`) for the New Run form.
     pub fn pick_operator_file(&self) {
         use nsh_core::file_dialog::{FileFilter, OpenDialog};

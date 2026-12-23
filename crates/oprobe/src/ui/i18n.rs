@@ -663,6 +663,7 @@ static EN: &[(&str, &str)] = &[
     ("write.service", "the service takes {}–{}"),
     ("write.parts", "{} parts of {} on average"),
     ("details.cold_warm", "First read / re-read of a key"),
+    ("details.labels", "Labels (what the application was doing)"),
     ("col.errors", "Errors"),
     ("verb.rates", "{}/s · {} MiB/s · {} req/op"),
     ("verb.throttled", "throttled {}"),
@@ -747,7 +748,7 @@ static EN: &[(&str, &str)] = &[
     ("case.not_holding", "not holding"),
     ("case.saved", "saved"),
     ("case.verified", "verified"),
-    ("case.observed", "in production"),
+    ("case.observed", "improved in production"),
     ("case.label", "Case: {}"),
     (
         "case.found_line",
@@ -777,10 +778,21 @@ static EN: &[(&str, &str)] = &[
         "case.observed_line",
         "Observed in production: {} {} against this run (no interval).",
     ),
-    ("case.observe", "Observe a Production Trace…"),
     (
-        "case.observed_done",
-        "The case is marked observed in production.",
+        "case.improved_line",
+        "Production got better after the change: {} {} (observed, not proven).",
+    ),
+    (
+        "case.unchanged_line",
+        "Production did not change after the change: {} {}. Roll it back, or replay the new trace and prove again.",
+    ),
+    (
+        "case.worse_line",
+        "Production got worse after the change: {} {}. Roll it back, or replay the new trace and prove again.",
+    ),
+    (
+        "case.unclear_line",
+        "Run {} cannot tell yet ({} against this run): run it again.",
     ),
     (
         "operator.prove_progress",
@@ -1223,6 +1235,17 @@ static EN: &[(&str, &str)] = &[
     ),
     ("app.toolbar", "Toolbar"),
     ("compare.title", "Runs compared"),
+    ("compare.improved", "Production got better"),
+    ("compare.unchanged", "Production did not change"),
+    ("compare.worse", "Production got worse"),
+    (
+        "compare.not_comparable",
+        "The two traces are not comparable",
+    ),
+    (
+        "compare.production_note",
+        "From the earlier trace to the later one, like operations compared. Observed, not proven: whatever else changed in between is in it.",
+    ),
     ("menu.undo_delete", "Undo Delete"),
     ("menu.enter_full_screen", "Enter Full Screen"),
     ("menu.exit_full_screen", "Exit Full Screen"),
@@ -1661,6 +1684,7 @@ static ZH: &[(&str, &str)] = &[
     ("write.service", "服务支持 {}–{}"),
     ("write.parts", "{} 个分片，平均 {}"),
     ("details.cold_warm", "键的首次读 / 重复读"),
+    ("details.labels", "标签（应用当时在做什么）"),
     ("col.errors", "错误"),
     ("verb.rates", "{}/s · {} MiB/s · {} 请求/操作"),
     ("verb.throttled", "被限流 {}"),
@@ -1738,7 +1762,7 @@ static ZH: &[(&str, &str)] = &[
     ("case.not_holding", "未成立"),
     ("case.saved", "已保存"),
     ("case.verified", "已验证"),
-    ("case.observed", "已上线观测"),
+    ("case.observed", "上线后变好"),
     ("case.label", "案例：{}"),
     (
         "case.found_line",
@@ -1756,8 +1780,22 @@ static ZH: &[(&str, &str)] = &[
         "case.observed_line",
         "已在生产中观测：{} 相对本次运行 {}（无区间）。",
     ),
-    ("case.observe", "观测生产追踪…"),
-    ("case.observed_done", "该案例已标记为在生产中观测。"),
+    (
+        "case.improved_line",
+        "上线后生产变好了：{} {}（观测所得，不是证明）。",
+    ),
+    (
+        "case.unchanged_line",
+        "上线后生产没有变化：{} {}。请回滚，或回放新录制再证明一次。",
+    ),
+    (
+        "case.worse_line",
+        "上线后生产变差了：{} {}。请回滚，或回放新录制再证明一次。",
+    ),
+    (
+        "case.unclear_line",
+        "运行 {} 还无法下结论（相对本次运行 {}）：请再运行一次。",
+    ),
     (
         "operator.prove_progress",
         "第 {} 次试验，最多 {} 次 · 已用 {}，最长 {}",
@@ -2119,6 +2157,14 @@ static ZH: &[(&str, &str)] = &[
     ("promise.a11y_outside", "{} 观测到 {}，在区间外"),
     ("app.toolbar", "工具栏"),
     ("compare.title", "对比的运行"),
+    ("compare.improved", "生产变好了"),
+    ("compare.unchanged", "生产没有变化"),
+    ("compare.worse", "生产变差了"),
+    ("compare.not_comparable", "两份录制不可比"),
+    (
+        "compare.production_note",
+        "从较早的录制到较晚的录制，同类操作相比。这是观测，不是证明：期间其他变化也包含在内。",
+    ),
     ("menu.undo_delete", "撤销删除"),
     ("menu.enter_full_screen", "进入全屏幕"),
     ("menu.exit_full_screen", "退出全屏幕"),

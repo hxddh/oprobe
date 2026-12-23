@@ -433,7 +433,7 @@ fn inferred_preset(r: &Report) -> Option<&'static str> {
 }
 
 /// `2026-11-22T10:00:00Z` as a time.
-fn parse_rfc3339(s: &str) -> Option<SystemTime> {
+pub(crate) fn parse_rfc3339(s: &str) -> Option<SystemTime> {
     let n = |r: std::ops::Range<usize>| s.get(r)?.parse::<u32>().ok();
     crate::util::utc_time(
         n(0..4)? as i64,
@@ -698,6 +698,7 @@ pub(crate) fn trace_run(
     let r = &mut run.report;
     r.run.source = RunSource::Trace;
     r.recorded_workload = workload.map(|w| super::RecordedWorkload {
+        fingerprint: crate::replay::fingerprint(&w),
         ops_count: w.ops.len() as u64,
         window_s: w.complete_us as f64 / 1e6,
     });

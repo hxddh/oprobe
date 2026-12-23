@@ -146,7 +146,7 @@ fn bad(msg: impl Into<String>, hint: impl Into<String>) -> anyhow::Error {
         .into()
 }
 
-fn fingerprint(log: &WorkloadLog) -> String {
+pub(crate) fn fingerprint(log: &WorkloadLog) -> String {
     let bytes = serde_json::to_vec(log).unwrap_or_default();
     format!("crc32c:{:08x}", crate::util::crc32c(&bytes))
 }

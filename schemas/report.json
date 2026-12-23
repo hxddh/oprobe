@@ -460,6 +460,11 @@
         "rss_mib": {
           "format": "double",
           "type": "number"
+        },
+        "stalled_ms": {
+          "description": "How long the client itself stood still during the window (CPU quota spent, machine\nfrozen, runtime blocked), in stalls of 100 ms and more: everything it timed meanwhile is\nlate by as much, whatever the service did.",
+          "format": "double",
+          "type": "number"
         }
       },
       "required": [
@@ -784,6 +789,13 @@
           "description": "Top keys by requests (at most 20).",
           "items": {
             "$ref": "#/$defs/HotKey"
+          },
+          "type": "array"
+        },
+        "labels": {
+          "description": "The operations by what the application was doing (`oprobe_trace::label`).",
+          "items": {
+            "$ref": "#/$defs/DimensionSlice"
           },
           "type": "array"
         },
@@ -2382,6 +2394,11 @@
     "RecordedWorkload": {
       "description": "The workload a trace file records ([`oprobe_trace::Config::record_workload`]).",
       "properties": {
+        "fingerprint": {
+          "default": "",
+          "description": "`crc32c` of the log: the runs that replayed it name it (`workload.replay.fingerprint`).",
+          "type": "string"
+        },
         "ops_count": {
           "format": "uint64",
           "minimum": 0,
@@ -2394,6 +2411,7 @@
         }
       },
       "required": [
+        "fingerprint",
         "ops_count",
         "window_s"
       ],
@@ -3009,6 +3027,11 @@
           "description": "The client was saturated: CPU ≥ 90 % of the cores in use, or a scheduling-lag p99 above\na tenth of the run's median request and above 5 ms. Its timing then includes the\nclient's own wait, and the server/TTFB stage is unreliable.",
           "type": "boolean"
         },
+        "client_stalled_ms": {
+          "description": "How long the client itself stood still during the window, in stalls of 100 ms and more\n(its CPU quota spent, its machine frozen, its runtime blocked). Past 1 % of the window\nthe run's numbers include it, and nothing is concluded from comparing them.",
+          "format": "double",
+          "type": "number"
+        },
         "cpu_ratio": {
           "description": "Client CPU after warmup, as a share of the cores in use.",
           "format": "double",
@@ -3534,6 +3557,11 @@
     "TimelinePoint": {
       "description": "One interval of the measurement window.\n\n**When things count.** Operation counts (`ops_*`, `ok_ops_count`, `throttled_ops_count`),\nbytes, the latency quantiles and `latency_rows_count` belong to the interval the operation\n**started** in (they describe the same operations). Events count in the interval they\n**happened** in: a request when it was sent (`requests_count`), a throttled response when\nit arrived (`throttled_count`), a retry when it was issued (`retries_count`) and a failure\nwhen the operation ended (`errors_count`) — a 503 at +7 s is drawn at +7 s, not at the\nsecond its operation began.",
       "properties": {
+        "client_stalled_ms": {
+          "description": "How long the client itself stood still in the interval ([`ClientStats::stalled_ms`]).",
+          "format": "double",
+          "type": "number"
+        },
         "cpu_ratio": {
           "description": "Client CPU as a multiple of one core (3.5 = 3.5 cores busy), when sampled in the interval.",
           "format": "double",
@@ -4291,7 +4319,7 @@
       "type": "object"
     }
   },
-  "$id": "https://raw.githubusercontent.com/hxddh/oprobe/v12.0.0/schemas/report.json",
+  "$id": "https://raw.githubusercontent.com/hxddh/oprobe/v13.0.0/schemas/report.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "The report (oprobe.report/11): the profile of one run, as `show -o json` and `run --detail -o json` carry it (the other schemas refer to it)",
   "properties": {

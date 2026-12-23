@@ -5,6 +5,7 @@
 pub mod capacity;
 pub mod catalog;
 pub(crate) mod censoring;
+pub mod change;
 pub mod diagnosis;
 pub mod findings;
 pub mod hints;

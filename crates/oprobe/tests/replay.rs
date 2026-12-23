@@ -238,6 +238,313 @@ async fn a_recorded_workload_replays_and_proves() {
     );
 }
 
+/// A production application for 6 s: one of 16 objects of 1 MiB read whole every 20 ms, in
+/// `parts` streams at once, on a service that sends each stream 4 MiB/s. One stream takes 250 ms
+/// and four 63 ms, on any machine that can sleep.
+async fn production(file: &Path, lab: &LabHandle, parts: usize) {
+    let opts = [
+        ("bucket", "app-bucket"),
+        ("root", "/prod"),
+        ("region", "us-east-1"),
+        ("endpoint", lab.endpoint_url.as_str()),
+        ("access_key_id", "oprobe-lab"),
+        ("secret_access_key", "oprobe-lab-secret"),
+        ("disable_config_load", "true"),
+    ];
+    let cfg = oprobe::trace::Config::default()
+        .proxy(None)
+        .record_workload(10_000);
+    let (layer, handle) = oprobe::trace::layer(cfg);
+    opendal::install_default();
+    let op = opendal::Operator::via_iter("s3", opts.map(|(k, v)| (k.to_owned(), v.to_owned())))
+        .unwrap()
+        .layer(layer);
+    for i in 0..16 {
+        op.write(&format!("k{i}"), vec![7u8; 1 << 20])
+            .await
+            .unwrap();
+    }
+    handle.save_and_reset(file.with_extension("setup")).unwrap();
+    let start = tokio::time::Instant::now();
+    let tasks: Vec<_> = (0..300u32)
+        .map(|i| {
+            let op = op.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep_until(start + Duration::from_millis(20) * i).await;
+                let key = format!("k{}", i % 16);
+                let got = if parts > 1 {
+                    op.read_with(&key)
+                        .chunk((1 << 20) / parts)
+                        .concurrent(parts)
+                        .await
+                } else {
+                    op.read(&key).await
+                };
+                assert_eq!(got.unwrap().len(), 1 << 20);
+            })
+        })
+        .collect();
+    for t in tasks {
+        t.await.unwrap();
+    }
+    handle.save(file).unwrap();
+}
+
+/// The whole loop of 13.0, from production back to production: record, replay, prove, save,
+/// verify, deploy, record again, and be told whether it got better. The case of the run that
+/// replayed the recording follows each step, and a deployment that did not help is not called
+/// done.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_loop_ends_with_whether_production_got_better() {
+    let dir = tempfile::tempdir().unwrap();
+    let slow_streams = LabConfig {
+        stream_bandwidth_kib_s: Some(4 * 1024),
+        ..Default::default()
+    };
+    let lab = LabServer::spawn("127.0.0.1:0", slow_streams).await.unwrap();
+    let path = |n: &str| dir.path().join(n);
+    let (before, after, same) = (
+        path("before.oprobe"),
+        path("after.oprobe"),
+        path("same.oprobe"),
+    );
+    production(&before, &lab, 1).await;
+    // Another day before any change: it says nothing about the change that follows.
+    let earlier = path("earlier.oprobe");
+    production(&earlier, &lab, 1).await;
+    let f = before.to_str().unwrap();
+    let set = against(&lab);
+    let o = oprobe(dir.path(), &run_args(f, &set, &["-o", "json"]));
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let id = json(&o)["runs"][0]["run_id"].as_str().unwrap().to_owned();
+    let op = path("op.toml");
+    let o = oprobe(
+        dir.path(),
+        &[
+            "prove",
+            &id,
+            "--with",
+            "read.chunk=256KiB",
+            "--with",
+            "read.concurrent=4",
+            "--save",
+            op.to_str().unwrap(),
+            "-o",
+            "json",
+        ],
+    );
+    let p = json(&o);
+    assert_eq!(p["verdict"], "improved", "{}{p:#}", stderr(&o));
+    let case = |id: &str| {
+        let o = oprobe(dir.path(), &["show", id, "-o", "json"]);
+        json(&o)
+    };
+    assert_eq!(case(&id)["case"]["state"], "saved");
+
+    // The saved operator on the recorded workload: verified, and the next step is to deploy it.
+    let verify = || {
+        let argv = p["next"][0]["argv"].as_array().unwrap();
+        let mut args: Vec<&str> = argv[1..].iter().map(|a| a.as_str().unwrap()).collect();
+        args.extend(["-o", "json"]);
+        let o = oprobe(dir.path(), &args);
+        assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+        json(&o)
+    };
+    let mut v = verify();
+    if v["runs"][0]["verified"]["held"] == "unclear" {
+        v = verify();
+    }
+    let deploy = format!(
+        "oprobe show {} AFTER.oprobe",
+        oprobe_core::model::spec::shell_quote(f)
+    );
+    assert_eq!(v["next"][0]["cli"], deploy, "{:#}", v["next"]);
+    let shown = case(&id);
+    assert_eq!(shown["case"]["state"], "verified", "{:#}", shown["case"]);
+    assert_eq!(shown["next"][0]["cli"], deploy, "{:#}", shown["next"]);
+
+    let compare = |a: &Path, b: &Path| {
+        let o = oprobe(
+            dir.path(),
+            &[
+                "show",
+                a.to_str().unwrap(),
+                b.to_str().unwrap(),
+                "-o",
+                "json",
+            ],
+        );
+        assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+        json(&o)["comparison"]["change"].clone()
+    };
+    // A trace from before the proof is compared, and leaves the case alone.
+    let c = compare(&before, &earlier);
+    assert_eq!(c["verdict"], "unchanged", "{c:#}");
+    assert_eq!(case(&id)["case"]["state"], "verified");
+    // Deployed, but production did not change (the old operator still runs): not holding, with
+    // a next step.
+    production(&same, &lab, 1).await;
+    let c = compare(&before, &same);
+    assert_eq!(c["verdict"], "unchanged", "{c:#}");
+    let shown = case(&id);
+    assert_eq!(shown["case"]["state"], "not_holding", "{:#}", shown["case"]);
+    let text = String::from_utf8(oprobe(dir.path(), &["show", &id]).stdout).unwrap();
+    assert!(text.contains("in production: unchanged"), "{text}");
+    assert!(text.contains("roll it back"), "{text}");
+
+    // Deployed: better, whatever the order the files are given in, and the case says so.
+    production(&after, &lab, 4).await;
+    let c = compare(&after, &before);
+    assert_eq!(c["verdict"], "improved", "{c:#}");
+    assert_eq!(c["before"], f, "{c:#}");
+    assert!(c["p50"]["high"].as_f64().unwrap() < -0.4, "{c:#}");
+    let shown = case(&id);
+    assert_eq!(shown["case"]["state"], "observed", "{:#}", shown["case"]);
+    let o = oprobe(dir.path(), &["show", f, after.to_str().unwrap()]);
+    let text = String::from_utf8(o.stdout).unwrap();
+    assert!(text.contains("production: improved"), "{text}");
+    assert!(text.contains("observed, not proven"), "{text}");
+    // And rolled back: worse.
+    let back = path("back.oprobe");
+    production(&back, &lab, 1).await;
+    let c = compare(&after, &back);
+    assert_eq!(c["verdict"], "worse", "{c:#}");
+}
+
+/// `oprobe ARGS`, frozen (SIGSTOP) for `freeze` each time `every` passes once it has
+/// printed `after`, `times` times: what a paused container or a sleeping laptop does.
+#[cfg(unix)]
+fn frozen(
+    dir: &Path,
+    args: &[&str],
+    after: &str,
+    every: Duration,
+    freeze: Duration,
+    times: usize,
+) -> Output {
+    use std::io::{BufRead, BufReader, Read};
+    let mut child = Command::new(env!("CARGO_BIN_EXE_oprobe"))
+        .env("OPROBE_DATA_DIR", dir.join("data"))
+        .env("OPROBE_CONFIG", dir.join("config.toml"))
+        .env_remove("OPROBE_OUTPUT")
+        .args(["--color", "never"])
+        .args(args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut out = child.stdout.take().unwrap();
+    let stdout = std::thread::spawn(move || {
+        let mut v = Vec::new();
+        out.read_to_end(&mut v).unwrap();
+        v
+    });
+    let mut err = BufReader::new(child.stderr.take().unwrap());
+    let mut seen = String::new();
+    while !seen.contains(after) && err.read_line(&mut seen).unwrap() > 0 {}
+    let rest = std::thread::spawn(move || {
+        err.read_to_string(&mut seen).unwrap();
+        seen
+    });
+    let signal = |s: &str| {
+        let id = child.id().to_string();
+        assert!(
+            Command::new("kill")
+                .args([s, &id])
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    for _ in 0..times {
+        std::thread::sleep(every);
+        signal("-STOP");
+        std::thread::sleep(freeze);
+        signal("-CONT");
+    }
+    Output {
+        status: child.wait().unwrap(),
+        stdout: stdout.join().unwrap(),
+        stderr: rest.join().unwrap().into_bytes(),
+    }
+}
+
+/// 13.0: a client that stood still is not a change that failed. The verifying run is frozen for
+/// 1.5 s of its 4 s: it cannot tell, says so, and the case stays where it was (12.0: "short of
+/// the proof", and the case was "not holding"). A frozen trial of a prove is measured again. And
+/// a frozen baseline run does not leave every later run unable to tell: the prove's own baseline
+/// trials replace it.
+#[cfg(unix)]
+#[test]
+fn a_frozen_client_is_not_a_change_that_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = [
+        "run",
+        "lab://throttle",
+        "-d",
+        "4s",
+        "--set",
+        "warmup=0s",
+        "-o",
+        "json",
+    ];
+    let ms = Duration::from_millis;
+    let o = frozen(dir.path(), &base, "dataset ready", ms(1_000), ms(600), 1);
+    let id = json(&o)["runs"][0]["run_id"].as_str().unwrap().to_owned();
+    let cap = "layers.concurrent_limit.http=8";
+    let prove = [
+        "prove",
+        &id,
+        "--with",
+        cap,
+        "--objective",
+        "p99",
+        "--trial",
+        "1s",
+        "-o",
+        "json",
+    ];
+    // Frozen while its trials run: the ones it hit do not count.
+    let o = frozen(dir.path(), &prove, "ETA", ms(900), ms(400), 5);
+    let p = json(&o);
+    assert_eq!(p["verdict"], "improved", "{}{p:#}", stderr(&o));
+    assert!(
+        p["notes"].to_string().contains("client itself stood still"),
+        "{:#}",
+        p["notes"]
+    );
+    let mut run = base.to_vec();
+    run.extend(["--set", cap]);
+    let o = frozen(dir.path(), &run, "dataset ready", ms(1_000), ms(1_500), 1);
+    let v = json(&o);
+    let ver = &v["runs"][0]["verified"];
+    assert_eq!(ver["prove_id"], p["prove_id"], "{:#}", v["runs"][0]);
+    assert_eq!(ver["held"], "unclear", "{ver:#}");
+    assert!(
+        ver["unclear_because"]
+            .as_str()
+            .unwrap()
+            .contains("stood still"),
+        "{ver:#}"
+    );
+    let shown = json(&oprobe(dir.path(), &["show", &id, "-o", "json"]));
+    assert_eq!(shown["case"]["state"], "proved", "{:#}", shown["case"]);
+    // Run again, as it says: the frozen baseline is not in the way.
+    let mut ver = serde_json::Value::Null;
+    for _ in 0..3 {
+        ver = json(&oprobe(dir.path(), &run))["runs"][0]["verified"].take();
+        if ver["held"] != "unclear" {
+            break;
+        }
+        eprintln!("cannot tell: {ver:#}");
+    }
+    assert!(ver["baseline_trials_count"].as_u64() >= Some(2), "{ver:#}");
+    assert!(
+        ["within", "beyond"].contains(&ver["held"].as_str().unwrap()),
+        "{ver:#}"
+    );
+}
+
 /// A service that is not the one recorded: the replay says so, and `prove` refuses it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_replay_that_differs_from_its_recording_is_not_proved_on() {

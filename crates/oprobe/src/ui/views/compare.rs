@@ -277,9 +277,43 @@ fn label(key: &str) -> &'static str {
     })
 }
 
+/// Whether production got better from one trace to the next, first on the page.
+fn production(c: &crate::analysis::change::ProductionChange) -> View {
+    use crate::analysis::change::ChangeVerdict;
+    use crate::ui::kit::Tone;
+    let (key, tone) = match c.verdict {
+        ChangeVerdict::Improved => ("compare.improved", Tone::Ok),
+        ChangeVerdict::Unchanged => ("compare.unchanged", Tone::Neutral),
+        ChangeVerdict::Worse => ("compare.worse", Tone::Warn),
+        ChangeVerdict::NotComparable => ("compare.not_comparable", Tone::Warn),
+    };
+    let numbers: Vec<String> = [("p50", c.p50), ("p99", c.p99)]
+        .into_iter()
+        .filter_map(|(name, i)| {
+            let i = i?;
+            let (e, l, h) = (
+                fmt::delta(i.estimate),
+                fmt::delta(i.low),
+                fmt::delta(i.high),
+            );
+            Some(format!("{name} {e} [{l}, {h}]"))
+        })
+        .collect();
+    crate::ui::kit::panel()
+        .px_3()
+        .py_2()
+        .gap_1()
+        .test_id("compare-production")
+        .child(strong(tr(key)).text_color(move || tone.color()))
+        .child((!numbers.is_empty()).then(|| small(numbers.join(" · ")).selectable(true)))
+        .children(c.reasons.iter().map(|r| small(r.clone()).selectable(true)))
+        .child(small(tr("compare.production_note")))
+}
+
 fn table(ms: &[Rc<ProfileModel>]) -> View {
     let plain: Vec<ProfileModel> = ms.iter().map(|m| (**m).clone()).collect();
     let diffs = data::compare_differences(&store().app(), &plain);
+    let change = data::compare_change(&store().app(), &plain);
     let first = plain[0].operator.clone();
     let min_w = HEAD + ms.len() as f32 * (COL + 8.0);
     let mut inner = view()
@@ -375,6 +409,7 @@ fn table(ms: &[Rc<ProfileModel>]) -> View {
         );
     crate::ui::kit::section_first("")
         .test_id("compare-table")
+        .child(change.map(|c| production(&c)))
         .child((!diffs.is_empty()).then(|| {
             crate::ui::kit::panel()
                 .px_3()

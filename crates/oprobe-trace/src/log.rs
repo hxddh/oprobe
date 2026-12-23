@@ -304,6 +304,7 @@ pub fn op_row(
         requests: requests.min(u32::MAX as u64) as u32,
         await_tree: None,
         weight: 1.0,
+        label: None,
     }
 }
 

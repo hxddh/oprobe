@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 
 /// Prefixes tracked at most (the rest count as `(other)`).
 const MAX_PREFIXES: usize = 256;
+/// Labels tracked at most (the rest count as `(other)`).
+const MAX_LABELS: usize = 64;
 /// Keys tracked for hot-key detection at most. When the table is full, the half of it with the
 /// least traffic is dropped, so the keys that are hot now are always tracked (v11.1 review: the
 /// first 8192 keys were kept forever, and a key that became hot later was never seen).
@@ -59,6 +61,10 @@ pub struct DimensionStats {
     /// lists have none).
     pub size_buckets: Vec<SliceStats>,
     pub cold_warm: Vec<SliceStats>,
+    /// The operations by what the application was doing ([`crate::label`]).
+    /// Empty when nothing is labelled.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<SliceStats>,
     pub total_requests_count: u64,
     pub total_throttled_count: u64,
     /// Keys dropped from the hot-key table to make room for others, so their traffic is not in
@@ -118,6 +124,7 @@ pub struct DimOp<'a> {
     pub requests: u64,
     pub throttled_requests: u64,
     pub failed: bool,
+    pub label: Option<&'a std::sync::Arc<str>>,
 }
 
 const SIZE_BUCKETS: [(&str, u64); 6] = [
@@ -139,6 +146,9 @@ pub struct DimAgg {
     sizes: Vec<Slice>,
     cold: Slice,
     warm: Slice,
+    /// Allocated by the first label: a program that uses none pays nothing.
+    labels: HashMap<std::sync::Arc<str>, Slice>,
+    other_label: Slice,
     /// The keys read recently ([`MAX_SEEN`]): the current generation, then the previous one.
     seen: HashSet<u64>,
     seen_before: HashSet<u64>,
@@ -181,6 +191,8 @@ impl DimAgg {
             sizes: SIZE_BUCKETS.iter().map(|_| Slice::new()).collect(),
             cold: Slice::new(),
             warm: Slice::new(),
+            labels: HashMap::default(),
+            other_label: Slice::new(),
             seen: HashSet::default(),
             seen_before: HashSet::default(),
             total_requests: 0,
@@ -191,6 +203,19 @@ impl DimAgg {
     pub fn record(&mut self, o: &DimOp) {
         self.total_requests += o.requests;
         self.total_throttled += o.throttled_requests;
+        if let Some(l) = o.label {
+            let room = self.labels.len() < MAX_LABELS;
+            match self.labels.get_mut(l) {
+                Some(s) => s.add(o),
+                None if room => {
+                    self.labels
+                        .entry(l.clone())
+                        .or_insert_with(Slice::new)
+                        .add(o);
+                }
+                None => self.other_label.add(o),
+            }
+        }
         if o.key.is_empty() {
             return;
         }
@@ -269,6 +294,7 @@ impl DimAgg {
         self.prefixes
             .keys()
             .map(String::as_str)
+            .chain(self.labels.keys().map(|l| &**l))
             .chain(
                 self.keys
                     .keys()
@@ -305,6 +331,15 @@ impl DimAgg {
                 .then(a.key.cmp(&b.key))
         });
         hot.truncate(HOT_KEYS);
+        let mut labels: Vec<SliceStats> = self.labels.iter().map(|(k, s)| s.stats(k)).collect();
+        labels.sort_by(|a, b| {
+            b.requests_count
+                .cmp(&a.requests_count)
+                .then(a.key.cmp(&b.key))
+        });
+        if self.other_label.ops > 0 {
+            labels.push(self.other_label.stats("(other)"));
+        }
         let nonempty = |v: Vec<SliceStats>| v.into_iter().filter(|s| s.ops_count > 0).collect();
         DimensionStats {
             prefix_depth_count: self.depth,
@@ -318,6 +353,7 @@ impl DimAgg {
                     .collect(),
             ),
             cold_warm: nonempty(vec![self.cold.stats("cold"), self.warm.stats("warm")]),
+            labels,
             total_requests_count: self.total_requests,
             total_throttled_count: self.total_throttled,
             untracked_keys_count: self.untracked,
@@ -338,6 +374,7 @@ mod tests {
             requests: 1,
             throttled_requests: u64::from(throttled),
             failed: false,
+            label: None,
         }
     }
 

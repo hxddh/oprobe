@@ -44,14 +44,17 @@ pub struct CaseVerified {
     pub observed_ratio: f64,
 }
 
-/// A production trace taken after the change was deployed (`.oprobe` of oprobe-trace): the
-/// objective it observed against the run's, with no interval (a trace has no A/B).
+/// What a production trace saved after the change was deployed showed against the one the proof
+/// replayed (`oprobe show BEFORE AFTER`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct CaseObserved {
     /// The trace file.
     pub file: String,
+    /// Absent in a case 12.x recorded, which compared the trace with the run and judged nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<crate::analysis::change::ChangeVerdict>,
     pub objective: crate::app::ProveObjective,
-    /// The trace's objective against the run's: 0.1 is 10 % higher.
+    /// The objective after against before: 0.1 is 10 % higher.
     pub observed_ratio: f64,
 }
 
@@ -1088,6 +1091,7 @@ pub(crate) mod tests {
                             .update_case(&id, |c| {
                                 let o = c.observed.get_or_insert(CaseObserved {
                                     file: String::new(),
+                                    verdict: None,
                                     objective: crate::app::ProveObjective::P99,
                                     observed_ratio: 0.0,
                                 });

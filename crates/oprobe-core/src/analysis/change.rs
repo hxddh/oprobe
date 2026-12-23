@@ -1,0 +1,736 @@
+//! Did production get better? Two traces of the same application, one saved before a change was
+//! deployed and one after, give an answer: improved, unchanged, worse, or not comparable (13.0).
+//!
+//! It is an observation, not a proof: nothing was randomized, and whatever else changed between
+//! the two traces is in it. So it asks for more than a prove does before it says anything:
+//!
+//! - like with like: operations are compared by kind (verb and size), and both traces are
+//!   weighted to one common mix, so a shift from small reads to large ones is no slowdown;
+//! - an interval from how much each trace varied within itself, resampling blocks of time (an
+//!   operation is no independent sample of its neighbours);
+//! - a change of at least [`MIN_CHANGE`];
+//! - and none of the reasons that would explain the difference without the change: another
+//!   service, a client that stood still, other traffic, a different load.
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use super::stats::{Interval, Rng};
+use crate::model::Run;
+
+/// The smallest change of a latency worth a verdict: what two windows of unchanged production
+/// can differ by is not in either of them.
+pub(crate) const MIN_CHANGE: f64 = 0.10;
+/// The change "unchanged" rules out, of p50 and of p99 (a rarer, so a less sure, number): each
+/// direction is tested at 95 %, as an equivalence test does.
+const RULED_OUT: [f64; 2] = [0.20, 0.30];
+/// The half width of a one-sided 95 % bound against that of the interval ([`T_9875`]'s), for
+/// any number of blocks (0.68 to 0.71).
+const ONE_SIDED: f64 = 0.72;
+/// The blocks of time each trace is cut into.
+const BLOCKS: usize = 20;
+/// The fewest blocks with operations, and the fewest kept operations, a trace needs.
+const MIN_BLOCKS: usize = 10;
+const MIN_OPS: usize = 200;
+/// The fewest kept operations of a kind, in each trace, for it to be compared.
+const MIN_CLASS_OPS: usize = 20;
+/// The least share of either trace's operation time the compared kinds must cover. Of time, not
+/// of operations: a change can add quick ones (a chunked read stats the object first), and what
+/// is left out must not be able to outweigh what is compared.
+const MIN_COVERAGE: f64 = 0.8;
+/// How far the loads may differ before a difference in latency can be the load's.
+const MAX_LOAD_RATIO: f64 = 1.5;
+/// The rise of the failure ratio that is worse whatever the latencies did.
+const MAX_ERROR_RISE: f64 = 0.01;
+const RESAMPLES: usize = 400;
+
+/// What happened between two production traces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeVerdict {
+    /// A latency is lower, and none higher.
+    Improved,
+    /// Neither latency moved by 10 % or more, and a change of 20 % (p99: 30 %) is ruled out.
+    Unchanged,
+    /// A latency is higher, or more operations fail.
+    Worse,
+    /// The two traces cannot answer: `reasons` says why.
+    NotComparable,
+}
+
+impl ChangeVerdict {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Improved => "improved",
+            Self::Unchanged => "unchanged",
+            Self::Worse => "worse",
+            Self::NotComparable => "not comparable",
+        }
+    }
+}
+
+/// Two production traces of one application compared, the earlier one as `before`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ProductionChange {
+    /// The trace files.
+    pub before: String,
+    pub after: String,
+    pub verdict: ChangeVerdict,
+    /// Why the traces are not comparable, or what else to know about the verdict.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasons: Vec<String>,
+    /// The change of the operations' p50 at one common mix, with a 95 % interval: -0.1 is 10 %
+    /// lower. Absent when the traces were not measured against each other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p50: Option<Interval>,
+    /// The change of their p99, as `p50`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p99: Option<Interval>,
+}
+
+impl ProductionChange {
+    /// The verdict in one line, always as an observation.
+    pub fn line(&self) -> String {
+        let pct = |v: f64| format!("{:+.1} %", v * 100.0);
+        let metric = |name: &str, i: &Option<Interval>| {
+            i.map(|i| {
+                format!(
+                    "{name} {} [{}, {}]",
+                    pct(i.estimate),
+                    pct(i.low),
+                    pct(i.high)
+                )
+            })
+        };
+        let numbers: Vec<String> = [metric("p50", &self.p50), metric("p99", &self.p99)]
+            .into_iter()
+            .flatten()
+            .collect();
+        let mut o = format!("production: {}", self.verdict.label());
+        if !numbers.is_empty() {
+            o += &format!(" ({})", numbers.join(", "));
+        }
+        if !self.reasons.is_empty() {
+            o += &format!(": {}", self.reasons.join("; "));
+        }
+        if self.verdict != ChangeVerdict::NotComparable {
+            o += "; observed, not proven: whatever else changed in between is in it";
+        }
+        o
+    }
+}
+
+/// One kept operation: its latency, its sampling weight, its block and its kind.
+struct Op {
+    latency_us: u64,
+    weight: f64,
+    block: usize,
+    class: usize,
+}
+
+/// A kind of operation: what it does and the power of four its size is in.
+type Class<'a> = (&'a str, u32);
+
+/// `read.full` and `read.range` are one kind, and `write` and `write.multipart`: which of them an
+/// operation is can be the very change deployed (`read.chunk` reads a whole object in ranges).
+fn class(o: &crate::model::OpRow) -> Class<'_> {
+    let verb = o.verb();
+    (
+        verb.split('.').next().unwrap_or(verb),
+        o.bytes().max(1).ilog(4),
+    )
+}
+
+/// The change from one of `runs` to the other (two traces). The earlier one is `before`; two
+/// that overlap (a canary beside the rest) are taken in the order given.
+pub(crate) fn between(first: &Run, second: &Run) -> ProductionChange {
+    let start = |r: &Run| crate::model::trace_file::parse_rfc3339(&r.report.run.started_at);
+    let end = |r: &Run| crate::model::trace_file::parse_rfc3339(&r.report.run.ended_at);
+    let swapped = matches!((end(second), start(first)), (Some(e), Some(s)) if e <= s);
+    let (a, b) = if swapped {
+        (second, first)
+    } else {
+        (first, second)
+    };
+    let file = |r: &Run| r.report.show_ref().to_owned();
+    let mut out = ProductionChange {
+        before: file(a),
+        after: file(b),
+        verdict: ChangeVerdict::NotComparable,
+        reasons: blockers(a, b),
+        p50: None,
+        p99: None,
+    };
+    if !out.reasons.is_empty() {
+        return out;
+    }
+    let measured = match compare(a, b) {
+        Ok(m) => m,
+        Err(why) => {
+            out.reasons.push(why);
+            return out;
+        }
+    };
+    (out.p50, out.p99) = (Some(measured.0), Some(measured.1));
+    let (verdict, reasons) = judge(
+        (measured.0, measured.1),
+        load_ratio(a, b),
+        errors_rose(a, b),
+    );
+    (out.verdict, out.reasons) = (verdict, reasons);
+    out.reasons.extend(measured.2);
+    out
+}
+
+/// What makes the traces two different things, whatever they measured.
+fn blockers(a: &Run, b: &Run) -> Vec<String> {
+    let mut v = Vec::new();
+    let service = |r: &Run| {
+        let t = &r.report.target;
+        (t.scheme.clone(), t.display.clone(), endpoint(r))
+    };
+    let (sa, sb) = (service(a), service(b));
+    if sa != sb {
+        let name = |(_, display, at): &(String, String, Option<String>)| match at {
+            Some(at) => format!("{display} at {at}"),
+            None if sa.2 != sb.2 => format!("{display} with no custom endpoint recorded"),
+            None => display.clone(),
+        };
+        v.push(format!(
+            "the services differ ({} and {})",
+            name(&sa),
+            name(&sb)
+        ));
+    }
+    for (name, r) in [("before", a), ("after", b)] {
+        let s = &r.report.self_stats;
+        if s.stalled(r.report.run.window_s) {
+            v.push(format!(
+                "the client itself stood still for {:.1} s of the {name} trace",
+                s.client_stalled_ms / 1000.0
+            ));
+        }
+        if r.ops.iter().filter(|o| o.ok()).count() < MIN_OPS {
+            v.push(format!(
+                "the {name} trace holds fewer than {MIN_OPS} successful operations"
+            ));
+        }
+    }
+    v
+}
+
+/// The host and port of the endpoint a trace recorded, unless it is the service's own: the same
+/// bucket name on two S3-compatible deployments is two services. Without the protocol: one
+/// that moved to TLS is the same.
+fn endpoint(r: &Run) -> Option<String> {
+    let e = r.report.spec.profile.operator.options.get("endpoint")?;
+    let e = crate::util::redact_url(e);
+    let host = e.split_once("://").map_or(e.as_str(), |(_, rest)| rest);
+    Some(host.trim_end_matches('/').to_ascii_lowercase())
+}
+
+/// Operations per second, after over before.
+fn load_ratio(a: &Run, b: &Run) -> f64 {
+    let rate = |r: &Run| r.report.summary.ops as f64 / r.report.run.window_s.max(1e-9);
+    rate(b) / rate(a).max(1e-9)
+}
+
+/// The failure ratios (before, after) when more operations fail than chance explains, by
+/// [`MAX_ERROR_RISE`] or more.
+fn errors_rose(a: &Run, b: &Run) -> Option<(f64, f64)> {
+    let of = |r: &Run| {
+        let n = r.report.summary.ops.max(1) as f64;
+        (r.report.summary.failed_ops as f64 / n, n)
+    };
+    let ((pa, na), (pb, nb)) = (of(a), of(b));
+    let p = (pa * na + pb * nb) / (na + nb);
+    let se = (p * (1.0 - p) * (1.0 / na + 1.0 / nb)).sqrt();
+    (pb - pa >= MAX_ERROR_RISE && pb - pa > 3.0 * se).then_some((pa, pb))
+}
+
+/// The verdict of the two measured changes.
+fn judge(
+    (p50, p99): (Interval, Interval),
+    load: f64,
+    errors: Option<(f64, f64)>,
+) -> (ChangeVerdict, Vec<String>) {
+    use ChangeVerdict::*;
+    if let Some((a, b)) = errors {
+        return (
+            Worse,
+            vec![format!(
+                "{:.1} % of the operations fail, {:.1} % did",
+                b * 100.0,
+                a * 100.0
+            )],
+        );
+    }
+    let better = |i: Interval| i.high < 0.0 && i.estimate <= -MIN_CHANGE;
+    let worse = |i: Interval| i.low > 0.0 && i.estimate >= MIN_CHANGE;
+    let same = |(i, out): (Interval, f64)| {
+        let at = |v: f64| (1.0 + v).max(1e-9).ln();
+        let half = (at(i.high) - at(i.estimate)) * ONE_SIDED;
+        i.estimate.abs() < MIN_CHANGE && at(i.estimate).abs() + half < at(out)
+    };
+    let both = [p50, p99];
+    let verdict = if both.into_iter().any(worse) {
+        Worse
+    } else if both.into_iter().any(better) {
+        Improved
+    } else if both.into_iter().zip(RULED_OUT).all(same) {
+        Unchanged
+    } else {
+        return (
+            NotComparable,
+            vec!["the traces vary too much within themselves to tell: record longer ones".into()],
+        );
+    };
+    // More load slows a service and less speeds it up: a difference the load alone could make
+    // is not the change's. One it works against (faster under more load) stands.
+    let (more, less) = (load > MAX_LOAD_RATIO, load < 1.0 / MAX_LOAD_RATIO);
+    let explained = match verdict {
+        Worse => more,
+        Improved => less,
+        _ => more || less,
+    };
+    if explained {
+        return (
+            NotComparable,
+            vec![format!(
+                "the load differs ({load:.1}× the operations per second), which can explain what changed: compare traces of similar hours"
+            )],
+        );
+    }
+    (verdict, Vec::new())
+}
+
+/// The change of p50 and p99 at the traces' common mix, and what was left out of it.
+fn compare(a: &Run, b: &Run) -> Result<(Interval, Interval, Option<String>), String> {
+    let mut classes: std::collections::BTreeMap<Class<'_>, [(usize, f64, f64); 2]> =
+        Default::default();
+    let (mut totals, mut time) = ([0.0f64; 2], [0.0f64; 2]);
+    for (i, r) in [a, b].into_iter().enumerate() {
+        for o in r.ops.iter().filter(|o| o.ok() && o.t_us() >= 0) {
+            let c = &mut classes.entry(class(o)).or_default()[i];
+            c.0 += 1;
+            let spent = o.weight() * o.latency_us() as f64;
+            c.1 += o.weight();
+            c.2 += spent;
+            totals[i] += o.weight();
+            time[i] += spent;
+        }
+    }
+    // The kinds both traces have enough of, and the common mix: each one's mean share.
+    let mut mix: Vec<f64> = Vec::new();
+    let mut index: std::collections::HashMap<Class<'_>, usize> = Default::default();
+    let mut covered = [0.0f64; 2];
+    for (k, v) in &classes {
+        if v.iter().all(|x| x.0 >= MIN_CLASS_OPS) {
+            index.insert(*k, mix.len());
+            let share = [v[0].1 / totals[0], v[1].1 / totals[1]];
+            for i in 0..2 {
+                covered[i] += v[i].2 / time[i].max(1.0);
+            }
+            mix.push((share[0] + share[1]) / 2.0);
+        }
+    }
+    let least = covered[0].min(covered[1]);
+    if mix.is_empty() || least < MIN_COVERAGE {
+        return Err(format!(
+            "the traffic differs: only {:.0} % of the operation time is of a kind (read, write, stat…, and size) both traces hold enough of",
+            least * 100.0
+        ));
+    }
+    let left_out: Vec<&str> = classes
+        .keys()
+        .filter(|k| !index.contains_key(*k))
+        .map(|k| k.0)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let left_out = (least < 0.99).then(|| {
+        format!(
+            "compared on {:.0} % of the operation time: some {} are in one trace alone",
+            least * 100.0,
+            left_out.join(" and ")
+        )
+    });
+    let side = |r: &Run| {
+        let len = (r.report.run.window_s.max(1e-3) * 1e6 / BLOCKS as f64).max(1.0);
+        let mut v: Vec<Op> = r
+            .ops
+            .iter()
+            .filter(|o| o.ok() && o.t_us() >= 0)
+            .filter_map(|o| {
+                Some(Op {
+                    latency_us: o.latency_us().max(1),
+                    weight: o.weight(),
+                    block: ((o.t_us() as f64 / len) as usize).min(BLOCKS - 1),
+                    class: *index.get(&class(o))?,
+                })
+            })
+            .collect();
+        v.sort_unstable_by_key(|o| o.latency_us);
+        v
+    };
+    let (a, b) = (side(a), side(b));
+    let filled = |v: &[Op]| {
+        let mut seen = [false; BLOCKS];
+        v.iter().for_each(|o| seen[o.block] = true);
+        (0..BLOCKS).filter(|b| seen[*b]).collect::<Vec<usize>>()
+    };
+    let (blocks_a, blocks_b) = (filled(&a), filled(&b));
+    let fewest = blocks_a.len().min(blocks_b.len());
+    if fewest < MIN_BLOCKS {
+        return Err("a trace's operations came in a few bursts: record a longer one".into());
+    }
+    let mut times = [1.0f64; BLOCKS];
+    let one = |v: &[Op], times: &[f64; BLOCKS]| quantiles(v, times, &mix);
+    let (qa, qb) = (one(&a, &times), one(&b, &times));
+    let point = [(qb[0] / qa[0]).ln(), (qb[1] / qa[1]).ln()];
+    let mut rng = Rng::new(0x0bed_1300);
+    let mut spread = [(0.0f64, 0.0f64); 2];
+    for _ in 0..RESAMPLES {
+        let mut draw = |v: &[Op], blocks: &[usize]| {
+            times = [0.0; BLOCKS];
+            for _ in 0..blocks.len() {
+                times[blocks[rng.index(blocks.len())]] += 1.0;
+            }
+            one(v, &times)
+        };
+        let (qa, qb) = (draw(&a, &blocks_a), draw(&b, &blocks_b));
+        for i in 0..2 {
+            let d = (qb[i] / qa[i]).ln() - point[i];
+            spread[i].0 += d;
+            spread[i].1 += d * d;
+        }
+    }
+    // Student's t on the blocks of the shorter trace, each metric at 97.5 % (two are read), and
+    // the blocks' variance as an estimate of the traces' (`n / (n - 1)`).
+    let n = fewest as f64;
+    let t = T_9875[(fewest - 1).min(T_9875.len() - 1)];
+    let interval = |i: usize| {
+        let m = RESAMPLES as f64;
+        let var = (spread[i].1 / m - (spread[i].0 / m).powi(2)).max(0.0) * n / (n - 1.0);
+        let half = t * var.sqrt();
+        Interval {
+            estimate: point[i].exp() - 1.0,
+            low: (point[i] - half).exp() - 1.0,
+            high: (point[i] + half).exp() - 1.0,
+        }
+    };
+    Ok((interval(0), interval(1), left_out))
+}
+
+/// Student's t at 0.9875 by degrees of freedom (from 0; up to 9 are never used).
+const T_9875: [f64; 20] = [
+    f64::INFINITY,
+    25.452,
+    6.205,
+    4.177,
+    3.495,
+    3.163,
+    2.969,
+    2.841,
+    2.752,
+    2.685,
+    2.634,
+    2.593,
+    2.560,
+    2.533,
+    2.510,
+    2.490,
+    2.473,
+    2.458,
+    2.445,
+    2.433,
+];
+
+/// The p50 and p99 (µs) of `ops` (sorted by latency) with block `i` counted `times[i]` times and
+/// each class weighted to its share in `mix`. A class a resample left out has no share in it.
+fn quantiles(ops: &[Op], times: &[f64; BLOCKS], mix: &[f64]) -> [f64; 2] {
+    let mut class_weight = vec![0.0f64; mix.len()];
+    for o in ops {
+        class_weight[o.class] += o.weight * times[o.block];
+    }
+    let scale: Vec<f64> = mix
+        .iter()
+        .zip(&class_weight)
+        .map(|(m, w)| if *w > 0.0 { m / w } else { 0.0 })
+        .collect();
+    let total: f64 = mix
+        .iter()
+        .zip(&class_weight)
+        .filter(|(_, w)| **w > 0.0)
+        .map(|(m, _)| m)
+        .sum();
+    let mut out = [f64::NAN; 2];
+    let mut seen = 0.0;
+    for o in ops {
+        seen += o.weight * times[o.block] * scale[o.class];
+        if out[0].is_nan() && seen >= 0.5 * total {
+            out[0] = o.latency_us as f64;
+        }
+        if seen >= 0.99 * total * (1.0 - 1e-12) {
+            out[1] = o.latency_us as f64;
+            break;
+        }
+    }
+    // Rounding can leave the last ranks unreached: the slowest operation holds them.
+    let last = ops.last().map_or(1.0, |o| o.latency_us as f64);
+    out.map(|q| if q.is_nan() { last } else { q })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn uniform(r: &mut Rng) -> f64 {
+        ((r.next_u64() >> 11) as f64 + 0.5) / (1u64 << 53) as f64
+    }
+    fn normal(r: &mut Rng) -> f64 {
+        (-2.0 * uniform(r).ln()).sqrt() * (std::f64::consts::TAU * uniform(r)).cos()
+    }
+
+    /// A production window: `per_s` operations a second for 10 minutes, small and large reads
+    /// (`large` of them), log-normal latencies with a tail, times a service level that wanders
+    /// as services do (autocorrelated over about 10 s, ±5 %), all times `factor`.
+    #[derive(Clone, Copy)]
+    struct Window {
+        seed: u64,
+        per_s: f64,
+        large: f64,
+        factor: f64,
+        tail_factor: f64,
+        started_at: u64,
+    }
+
+    const WINDOW: Window = Window {
+        seed: 1,
+        per_s: 10.0,
+        large: 0.2,
+        factor: 1.0,
+        tail_factor: 1.0,
+        started_at: 1_700_000_000,
+    };
+
+    impl Window {
+        fn run(&self) -> Run {
+            let mut r = Rng::new(self.seed);
+            let mut run = crate::report::fixture::run();
+            let secs = 600;
+            let mut level = 0.05 * normal(&mut r);
+            let template = crate::analysis::simulate::tests::op(1, 0, 1);
+            run.ops.clear();
+            for s in 0..secs {
+                level = 0.9 * level + 0.05 * (1.0f64 - 0.81).sqrt() * normal(&mut r);
+                for _ in 0..self.per_s as usize {
+                    let large = uniform(&mut r) < self.large;
+                    let mut ms = if large { 80.0 } else { 10.0 } * (0.4 * normal(&mut r)).exp();
+                    if uniform(&mut r) < 0.03 {
+                        // A tail as services have them: no gap between it and the rest.
+                        ms *= 1.0 - 6.0 * self.tail_factor * uniform(&mut r).ln();
+                    }
+                    let mut o = template.clone();
+                    o.op_id = run.ops.len() as u64 + 1;
+                    o.t_us = ((f64::from(s) + uniform(&mut r)) * 1e6) as i64;
+                    o.latency_us = (ms * self.factor * level.exp() * 1000.0) as u64;
+                    o.bytes = if large { 8 << 20 } else { 64 << 10 };
+                    o.ok = true;
+                    run.ops.push(o);
+                }
+            }
+            let at = |s: u64| {
+                crate::util::fmt_rfc3339(std::time::UNIX_EPOCH + std::time::Duration::from_secs(s))
+            };
+            let rep = &mut run.report;
+            rep.run.window_s = f64::from(secs);
+            rep.run.started_at = at(self.started_at);
+            rep.run.ended_at = at(self.started_at + secs as u64);
+            rep.summary.ops = run.ops.len() as u64;
+            rep.summary.failed_ops = 0;
+            run
+        }
+    }
+
+    fn after(w: Window) -> Run {
+        Window {
+            started_at: WINDOW.started_at + 86_400,
+            seed: w.seed + 1_000_000,
+            ..w
+        }
+        .run()
+    }
+
+    /// The bar of 13.0: over traces whose truth is known, at most 5 % say something false
+    /// (a change where there is none, or none or the opposite where there is one).
+    #[test]
+    fn a_verdict_is_false_at_most_one_time_in_twenty() {
+        use ChangeVerdict::*;
+        let n = 60u64;
+        let small = Window {
+            large: 0.0,
+            ..WINDOW
+        };
+        let cases = [
+            ("nothing", WINDOW, WINDOW, Unchanged, 0.6),
+            // The mix moves from 20 % large reads to 50 %: a raw p50 would be several times
+            // higher. Weighting so far from what was recorded costs most of the sample: mostly
+            // the answer is that these traces cannot tell, and what counts is that it is not
+            // "worse".
+            (
+                "the mix",
+                WINDOW,
+                Window {
+                    large: 0.5,
+                    ..WINDOW
+                },
+                Unchanged,
+                0.2,
+            ),
+            (
+                "25 % faster",
+                WINDOW,
+                Window {
+                    factor: 0.75,
+                    ..WINDOW
+                },
+                Improved,
+                0.95,
+            ),
+            (
+                "30 % slower",
+                WINDOW,
+                Window {
+                    factor: 1.3,
+                    ..WINDOW
+                },
+                Worse,
+                0.95,
+            ),
+            // Only the tail: p50 stays (all small reads, whose p99 is in the tail).
+            (
+                "a third of the tail",
+                small,
+                Window {
+                    tail_factor: 0.33,
+                    ..small
+                },
+                Improved,
+                0.9,
+            ),
+        ];
+        let tally = |before: Window, w: Window, truth: ChangeVerdict| {
+            let (mut right, mut wrong) = (0u32, 0u32);
+            for seed in 0..n {
+                let c = between(
+                    &Window { seed, ..before }.run(),
+                    &after(Window { seed, ..w }),
+                );
+                match c.verdict {
+                    v if v == truth => right += 1,
+                    NotComparable => {}
+                    _ => wrong += 1,
+                }
+            }
+            (right, wrong)
+        };
+        let seen: Vec<(&str, (u32, u32), f64)> = std::thread::scope(|s| {
+            let jobs: Vec<_> = cases
+                .iter()
+                .map(|c| (c.0, s.spawn(|| tally(c.1, c.2, c.3)), c.4))
+                .collect();
+            jobs.into_iter()
+                .map(|(what, j, least)| (what, j.join().unwrap(), least))
+                .collect()
+        });
+        for (what, (right, wrong), least) in &seen {
+            assert!(
+                f64::from(*wrong) <= 0.05 * n as f64,
+                "{what} is wrong: {seen:?}"
+            );
+            assert!(
+                f64::from(*right) >= least * n as f64,
+                "{what} is not told: {seen:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn what_explains_a_difference_without_the_change_is_said_instead() {
+        let before = WINDOW.run();
+        let why = |r: &Run| {
+            let c = between(&before, r);
+            assert_eq!(c.verdict, ChangeVerdict::NotComparable, "{}", c.line());
+            c.reasons.join("; ")
+        };
+        let mut other = after(WINDOW);
+        other.report.target.display = "s3://another".into();
+        assert!(why(&other).contains("the services differ"));
+        // The same bucket on two deployments; not one that moved to TLS.
+        let at = |e: &str| {
+            let mut r = after(WINDOW);
+            let options = &mut r.report.spec.profile.operator.options;
+            options.insert("endpoint".into(), e.into());
+            r
+        };
+        let here = at("http://minio-a:9000");
+        let there = between(&here, &at("http://minio-b:9000"));
+        assert_eq!(there.verdict, ChangeVerdict::NotComparable);
+        assert!(
+            there.line().contains("at minio-a:9000 and "),
+            "{}",
+            there.line()
+        );
+        assert!(why(&here).contains("with no custom endpoint recorded"));
+        assert!(blockers(&here, &at("https://MinIO-a:9000/")).is_empty());
+        let mut stalled = after(WINDOW);
+        stalled.report.self_stats.client_stalled_ms = 7_000.0;
+        assert!(why(&stalled).contains("stood still for 7.0 s of the after trace"));
+        let mut few = after(WINDOW);
+        few.ops.truncate(100);
+        assert!(why(&few).contains("fewer than 200"));
+        let mut writes = after(WINDOW);
+        for o in &mut writes.ops {
+            o.verb = "write".into();
+        }
+        assert!(why(&writes).contains("the traffic differs: only 0 %"));
+        // Slower under three times the load: the load can explain it. Faster under it: it
+        // cannot.
+        let slow = Window {
+            per_s: 30.0,
+            factor: 1.5,
+            ..WINDOW
+        };
+        assert!(why(&after(slow)).contains("the load differs (3.0×"));
+        let fast = Window {
+            per_s: 30.0,
+            factor: 0.6,
+            ..WINDOW
+        };
+        assert_eq!(
+            between(&before, &after(fast)).verdict,
+            ChangeVerdict::Improved
+        );
+    }
+
+    #[test]
+    fn the_earlier_trace_is_before_and_failures_are_worse() {
+        let before = WINDOW.run();
+        let mut faster = after(Window {
+            factor: 0.7,
+            ..WINDOW
+        });
+        faster.report.run.label = Some("new.oprobe".into());
+        faster.report.run.source = crate::model::RunSource::Trace;
+        for c in [between(&before, &faster), between(&faster, &before)] {
+            assert_eq!(c.verdict, ChangeVerdict::Improved);
+            assert_eq!(c.after, "new.oprobe");
+            assert!(c.line().contains("observed, not proven"));
+        }
+        faster.report.summary.failed_ops = faster.report.summary.ops / 20;
+        let c = between(&before, &faster);
+        assert_eq!(c.verdict, ChangeVerdict::Worse);
+        assert!(c.reasons[0].contains("5.0 % of the operations fail"));
+    }
+}

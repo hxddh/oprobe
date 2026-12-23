@@ -628,6 +628,7 @@ impl Session {
                 }
             }
             recorder.set_phase(Phase::Measure);
+            recorder.watch_client();
             let probe = super::selfobs::SelfProbe::start();
             let measured = self
                 .drive(

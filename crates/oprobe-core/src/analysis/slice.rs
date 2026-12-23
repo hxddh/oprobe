@@ -24,6 +24,8 @@ pub enum By {
     /// Second of the window the request started in.
     Second,
     Status,
+    /// What the application was doing (`oprobe_trace::label`; a trace's operations carry it).
+    Label,
 }
 
 impl By {
@@ -35,6 +37,7 @@ impl By {
             Self::Stage => "stage",
             Self::Second => "second",
             Self::Status => "status",
+            Self::Label => "label",
         }
     }
     fn key(self, r: &ReqRow) -> String {
@@ -50,6 +53,8 @@ impl By {
             Self::Stage => Stage::dominant(r).name().to_owned(),
             Self::Second => (r.t_us().div_euclid(1_000_000)).to_string(),
             Self::Status => r.status().to_string(),
+            // A request alone does not know: [`group_by_label`] asks its operation.
+            Self::Label => NO_LABEL.into(),
         }
     }
 }
@@ -57,6 +62,9 @@ impl By {
 /// The group of the requests that had no connection (reset or refused before one was
 /// reported): `--by conn` and the remotes table count them under this row.
 pub(crate) const NO_CONNECTION: &str = "no connection";
+
+/// The `--by label` row of the requests of operations without a label.
+pub(crate) const NO_LABEL: &str = "(no label)";
 
 /// The `--by stage` row of the operations' waits between their attempts (11.1 U6: the table
 /// sold as "where the time went" left out a backoff that was 89 % of a throttled run's time).
@@ -140,11 +148,44 @@ pub(crate) fn group_weighted(
     by: By,
     weights: &crate::util::IdMap<f64>,
 ) -> Vec<GroupRow> {
+    let mut rows = group_keyed(reqs, |r| by.key(r), weights);
+    if by == By::Second {
+        rows.sort_by_key(|r| r.key.parse::<i64>().unwrap_or(0));
+    }
+    rows
+}
+
+/// [`group_weighted`] by the label of each request's operation in `ops`.
+pub(crate) fn group_by_label(
+    reqs: &[&ReqRow],
+    ops: &[crate::model::OpRow],
+    weights: &crate::util::IdMap<f64>,
+) -> Vec<GroupRow> {
+    let labels: std::collections::HashMap<u64, &str> = ops
+        .iter()
+        .filter_map(|o| Some((o.op_id(), o.label()?)))
+        .collect();
+    let label = |r: &ReqRow| {
+        labels
+            .get(&r.op_id())
+            .copied()
+            .unwrap_or(NO_LABEL)
+            .to_owned()
+    };
+    group_keyed(reqs, label, weights)
+}
+
+/// `reqs` grouped by `key`, the group with the most requests first.
+fn group_keyed(
+    reqs: &[&ReqRow],
+    key: impl Fn(&ReqRow) -> String,
+    weights: &crate::util::IdMap<f64>,
+) -> Vec<GroupRow> {
     use crate::analysis::stats::weighted_quantile_us_ms;
     let w = |r: &ReqRow| weights.get(&r.op_id()).copied().unwrap_or(1.0);
     let mut m: BTreeMap<String, Vec<&ReqRow>> = BTreeMap::new();
     for r in reqs {
-        m.entry(by.key(r)).or_default().push(r);
+        m.entry(key(r)).or_default().push(r);
     }
     let all: f64 = reqs.iter().map(|r| r.total_us() as f64 * w(r)).sum();
     let mut rows: Vec<GroupRow> = m
@@ -182,15 +223,11 @@ pub(crate) fn group_weighted(
             }
         })
         .collect();
-    if by == By::Second {
-        rows.sort_by_key(|r| r.key.parse::<i64>().unwrap_or(0));
-    } else {
-        rows.sort_by(|a, b| {
-            b.requests_count
-                .cmp(&a.requests_count)
-                .then(a.key.cmp(&b.key))
-        });
-    }
+    rows.sort_by(|a, b| {
+        b.requests_count
+            .cmp(&a.requests_count)
+            .then(a.key.cmp(&b.key))
+    });
     rows
 }
 
@@ -396,6 +433,7 @@ mod tests {
             requests: 1,
             await_tree: None,
             weight: 1.0,
+            label: None,
         };
         let ops = [op(1, 90_000), op(2, 0)];
         let weights = crate::util::IdMap::default();

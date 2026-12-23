@@ -105,6 +105,7 @@ pub fn error_class(e: &Error, last_status: Option<u16>) -> String {
         K::IsSameFile => "is_same_file",
         K::ConditionNotMatch => "condition_not_match",
         K::RangeNotSatisfied => "range_not_satisfied",
+        #[cfg(not(feature = "opendal-0-58"))]
         K::Conflict => "conflict",
         K::Unexpected => match (last_status, e.message()) {
             (Some(429 | 503), _) => "rate_limited",
@@ -894,6 +895,7 @@ impl Service for OpService {
     type Lister = OpLister;
     type Deleter = OpDeleter;
     type Copier = OpCopier;
+    #[cfg(not(feature = "opendal-0-58"))]
     type Composer = oio::Composer;
 
     fn info(&self) -> ServiceInfo {
@@ -904,7 +906,8 @@ impl Service for OpService {
         self.inner.capability()
     }
 
-    fn hints(&self) -> Hints {
+    #[cfg(feature = "opendal-0-60")]
+    fn hints(&self) -> opendal_core::Hints {
         self.inner.hints()
     }
 
@@ -952,6 +955,7 @@ impl Service for OpService {
         from: &str,
         to: &str,
         args: OpCopy,
+        #[cfg(feature = "opendal-0-58")] opts: opendal_core::raw::OpCopier,
     ) -> Result<Self::Copier> {
         let st = if OpScope::current().is_some() {
             None
@@ -961,7 +965,7 @@ impl Service for OpService {
         if let Some(st) = &st {
             st.scope.add_key(from);
         }
-        let inner = match in_sync_scope(&st, || self.inner.copy(ctx, from, to, args)) {
+        let inner = match in_sync_scope(&st, || copy!(self.inner, ctx, from, to, args, opts)) {
             Ok(i) => i,
             Err(e) => return Err(self.obs.failed_start(st, e)),
         };
@@ -973,7 +977,8 @@ impl Service for OpService {
         })
     }
 
-    fn compose(&self, ctx: &OperationContext, to: &str, args: OpCompose) -> Result<Self::Composer> {
+    #[cfg(not(feature = "opendal-0-58"))]
+    fn compose(&self, ctx: &OperationContext, to: &str, args: opendal_core::raw::OpCompose) -> Result<Self::Composer> {
         self.inner.compose(ctx, to, args)
     }
 
@@ -996,12 +1001,13 @@ impl Service for OpService {
         r
     }
 
+    #[cfg(not(feature = "opendal-0-58"))]
     async fn restore(
         &self,
         ctx: &OperationContext,
         path: &str,
-        args: OpRestore,
-    ) -> Result<RpRestore> {
+        args: opendal_core::raw::OpRestore,
+    ) -> Result<opendal_core::raw::RpRestore> {
         self.one("restore", path, self.inner.restore(ctx, path, args))
             .await
     }
@@ -1379,6 +1385,7 @@ impl oio::Write for OpWriter {
         r
     }
 
+    #[cfg(not(feature = "opendal-0-58"))]
     async fn copy_from(&mut self, path: &str, args: OpRead, range: BytesRange) -> Result<()> {
         let n = range.size().unwrap_or(0);
         if let Some(st) = &self.st {
@@ -1759,6 +1766,9 @@ mod tests {
                 Ok(())
             }
             async fn close(&mut self) -> Result<Metadata> {
+                #[cfg(feature = "opendal-0-58")]
+                return Ok(Metadata::new(EntryMode::FILE));
+                #[cfg(not(feature = "opendal-0-58"))]
                 Ok(MetadataBuilder::file(0).build())
             }
             async fn abort(&mut self) -> Result<()> {

@@ -299,6 +299,8 @@ pub enum ByArg {
     Stage,
     Api,
     Conn,
+    /// What the application was doing (`oprobe_trace::label` in the traced program)
+    Label,
 }
 
 #[derive(Args, Debug)]
@@ -318,7 +320,7 @@ pub struct ShowArgs {
     /// Every section of the profile (or per-API breakdown when comparing runs)
     #[arg(long)]
     pub detail: bool,
-    /// Group the requests: by stage, API or connection
+    /// Group the requests: by stage, API, connection or the application's label
     #[arg(long, value_enum)]
     pub by: Option<ByArg>,
     /// Only the time range from this far into the window (e.g. 3s): its numbers, requests by

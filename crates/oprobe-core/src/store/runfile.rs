@@ -798,6 +798,8 @@ impl Segment {
                 requests: o.requests[i],
                 await_tree: await_tree.map(str::to_owned),
                 weight: 1.0,
+                // A run's operations are the workbench's own: only a trace has labels.
+                label: None,
             });
         }
         // A weight says how many operations a kept row stands for: a positive whole stride

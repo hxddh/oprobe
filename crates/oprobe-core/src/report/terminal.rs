@@ -1103,7 +1103,8 @@ pub(crate) fn spread_section(s: &super::view::SpreadView) -> String {
     section(&mut out, "SPREAD  (where the requests went)");
     let pct = |x: Option<f64>| x.map_or("-".to_owned(), |v| percent(v, 1));
     let ms = |x: Option<f64>| x.map_or("-".to_owned(), fmt_ms);
-    let groups: [(&str, &str, &[super::view::Slice]); 5] = [
+    let groups: [(&str, &str, &[super::view::Slice]); 6] = [
+        ("label", "throttled", &s.labels),
         ("hot key", "of throttling", &s.hot_keys),
         ("object size", "throttled", &s.sizes),
         ("prefix", "throttled", &s.prefixes),

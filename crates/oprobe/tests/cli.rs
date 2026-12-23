@@ -839,14 +839,18 @@ fn a_run_of_the_proven_operator_is_verified_against_the_proof() {
     // The cap ends the throttling: the p99 falls by far, as the proof said.
     assert!(observed < -0.3, "{ver:#}");
     let held = ver["held"].as_str().unwrap();
-    assert!(["within", "beyond", "short"].contains(&held), "{ver:#}");
+    assert!(
+        ["within", "beyond", "short", "unclear"].contains(&held),
+        "{ver:#}"
+    );
     // 10.0 P4: the verification is stored on the case of the run the prove changed, which
     // `show` and the list (the app's sidebar) both read.
     let baseline = p["run_id"].as_str().unwrap();
-    let state = if held == "short" {
-        "not_holding"
-    } else {
-        "verified"
+    let state = match held {
+        "short" => "not_holding",
+        // One run that cannot tell moves nothing: the change stays proved.
+        "unclear" => "proved",
+        _ => "verified",
     };
     let o = env.run(&["show", baseline, "-o", "json"]);
     let shown = json(&o);
@@ -863,7 +867,7 @@ fn a_run_of_the_proven_operator_is_verified_against_the_proof() {
         .find(|r| r["id"] == baseline)
         .unwrap();
     assert_eq!(row["case"], state, "{row:#}");
-    if held != "short" {
+    if state == "verified" {
         let nexts = v["next"].as_array().unwrap();
         assert!(
             nexts

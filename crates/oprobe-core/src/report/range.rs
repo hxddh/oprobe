@@ -710,6 +710,7 @@ mod tests {
                 requests: if throttled { 2 } else { 1 },
                 await_tree: None,
                 weight: 1.0,
+                label: None,
             });
             let mut first = fixture::req(i + 1, t_us, if throttled { 503 } else { 200 }, true);
             first.total_us = latency_us / 2;
@@ -983,6 +984,7 @@ mod tests {
                 verb: Cow::Borrowed(["read.full", "read.range", "stat", "write"][(i % 4) as usize]),
                 key: format!("k{}", i % 97),
                 t_us,
+                label: None,
                 latency_us,
                 bytes: next() % 65_536,
                 ok: i % 7 != 3,

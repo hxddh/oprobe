@@ -41,6 +41,37 @@ pub(super) struct Trials<'a> {
     pub(super) target_name: Option<String>,
     /// The budget breach that stopped the trials (the partial trial run is saved).
     pub(super) breach: Option<anyhow::Error>,
+    /// Trials the client stood still in ([`crate::model::SelfStats::stalled`]): those measured
+    /// again, and those kept because [`MAX_STALLED_REPEATS`] or the budget ran out.
+    pub(super) stalled: (u64, u64),
+}
+
+/// Trials measured again at most in one prove because the client stood still in them. A client
+/// that keeps doing so is how this machine (or this operator on it) is: its trials then count.
+const MAX_STALLED_REPEATS: u64 = 4;
+
+impl Trials<'_> {
+    /// What the proof says about its stalled trials.
+    pub(super) fn stall_note(&self) -> Option<String> {
+        let s = |n: u64| if n == 1 { "" } else { "s" };
+        let (again, kept) = self.stalled;
+        let mut parts = Vec::new();
+        if again > 0 {
+            parts.push(format!(
+                "{again} trial{} measured again because the client itself stood still in {}, whichever operator ran",
+                s(again),
+                if again == 1 { "it" } else { "them" }
+            ));
+        }
+        if kept > 0 {
+            parts.push(format!(
+                "{kept} kept trial{} include{} time the client itself stood still: the interval is wider for it",
+                s(kept),
+                if kept == 1 { "s" } else { "" }
+            ));
+        }
+        (!parts.is_empty()).then(|| parts.join("; "))
+    }
 }
 
 /// The wall-time budget of a proof and the cool-downs between its trials (K3-3). A cool-down
@@ -295,7 +326,15 @@ impl Trials<'_> {
         if self.breach.is_some() || !self.pace.cool_off(&self.cancel).await? {
             return Ok(None);
         }
-        match self.trial(sets, kind, pair, value).await {
+        let trial = loop {
+            match self.trial(sets, kind, pair, value.clone()).await {
+                Ok(None) if !self.pace.cool_off(&self.cancel).await? => return Ok(None),
+                Ok(None) => {}
+                Ok(Some(t)) => break Ok(t),
+                Err(e) => break Err(e),
+            }
+        };
+        match trial {
             Ok(t) => Ok(Some(t)),
             Err(e) if is_budget_breach(&e) => {
                 self.ctx
@@ -308,13 +347,16 @@ impl Trials<'_> {
         }
     }
 
-    pub(super) async fn trial(
+    /// One trial. `None` when the client stood still in it: it measured the client, not the
+    /// operator, and is to be measured again. The rule is the same for every trial and reads
+    /// nothing of its result, so it favours neither operator.
+    async fn trial(
         &mut self,
         sets: &[(String, String)],
         kind: TrialKind,
         pair: Option<u64>,
         value: Option<String>,
-    ) -> Result<ProveTrial> {
+    ) -> Result<Option<ProveTrial>> {
         if self.cancel.is_cancelled() {
             return Err(OprobeError::new(ErrorCode::RunInterrupted, "prove interrupted").into());
         }
@@ -423,6 +465,18 @@ impl Trials<'_> {
             arm(kind),
             cool_down(thr, r.resilience.max_retry_after_ms, self.short_warmup),
         );
+        if r.self_stats.stalled(r.run.window_s) {
+            if self.stalled.0 < MAX_STALLED_REPEATS && self.time_left_for_sets(sets, kind) {
+                self.stalled.0 += 1;
+                self.ctx.out.info(dim(&format!(
+                    "· {}: the client stood still for {}, measured again",
+                    kind_label(kind),
+                    crate::util::fmt_ms(r.self_stats.client_stalled_ms)
+                )));
+                return Ok(None);
+            }
+            self.stalled.1 += 1;
+        }
         let t = ProveTrial {
             kind,
             pair,
@@ -462,7 +516,7 @@ impl Trials<'_> {
             t.throttled_request_ratio * 100.0
         )));
         self.out.push(t.clone());
-        Ok(t)
+        Ok(Some(t))
     }
 }
 

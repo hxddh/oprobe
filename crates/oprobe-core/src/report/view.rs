@@ -2181,6 +2181,10 @@ pub struct CompareView {
     /// One line per operator after the first: `service` (scheme, endpoint, bucket) and/or the
     /// layer and option paths that differ from the first operator.
     pub differences: Vec<String>,
+    /// Two production traces: whether production got better from the earlier to the later one
+    /// (13.0; filled by `show`, which reads the rows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<crate::analysis::change::ProductionChange>,
 }
 
 impl CompareView {
@@ -2279,6 +2283,7 @@ impl CompareView {
             rows,
             apis: compare_apis(reports),
             differences,
+            change: None,
         }
     }
 }
@@ -3490,6 +3495,8 @@ pub struct SpreadView {
     pub prefixes: Vec<Slice>,
     /// `cold` (first read of a key) and `warm` (repeat reads of a key: not the connection).
     pub cold_warm: Vec<Slice>,
+    /// By what the application was doing (`oprobe_trace::label`).
+    pub labels: Vec<Slice>,
     pub remotes: Vec<Slice>,
 }
 
@@ -3534,6 +3541,15 @@ impl SpreadView {
             sizes: d.size_buckets.iter().take(Self::TOP).map(slice).collect(),
             prefixes: d.prefixes.iter().take(Self::TOP).map(slice).collect(),
             cold_warm: d.cold_warm.iter().take(Self::TOP).map(slice).collect(),
+            labels: d
+                .labels
+                .iter()
+                .take(Self::TOP)
+                .map(|x| Slice {
+                    label: x.key.clone(),
+                    ..slice(x)
+                })
+                .collect(),
             remotes: r
                 .network
                 .remotes
@@ -3606,6 +3622,7 @@ impl SpreadView {
             && self.sizes.is_empty()
             && self.prefixes.is_empty()
             && self.cold_warm.is_empty()
+            && self.labels.is_empty()
             && self.remotes.is_empty()
     }
 }

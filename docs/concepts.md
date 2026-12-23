@@ -224,6 +224,22 @@ The result is a **proven layer diff**: the objective's change with its interval,
 and the change as Rust and as TOML. Every result states where it was validated (the lab, MinIO,
 your bucket).
 
+## Before and after a deployment
+
+`oprobe show BEFORE.oprobe AFTER.oprobe` compares two production traces of one application and
+answers *improved*, *unchanged*, *worse* or *not comparable*. Nothing was randomized, so it is an
+observation: whatever else changed between the two is in it. What it does about that:
+
+- Operations are compared by kind (read, write, stat…, and size), at one mix common to both traces. More large
+  reads than before are not a slowdown. Kinds in one trace alone are left out and named.
+- The interval comes from how much each trace varied within itself, over blocks of time.
+- A verdict needs a change of p50 or p99 of 10 % or more whose interval excludes none, or a rise
+  of the failure ratio by a point or more. *Unchanged* rules out a change of 20 % (p99: 30 %).
+- *Not comparable* says why: other services, a client that stood still, too little time in
+  operations of the same kind, a load that differs enough to explain the change, or traces that vary too much.
+
+Traces of the same hours of two days, ten minutes or longer, tell the most.
+
 ## Glossary
 
 The terms a profile and a proof print, in one line each.

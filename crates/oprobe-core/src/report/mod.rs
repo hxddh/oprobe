@@ -253,6 +253,7 @@ pub mod fixture {
             requests: 1,
             await_tree: None,
             weight: 1.0,
+            label: None,
         };
         let ops = vec![op(1, 1_000, 48_150), op(2, 5_200_000, 900_000)];
         let mut throttled = req(2, 5_200_000, 503, true);

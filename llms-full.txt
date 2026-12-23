@@ -67,7 +67,7 @@ each with its remedy as an `op.toml` path, and the next command:
         one had started its body
       next: oprobe prove 20261130-102347-bb72 tail_stragglers
   1001.7 ops/s · 56.4 MiB/s · p50 9.71ms · p99 261ms · errors 0.00%
-  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v12.0.0/docs/concepts.md#glossary
+  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v13.0.0/docs/concepts.md#glossary
 ```
 
 `prove last` runs trials of the current operator (A) and of the remedy (B), interleaved, and ends
@@ -150,7 +150,7 @@ Add one layer to your own operator and save a profile the workbench opens like a
 
 ```toml
 [dependencies]
-oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v12.0.0" }   # not on crates.io yet
+oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v13.0.0" }   # not on crates.io yet
 ```
 
 ```rust
@@ -162,7 +162,9 @@ handle.save("prod.oprobe")?;          // later: oprobe show prod.oprobe
 With `Config::record_workload(MAX_OPS)` the file also records what your application asked for, so
 the whole loop runs on your own workload: `oprobe run s3://test-bucket/x --replay prod.oprobe`
 issues it again on generated objects and says whether it behaved as production did, and
-`oprobe prove last` proves the remedy on it.
+`oprobe prove last` proves the remedy on it. After you deploy it, save another trace:
+`oprobe show prod.oprobe after.oprobe` says whether production got better, did not change, got
+worse, or cannot be compared.
 
 `oprobe-trace` is an OpenDAL layer plus an instrumented `HttpFetch` (OpenDAL's own reqwest client,
 observed). Memory stays bounded, the overhead is benchmarked (budget ≤ 2 µs per operation), and an
@@ -203,7 +205,7 @@ oprobe prove last --with layers.retry.max_times=5 --max-duration 5m -o json > pr
 | macOS / Linux | `curl -fsSL https://github.com/hxddh/oprobe/releases/latest/download/install.sh \| sh` (`-s -- --cli` for the CLI without the app) |
 | Windows | `irm https://github.com/hxddh/oprobe/releases/latest/download/install.ps1 \| iex` or the `.msi` |
 | Debian / Ubuntu, Fedora / RHEL | `.deb` / `.rpm` from the release page |
-| Rust (from source) | `cargo install --locked --git https://github.com/hxddh/oprobe --tag v12.0.0 oprobe` (`--no-default-features --features cli` for the CLI only, `--features gui` for native windows on Linux) |
+| Rust (from source) | `cargo install --locked --git https://github.com/hxddh/oprobe --tag v13.0.0 oprobe` (`--no-default-features --features cli` for the CLI only, `--features gui` for native windows on Linux) |
 
 The macOS and Windows packages are **not code-signed**: the first open needs one confirmation
 ([how](docs/install.md#first-open-of-unsigned-packages)). Every asset has a SHA-256 in `SHA256SUMS`
@@ -257,7 +259,7 @@ with 16 workers for 8 seconds:
         one had started its body
       next: oprobe prove 20261130-102347-bb72 tail_stragglers
   1001.7 ops/s · 56.4 MiB/s · p50 9.71ms · p99 261ms · errors 0.00%
-  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v12.0.0/docs/concepts.md#glossary
+  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v13.0.0/docs/concepts.md#glossary
 ```
 
 The brief that `run` prints has three parts:
@@ -600,6 +602,22 @@ after the run, on its first provable finding):
 The result is a **proven layer diff**: the objective's change with its interval, the evidence,
 and the change as Rust and as TOML. Every result states where it was validated (the lab, MinIO,
 your bucket).
+
+## Before and after a deployment
+
+`oprobe show BEFORE.oprobe AFTER.oprobe` compares two production traces of one application and
+answers *improved*, *unchanged*, *worse* or *not comparable*. Nothing was randomized, so it is an
+observation: whatever else changed between the two is in it. What it does about that:
+
+- Operations are compared by kind (read, write, stat…, and size), at one mix common to both traces. More large
+  reads than before are not a slowdown. Kinds in one trace alone are left out and named.
+- The interval comes from how much each trace varied within itself, over blocks of time.
+- A verdict needs a change of p50 or p99 of 10 % or more whose interval excludes none, or a rise
+  of the failure ratio by a point or more. *Unchanged* rules out a change of 20 % (p99: 30 %).
+- *Not comparable* says why: other services, a client that stood still, too little time in
+  operations of the same kind, a load that differs enough to explain the change, or traces that vary too much.
+
+Traces of the same hours of two days, ten minutes or longer, tell the most.
 
 ## Glossary
 
@@ -956,11 +974,14 @@ the brief (not with `--non-interactive`, `-q` or `-o json`).
 on the workload of the prove's baseline run, is checked against the proof: "verified: matches the
 proof" (inside the proven interval) or "better than the proof", and no further prove is
 suggested: a finding whose remedy the proven change makes says `applied in this run (…): what is
-left is the service's`, with no `next`; "short of the proof by N points" otherwise. The
+left is the service's`, with no `next`. "Short of the proof by N points" means more than one run
+varies by (the spread of the prove's own pairs). Less than that, or a run whose client itself
+stood still, is "not verified yet: … run it again", which changes nothing about the case. When it
+was the baseline run whose client stood still, the prove's own baseline trials are the baseline. The
 operator's warm-up is not part of the comparison when one of its layers forces a longer one
 (`layers.tail_cut` warms up 2 s). `-o json`: the run's `verified`
-(`prove_id`, `baseline_run_id`, `objective`, `expected`, `observed_ratio`, `held`: `within`,
-`beyond` or `short`, and `short_by_ratio`); `show` of that run carries the same `verified`.
+(`prove_id`, `baseline_run_id`, `baseline_trials_count` when they replace that run, `objective`, `expected`, `observed_ratio`, `held`: `within`,
+`beyond`, `short` or `unclear`, with `short_by_ratio` and `unclear_because`); `show` of that run carries the same `verified`.
 
 **Workload** ([concepts](concepts.md#workload))
 
@@ -1174,7 +1195,12 @@ comparison table and each run's full `report`). The differences say what a store
 another that runs its proven operator, and what that run observed (`prove … expected goodput
 +30.5 % [+18.1, +44.2]; this run observed +27.0 %`): `prove --save op.toml` ends with the command
 that runs the file on the run's workload, then `show RUN last`. A trace and its reproduction: which
-of the trace's findings the run reproduced. The order of the runs does not matter. `-o json` for one run prints the shown run (`schemas/show.json`: the report of `schemas/report.json`, where it is stored, and the `by` and `range` sections when asked for); `--list -o json` the run list
+of the trace's findings the run reproduced.
+**Two traces** answer whether production got better from the earlier to the later one
+(`comparison.change`): `improved`, `unchanged`, `worse` or `not_comparable`, with the change of
+p50 and p99 and their intervals ([how](concepts.md#before-and-after-a-deployment)). It is an
+observation, not a proof. When a proved run replayed the earlier trace, the answer is kept on
+that run's case. The order of the runs does not matter. `-o json` for one run prints the shown run (`schemas/show.json`: the report of `schemas/report.json`, where it is stored, and the `by` and `range` sections when asked for); `--list -o json` the run list
 (`schemas/run-list.json`; `-n` limits the runs and the proves alike), and `--rm -o json` the deleted ids, a prove's trial runs after it (`schemas/removed.json`). A prove id, unambiguous prove prefix, `last-prove`, or `.prove.json` file (`show --list`
 lists them) prints that prove's stored result as `prove` printed it (`schemas/prove.json`), also
 after its run was removed.
@@ -1193,7 +1219,7 @@ multipart and repeated reads (not bandwidth cap or client bound). `prove` refuse
 | `-n`, `--limit N` | with `--list`: at most N runs and N proves, newest first (default 20) |
 | `--rm RUN…` | delete stored runs (a run named twice is deleted once) |
 | `--detail` | every section of the profile: the timeline (one row per interval of 1 s, or 10 s after ten minutes; long runs merge rows), the spread of the requests over keys, sizes, prefixes and remotes, the operator and the five slowest operations |
-| `--by stage\|api\|conn` | group the requests by stage, storage API or connection; by stage, a last `retry backoff` row is the operations' waits between attempts, and the shares are of the requests' time and those waits together |
+| `--by stage\|api\|conn\|label` | group the requests by stage, storage API, connection, or the label the application gave its work ([`oprobe_trace::label`](embedding.md#labels); refused when nothing carries one); by stage, a last `retry backoff` row is the operations' waits between attempts, and the shares are of the requests' time and those waits together |
 | `--since DURATION` | only the time range from this far into the window: its goodput, latency quantiles, failures, requests, retries and throttling, where the time went, the verbs, the requests by API and the slowest operations, recomputed from the trace rows (`-o json`: the `range` object). With `--by`, only the range's requests are grouped. In an open-loop run (`--rate`), the arrivals due in the range that never started are counted (`missed_arrivals_count`) and count in its percentiles, each at the least it waited, as in the whole run: the percentiles are then "at least" values, printed with `≥` (`latency_at_least`) |
 | `--until DURATION` | only the time range up to this far into the window (default: its end) |
 
@@ -1206,6 +1232,8 @@ oprobe show --list
 oprobe show last --since 3s --until 8s
 oprobe show last --by stage
 oprobe show prod.oprobe --detail
+oprobe show prod.oprobe --by label
+oprobe show before.oprobe after.oprobe
 oprobe show --rm last~3 last~4
 ```
 
@@ -1310,7 +1338,7 @@ The app's Profile view shows the same sections with charts ([app](app.md)).
         peers, after a short retry backoff (TailCutLayer + RetryLayer::with_min_delay)
       next: oprobe prove 20261123-135409-4b57 tail_stragglers
   1733.6 ops/s · 97.6 MiB/s · p50 9.65ms · p99 261ms · errors 0.00%
-  full profile: oprobe show 20261123-135409-4b57 --detail · terms: https://github.com/hxddh/oprobe/blob/v12.0.0/docs/concepts.md#glossary
+  full profile: oprobe show 20261123-135409-4b57 --detail · terms: https://github.com/hxddh/oprobe/blob/v13.0.0/docs/concepts.md#glossary
 ```
 
 (`oprobe demo`; your numbers differ from run to run.)
@@ -1613,8 +1641,8 @@ timed by stage and aggregated in bounded memory. Save a `.oprobe` file and open 
 
 It is the only crate oprobe publishes, and it has a semver promise.
 
-**Requirements.** OpenDAL 0.60 (`opendal` or `opendal-core`; another minor shows up as trait
-errors about `Layer` or `Service`), the Tokio runtime, Rust 1.95 or later (OpenDAL 0.60's own
+**Requirements.** OpenDAL 0.60, 0.59 or 0.58 (`opendal` or `opendal-core`;
+[choose the feature](#your-opendal-version)), the Tokio runtime, Rust 1.95 or later (OpenDAL 0.60's own
 minimum; the oprobe workbench itself needs 1.97), and, for the `otel` feature, `opentelemetry`
 0.33. It is the version OpenDAL 0.60's `opendal-layer-otelmetrics` uses, so one meter provider
 feeds both layers. Each OpenTelemetry 0.x minor is a separate crate with its own provider types and
@@ -1626,7 +1654,7 @@ With `opendal-core` alone (no `opendal` facade), install an executor before buil
 
 ```toml
 [dependencies]
-oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v12.0.0" }
+oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v13.0.0" }
 ```
 
 `oprobe-trace` is not on crates.io yet: the git dependency above is the one that resolves today
@@ -1660,6 +1688,19 @@ so cache hits, hit bytes and lookup latency are recorded in `snapshot.cache` and
 ```rust
 let op = op.layer(cache_layer).layer(handle.cache_layer());
 ```
+
+## Your OpenDAL version
+
+oprobe-trace builds against one OpenDAL minor, 0.60 by default. For another, turn the default off:
+
+```toml
+oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v13.0.0", default-features = false, features = ["opendal-0-59"] }
+```
+
+`opendal-0-58`, `opendal-0-59` and `opendal-0-60` are exclusive: with none or two of them the build
+stops and says so. The wrong one shows up as trait errors about `Layer` or `Service`. The same
+tests run on all three. (Redirects are followed as each OpenDAL does it: 0.58 leaves them to the
+HTTP client.)
 
 ## Where the layer goes
 
@@ -1765,6 +1806,22 @@ future) is recorded as `cancelled`. Keys are recorded hashed: see [The file](#th
 - **`Config::record_workload(max_ops)`** (off by default): the file also records the workload
   itself, so that [`oprobe run OPERATOR --replay FILE`](#recording-the-workload) can issue it
   again.
+- <a id="labels"></a>**`oprobe_trace::label(name, future)`**: every operation the future starts carries the label:
+
+  ```rust
+  let rows = oprobe_trace::label("compaction", compact(&op, &files)).await?;
+  ```
+
+  `oprobe show FILE --by label` then says which part of the application the storage time went to.
+  An inner label replaces the outer one; a task spawned inside starts without one, so label its
+  future too. A label is part of the file as you wrote it (at most 64 characters): name a kind
+  of work, not a customer or a key. A profile tells 64 labels apart and counts the rest as
+  `(other)`.
+- **Client stalls**: the layer notices when the process itself stood still for 100 ms or more (a
+  frozen container, a paused VM, a blocked runtime): `client.stalled_ms` in the snapshot, a
+  warning in the profile, and the stall on the timeline. Latencies measured across one are the
+  client's, not the service's. The layer's own HTTP client is what watches: not `memory`, `fs`, an
+  operator that keeps its own transport, or `keep_alive(false)`.
 - **`Exporter`**: called for every request as it completes, on the request path (keep it cheap).
 
 ```rust
@@ -1779,8 +1836,8 @@ impl oprobe_trace::Exporter for Slow {
 let cfg = oprobe_trace::Config::default().exporter(std::sync::Arc::new(Slow));
 ```
 
-- **OpenTelemetry** (feature `otel`, `opentelemetry` 0.32): `oprobe_trace::otel::config(&meter)`
-  records seven instruments (durations in seconds, sizes in bytes). The set is fixed (9.7): it
+- **OpenTelemetry** (feature `otel`, `opentelemetry` 0.33): `oprobe_trace::otel::config(&meter)`
+  records eight instruments (durations in seconds, sizes in bytes). The set is fixed (9.7): it
   covers the HTTP requests beneath OpenDAL, and the rest of monitoring is OpenDAL's own metrics
   layers'.
   - `http.client.request.duration`, the standard metric of the HTTP semantic conventions:
@@ -1810,6 +1867,9 @@ let cfg = oprobe_trace::Config::default().exporter(std::sync::Arc::new(Slow));
     flight yet (9.7: it was counted while it queued). Your own `Exporter` hears each request's
     start and end in `on_request_start` and `on_request_end` (exactly one end per start, however
     the request ends), with a record already redacted, as every hook's is (9.7).
+  - `oprobe.client.stall.duration` (seconds, 13.0): each time the process itself stood still for
+    100 ms or more, without attributes. Your own `Exporter` hears it in `on_client_stall`. Set it
+    beside a latency spike before you look at the service.
 
   Backend calls of `memory` and `fs` are not HTTP requests and are in neither. Operation
   durations and cache metrics are not repeated: use OpenDAL's own metrics layers for them.
@@ -2276,8 +2336,8 @@ single run, and its difference includes run-to-run noise. To measure a change, p
 ## Cases
 
 A finding is the unit of work. Its run's **case** goes *found → proved → saved → verified*, and
-on to *observed in production*; *not holding* when the prove found no gain or the verifying run
-fell short of the proof. The sidebar shows each run's state, and a line at the top of Profile
+on to *improved in production*; *not holding* when the prove found no gain, the verifying run
+fell short of the proof, or production did not get better with the change. The sidebar shows each run's state, and a line at the top of Profile
 says what it stands on, with the next step:
 
 - **Prove** a finding on the Operator page. The prove sheet shows core's plan first (trials at
@@ -2285,12 +2345,13 @@ says what it stands on, with the next step:
 - **Save** the proven change to its `op.toml` (or Save As…): the case is *saved*.
 - **Run With Saved Operator** stays on the case for as long as the change is saved: it runs the
   saved file on the run's workload and opens the two runs side by side. Its result is stored on
-  the case: *verified*, or *not holding*.
-- **Observe a Production Trace…** once verified: choose a `.oprobe` file that
-  [oprobe-trace](embedding.md) saved after the change was deployed. The case is marked *in
-  production*, with the trace's objective against the run's. A trace has no A/B, so there is no
-  interval: it says the change runs in production and what it saw there, not that it is proven
-  there.
+  the case: *verified*, or *not holding*. A run that cannot tell (its client stood still, or it
+  fell short by no more than one run varies) leaves the case as it is: run it again.
+- **After deploying it**, open the trace the run replayed and one that
+  [oprobe-trace](embedding.md) saved with the change deployed, and select both: Compare says
+  whether production got better, did not change, got worse, or cannot be compared, and why. The
+  case follows by itself: *improved in production*, or *not holding* with what to do next. It is
+  what was observed, not a proof: whatever else changed in between is in it.
 
 The CLI reads the same case: `oprobe show RUN` prints it, and `-o json` (and `show --list`)
 carry it as `case`.
@@ -2353,7 +2414,7 @@ JSON.
 | macOS, Linux (CLI only) | `curl -fsSL https://github.com/hxddh/oprobe/releases/latest/download/install.sh \| sh -s -- --cli` |
 | Windows | `irm https://github.com/hxddh/oprobe/releases/latest/download/install.ps1 \| iex`, or the `.msi` |
 | Debian, Ubuntu, Fedora, RHEL | the `.deb` / `.rpm` from the release page |
-| Rust ≥ 1.97 (from source) | `cargo install --locked --git https://github.com/hxddh/oprobe --tag v12.0.0 oprobe` |
+| Rust ≥ 1.97 (from source) | `cargo install --locked --git https://github.com/hxddh/oprobe --tag v13.0.0 oprobe` |
 
 Then try it with no account: `oprobe demo` ([getting started](getting-started.md)).
 
@@ -2442,9 +2503,9 @@ sudo dnf install ./oprobe-<ver>-1.x86_64.rpm
 ## From source
 
 ```bash
-cargo install --locked --git https://github.com/hxddh/oprobe --tag v12.0.0 oprobe                                         # the app in the terminal
-cargo install --locked --git https://github.com/hxddh/oprobe --tag v12.0.0 oprobe --features gui                          # plus native windows (Linux: libgtk-4-dev)
-cargo install --locked --git https://github.com/hxddh/oprobe --tag v12.0.0 oprobe --no-default-features --features cli    # the CLI only
+cargo install --locked --git https://github.com/hxddh/oprobe --tag v13.0.0 oprobe                                         # the app in the terminal
+cargo install --locked --git https://github.com/hxddh/oprobe --tag v13.0.0 oprobe --features gui                          # plus native windows (Linux: libgtk-4-dev)
+cargo install --locked --git https://github.com/hxddh/oprobe --tag v13.0.0 oprobe --no-default-features --features cli    # the CLI only
 ```
 
 oprobe is not on crates.io. To embed oprobe's instrumentation in your own program use
@@ -2808,7 +2869,8 @@ against the same service. Credentials never are: the
 text of a failed request or operation loses the credentials it carries
 ([what is removed](#what-is-removed-from-a-text): the signature and token of a presigned or SAS
 URL included, with or without a URL around them) when it is recorded, so neither an
-`Exporter`, a `Snapshot` nor a file ever holds them. Review a file before you attach it to an
+`Exporter`, a `Snapshot` nor a file ever holds them. Labels (`oprobe_trace::label`) are kept as
+the application wrote them. Review a file before you attach it to an
 issue.
 
 ## Test data in your bucket

@@ -15,6 +15,7 @@ use crate::record::RequestRecord;
 tokio::task_local! {
     static CURRENT: Arc<OpScope>;
     static CACHE_PROBE: Arc<AtomicU64>;
+    static LABEL: Arc<str>;
 }
 
 /// Run `fut` with an isolated per-lookup backend request counter (`0` if answered from cache).
@@ -200,6 +201,34 @@ pub async fn in_fetch<F: Future>(scope: Arc<OpScope>, probe: Arc<AtomicU64>, fut
     CURRENT.scope(scope, CACHE_PROBE.scope(probe, fut)).await
 }
 
+/// The longest label kept, in characters.
+const MAX_LABEL_CHARS: usize = 64;
+
+/// Name what the application is doing in `fut`: every operation started in it carries the
+/// label, so `oprobe show FILE --by label` tells which part of the application the time, the
+/// requests and the throttling belong to.
+///
+/// ```
+/// # async fn demo(op: opendal_core::Operator) -> opendal_core::Result<()> {
+/// oprobe_trace::label("compaction", async {
+///     op.read("part-0001").await?;
+///     op.delete("part-0001").await
+/// })
+/// .await
+/// # }
+/// ```
+///
+/// The innermost label counts. A task spawned inside `fut` does not inherit it (Tokio's
+/// task-locals do not): label the spawned future itself. Use a handful of fixed names, not one
+/// per request: past 64 labels the others are reported together.
+pub fn label<F: Future>(name: impl Into<Arc<str>>, fut: F) -> impl Future<Output = F::Output> {
+    let mut name: Arc<str> = name.into();
+    if let Some((end, _)) = name.char_indices().nth(MAX_LABEL_CHARS) {
+        name = name[..end].into();
+    }
+    LABEL.scope(name, fut)
+}
+
 static NEXT_OP_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Maximum backend requests retained per logical operation (counts are always exact).
@@ -242,6 +271,8 @@ pub struct OpScopeData {
     pub ranges: Vec<crate::workload::RangeAsked>,
     /// It asked for more than [`crate::workload::MAX_RANGES_PER_OP`].
     pub ranges_truncated: bool,
+    /// What the application was doing ([`crate::label`]).
+    pub label: Option<Arc<str>>,
 }
 
 /// The most paths one operation remembers to hide (a batch delete names many).
@@ -283,7 +314,10 @@ impl OpScope {
             id: NEXT_OP_ID.fetch_add(1, Ordering::Relaxed),
             started,
             measured,
-            data: Mutex::new(OpScopeData::default()),
+            data: Mutex::new(OpScopeData {
+                label: LABEL.try_with(|l| l.clone()).ok(),
+                ..Default::default()
+            }),
             tree: Mutex::new(None),
             subtasks: AtomicU64::new(0),
             late,
@@ -520,12 +554,14 @@ impl Execute for ScopePropagatingExecutor {
         self.inner.execute(self.scoped(f))
     }
 
+    #[cfg(feature = "opendal-0-60")]
     fn try_execute(&self, f: BoxedStaticFuture<()>) -> opendal_core::Result<()> {
         self.inner.try_execute(self.scoped(f))
     }
 
     // OpenDAL 0.60 asks the executor for timers (RetryLayer's backoff): a wrapper that does not
     // forward them leaves every retry failing with "requires an executor with a timer".
+    #[cfg(feature = "opendal-0-60")]
     fn sleep(&self, duration: std::time::Duration) -> Option<BoxedStaticFuture<()>> {
         self.inner.sleep(duration)
     }
@@ -535,7 +571,7 @@ impl Execute for ScopePropagatingExecutor {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "opendal-0-60"))]
 mod tests {
     use super::*;
 
