@@ -280,8 +280,8 @@ single run, and its difference includes run-to-run noise. To measure a change, p
 ## Cases
 
 A finding is the unit of work. Its run's **case** goes *found → proved → saved → verified*, and
-on to *observed in production*; *not holding* when the prove found no gain or the verifying run
-fell short of the proof. The sidebar shows each run's state, and a line at the top of Profile
+on to *improved in production*; *not holding* when the prove found no gain, the verifying run
+fell short of the proof, or production did not get better with the change. The sidebar shows each run's state, and a line at the top of Profile
 says what it stands on, with the next step:
 
 - **Prove** a finding on the Operator page. The prove sheet shows core's plan first (trials at
@@ -289,12 +289,13 @@ says what it stands on, with the next step:
 - **Save** the proven change to its `op.toml` (or Save As…): the case is *saved*.
 - **Run With Saved Operator** stays on the case for as long as the change is saved: it runs the
   saved file on the run's workload and opens the two runs side by side. Its result is stored on
-  the case: *verified*, or *not holding*.
-- **Observe a Production Trace…** once verified: choose a `.oprobe` file that
-  [oprobe-trace](embedding.md) saved after the change was deployed. The case is marked *in
-  production*, with the trace's objective against the run's. A trace has no A/B, so there is no
-  interval: it says the change runs in production and what it saw there, not that it is proven
-  there.
+  the case: *verified*, or *not holding*. A run that cannot tell (its client stood still, or it
+  fell short by no more than one run varies) leaves the case as it is: run it again.
+- **After deploying it**, open the trace the run replayed and one that
+  [oprobe-trace](embedding.md) saved with the change deployed, and select both: Compare says
+  whether production got better, did not change, got worse, or cannot be compared, and why. The
+  case follows by itself: *improved in production*, or *not holding* with what to do next. It is
+  what was observed, not a proof: whatever else changed in between is in it.
 
 The CLI reads the same case: `oprobe show RUN` prints it, and `-o json` (and `show --list`)
 carry it as `case`.

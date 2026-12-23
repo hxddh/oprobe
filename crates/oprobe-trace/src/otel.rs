@@ -66,6 +66,10 @@ pub const ACTIVE_REQUESTS: &str = "http.client.active_requests";
 /// The wait before each retry (seconds), by `oprobe.retry.reason`.
 pub const RETRY_BACKOFF_DURATION: &str = "oprobe.http.client.retry.backoff.duration";
 
+/// How long the client itself stood still (seconds): requests timed meanwhile look slow whatever
+/// the service did (13.0).
+pub const CLIENT_STALL_DURATION: &str = "oprobe.client.stall.duration";
+
 /// The bucket boundaries the HTTP semantic conventions advise for request durations.
 const DURATION_BOUNDARIES_S: [f64; 14] = [
     0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0,
@@ -88,6 +92,7 @@ pub struct OtelExporter {
     retries: Counter<u64>,
     retry_backoff: Histogram<f64>,
     active: UpDownCounter<i64>,
+    client_stall: Histogram<f64>,
 }
 
 impl std::fmt::Debug for OtelExporter {
@@ -135,6 +140,12 @@ impl OtelExporter {
                 .i64_up_down_counter(ACTIVE_REQUESTS)
                 .with_unit("{request}")
                 .with_description("Number of active HTTP requests.")
+                .build(),
+            client_stall: meter
+                .f64_histogram(CLIENT_STALL_DURATION)
+                .with_unit("s")
+                .with_description("Duration of the client's own stalls (100 ms or more).")
+                .with_boundaries(DURATION_BOUNDARIES_S.to_vec())
                 .build(),
         }
     }
@@ -273,6 +284,10 @@ impl Exporter for OtelExporter {
         let attrs = [KeyValue::new("oprobe.retry.reason", reason)];
         self.retries.add(1, &attrs);
         self.retry_backoff.record(backoff.as_secs_f64(), &attrs);
+    }
+
+    fn on_client_stall(&self, stalled: std::time::Duration) {
+        self.client_stall.record(stalled.as_secs_f64(), &[]);
     }
 }
 
@@ -520,6 +535,7 @@ mod tests {
     async fn body_sizes_and_retries_are_exported() {
         // Bare `opendal-core` installs no executor (the `opendal` facade installs Tokio's), and
         // RetryLayer's backoff needs its timer.
+        #[cfg(feature = "opendal-0-60")]
         opendal_executor_tokio::install_default();
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let server = {

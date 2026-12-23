@@ -795,10 +795,13 @@ impl App {
         case::saved(self, run_id, &saved.to, saved.operator_ref.as_deref())
     }
 
-    /// Mark the case of run `r` observed in production by a trace taken after the change was
-    /// deployed (10.0 Theme C).
-    pub fn observe(&self, r: &RunRef, trace: &RunRef) -> Result<Case> {
-        case::observe(self, r, trace)
+    /// Whether production got better between two traces (`None` for anything else), recorded on
+    /// the case whose proof replayed the earlier one, as `oprobe show BEFORE AFTER` does.
+    pub fn production_change(
+        &self,
+        runs: &[&crate::model::Run],
+    ) -> Option<crate::analysis::change::ProductionChange> {
+        runs::production_change(self, runs)
     }
 
     /// The stored runs you made, newest first, and the proves (trials hidden).

@@ -180,6 +180,8 @@ fn what_happened(r: &Report) -> String {
     );
     if r.resilience.throttled_responses == 0
         && !r.is_trace()
+        // A replay's load is the recording's: nothing to vary.
+        && r.spec.profile.workload.replay.is_none()
         && (kind == Some(HypothesisKind::Queueing) || service_bound)
     {
         // One next step (9.8 U1: the headline said a ramp, and `next` four times the load).
@@ -517,6 +519,7 @@ pub fn build_run(i: ReportInput<'_>) -> Run {
         snapshot.self_obs.as_ref(),
         crate::engine::selfobs::median_request_ms(&trace.reqs, &trace.ops),
     );
+    warnings.extend(self_stats.stall_warning(snapshot.elapsed_s));
     let capacity = crate::analysis::capacity::estimate_with(
         &trace.reqs,
         &trace.ops,

@@ -112,6 +112,9 @@ pub struct Dimensions {
     /// `cold` (first read of a key) and `warm` (repeat reads).
     #[serde(default)]
     pub cold_warm: Vec<DimensionSlice>,
+    /// The operations by what the application was doing (`oprobe_trace::label`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<DimensionSlice>,
     #[serde(default)]
     pub tenants: Vec<DimensionSlice>,
     /// Per-worker slices of a distributed run.
@@ -162,6 +165,7 @@ impl Dimensions {
                 .collect(),
             size_buckets: d.size_buckets.iter().map(slice).collect(),
             cold_warm: d.cold_warm.iter().map(slice).collect(),
+            labels: d.labels.iter().map(slice).collect(),
             tenants: Vec::new(),
             workers: Vec::new(),
         }
@@ -216,6 +220,11 @@ pub struct SelfStats {
     /// p99 of the 1 ms scheduling-lag probe.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sched_lag_p99_ms: Option<f64>,
+    /// How long the client itself stood still during the window, in stalls of 100 ms and more
+    /// (its CPU quota spent, its machine frozen, its runtime blocked). Past 1 % of the window
+    /// the run's numbers include it, and nothing is concluded from comparing them.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub client_stalled_ms: f64,
     /// Client CPU after warmup, as a share of the cores in use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_ratio: Option<f64>,
@@ -229,7 +238,32 @@ pub struct SelfStats {
     pub client_saturated: bool,
 }
 
+fn is_zero_f64(v: &f64) -> bool {
+    *v == 0.0
+}
+
+/// The share of its window a client may stand still and still be measuring the service: a
+/// stall delays every request in flight, so at 1 % of the window it can own the p99.
+pub(crate) const STALLED_SHARE_RATIO: f64 = 0.01;
+
 impl SelfStats {
+    /// The client stood still for long enough to be part of the numbers of its `window_s` long
+    /// window ([`STALLED_SHARE_RATIO`]).
+    pub(crate) fn stalled(&self, window_s: f64) -> bool {
+        self.client_stalled_ms > 0.0
+            && self.client_stalled_ms >= STALLED_SHARE_RATIO * window_s * 1000.0
+    }
+
+    /// The warning of a run whose client stood still ([`SelfStats::stalled`]).
+    pub(crate) fn stall_warning(&self, window_s: f64) -> Option<String> {
+        self.stalled(window_s).then(|| {
+            format!(
+                "the client itself stood still for {:.1} s of the {window_s:.1} s window (its CPU quota, its machine or a blocked runtime): the numbers include it",
+                self.client_stalled_ms / 1000.0
+            )
+        })
+    }
+
     /// The client's busy CPU as a share of the cores it can use
     /// ([`crate::engine::selfobs::cpu_busy_ratio`]).
     pub(crate) fn cpu_busy_ratio(&self) -> f64 {
@@ -240,6 +274,7 @@ impl SelfStats {
     pub(crate) fn from_process(p: &ClientStats) -> Self {
         Self {
             process: p.clone(),
+            client_stalled_ms: p.stalled_ms,
             rss_peak_bytes: (p.rss_mib > 0.0).then_some((p.rss_mib * 1024.0 * 1024.0) as u64),
             ..Self::default()
         }

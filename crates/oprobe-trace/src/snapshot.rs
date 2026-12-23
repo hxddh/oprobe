@@ -370,6 +370,9 @@ pub struct TimelinePoint {
     /// Client CPU as a multiple of one core (3.5 = 3.5 cores busy), when sampled in the interval.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_ratio: Option<f64>,
+    /// How long the client itself stood still in the interval ([`ClientStats::stalled_ms`]).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub client_stalled_ms: f64,
     /// Operations started in the interval per latency row of the heatmap
     /// (`heatmap.latency_buckets_ms`): the heatmap is built from these, not from sampled rows.
     #[serde(
@@ -571,6 +574,10 @@ fn one_s() -> f64 {
     1.0
 }
 
+fn is_zero_f64(v: &f64) -> bool {
+    *v == 0.0
+}
+
 fn is_zero(v: &u64) -> bool {
     *v == 0
 }
@@ -612,6 +619,11 @@ pub struct ClientStats {
     #[serde(rename = "peak_cpu_ratio")]
     pub cpu_ratio_peak: f64,
     pub rss_mib: f64,
+    /// How long the client itself stood still during the window (CPU quota spent, machine
+    /// frozen, runtime blocked), in stalls of 100 ms and more: everything it timed meanwhile is
+    /// late by as much, whatever the service did.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub stalled_ms: f64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

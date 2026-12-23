@@ -764,53 +764,64 @@ async fn a_trace_of_the_operators_own_client_says_its_connections_were_not_obser
     );
 }
 
-/// 10.0 Theme C: verify in production. A trace taken after the change was deployed marks the
-/// case of the run it was proved on *observed in production*: the trace's objective against
-/// the run's, with no interval. A run file is no production trace.
+/// 13.0: the application's own names for its work. `show --by label` splits the operations and
+/// their requests by them, and a file whose operations carry none is refused with what to add.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_production_trace_marks_the_case_observed() {
+async fn an_application_labels_its_work() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("prod.oprobe");
-    traced_workload(
-        &file,
-        LabConfig::default(),
-        oprobe::trace::Config::default(),
-        1,
-    )
-    .await;
-    let o = oprobe(
-        dir.path(),
-        &["run", "lab://demo", "-d", "1s", "-q", "-o", "json"],
-    );
-    assert!(
-        matches!(o.status.code(), Some(0 | 3)),
-        "{}",
-        String::from_utf8_lossy(&o.stderr)
-    );
-    let run_id = json(&o)["runs"][0]["run_id"].as_str().unwrap().to_owned();
-    let app = oprobe::app::App::new(oprobe::store::Paths {
-        config_file: dir.path().join("config.toml"),
-        data_dir: dir.path().join("data"),
-    });
-    let run = oprobe::app::RunRef::from(run_id.as_str());
-    let run_file = app.store().run_path(&run_id);
-    let refused = app
-        .observe(&run, &oprobe::app::RunRef::from(run_file.to_str().unwrap()))
-        .unwrap_err();
-    assert!(
-        format!("{refused:#}").contains("not a production trace"),
-        "{refused:#}"
-    );
-    let case = app
-        .observe(&run, &oprobe::app::RunRef::from(file.to_str().unwrap()))
+    let lab = LabServer::spawn("127.0.0.1:0", LabConfig::default())
+        .await
         .unwrap();
-    assert_eq!(case.state, oprobe::app::CaseState::Observed);
-    let seen = case.record.observed.as_ref().unwrap();
-    assert!(seen.observed_ratio.is_finite() && seen.observed_ratio > -1.0);
-    // The CLI shows the same case.
-    let o = oprobe(dir.path(), &["show", &run_id, "-o", "json"]);
+    let opts = [
+        ("bucket", "app-bucket"),
+        ("region", "us-east-1"),
+        ("endpoint", lab.endpoint_url.as_str()),
+        ("access_key_id", "oprobe-lab"),
+        ("secret_access_key", "oprobe-lab-secret"),
+        ("disable_config_load", "true"),
+    ];
+    let (layer, handle) = oprobe::trace::layer(oprobe::trace::Config::default().proxy(None));
+    opendal::install_default();
+    let op = opendal::Operator::via_iter("s3", opts.map(|(k, v)| (k.to_owned(), v.to_owned())))
+        .unwrap()
+        .layer(layer);
+    op.write("k", vec![7u8; 4096]).await.unwrap();
+    let plain = dir.path().join("plain.oprobe");
+    handle.save(&plain).unwrap();
+    let read = |n: usize| {
+        let op = op.clone();
+        async move {
+            for _ in 0..n {
+                op.read("k").await.unwrap();
+            }
+        }
+    };
+    oprobe::trace::label("query", read(5)).await;
+    oprobe::trace::label("compaction", read(3)).await;
+    handle.save(&file).unwrap();
+
+    let f = file.to_str().unwrap();
+    let o = oprobe(dir.path(), &["show", f, "--by", "label", "-o", "json"]);
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
     let v = json(&o);
     validate("show", &v);
-    assert_eq!(v["case"]["state"], "observed", "{:#}", v["case"]);
-    assert_eq!(v["case"]["observed"]["objective"], "p99");
+    let text = String::from_utf8(oprobe(dir.path(), &["show", f, "--by", "label"]).stdout).unwrap();
+    for (name, n) in [("query", 5), ("compaction", 3), ("(no label)", 1)] {
+        assert!(text.contains(name), "{text}");
+        let row = v["by"]["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["key"] == name)
+            .unwrap_or_else(|| panic!("no {name}: {:#}", v["by"]));
+        assert_eq!(row["requests_count"], n, "{row:#}");
+    }
+    let o = oprobe(
+        dir.path(),
+        &["show", plain.to_str().unwrap(), "--by", "label"],
+    );
+    assert_eq!(o.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("oprobe_trace::label("), "{err}");
 }

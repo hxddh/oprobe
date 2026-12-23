@@ -227,6 +227,31 @@
       ],
       "type": "string"
     },
+    "ChangeVerdict": {
+      "description": "What happened between two production traces.",
+      "oneOf": [
+        {
+          "const": "improved",
+          "description": "A latency is lower, and none higher.",
+          "type": "string"
+        },
+        {
+          "const": "unchanged",
+          "description": "Neither latency moved by 10 % or more, and a change of 20 % (p99: 30 %) is ruled out.",
+          "type": "string"
+        },
+        {
+          "const": "worse",
+          "description": "A latency is higher, or more operations fail.",
+          "type": "string"
+        },
+        {
+          "const": "not_comparable",
+          "description": "The two traces cannot answer: `reasons` says why.",
+          "type": "string"
+        }
+      ]
+    },
     "CompareApi": {
       "description": "One backend API across the compared runs (one value per run, in the order of\n[`CompareView::rows`]; 0 where a run did not call it).",
       "properties": {
@@ -369,6 +394,17 @@
           },
           "type": "array"
         },
+        "change": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProductionChange"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Two production traces: whether production got better from the earlier to the later one\n(13.0; filled by `show`, which reads the rows)."
+        },
         "differences": {
           "description": "One line per operator after the first: `service` (scheme, endpoint, bucket) and/or the\nlayer and option paths that differ from the first operator.",
           "items": {
@@ -504,7 +540,12 @@
         },
         {
           "const": "short",
-          "description": "Short of the interval: another load, or the gain did not hold here.",
+          "description": "Short of the interval, by more than one run varies: another load, or the gain did not\nhold here.",
+          "type": "string"
+        },
+        {
+          "const": "unclear",
+          "description": "This run cannot tell (13.0): the client itself stood still in it or in its baseline, or\nit fell short of the interval by no more than one run varies.",
           "type": "string"
         }
       ]
@@ -828,6 +869,56 @@
           "type": "string"
         }
       ]
+    },
+    "ProductionChange": {
+      "description": "Two production traces of one application compared, the earlier one as `before`.",
+      "properties": {
+        "after": {
+          "type": "string"
+        },
+        "before": {
+          "description": "The trace files.",
+          "type": "string"
+        },
+        "p50": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Interval"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The change of the operations' p50 at one common mix, with a 95 % interval: -0.1 is 10 %\nlower. Absent when the traces were not measured against each other."
+        },
+        "p99": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Interval"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The change of their p99, as `p50`."
+        },
+        "reasons": {
+          "description": "Why the traces are not comparable, or what else to know about the verdict.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "verdict": {
+          "$ref": "#/$defs/ChangeVerdict"
+        }
+      },
+      "required": [
+        "before",
+        "after",
+        "verdict"
+      ],
+      "type": "object"
     },
     "ProveObjective": {
       "description": "What prove judges a change on.",
@@ -1556,6 +1647,13 @@
             "number",
             "null"
           ]
+        },
+        "unclear_because": {
+          "description": "`held` is `unclear`: why.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -1594,7 +1692,7 @@
       "type": "object"
     }
   },
-  "$id": "https://raw.githubusercontent.com/hxddh/oprobe/v12.0.0/schemas/run.json",
+  "$id": "https://raw.githubusercontent.com/hxddh/oprobe/v13.0.0/schemas/run.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "The result of `oprobe run -o json` (and `demo`): one run per operator, each with its brief (and its report with `--detail`), and the comparison when there are several; `oprobe show A B -o json` prints the same document",
   "properties": {

@@ -119,6 +119,11 @@
           "const": "second",
           "description": "Second of the window the request started in.",
           "type": "string"
+        },
+        {
+          "const": "label",
+          "description": "What the application was doing (`oprobe_trace::label`; a trace's operations carry it).",
+          "type": "string"
         }
       ]
     },
@@ -221,7 +226,7 @@
       "type": "object"
     },
     "CaseObserved": {
-      "description": "A production trace taken after the change was deployed (`.oprobe` of oprobe-trace): the\nobjective it observed against the run's, with no interval (a trace has no A/B).",
+      "description": "What a production trace saved after the change was deployed showed against the one the proof\nreplayed (`oprobe show BEFORE AFTER`).",
       "properties": {
         "file": {
           "description": "The trace file.",
@@ -231,9 +236,20 @@
           "$ref": "#/$defs/ProveObjective"
         },
         "observed_ratio": {
-          "description": "The trace's objective against the run's: 0.1 is 10 % higher.",
+          "description": "The objective after against before: 0.1 is 10 % higher.",
           "format": "double",
           "type": "number"
+        },
+        "verdict": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ChangeVerdict"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Absent in a case 12.x recorded, which compared the trace with the run and judged nothing."
         }
       },
       "required": [
@@ -278,7 +294,7 @@
         },
         {
           "const": "not_holding",
-          "description": "The prove found no gain, or the verifying run fell short of the proof.",
+          "description": "The prove found no gain, the verifying run fell short of the proof, or production did\nnot get better with the change.",
           "type": "string"
         },
         {
@@ -293,7 +309,7 @@
         },
         {
           "const": "observed",
-          "description": "A production trace was taken with the change deployed.",
+          "description": "Production got better: a trace saved after the change was deployed against the one the\nproof replayed.",
           "type": "string"
         }
       ]
@@ -322,6 +338,31 @@
         "observed_ratio"
       ],
       "type": "object"
+    },
+    "ChangeVerdict": {
+      "description": "What happened between two production traces.",
+      "oneOf": [
+        {
+          "const": "improved",
+          "description": "A latency is lower, and none higher.",
+          "type": "string"
+        },
+        {
+          "const": "unchanged",
+          "description": "Neither latency moved by 10 % or more, and a change of 20 % (p99: 30 %) is ruled out.",
+          "type": "string"
+        },
+        {
+          "const": "worse",
+          "description": "A latency is higher, or more operations fail.",
+          "type": "string"
+        },
+        {
+          "const": "not_comparable",
+          "description": "The two traces cannot answer: `reasons` says why.",
+          "type": "string"
+        }
+      ]
     },
     "GroupRow": {
       "description": "One group of a `--by` table.",
@@ -419,7 +460,12 @@
         },
         {
           "const": "short",
-          "description": "Short of the interval: another load, or the gain did not hold here.",
+          "description": "Short of the interval, by more than one run varies: another load, or the gain did not\nhold here.",
+          "type": "string"
+        },
+        {
+          "const": "unclear",
+          "description": "This run cannot tell (13.0): the client itself stood still in it or in its baseline, or\nit fell short of the interval by no more than one run varies.",
           "type": "string"
         }
       ]
@@ -955,6 +1001,13 @@
             "number",
             "null"
           ]
+        },
+        "unclear_because": {
+          "description": "`held` is `unclear`: why.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -968,7 +1021,7 @@
       "type": "object"
     }
   },
-  "$id": "https://raw.githubusercontent.com/hxddh/oprobe/v12.0.0/schemas/show.json",
+  "$id": "https://raw.githubusercontent.com/hxddh/oprobe/v13.0.0/schemas/show.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "The result of `oprobe show RUN -o json`: the report, where the run is stored, and `--by` / `--since --until` when given",
   "properties": {

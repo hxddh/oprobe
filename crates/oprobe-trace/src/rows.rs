@@ -629,10 +629,18 @@ pub struct OpRow {
     /// unsampled or always-kept).
     #[serde(default = "one_weight", skip_serializing_if = "is_one_weight")]
     pub weight: f64,
+    /// What the application was doing ([`crate::label`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 /// Field accessors: what readers call, so the rows' storage can change behind them.
 impl OpRow {
+    /// [`OpRow::label`].
+    #[inline]
+    pub fn label(&self) -> Option<&str> {
+        self.label.as_deref()
+    }
     /// [`OpRow::op_id`].
     #[inline]
     pub fn op_id(&self) -> u64 {

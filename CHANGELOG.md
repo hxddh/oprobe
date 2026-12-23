@@ -4,6 +4,54 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## v13.0.0 — 2026-12-23
+
+The loop now ends where it began: in production. After a proven change is deployed, two traces
+say whether things got better. No command, page, chart or finding is new. The design is
+`docs/design/v13.md`. Files of 12.x open unchanged; oprobe-trace is 1.3.0.
+
+### Not shown yet
+
+- No team outside this project has run it on its own workload, and no cloud service was measured.
+- `oprobe-trace` is not on crates.io.
+
+### Added
+
+- **Did production get better?** `oprobe show BEFORE.oprobe AFTER.oprobe` (and Compare in the app)
+  answers *improved*, *unchanged*, *worse* or *not comparable*, with the change of p50 and p99,
+  their intervals, and why traces cannot be compared (`comparison.change`). Like operations are
+  compared at one common mix. It is an observation and says so. On simulated traces whose truth
+  is known, a test fails above 5 % of false answers.
+- **The case follows by itself.** When a proved run replayed the earlier trace, the answer is kept
+  on its case: *improved in production*, or *not holding* with the next step. A verified replay's
+  next step is to deploy and compare.
+- **OpenDAL 0.58 and 0.59** in oprobe-trace, beside 0.60 (features `opendal-0-58`,
+  `opendal-0-59`, `opendal-0-60`, exactly one). CI runs the same tests on all three.
+- **Labels.** `oprobe_trace::label("compaction", future)` names what the application was doing;
+  `oprobe show FILE --by label` splits the storage time by it.
+- **Client stalls.** Runs, trials and traces record when the process itself stood still for 100 ms
+  or more (`self.client_stalled_ms`, a warning above 1 % of the window, the timeline), as do
+  `Exporter::on_client_stall` and the OpenTelemetry histogram `oprobe.client.stall.duration`.
+
+### Changed
+
+- **A trial whose client stood still is measured again**, by one rule for every arm of a prove, and
+  the prove's notes say how many.
+- **"Short of the proof" needs more than one run's variation.** A verifying run whose client
+  stalled, or that fell short by less than the prove's own pairs vary, is `unclear`: it says to
+  run it again and leaves the case as it is.
+- The app's *Observe a Production Trace…* is gone (with `App::observe`): the comparison replaces
+  it. Cases it marked stay as they were.
+- A clean replay no longer suggests a run at a higher load: its load is the recording's.
+- JSON output and the command line are stable across 13.x.
+
+### Fixed
+
+- A limit on requests in flight read too low when all its throttles came from a wave or two of
+  requests (issue #68: 13 to 21 instead of 24 on macOS runners). The throttles of one wave are one
+  event, seen in an order that is not the server's: they no longer count as dozens, and the range
+  is as wide as that evidence.
+
 ## v12.0.0 — 2026-12-22
 
 A proof on your own workload, and a measured answer to "how often is it wrong". No finding,

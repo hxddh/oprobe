@@ -197,7 +197,9 @@ fn push_op(
             Some(ErrorKind::PermissionDenied) => 403,
             Some(ErrorKind::RateLimited) => 429,
             Some(ErrorKind::ConditionNotMatch) => 412,
-            Some(ErrorKind::AlreadyExists | ErrorKind::Conflict) => 409,
+            Some(ErrorKind::AlreadyExists) => 409,
+            #[cfg(not(feature = "opendal-0-58"))]
+            Some(ErrorKind::Conflict) => 409,
             Some(ErrorKind::RangeNotSatisfied) => 416,
             Some(_) => 500,
         },
@@ -284,6 +286,7 @@ impl Service for ObserveService {
     type Lister = ObserveLister;
     type Deleter = ObserveDeleter;
     type Copier = ObserveCopier;
+    #[cfg(not(feature = "opendal-0-58"))]
     type Composer = oio::Composer;
 
     fn info(&self) -> ServiceInfo {
@@ -294,7 +297,8 @@ impl Service for ObserveService {
         self.inner.capability()
     }
 
-    fn hints(&self) -> Hints {
+    #[cfg(feature = "opendal-0-60")]
+    fn hints(&self) -> opendal_core::Hints {
         self.inner.hints()
     }
 
@@ -340,9 +344,10 @@ impl Service for ObserveService {
         from: &str,
         to: &str,
         args: OpCopy,
+        #[cfg(feature = "opendal-0-58")] opts: opendal_core::raw::OpCopier,
     ) -> Result<Self::Copier> {
         Ok(ObserveCopier {
-            inner: self.inner.copy(ctx, from, to, args)?,
+            inner: copy!(self.inner, ctx, from, to, args, opts)?,
             recorder: self.recorder.clone(),
             started: None,
             bytes: 0,
@@ -350,7 +355,8 @@ impl Service for ObserveService {
         })
     }
 
-    fn compose(&self, ctx: &OperationContext, to: &str, args: OpCompose) -> Result<Self::Composer> {
+    #[cfg(not(feature = "opendal-0-58"))]
+    fn compose(&self, ctx: &OperationContext, to: &str, args: opendal_core::raw::OpCompose) -> Result<Self::Composer> {
         self.inner.compose(ctx, to, args)
     }
 
@@ -375,12 +381,13 @@ impl Service for ObserveService {
         r
     }
 
+    #[cfg(not(feature = "opendal-0-58"))]
     async fn restore(
         &self,
         ctx: &OperationContext,
         path: &str,
-        args: OpRestore,
-    ) -> Result<RpRestore> {
+        args: opendal_core::raw::OpRestore,
+    ) -> Result<opendal_core::raw::RpRestore> {
         self.inner.restore(ctx, path, args).await
     }
 
@@ -462,6 +469,7 @@ impl oio::Write for ObserveWriter {
         self.inner.write(bs).await
     }
 
+    #[cfg(not(feature = "opendal-0-58"))]
     async fn copy_from(&mut self, path: &str, args: OpRead, range: BytesRange) -> Result<()> {
         self.inner.copy_from(path, args, range).await
     }
@@ -640,6 +648,7 @@ impl Service for CacheObserveService {
     type Lister = oio::Lister;
     type Deleter = oio::Deleter;
     type Copier = oio::Copier;
+    #[cfg(not(feature = "opendal-0-58"))]
     type Composer = oio::Composer;
 
     fn info(&self) -> ServiceInfo {
@@ -650,7 +659,8 @@ impl Service for CacheObserveService {
         self.inner.capability()
     }
 
-    fn hints(&self) -> Hints {
+    #[cfg(feature = "opendal-0-60")]
+    fn hints(&self) -> opendal_core::Hints {
         self.inner.hints()
     }
 
@@ -681,11 +691,13 @@ impl Service for CacheObserveService {
         from: &str,
         to: &str,
         args: OpCopy,
+        #[cfg(feature = "opendal-0-58")] opts: opendal_core::raw::OpCopier,
     ) -> Result<Self::Copier> {
-        self.inner.copy(ctx, from, to, args)
+        copy!(self.inner, ctx, from, to, args, opts)
     }
 
-    fn compose(&self, ctx: &OperationContext, to: &str, args: OpCompose) -> Result<Self::Composer> {
+    #[cfg(not(feature = "opendal-0-58"))]
+    fn compose(&self, ctx: &OperationContext, to: &str, args: opendal_core::raw::OpCompose) -> Result<Self::Composer> {
         self.inner.compose(ctx, to, args)
     }
 
@@ -699,12 +711,13 @@ impl Service for CacheObserveService {
         self.inner.rename(ctx, from, to, args).await
     }
 
+    #[cfg(not(feature = "opendal-0-58"))]
     async fn restore(
         &self,
         ctx: &OperationContext,
         path: &str,
-        args: OpRestore,
-    ) -> Result<RpRestore> {
+        args: opendal_core::raw::OpRestore,
+    ) -> Result<opendal_core::raw::RpRestore> {
         self.inner.restore(ctx, path, args).await
     }
 
@@ -925,6 +938,7 @@ impl Service for CacheFetchService {
     type Lister = oio::Lister;
     type Deleter = oio::Deleter;
     type Copier = oio::Copier;
+    #[cfg(not(feature = "opendal-0-58"))]
     type Composer = oio::Composer;
 
     fn info(&self) -> ServiceInfo {
@@ -935,7 +949,8 @@ impl Service for CacheFetchService {
         self.inner.capability()
     }
 
-    fn hints(&self) -> Hints {
+    #[cfg(feature = "opendal-0-60")]
+    fn hints(&self) -> opendal_core::Hints {
         self.inner.hints()
     }
 
@@ -967,11 +982,13 @@ impl Service for CacheFetchService {
         from: &str,
         to: &str,
         args: OpCopy,
+        #[cfg(feature = "opendal-0-58")] opts: opendal_core::raw::OpCopier,
     ) -> Result<Self::Copier> {
-        self.inner.copy(ctx, from, to, args)
+        copy!(self.inner, ctx, from, to, args, opts)
     }
 
-    fn compose(&self, ctx: &OperationContext, to: &str, args: OpCompose) -> Result<Self::Composer> {
+    #[cfg(not(feature = "opendal-0-58"))]
+    fn compose(&self, ctx: &OperationContext, to: &str, args: opendal_core::raw::OpCompose) -> Result<Self::Composer> {
         self.inner.compose(ctx, to, args)
     }
 
@@ -985,12 +1002,13 @@ impl Service for CacheFetchService {
         self.inner.rename(ctx, from, to, args).await
     }
 
+    #[cfg(not(feature = "opendal-0-58"))]
     async fn restore(
         &self,
         ctx: &OperationContext,
         path: &str,
-        args: OpRestore,
-    ) -> Result<RpRestore> {
+        args: opendal_core::raw::OpRestore,
+    ) -> Result<opendal_core::raw::RpRestore> {
         self.inner.restore(ctx, path, args).await
     }
 

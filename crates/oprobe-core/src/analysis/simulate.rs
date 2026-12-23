@@ -395,6 +395,7 @@ pub(crate) mod tests {
             requests: 1,
             await_tree: None,
             weight: 1.0,
+            label: None,
         }
     }
 

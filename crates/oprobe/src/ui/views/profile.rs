@@ -337,16 +337,22 @@ fn case_strip(s: Store, m: &ProfileModel) -> Option<View> {
     let pct = |r: f64| format!("{:+.1}%", r * 100.0);
     let rec = &c.record;
     let line = if let Some(o) = &rec.observed {
+        use crate::analysis::change::ChangeVerdict;
         fill(
-            "case.observed_line",
+            match o.verdict {
+                None => "case.observed_line",
+                Some(ChangeVerdict::Improved) => "case.improved_line",
+                Some(ChangeVerdict::Worse) => "case.worse_line",
+                Some(_) => "case.unchanged_line",
+            },
             &[&o.objective.label(), &pct(o.observed_ratio)],
         )
     } else if let Some(v) = &rec.verified {
         fill(
-            if v.held == Held::Short {
-                "case.short_line"
-            } else {
-                "case.verified_line"
+            match v.held {
+                Held::Short => "case.short_line",
+                Held::Unclear => "case.unclear_line",
+                Held::Within | Held::Beyond => "case.verified_line",
             },
             &[&v.run_id, &pct(v.observed_ratio)],
         )
@@ -374,7 +380,6 @@ fn case_strip(s: Store, m: &ProfileModel) -> Option<View> {
         CaseState::Observed => "case.observed",
     };
     let can_verify = rec.saved.as_ref().is_some_and(|x| x.operator_ref.is_some());
-    let can_observe = matches!(c.state, CaseState::Verified | CaseState::Observed);
     // C6: what the verifying run and production observed against the prove's interval.
     let proved = rec
         .verified
@@ -416,14 +421,6 @@ fn case_strip(s: Store, m: &ProfileModel) -> Option<View> {
                 move || s.verify_saved(),
             )
             .test_id("case-verify")
-        }))
-        .child(can_observe.then(|| {
-            btn(
-                tr("case.observe"),
-                || Kind::Plain,
-                move || s.pick_trace_to_observe(),
-            )
-            .test_id("case-observe")
         }));
     Some(match promise {
         Some(p) => view().gap_1().child(strip).child(p),
@@ -1278,6 +1275,7 @@ fn details(m: &ProfileModel, cx: Ctx) -> View {
         })
     }));
     for (title, id, xs) in [
+        ("details.labels", "labels", &sp.labels),
         ("details.sizes", "sizes", &sp.sizes),
         ("details.prefixes", "prefixes", &sp.prefixes),
         ("details.cold_warm", "cold-warm", &sp.cold_warm),

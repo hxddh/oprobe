@@ -472,6 +472,7 @@ async fn prove_run(
         out: Vec::new(),
         target_name,
         breach: None,
+        stalled: (0, 0),
     };
     let obj = objective_of(
         &req,
@@ -558,6 +559,7 @@ async fn prove_run(
             crate::util::fmt_ms(cooled.1.as_secs_f64() * 1000.0)
         ));
     }
+    notes.extend(t.stall_note());
     // Step 4: decide.
     let decided = decide(
         ab,

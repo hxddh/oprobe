@@ -35,7 +35,9 @@ use futures::Stream;
 use http::{Method, Request, Response};
 use hyper_util::client::legacy::connect::{Connection, HttpInfo};
 use opendal_core::raw::{ServiceOperation, parse_content_encoding, parse_content_length};
-use opendal_core::{Buffer, Error, ErrorKind, HttpBody, HttpRedirect, HttpTransport, Result};
+#[cfg(not(feature = "opendal-0-58"))]
+use opendal_core::HttpRedirect;
+use opendal_core::{Buffer, Error, ErrorKind, HttpBody, HttpTransport, Result};
 use rustls::client::{ClientSessionMemoryCache, ClientSessionStore, Resumption};
 use rustls::{ClientConfig, NamedGroup};
 use rustls_pki_types::ServerName;
@@ -1548,8 +1550,13 @@ impl HttpTransport for FidelityTransport {
         // --- identical to opendal-http-transport-reqwest ---------------------------------
         let uri = req.uri().clone();
         let is_head = req.method() == Method::HEAD;
+        #[cfg_attr(feature = "opendal-0-58", allow(unused_mut))]
         let (mut parts, body) = req.into_parts();
         let original = uri.to_string();
+        // OpenDAL 0.58 follows no redirect itself.
+        #[cfg(feature = "opendal-0-58")]
+        let target = &original;
+        #[cfg(not(feature = "opendal-0-58"))]
         let target = parts
             .extensions
             .get::<HttpRedirect>()
@@ -1561,6 +1568,7 @@ impl HttpTransport for FidelityTransport {
                 .with_context("url", public_url(&uri))
                 .set_source(err)
         })?;
+        #[cfg(not(feature = "opendal-0-58"))]
         if parts.extensions.get::<HttpRedirect>().is_some() {
             let original = reqwest::Url::parse(&uri.to_string()).map_err(|err| {
                 Error::new(ErrorKind::Unexpected, "original request url is invalid").set_source(err)
@@ -1897,6 +1905,7 @@ impl HttpTransport for FidelityTransport {
         let mut hr = Response::builder()
             .status(resp.status())
             .extension(uri.clone());
+        #[cfg(not(feature = "opendal-0-58"))]
         if let Ok(target) = resp.url().as_str().parse::<http::Uri>()
             && target != uri
         {

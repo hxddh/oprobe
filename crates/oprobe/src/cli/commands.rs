@@ -183,6 +183,7 @@ pub fn show(a: ShowArgs, ctx: &Ctx) -> Result<u8> {
         ByArg::Stage => crate::analysis::slice::By::Stage,
         ByArg::Api => crate::analysis::slice::By::Api,
         ByArg::Conn => crate::analysis::slice::By::Conn,
+        ByArg::Label => crate::analysis::slice::By::Label,
     });
     let secs = |v: &Option<String>| -> Result<Option<f64>> {
         Ok(match v {

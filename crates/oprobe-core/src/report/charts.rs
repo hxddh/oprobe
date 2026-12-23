@@ -800,6 +800,7 @@ mod tests {
         });
         case.record.observed = Some(CaseObserved {
             file: "prod.oprobe".into(),
+            verdict: None,
             objective: crate::app::ProveObjective::Goodput,
             observed_ratio: 0.04,
         });

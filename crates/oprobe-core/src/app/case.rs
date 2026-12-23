@@ -7,8 +7,10 @@ use anyhow::Result;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::analysis::change::{ChangeVerdict, ProductionChange};
+use crate::model::Report;
+
 use super::{App, ProveObjective, ProveVerdict, RunRef};
-use crate::errors::{ErrorCode, OprobeError};
 use crate::store::runs::{CaseObserved, CaseRecord, CaseSaved, CaseVerified};
 
 /// Where a run's case stands.
@@ -19,13 +21,15 @@ pub enum CaseState {
     Found,
     /// A prove improved the objective (or traded it off).
     Proved,
-    /// The prove found no gain, or the verifying run fell short of the proof.
+    /// The prove found no gain, the verifying run fell short of the proof, or production did
+    /// not get better with the change.
     NotHolding,
     /// The proven change was saved to an operator file or entry.
     Saved,
     /// A run of the saved operator on the same workload matched the proof.
     Verified,
-    /// A production trace was taken with the change deployed.
+    /// Production got better: a trace saved after the change was deployed against the one the
+    /// proof replayed.
     Observed,
 }
 
@@ -37,7 +41,7 @@ impl CaseState {
             Self::NotHolding => "not holding",
             Self::Saved => "saved",
             Self::Verified => "verified",
-            Self::Observed => "observed in production",
+            Self::Observed => "improved in production",
         }
     }
 }
@@ -64,8 +68,21 @@ impl Case {
         let pct = |r: f64| format!("{:+.1} %", r * 100.0);
         let rec = &self.record;
         let on = if let Some(o) = &rec.observed {
+            let against = match o.verdict {
+                // Recorded by 12.x: against this run, without a verdict.
+                None => "in production against this run (no interval)".to_owned(),
+                Some(v) => format!("in production: {} (observed, not proven)", v.label()),
+            };
+            let then = if o.verdict.is_none_or(|v| v == ChangeVerdict::Improved) {
+                String::new()
+            } else {
+                format!(
+                    "; roll it back, or replay what production does now: `{}`",
+                    crate::model::trace_file::replay_command(&o.file)
+                )
+            };
             format!(
-                "{} {} in production against this run (no interval), trace {}",
+                "{} {} {against}, trace {}{then}",
                 o.objective.label(),
                 pct(o.observed_ratio),
                 o.file
@@ -96,13 +113,19 @@ pub(crate) fn state(
     rec: &CaseRecord,
 ) -> Option<CaseState> {
     use super::Held;
-    if rec.observed.is_some() {
-        return Some(CaseState::Observed);
+    if let Some(o) = &rec.observed {
+        return Some(match o.verdict {
+            None | Some(ChangeVerdict::Improved) => CaseState::Observed,
+            Some(_) => CaseState::NotHolding,
+        });
     }
     if let Some(v) = &rec.verified {
         return Some(match v.held {
             Held::Within | Held::Beyond => CaseState::Verified,
             Held::Short => CaseState::NotHolding,
+            // One run that cannot tell moves nothing: it is to be run again.
+            Held::Unclear if rec.saved.is_some() => CaseState::Saved,
+            Held::Unclear => CaseState::Proved,
         });
     }
     if rec.saved.is_some() {
@@ -149,6 +172,10 @@ pub(crate) fn case(app: &App, r: &RunRef) -> Result<Option<Case>> {
 /// Record that the proven change of run `run_id` was saved.
 pub(crate) fn saved(app: &App, run_id: &str, to: &str, operator_ref: Option<&str>) -> Result<()> {
     app.store().update_case(run_id, |c| {
+        // A new change to verify and deploy: what became of the one before is not its.
+        if c.saved.as_ref().is_some_and(|s| s.to != to) || c.observed.is_some() {
+            (c.verified, c.observed) = (None, None);
+        }
         c.saved = Some(CaseSaved {
             to: to.to_owned(),
             operator_ref: operator_ref.map(str::to_owned),
@@ -168,52 +195,72 @@ pub(crate) fn verified(app: &App, run_id: &str, v: &super::runs::Verification) -
     })
 }
 
-/// Mark the case of run `r` observed in production by the trace `trace` (an `.oprobe` file
-/// oprobe-trace saved after the change was deployed): the trace's objective against the
-/// run's, with no interval.
-pub(crate) fn observe(app: &App, r: &RunRef, trace: &RunRef) -> Result<Case> {
-    let store = app.store();
-    let run = store.load(&r.0)?.report;
-    let tpath = store.resolve(&trace.0)?;
-    let t = crate::store::runs::load_path(&tpath)?.report;
-    if !t.is_trace() {
-        return Err(OprobeError::new(
-            ErrorCode::UsageInvalidArgument,
-            format!("`{}` is a run, not a production trace", trace.0),
-        )
-        .with_hint("drop a trace that oprobe-trace saved after the change was deployed")
-        .into());
+/// Record what production did (`change`, from the trace `before` to a later one) on the case
+/// whose proof stands on that trace: the newest proved run that replayed the workload it
+/// recorded, its change saved or verified, before `after` was recorded: a trace from before that
+/// says nothing about the change. Nothing is recorded when there is no such run, or when the
+/// traces are not comparable.
+pub(crate) fn observed(
+    app: &App,
+    before: &Report,
+    after: &Report,
+    change: &ProductionChange,
+) -> Result<()> {
+    if change.verdict == ChangeVerdict::NotComparable {
+        return Ok(());
     }
-    let objective = newest_prove(app, &run.run.id).map_or(ProveObjective::P99, |p| p.2);
-    let (a, b) = (
-        crate::report::view::NumbersView::of(&run),
-        crate::report::view::NumbersView::of(&t),
-    );
-    let (base, now) = match objective {
-        ProveObjective::Goodput => (a.goodput_ops_per_s, b.goodput_ops_per_s),
-        ProveObjective::P99 => (a.p99_ms, b.p99_ms),
+    let (Some(w), Some(p99)) = (&before.recorded_workload, change.p99) else {
+        return Ok(());
     };
-    if base <= 0.0 || now <= 0.0 {
-        return Err(OprobeError::new(
-            ErrorCode::UsageInvalidArgument,
-            format!(
-                "`{}` has no {} to observe against run {}",
-                trace.0,
-                objective.label(),
-                run.run.id
-            ),
-        )
-        .with_hint("drop a trace that recorded operations")
-        .into());
+    let store = app.store();
+    let mut tried = std::collections::HashSet::new();
+    // As the ids stamp their time: `20261223-015507`.
+    let mut recorded_at = after
+        .run
+        .started_at
+        .replace(['-', ':'], "")
+        .replace('T', "-");
+    recorded_at.truncate(15);
+    for v in store.proves()? {
+        let Some(id) = v["run_id"]
+            .as_str()
+            .filter(|id| tried.insert(id.to_string()))
+        else {
+            continue;
+        };
+        let proven = serde_json::from_value::<ProveVerdict>(v["verdict"].clone())
+            .is_ok_and(ProveVerdict::proven);
+        let replayed = proven
+            && super::runs::show_report(app, &RunRef::from(id)).is_ok_and(|r| {
+                r.spec
+                    .profile
+                    .workload
+                    .replay
+                    .is_some_and(|x| x.fingerprint == w.fingerprint)
+            });
+        if !replayed {
+            continue;
+        }
+        let rec = store.case(id);
+        let proved_later = v["prove_id"]
+            .as_str()
+            .is_none_or(|p| p.get(..15).is_none_or(|at| at > recorded_at.as_str()));
+        if proved_later || (rec.saved.is_none() && rec.verified.is_none()) {
+            return Ok(());
+        }
+        let seen = CaseObserved {
+            file: change.after.clone(),
+            verdict: Some(change.verdict),
+            objective: ProveObjective::P99,
+            observed_ratio: p99.estimate,
+        };
+        // The app shows a comparison many times: only news is written.
+        if rec.observed.as_ref() != Some(&seen) {
+            store.update_case(id, |c| c.observed = Some(seen))?;
+        }
+        return Ok(());
     }
-    store.update_case(&run.run.id, |c| {
-        c.observed = Some(CaseObserved {
-            file: tpath.display().to_string(),
-            objective,
-            observed_ratio: now / base - 1.0,
-        });
-    })?;
-    case(app, r)?.ok_or_else(|| anyhow::anyhow!("run {} has no case", run.run.id))
+    Ok(())
 }
 
 #[cfg(test)]
@@ -271,12 +318,32 @@ mod tests {
         );
         let observed = CaseRecord {
             observed: Some(CaseObserved {
+                verdict: None,
                 file: "t.oprobe".into(),
                 objective: ProveObjective::P99,
                 observed_ratio: -0.3,
             }),
             ..verified(Held::Within)
         };
+        // As 12.x recorded it, without a verdict; and with each verdict of 13.0.
         assert_eq!(state(0, None, &observed), Some(CaseState::Observed));
+        for (verdict, want) in [
+            (ChangeVerdict::Improved, CaseState::Observed),
+            (ChangeVerdict::Unchanged, CaseState::NotHolding),
+            (ChangeVerdict::Worse, CaseState::NotHolding),
+        ] {
+            let mut o = observed.clone();
+            o.observed.as_mut().unwrap().verdict = Some(verdict);
+            assert_eq!(state(0, None, &o), Some(want));
+        }
+        // A run that cannot tell leaves the case where it was.
+        let mut unclear = verified(Held::Unclear);
+        let improved = Some(ProveVerdict::Improved);
+        assert_eq!(state(1, improved, &unclear), Some(CaseState::Proved));
+        unclear.saved = Some(CaseSaved {
+            to: "op.toml".into(),
+            operator_ref: None,
+        });
+        assert_eq!(state(1, improved, &unclear), Some(CaseState::Saved));
     }
 }

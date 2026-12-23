@@ -242,6 +242,7 @@ fn fold_last(mut t: Vec<TimelinePoint>, elapsed_s: f64) -> Vec<TimelinePoint> {
     p.missed_arrivals += s.missed_arrivals;
     p.new_connections += s.new_connections;
     p.inflight_peak = p.inflight_peak.max(s.inflight_peak);
+    p.client_stalled_ms += s.client_stalled_ms;
     for v in s.verbs {
         match p.verbs.iter_mut().find(|x| x.verb == v.verb) {
             Some(x) => {
@@ -383,6 +384,7 @@ impl Archived {
         x.retries += y.retries;
         x.missed += y.missed;
         x.dials += y.dials;
+        x.stalled_us += y.stalled_us;
         x.inflight_peak = x.inflight_peak.max(y.inflight_peak);
         x.cpu_ratio = match (x.cpu_ratio, y.cpu_ratio) {
             (Some(a), Some(b)) => Some((a + b) / 2.0),
@@ -461,6 +463,8 @@ struct Bucket {
     dials: u64,
     /// Client CPU (a multiple of one core: 1.0 = one core busy) sampled in the interval.
     cpu_ratio: Option<f64>,
+    /// How long the client stood still in the interval.
+    stalled_us: u64,
 }
 
 impl Bucket {
@@ -484,6 +488,7 @@ impl Bucket {
             inflight_peak: 0,
             dials: 0,
             cpu_ratio: None,
+            stalled_us: 0,
         }
     }
 
@@ -934,6 +939,11 @@ pub trait Exporter: Send + Sync {
     fn on_retry(&self, reason: &'static str, backoff: std::time::Duration) {
         let _ = (reason, backoff);
     }
+    /// The client itself stood still for `stalled` (100 ms or more): its CPU quota spent, its
+    /// machine frozen or its runtime blocked. What was timed meanwhile is late by as much.
+    fn on_client_stall(&self, stalled: std::time::Duration) {
+        let _ = stalled;
+    }
     /// The OpenDAL service the layer was applied to (once, before its first request): its
     /// scheme, name (the bucket: OpenDAL's `namespace` label) and root. A layer applied to
     /// several operators reports the first one here; each HTTP request names its own
@@ -997,6 +1007,8 @@ pub struct Recorder {
     live_ops: Mutex<HashMap<u64, Instant>>,
     trees: Mutex<HashMap<u64, String>>,
     client: Mutex<ClientStats>,
+    /// The watch for the client's own stalls runs ([`Recorder::watch_client`]).
+    pub(crate) watching: crate::stall::Watching,
     /// Per-request / per-operation rows of the measurement window, sharded by operation id so
     /// concurrent completions rarely contend.
     trace: Vec<Mutex<TraceLog>>,
@@ -1047,6 +1059,7 @@ impl Recorder {
                     .unwrap_or(1),
                 ..Default::default()
             }),
+            watching: Default::default(),
             trace: (0..TRACE_SHARDS)
                 .map(|_| {
                     Mutex::new(TraceLog::new(
@@ -1909,6 +1922,7 @@ impl Recorder {
             requests: req_count,
             throttled_requests,
             failed: !ok,
+            label: c.data.label.as_ref(),
         });
         a.logical_read += c.logical_read;
         a.logical_write += c.logical_write;
@@ -2112,6 +2126,7 @@ impl Recorder {
         // streams rows as operations complete (`RowSink`), so a stack patched in afterwards
         // from the slow-op samples never reached the file.
         row.await_tree = tree;
+        row.label = c.data.label.map(|l| l.to_string());
         let reqs: Vec<_> = c
             .data
             .requests
@@ -2275,6 +2290,29 @@ impl Recorder {
             let idx = bucket_index(window_start.elapsed().as_secs());
             self.ensure_bucket(&mut a, idx, window_start);
             a.bucket(idx).cpu_ratio = Some(cpu_ratio);
+        }
+    }
+
+    /// The client stood still for the last `stalled` ([`crate::stall`]): counted in the
+    /// intervals of the window it covers.
+    pub(crate) fn client_stalled(&self, stalled: std::time::Duration) {
+        if let Some(e) = self.exporter() {
+            e.on_client_stall(stalled);
+        }
+        if !self.is_measuring() {
+            return;
+        }
+        let (mut a, window_start) = self.agg_at();
+        let now = window_start.elapsed().as_micros() as u64;
+        let mut at = now.saturating_sub(stalled.as_micros() as u64);
+        // A window that closed meanwhile holds its own part of the stall.
+        let end = now.min(self.frozen_elapsed_us.load(Ordering::Acquire));
+        while at < end {
+            let next = ((at / 1_000_000 + 1) * 1_000_000).min(end);
+            let idx = bucket_index(at / 1_000_000);
+            self.ensure_bucket(&mut a, idx, window_start);
+            a.bucket(idx).stalled_us += next - at;
+            at = next;
         }
     }
 
@@ -2460,6 +2498,7 @@ impl Recorder {
                     inflight_peak: b.inflight_peak,
                     new_connections: b.dials,
                     cpu_ratio: b.cpu_ratio,
+                    client_stalled_ms: ms(b.stalled_us),
                     latency_rows_count: if b.ops > 0 {
                         b.heat.iter().map(|c| u64::from(*c)).collect()
                     } else {
@@ -2540,11 +2579,14 @@ impl Recorder {
             bytes,
             cache,
             integrity: a.integrity.clone(),
-            client: self
-                .client
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone(),
+            client: ClientStats {
+                stalled_ms: timeline.iter().fold(0.0, |s, t| s + t.client_stalled_ms),
+                ..self
+                    .client
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+            },
             open_loop: a.open_loop.clone().map(|mut o| {
                 o.censored_count = a.censored;
                 if !a.schedule.is_empty() {

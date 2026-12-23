@@ -205,12 +205,12 @@ impl CommandOutput for RunOutput {
     fn next(&self) -> Vec<crate::output::NextStep> {
         let mut v = crate::app::next::after_run(&self.report);
         // A verified run ends the loop: nothing more to prove.
-        if self
-            .verified
-            .as_ref()
-            .is_some_and(|x| x.held != super::runs::Held::Short)
-        {
+        if self.verified.as_ref().is_some_and(|x| x.held.confirmed()) {
             v.retain(|n| !n.cli.starts_with("oprobe prove"));
+            // Of a replayed production workload it ends in production.
+            if let Some(step) = crate::app::next::deploy(&self.report) {
+                v.insert(0, step);
+            }
         }
         v
     }
@@ -225,12 +225,17 @@ impl CommandOutput for RunOutput {
             let line = v.line();
             o += &format!(
                 "  {}\n",
-                if v.held == super::runs::Held::Short {
-                    crate::report::style::yellow(&line)
-                } else {
+                if v.held.confirmed() {
                     crate::report::style::green(&line)
+                } else {
+                    crate::report::style::yellow(&line)
                 }
             );
+            if v.held.confirmed()
+                && let Some(step) = crate::app::next::deploy(&self.report)
+            {
+                o += &format!("  {}:\n  next: {}\n", step.title, step.cli);
+            }
         }
         o
     }

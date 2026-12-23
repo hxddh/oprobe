@@ -54,11 +54,13 @@ the brief (not with `--non-interactive`, `-q` or `-o json`).
 on the workload of the prove's baseline run, is checked against the proof: "verified: matches the
 proof" (inside the proven interval) or "better than the proof", and no further prove is
 suggested: a finding whose remedy the proven change makes says `applied in this run (…): what is
-left is the service's`, with no `next`; "short of the proof by N points" otherwise. The
+left is the service's`, with no `next`. "Short of the proof by N points" means more than one run
+varies by (the spread of the prove's own pairs). Less than that, or a run whose client itself
+stood still, is "not verified yet: … run it again", which changes nothing about the case. The
 operator's warm-up is not part of the comparison when one of its layers forces a longer one
 (`layers.tail_cut` warms up 2 s). `-o json`: the run's `verified`
 (`prove_id`, `baseline_run_id`, `objective`, `expected`, `observed_ratio`, `held`: `within`,
-`beyond` or `short`, and `short_by_ratio`); `show` of that run carries the same `verified`.
+`beyond`, `short` or `unclear`, with `short_by_ratio` and `unclear_because`); `show` of that run carries the same `verified`.
 
 **Workload** ([concepts](concepts.md#workload))
 
@@ -272,7 +274,12 @@ comparison table and each run's full `report`). The differences say what a store
 another that runs its proven operator, and what that run observed (`prove … expected goodput
 +30.5 % [+18.1, +44.2]; this run observed +27.0 %`): `prove --save op.toml` ends with the command
 that runs the file on the run's workload, then `show RUN last`. A trace and its reproduction: which
-of the trace's findings the run reproduced. The order of the runs does not matter. `-o json` for one run prints the shown run (`schemas/show.json`: the report of `schemas/report.json`, where it is stored, and the `by` and `range` sections when asked for); `--list -o json` the run list
+of the trace's findings the run reproduced.
+**Two traces** answer whether production got better from the earlier to the later one
+(`comparison.change`): `improved`, `unchanged`, `worse` or `not_comparable`, with the change of
+p50 and p99 and their intervals ([how](concepts.md#before-and-after-a-deployment)). It is an
+observation, not a proof. When a proved run replayed the earlier trace, the answer is kept on
+that run's case. The order of the runs does not matter. `-o json` for one run prints the shown run (`schemas/show.json`: the report of `schemas/report.json`, where it is stored, and the `by` and `range` sections when asked for); `--list -o json` the run list
 (`schemas/run-list.json`; `-n` limits the runs and the proves alike), and `--rm -o json` the deleted ids, a prove's trial runs after it (`schemas/removed.json`). A prove id, unambiguous prove prefix, `last-prove`, or `.prove.json` file (`show --list`
 lists them) prints that prove's stored result as `prove` printed it (`schemas/prove.json`), also
 after its run was removed.
@@ -291,7 +298,7 @@ multipart and repeated reads (not bandwidth cap or client bound). `prove` refuse
 | `-n`, `--limit N` | with `--list`: at most N runs and N proves, newest first (default 20) |
 | `--rm RUN…` | delete stored runs (a run named twice is deleted once) |
 | `--detail` | every section of the profile: the timeline (one row per interval of 1 s, or 10 s after ten minutes; long runs merge rows), the spread of the requests over keys, sizes, prefixes and remotes, the operator and the five slowest operations |
-| `--by stage\|api\|conn` | group the requests by stage, storage API or connection; by stage, a last `retry backoff` row is the operations' waits between attempts, and the shares are of the requests' time and those waits together |
+| `--by stage\|api\|conn\|label` | group the requests by stage, storage API, connection, or the label the application gave its work ([`oprobe_trace::label`](embedding.md#labels); refused when nothing carries one); by stage, a last `retry backoff` row is the operations' waits between attempts, and the shares are of the requests' time and those waits together |
 | `--since DURATION` | only the time range from this far into the window: its goodput, latency quantiles, failures, requests, retries and throttling, where the time went, the verbs, the requests by API and the slowest operations, recomputed from the trace rows (`-o json`: the `range` object). With `--by`, only the range's requests are grouped. In an open-loop run (`--rate`), the arrivals due in the range that never started are counted (`missed_arrivals_count`) and count in its percentiles, each at the least it waited, as in the whole run: the percentiles are then "at least" values, printed with `≥` (`latency_at_least`) |
 | `--until DURATION` | only the time range up to this far into the window (default: its end) |
 
@@ -304,6 +311,8 @@ oprobe show --list
 oprobe show last --since 3s --until 8s
 oprobe show last --by stage
 oprobe show prod.oprobe --detail
+oprobe show prod.oprobe --by label
+oprobe show before.oprobe after.oprobe
 oprobe show --rm last~3 last~4
 ```
 

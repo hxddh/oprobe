@@ -179,6 +179,9 @@ pub struct Report {
 /// The workload a trace file records ([`oprobe_trace::Config::record_workload`]).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct RecordedWorkload {
+    /// `crc32c` of the log: the runs that replayed it name it (`workload.replay.fingerprint`).
+    #[serde(default)]
+    pub fingerprint: String,
     pub ops_count: u64,
     /// The log is complete up to here.
     pub window_s: f64,
@@ -206,8 +209,8 @@ impl Report {
 
     /// A clean run's one next step (9.4): the same run at four times the concurrency (twice
     /// the rate of an open loop), to look for the ceiling. `None` when the run found
-    /// something, stopped early, is a trace, or ran in process (`memory://` has no ceiling to
-    /// find, 9.8 U1).
+    /// something, stopped early, is a trace or a replay (its load is the recording's), or ran
+    /// in process (`memory://` has no ceiling to find, 9.8 U1).
     pub(crate) fn ceiling_spec(&self) -> Option<super::spec::RunSpec> {
         if !self.findings.is_empty()
             || self.run.partial.is_some()
@@ -215,6 +218,7 @@ impl Report {
             || self.spec.operator_ref.is_empty()
             || self.summary.ops == 0
             || self.target.scheme == "memory"
+            || self.spec.profile.workload.replay.is_some()
         {
             return None;
         }

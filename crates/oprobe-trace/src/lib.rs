@@ -86,6 +86,51 @@
 // operator only issues requests. Without the feature that half is unreachable, not dead.
 #![cfg_attr(not(feature = "__internal"), allow(dead_code))]
 
+// The OpenDAL this build is for. Every module says `opendal_core`, whichever minor it is.
+#[cfg(not(any(
+    all(
+        feature = "opendal-0-58",
+        not(feature = "opendal-0-59"),
+        not(feature = "opendal-0-60")
+    ),
+    all(
+        feature = "opendal-0-59",
+        not(feature = "opendal-0-58"),
+        not(feature = "opendal-0-60")
+    ),
+    all(
+        feature = "opendal-0-60",
+        not(feature = "opendal-0-58"),
+        not(feature = "opendal-0-59")
+    ),
+)))]
+compile_error!(
+    "oprobe-trace is built for one OpenDAL minor: the default is 0.60; for another, set \
+     `default-features = false` and one of the features `opendal-0-58`, `opendal-0-59`"
+);
+#[cfg(feature = "opendal-0-58")]
+extern crate opendal_core_058 as opendal_core;
+#[cfg(feature = "opendal-0-59")]
+extern crate opendal_core_059 as opendal_core;
+#[cfg(feature = "opendal-0-58")]
+extern crate opendal_layer_retry_058 as opendal_layer_retry;
+#[cfg(feature = "opendal-0-59")]
+extern crate opendal_layer_retry_059 as opendal_layer_retry;
+
+/// Forwards `copy`: OpenDAL 0.58 passes its copier options beside the arguments.
+#[cfg(feature = "opendal-0-58")]
+macro_rules! copy {
+    ($inner:expr, $ctx:expr, $from:expr, $to:expr, $args:expr, $opts:ident) => {
+        $inner.copy($ctx, $from, $to, $args, $opts)
+    };
+}
+#[cfg(not(feature = "opendal-0-58"))]
+macro_rules! copy {
+    ($inner:expr, $ctx:expr, $from:expr, $to:expr, $args:expr, $opts:ident) => {
+        $inner.copy($ctx, $from, $to, $args)
+    };
+}
+
 /// Declares modules that are private to the crate, or public (hidden) with `__internal`.
 macro_rules! internal_mods {
     ($($name:ident),* $(,)?) => {$(
@@ -112,7 +157,7 @@ macro_rules! internal_use {
 
 internal_mods!(
     dims, file, layer, log, net, observe, quantile, record, recorder, rows, sample, scope,
-    snapshot, util, workload
+    snapshot, stall, util, workload
 );
 
 #[cfg(feature = "otel")]
@@ -127,6 +172,7 @@ pub use observe::RetryNotify;
 pub use record::{Api, Protocol, RequestRecord, RequestTiming, ServiceLabels};
 pub use recorder::Exporter;
 pub use rows::{FailureCode, ReqDetail, TcpRow, TlsRow};
+pub use scope::label;
 pub use snapshot::Snapshot;
 
 internal_use!(dims::{DimensionStats, HotKeyStats, SliceStats});
