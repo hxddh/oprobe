@@ -187,11 +187,20 @@ fn blockers(a: &Run, b: &Run) -> Vec<String> {
     let mut v = Vec::new();
     let service = |r: &Run| {
         let t = &r.report.target;
-        (t.scheme.clone(), t.display.clone())
+        (t.scheme.clone(), t.display.clone(), endpoint(r))
     };
     let (sa, sb) = (service(a), service(b));
     if sa != sb {
-        v.push(format!("the services differ ({} and {})", sa.1, sb.1));
+        let name = |(_, display, at): &(String, String, Option<String>)| match at {
+            Some(at) => format!("{display} at {at}"),
+            None if sa.2 != sb.2 => format!("{display} with no custom endpoint recorded"),
+            None => display.clone(),
+        };
+        v.push(format!(
+            "the services differ ({} and {})",
+            name(&sa),
+            name(&sb)
+        ));
     }
     for (name, r) in [("before", a), ("after", b)] {
         let s = &r.report.self_stats;
@@ -208,6 +217,16 @@ fn blockers(a: &Run, b: &Run) -> Vec<String> {
         }
     }
     v
+}
+
+/// The host and port of the endpoint a trace recorded, unless it is the service's own: the same
+/// bucket name on two S3-compatible deployments is two services. Without the protocol: one
+/// that moved to TLS is the same.
+fn endpoint(r: &Run) -> Option<String> {
+    let e = r.report.spec.profile.operator.options.get("endpoint")?;
+    let e = crate::util::redact_url(e);
+    let host = e.split_once("://").map_or(e.as_str(), |(_, rest)| rest);
+    Some(host.trim_end_matches('/').to_ascii_lowercase())
 }
 
 /// Operations per second, after over before.
@@ -648,6 +667,23 @@ mod tests {
         let mut other = after(WINDOW);
         other.report.target.display = "s3://another".into();
         assert!(why(&other).contains("the services differ"));
+        // The same bucket on two deployments; not one that moved to TLS.
+        let at = |e: &str| {
+            let mut r = after(WINDOW);
+            let options = &mut r.report.spec.profile.operator.options;
+            options.insert("endpoint".into(), e.into());
+            r
+        };
+        let here = at("http://minio-a:9000");
+        let there = between(&here, &at("http://minio-b:9000"));
+        assert_eq!(there.verdict, ChangeVerdict::NotComparable);
+        assert!(
+            there.line().contains("at minio-a:9000 and "),
+            "{}",
+            there.line()
+        );
+        assert!(why(&here).contains("with no custom endpoint recorded"));
+        assert!(blockers(&here, &at("https://MinIO-a:9000/")).is_empty());
         let mut stalled = after(WINDOW);
         stalled.report.self_stats.client_stalled_ms = 7_000.0;
         assert!(why(&stalled).contains("stood still for 7.0 s of the after trace"));
