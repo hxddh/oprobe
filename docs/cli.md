@@ -55,7 +55,7 @@ on the workload of the prove's baseline run, is checked against the proof: "veri
 proof" (inside the proven interval) or "better than the proof", and no further prove is
 suggested: a finding whose remedy the proven change makes says `applied in this run (…): what is
 left is the service's`, with no `next`. "Short of the proof by N points" means more than one run
-varies by (the spread of the prove's own pairs). Less than that, or a run whose client itself
+varies by (the spread of the prove's own pairs, at least its noise floor). Less than that, or a run whose client itself
 stood still, is "not verified yet: … run it again", which changes nothing about the case. When it
 was the baseline run whose client stood still, the prove's own baseline trials are the baseline. The
 operator's warm-up is not part of the comparison when one of its layers forces a longer one

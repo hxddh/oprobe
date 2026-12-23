@@ -1121,7 +1121,11 @@ fn judge_against(
         return Some(judged(Held::Beyond, None, None));
     }
     let short_by = (observed - if up { lo } else { hi }).abs();
-    let one_run = one_run_varies(p);
+    let ratios: Vec<f64> = pairs
+        .iter()
+        .map(|x| (x.candidate / x.baseline).ln())
+        .collect();
+    let one_run = one_run_varies(&ratios, p.noise_floor_ratio);
     let off = ((1.0 + observed).ln() - (1.0 + d.estimate).max(1e-9).ln()).abs();
     if off <= one_run {
         let why = format!(
@@ -1134,18 +1138,18 @@ fn judge_against(
 }
 
 /// How far one more run's log ratio can be from the proof's estimate, 95 times in 100, by the
-/// spread of the proof's own pairs; 0 when it kept fewer than two.
-fn one_run_varies(p: &super::prove::ProveOutput) -> f64 {
-    let v: Vec<f64> = super::prove::ab_pairs(p.objective, &p.trials)
-        .iter()
-        .map(|x| (x.candidate / x.baseline).ln())
-        .collect();
+/// spread of the proof's own pairs `v` (log ratios); 0 when it kept fewer than two.
+///
+/// The spread is at least the proof's noise `floor`, as it is in the proof's own interval: a
+/// few pairs that happen to agree do not say that a p99 is known better than its rank allows.
+fn one_run_varies(v: &[f64], floor: f64) -> f64 {
     let n = v.len() as f64;
     if v.len() < 2 {
         return 0.0;
     }
     let mean = v.iter().sum::<f64>() / n;
     let var = v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0);
+    let var = var.max(floor * floor);
     crate::analysis::verdict::t975(n - 1.0) * (var * (1.0 + 1.0 / n)).sqrt()
 }
 
@@ -1510,6 +1514,23 @@ fn empty_trash(root: &std::path::Path, keep: std::time::Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 13.0: a prove whose few pairs happened to agree called a p99 88.6 % lower "short of the
+    /// proof" of 90.3 %: one run was given less room than the p99's own noise floor, which the
+    /// proof's interval does count.
+    #[test]
+    fn one_run_varies_by_at_least_the_proofs_noise_floor() {
+        let agree = [-2.330, -2.334, -2.332, -2.331, -2.333, -2.332];
+        // t(5) · 0.07 · √(1 + 1/6)
+        let room = one_run_varies(&agree, 0.07);
+        assert!((room - 0.1944).abs() < 1e-3, "{room}");
+        // Pairs that spread by more than the floor say it themselves.
+        let apart = [-2.0, -2.6, -2.2, -2.5, -2.1, -2.4];
+        let wide = one_run_varies(&apart, 0.07);
+        assert!(wide > room, "{wide}");
+        assert_eq!(wide, one_run_varies(&apart, 0.0));
+        assert_eq!(one_run_varies(&[-2.3], 0.07), 0.0);
+    }
 
     /// 11.1 U1: a run of a proven `tail_cut` is measured after the 2 s warm-up the layer
     /// forces, and its baseline after 500 ms: the workloads are the same but for that warm-up,

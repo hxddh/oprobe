@@ -38,7 +38,8 @@ say whether things got better. No command, page, chart or finding is new. The de
 - **A trial whose client stood still is measured again**, by one rule for every arm of a prove, and
   the prove's notes say how many.
 - **"Short of the proof" needs more than one run's variation.** A verifying run whose client
-  stalled, or that fell short by less than the prove's own pairs vary, is `unclear`: it says to
+  stalled, or that fell short by less than the prove's own pairs (or its noise floor) vary, is
+  `unclear`: it says to
   run it again and leaves the case as it is. A baseline run whose client stalled is replaced by the
   prove's own baseline trials.
 - The app's *Observe a Production Trace…* is gone (with `App::observe`): the comparison replaces
