@@ -26,7 +26,8 @@ and proves that change with an interleaved A/B test on the objective you care ab
    (A B A B …), sizes the remedy where it has a size, and decides on the finding's objective (p99
    for throttling, goodput otherwise; or yours). When the change is better, the result is a
    **proven layer diff** you can copy; otherwise it says the change is not proven.
-   `oprobe run … --prove` does all three in one command, and in a terminal a run with a provable
+   Without a finding named it does so for every remedy in turn, keeps what helps, and proves the
+   final operator against the original one. `oprobe run … --prove` does all three in one command, and in a terminal a run with a provable
    finding asks "prove it now? [Y/n]".
 
 ## Start in 60 seconds
@@ -36,7 +37,7 @@ and proves that change with an interleaved A/B test on the objective you care ab
 curl -fsSL https://github.com/hxddh/oprobe/releases/latest/download/install.sh | sh
 
 oprobe demo                      # profile a misbehaving S3 lab on your laptop: no account needed
-oprobe prove last                # A/B-test the remedy the run's next step names (about a minute)
+oprobe prove last                # try every remedy, prove the whole operator (a minute or two)
 oprobe run lab://throttle --prove   # or profile and prove in one command
 oprobe                           # the app: runs, profile, operator, compare
 ```
@@ -60,14 +61,17 @@ each with its remedy as an `op.toml` path, and the next command:
         one had started its body
       next: oprobe prove 20261130-102347-bb72 tail_stragglers
   1001.7 ops/s · 56.4 MiB/s · p50 9.71ms · p99 261ms · errors 0.00%
-  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v13.0.0/docs/concepts.md#glossary
+  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v14.0.0/docs/concepts.md#glossary
 ```
 
-`prove last` runs trials of the current operator (A) and of the remedy (B), interleaved, and ends
-with one sentence and the diff (this run took 22 s; `--detail` adds the statistics):
+`prove last` tries each remedy: trials of the current operator (A) and of the changed one (B),
+interleaved. It ends with one sentence, what it kept or dropped and why, and one diff (this run took
+20 s; `--detail` adds the statistics):
 
 ```text
-Set `layers.tail_cut = on`, `layers.retry.min_delay = 20ms`: goodput 1007 ops/s → 1296 ops/s, p99 -68.4 %, moderate confidence.
+Set `layers.tail_cut = on`, `layers.retry.min_delay = 20ms`: goodput 962 ops/s → 1262 ops/s, p99 -68.4 %, moderate confidence.
+  ✓ kept      tail_stragglers: layers.tail_cut=on layers.retry.min_delay=20ms
+             goodput 962 → 1262 ops/s, p99 -68.4 %; server −3.68ms, retry +0.47ms per operation
 + TailCutLayer::builder().safety_factor(1.5).min_samples(32).min_deadline(Duration::from_millis(50)).max_deadline(Duration::from_secs(10)).build()
 ~ RetryLayer::new().with_min_delay(Duration::from_millis(20))
 op.toml:
@@ -143,7 +147,7 @@ Add one layer to your own operator and save a profile the workbench opens like a
 
 ```toml
 [dependencies]
-oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v13.0.0" }   # not on crates.io yet
+oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v14.0.0" }   # not on crates.io yet
 ```
 
 ```rust
@@ -198,7 +202,7 @@ oprobe prove last --with layers.retry.max_times=5 --max-duration 5m -o json > pr
 | macOS / Linux | `curl -fsSL https://github.com/hxddh/oprobe/releases/latest/download/install.sh \| sh` (`-s -- --cli` for the CLI without the app) |
 | Windows | `irm https://github.com/hxddh/oprobe/releases/latest/download/install.ps1 \| iex` or the `.msi` |
 | Debian / Ubuntu, Fedora / RHEL | `.deb` / `.rpm` from the release page |
-| Rust (from source) | `cargo install --locked --git https://github.com/hxddh/oprobe --tag v13.0.0 oprobe` (`--no-default-features --features cli` for the CLI only, `--features gui` for native windows on Linux) |
+| Rust (from source) | `cargo install --locked --git https://github.com/hxddh/oprobe --tag v14.0.0 oprobe` (`--no-default-features --features cli` for the CLI only, `--features gui` for native windows on Linux) |
 
 The macOS and Windows packages are **not code-signed**: the first open needs one confirmation
 ([how](docs/install.md#first-open-of-unsigned-packages)). Every asset has a SHA-256 in `SHA256SUMS`

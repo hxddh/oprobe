@@ -163,15 +163,21 @@ large a limit should be or how much it would help; claiming so would be a guess.
 ## Prove
 
 `oprobe prove RUN [FINDING]` is the only source of numbers (`oprobe run … --prove` runs it right
-after the run, on its first provable finding):
+after the run). Without a finding it takes the steps below for every remedy in turn, keeps what is
+`improved`, profiles the changed operator again after each kept change, and ends with a **total
+proof** of the run's operator against the final one ([the whole operator](cli.md#the-whole-operator)).
+Two metrics can each call the final operator better, so each is held to half the error: the chance
+that a total proof claims a gain where there is none stays under 5 %. For one change:
 
-1. **Choose the change**: the finding's remedy (the top finding by default), or `--with PATH=VALUE`.
+1. **Choose the change**: the finding's remedy, or `--with PATH=VALUE`.
 2. **Size it**: when the remedy has a size (a limit, a chunk), short trials over that one value
    find the knee of the objective, within `--max-throttle`. For a `rate_limit` finding the
    value must also stay under the rate the finding fitted: a cap whose own trial sends more
    requests per second than that is not chosen, even when its two seconds saw no throttle (a
    token bucket's burst hides the limit from a short trial).
-3. **A/B test**: trials of A and B run in pairs. The order is balanced: the pairs come in blocks
+3. **A/B test**: trials of A and B run in pairs. A trial's load starts before its window and goes
+   on past it. What ends in the window is counted, whenever it began, so a remedy that queues or
+   retries is not charged for the operations its window cut. The order is balanced: the pairs come in blocks
    of two, one `AB` and one `BA`, and which comes first in a block is drawn from the run's seed.
    A sequential test on the objective, against a noise floor learned from each side's
    consecutive trials (the A/A spread until B has its own), stops as soon as it can decide, or

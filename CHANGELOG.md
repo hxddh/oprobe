@@ -4,6 +4,60 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## v14.0.0 — 2026-12-24
+
+From one remedy to the whole operator, and from numbers to what explains them. `oprobe prove RUN`
+tries every remedy, keeps what helps, and proves the final operator against the original one; a
+profile shows where time went over the run, across the latency bands, and against the load. No
+command, page or flag is new. The design is `docs/design/v14.md`. Files of 13.x open unchanged;
+oprobe-trace stays 1.3.0.
+
+### Not shown yet
+
+- No team outside this project has run it on its own workload, and no cloud service was measured.
+  The accuracy of the new charts is tested on labs whose faults are known.
+- `oprobe-trace` is not on crates.io.
+
+### Added
+
+- **The whole operator.** `oprobe prove RUN`, `run --prove` and the app's **Prove** try each
+  finding's remedy, main cause first, on top of the ones kept so far; profile the changed operator
+  again; try a dropped change once more after another was kept; and end with a **total proof** in new
+  interleaved pairs. The final operator is better only when goodput or p99 is and the other is no
+  worse. Each step says why it was kept or dropped and which stage's time moved. One diff holds it
+  all. Stopped midway, it reports only what was proven. With neither metric changed, a simulated
+  total proof claims a gain in fewer than 5 % of cases, and a test fails above that.
+- **Charts that explain a run**, for runs and production traces, in `show --detail`, the JSON
+  (`insight` in `show`) and the app: operations in each stage over time, the stages of each latency
+  band, throughput and TTFB against the requests in flight with the knee, wait and transfer by
+  request size, and the connections as lanes.
+- **Charts that explain a proof**: the time of each stage before and after with its interval, goodput
+  and p99 step by step, and in the sizing sweep the other metric and the requests per operation.
+- **Metrics**: what each layer of the operator did in the run; operations that succeeded at the first
+  attempt, wasted requests and bytes, CPU per GiB; requests in flight against the fitted ceiling, and
+  the share of the time the slowest 1 % take.
+
+### Changed
+
+- `oprobe prove RUN` without a finding proved the main cause's remedy only. For that, name it:
+  `oprobe prove RUN FINDING`. A run with several findings names `oprobe prove RUN` as its next step.
+- A point read from fewer than 10 rows is marked, and what was not observed is absent, never 0.
+- `nsh` is 0.10.1, `jsonschema` 0.66, and the release workflow's
+  actions are current.
+
+### Fixed
+
+- **Trials undercounted goodput by about half an operation per worker.** Each trial's window began
+  with idle workers, so a remedy that makes operations queue looked up to 5 % slower than it is. A
+  trial's load now starts before its window and what ends in the window counts. In the labs the noise
+  between pairs fell from about ±30 % to ±1 % with slow operations.
+- `docs/embedding.md` said that `prove` refuses every trace; a recorded workload can be replayed and
+  proved since 12.0.
+- The app dropped the plan of a run repeated on a real target when a form field reported its value
+  late, and Run stayed disabled.
+- Two nightly failures: a test read the store before the app had finished its cleanup, and
+  `far_apart_small_ranges_are_coalesced` was undecided from the trial noise above.
+
 ## v13.0.0 — 2026-12-23
 
 The loop now ends where it began: in production. After a proven change is deployed, two traces

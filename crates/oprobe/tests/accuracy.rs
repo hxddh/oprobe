@@ -298,3 +298,172 @@ fn real_service_causes() {
     );
     measure(&title, &cases, &["-d", "10s"], false);
 }
+
+/// `oprobe run ARGS` in `dir`, then the run's `insight` as `show` gives it, with the report.
+fn insight(dir: &Path, args: &[&str]) -> (Value, Value) {
+    let r = run(dir, args);
+    let o = Command::new(env!("CARGO_BIN_EXE_oprobe"))
+        .env("OPROBE_DATA_DIR", dir.join("data"))
+        .env("OPROBE_CONFIG", dir.join("config.toml"))
+        .env_remove("OPROBE_OUTPUT")
+        .args(["show", r["run"]["id"].as_str().unwrap(), "-o", "json"])
+        .output()
+        .unwrap();
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    let i = v["insight"].clone();
+    assert!(i.is_object(), "{args:?}: no insight");
+    // Whatever the run: a band's stages are the whole of its mean operation.
+    for b in i["bands"].as_array().unwrap() {
+        let sum: f64 = b["stages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["mean_ms"].as_f64().unwrap())
+            .sum();
+        let mean = b["mean_ms"].as_f64().unwrap();
+        assert!((sum - mean).abs() <= mean * 1e-6 + 1e-6, "{args:?}: {b:#}");
+    }
+    (i, r)
+}
+
+/// The share of `stage` in the mean operation of the band from `quantile` on.
+fn share(i: &Value, quantile: f64, stage: &str) -> f64 {
+    let b = i["bands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["from_quantile"].as_f64() == Some(quantile))
+        .unwrap_or_else(|| panic!("no band from {quantile}: {:#}", i["bands"]));
+    let ms = b["stages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["stage"] == stage)
+        .map_or(0.0, |s| s["mean_ms"].as_f64().unwrap());
+    ms / b["mean_ms"].as_f64().unwrap()
+}
+
+/// The charts and the metrics beyond the totals (14.0) on labs whose truth is known: what was
+/// injected is in the stage, the size, the level or the layer it belongs to.
+#[test]
+fn insight_shows_what_the_lab_injected() {
+    let _one = ONE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+
+    // 3% of the requests wait 400 ms before they answer: the slowest are the server's.
+    let (i, _) = insight(dir, &["lab://stragglers", "-d", "3s"]);
+    assert!(share(&i, 0.99, "server") > 0.9, "{:#}", i["bands"]);
+    assert_eq!(i["headroom"]["p99_stage"], "server");
+    // Nothing was retried or thrown away, and it is said as zero.
+    assert_eq!(i["layers"]["retry"]["retries_count"], 0);
+    assert_eq!(i["efficiency"]["first_attempt_success_ratio"], 1.0);
+    // Closed loop: the operations in the stages are the workers. (The first interval misses
+    // the operations that began in the warm-up; the last, those the end cut.)
+    let t = i["stage_timeline"].as_array().unwrap();
+    let mid = &t[t.len() / 2];
+    let ops: f64 = mid["ops_in_stage"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_f64().unwrap())
+        .sum();
+    assert!((14.0..=16.5).contains(&ops), "16 workers, {ops} operations");
+
+    // 20 ms, then 4 MiB/s a stream: the transfer is the time, and the rate is the lab's.
+    let (i, _) = insight(dir, &["lab://lossy", "-d", "3s"]);
+    assert!(share(&i, 0.0, "download") > 0.9, "{:#}", i["bands"]);
+    let s = &i["sizes"][0];
+    assert!(s["wait_p50_ms"].as_f64().unwrap() >= 20.0, "{s:#}");
+    let rate = s["stream_mib_per_s"].as_f64().unwrap();
+    assert!((3.0..=4.6).contains(&rate), "{s:#}");
+
+    // 32 MiB/s a stream for uploads, which the socket's buffer hides from the send time.
+    let (i, _) = insight(dir, &["lab://uplink", "-d", "3s"]);
+    let s = i["sizes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["direction"] == "write")
+        .unwrap();
+    let rate = s["stream_mib_per_s"].as_f64().unwrap();
+    assert!((10.0..=40.0).contains(&rate), "{s:#}");
+
+    // A cap of 4 under 64 workers: the operations wait for its permits, all of it is in use,
+    // and four connections carry the requests.
+    let (i, _) = insight(
+        dir,
+        &[
+            "lab://throttle",
+            "-d",
+            "3s",
+            "--set",
+            "layers.concurrent_limit.http=4",
+        ],
+    );
+    assert!(share(&i, 0.0, "queue") > 0.8, "{:#}", i["bands"]);
+    let c = &i["layers"]["concurrent_limit"];
+    assert_eq!(c["limit_count"], 4);
+    assert!(c["waited_request_ratio"].as_f64().unwrap() > 0.9, "{c:#}");
+    assert!(c["used_ratio"].as_f64().unwrap() > 0.7, "{c:#}");
+    assert_eq!(i["connections"]["connections_count"], 4);
+    let top = i["inflight"]["points"].as_array().unwrap().last().unwrap();
+    assert_eq!(top["inflight_count"], 4);
+
+    // Four servers behind a queue, asked for up to 16: past about four, more in flight only
+    // waits longer.
+    let (i, _) = insight(
+        dir,
+        &[
+            "lab://queueing",
+            "-d",
+            "4s",
+            "--set",
+            "shape=step:40,380/1s",
+        ],
+    );
+    let c = &i["inflight"];
+    let knee = c["knee_count"].as_u64().unwrap_or(0);
+    assert!((3..=8).contains(&knee), "{c:#}");
+
+    // 4% 500s and 2% resets, retried after about a second: the retries are the tail, they
+    // rescue the operations, and what they threw away is the injected share.
+    let (i, r) = insight(dir, &["lab://flaky", "-d", "4s"]);
+    assert_eq!(i["headroom"]["p99_stage"], "retry", "{:#}", i["bands"]);
+    assert_eq!(
+        i["layers"]["retry"]["retries_count"],
+        r["resilience"]["retries_count"]
+    );
+    assert!(i["layers"]["retry"]["rescued_ops_count"].as_u64().unwrap() > 0);
+    let e = &i["efficiency"];
+    let wasted = e["wasted_request_ratio"].as_f64().unwrap();
+    assert!((0.02..=0.12).contains(&wasted), "{e:#}");
+    let clean = e["first_attempt_success_ratio"].as_f64().unwrap();
+    assert!((0.85..0.99).contains(&clean), "{e:#}");
+
+    // Every connection closes after one response: one lane, one request, and dialed.
+    let (i, r) = insight(dir, &["lab://churn", "-d", "2s"]);
+    let c = &i["connections"];
+    assert_eq!(
+        c["connections_count"].as_u64().unwrap(),
+        r["connections"]["dialed_count"].as_u64().unwrap()
+    );
+    for l in c["lanes"].as_array().unwrap() {
+        assert_eq!(l["requests_count"], 1, "{l:#}");
+        assert!(l["dialed_at_s"].is_number(), "{l:#}");
+    }
+
+    // TailCut on the demo's stragglers: what it cut was asked again and succeeded.
+    let (i, r) = insight(
+        dir,
+        &["lab://demo", "-d", "3s", "--set", "layers.tail_cut=on"],
+    );
+    let c = &i["layers"]["tail_cut"];
+    assert_eq!(
+        c["cut_requests_count"], r["resilience"]["tail_cuts_count"],
+        "{c:#}"
+    );
+    assert!(c["rescued_ops_count"].as_u64().unwrap() > 0, "{c:#}");
+}

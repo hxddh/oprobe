@@ -36,7 +36,7 @@ with 16 workers for 8 seconds:
         one had started its body
       next: oprobe prove 20261130-102347-bb72 tail_stragglers
   1001.7 ops/s · 56.4 MiB/s · p50 9.71ms · p99 261ms · errors 0.00%
-  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v13.0.0/docs/concepts.md#glossary
+  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v14.0.0/docs/concepts.md#glossary
 ```
 
 The brief that `run` prints has three parts:
@@ -44,7 +44,8 @@ The brief that `run` prints has three parts:
 - **the verdict**: its level (OK, Review, Attention, Critical) and the top finding's cause;
 - **at most three findings**, costliest first, each with its cause, its evidence (counts and the
   requests themselves) and its remedy as an `op.toml` path, such as `layers.tail_cut`;
-- **the next command**, `oprobe prove RUN FINDING`.
+- **the next command**: each finding's `oprobe prove RUN FINDING`, and with several findings
+  `oprobe prove RUN`, which tries every remedy.
 
 Here every API has stragglers: each holds a worker for a quarter of a second, so the slowest 2.5 %
 of requests cost the run a third of its throughput.
@@ -61,8 +62,9 @@ oprobe prove last
 (`oprobe run lab://demo --prove` does steps 1 and 3 in one command; in a terminal, a run with a
 provable finding also asks "prove it now? [Y/n]".)
 
-`prove` takes the run's operator (A) and the same operator with the top finding's remedy (B);
-`oprobe prove last FINDING` proves another finding's. For a remedy with a size, such as a
+`prove` takes the run's operator (A) and the same operator with a remedy (B). It does so for every
+remedy the run names, main cause first, keeps the ones that help, and proves the final operator
+against the original one; `oprobe prove last FINDING` proves one remedy alone. For a remedy with a size, such as a
 concurrency limit, it first runs short sizing trials over that one value and picks the knee of
 the objective. Then it runs trials of A and B interleaved, pair by pair in a balanced order,
 until a sequential test against the noise floor decides, or the budget (`--max-duration`) runs
@@ -70,8 +72,9 @@ out. It starts with the
 number of trials and the ETA of the whole proof, and prints each trial as it ends (on stderr):
 
 ```text
-prove tail_stragglers · goodput · run 20261205-030601-72eb · prove 20261205-030611-2e6c
-6–24 trials (3–12 pairs of A and B) · ETA 22s – 54s
+prove the whole operator · run 20261205-030601-72eb · prove 20261205-030611-2e6c
+tail_stragglers · 6–24 trials (3–12 pairs of A and B) · ETA 22s – 54s
+step 1 tail_stragglers: layers.tail_cut=on layers.retry.min_delay=20ms
 · B #1 : 1369.9 ops/s · p99 ≥ 82.0ms · 0.00 % throttled
 · A #1 : 1044.9 ops/s · p99 ≥ 261ms · 0.00 % throttled
 · A #2 : 1041.0 ops/s · p99 ≥ 261ms · 0.00 % throttled
@@ -88,6 +91,8 @@ interval, the pairs, the noise and the notes between them:
 
 ```text
 Set `layers.tail_cut = on`, `layers.retry.min_delay = 20ms`: goodput 1007 ops/s → 1296 ops/s, p99 -68.4 %, moderate confidence.
+  ✓ kept      tail_stragglers: layers.tail_cut=on layers.retry.min_delay=20ms
+             goodput 1007 → 1296 ops/s, p99 -68.4 %; server −3.68ms, retry +0.47ms per operation
 + TailCutLayer::builder().safety_factor(1.5).min_samples(32).min_deadline(Duration::from_millis(50)).max_deadline(Duration::from_secs(10)).build()
 ~ RetryLayer::new().with_min_delay(Duration::from_millis(20))
 op.toml:

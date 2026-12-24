@@ -157,6 +157,19 @@ pub struct Form {
     pub existing: Signal<String>,
 }
 
+impl Form {
+    /// Every value, tracked.
+    fn values(&self) -> [String; 5] {
+        [
+            self.operator.get(),
+            self.preset.get().to_owned(),
+            self.duration.get(),
+            self.concurrency.get(),
+            self.existing.get(),
+        ]
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Store {
     pub page: Signal<Page>,
@@ -212,6 +225,8 @@ pub struct Store {
     pub prove_finding: Signal<Option<String>>,
     /// The New Run form's plan (real targets plan before they run).
     pub plan: Signal<Option<PlanState>>,
+    /// The form's values [`Store::plan`] was made for.
+    plan_for: Stored<Option<[String; 5]>>,
     /// Operator files used before (newest first), and the operators the config file names.
     pub recent: Signal<Vec<String>>,
     pub configured: Signal<Vec<String>>,
@@ -373,7 +388,7 @@ impl Store {
             prove_state: signal(None),
             edits: signal(BTreeMap::new()),
             objective: signal(ProveObjective::Goodput),
-            prove_budget: signal("2m".to_owned()),
+            prove_budget: signal("5m".to_owned()),
             prove_pairs: signal(crate::config::prove_defaults::MAX_PAIRS),
             compared: signal(Vec::new()),
             notice: signal(None),
@@ -381,6 +396,7 @@ impl Store {
             saved_offer: signal(None),
             prove_finding: signal(None),
             plan: signal(None),
+            plan_for: stored(None),
             recent: signal(settings.recent),
             configured: signal(configured),
             running_label: signal(String::new()),
@@ -483,16 +499,15 @@ impl Store {
             untracked(|| s.persist());
         });
         // A change of the form drops its plan: it no longer says what Run does.
+        // Compared with the form it was made for: this effect may run after a plan of the values
+        // just set was asked for (nsh 0.10.1), and is not to drop that one.
         effect(move || {
-            let f = s.form;
-            let _ = (
-                f.operator.get(),
-                f.preset.get(),
-                f.duration.get(),
-                f.concurrency.get(),
-                f.existing.get(),
-            );
-            untracked(|| s.plan.set(None));
+            let now = s.form.values();
+            untracked(|| {
+                if s.plan_for.with(|p| p.as_ref() != Some(&now)) {
+                    s.plan.set(None);
+                }
+            });
         });
         // A run to repeat belongs to the New Run dialog it opened: closing the dialog (Cancel,
         // or the run starting) lets it go.
@@ -749,6 +764,8 @@ impl Store {
             }
         };
         let (app, s) = (self.app(), *self);
+        self.plan_for
+            .replace(Some(untracked(|| self.form.values())));
         self.plan.set(Some(PlanState::Planning));
         self.root.run(|| {
             spawn(async move {
@@ -2027,7 +2044,8 @@ impl Store {
     }
 
     /// Prove the current changes as they are (`with`: the user's own values) or, without any,
-    /// the chosen finding's remedy (else the top finding's), sized by `App::prove`.
+    /// the chosen finding's remedy, else the whole operator (every remedy in turn), sized by
+    /// `App::prove`.
     pub fn start_prove(&self) {
         if self.proving() {
             return;
@@ -2047,6 +2065,7 @@ impl Store {
         } else {
             None
         };
+        let whole = with.is_empty() && finding.is_none();
         let budget =
             Some(self.prove_budget.get_untracked().trim().to_owned()).filter(|b| !b.is_empty());
         let run_id = cur.id.clone();
@@ -2054,7 +2073,8 @@ impl Store {
             run: run_id.clone(),
             finding,
             with,
-            objective: Some(self.objective.get_untracked()),
+            // The whole operator: each step is judged on its finding's own objective.
+            objective: (!whole).then(|| self.objective.get_untracked()),
             budget,
             pairs: self.prove_pairs.get_untracked(),
             ..Default::default()

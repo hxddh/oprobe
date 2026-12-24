@@ -46,11 +46,11 @@ The workspace has three crates. Front ends call only `oprobe_core::app::App`.
 |---|---|
 | `crates/oprobe-trace/` | The published library: `layer(Config) -> (TraceLayer, Handle)`, `Handle::snapshot/save/save_and_reset` (`oprobe.trace/11` files; `/10` is read, older traces are refused with a hint), `Handle::retry_notify`, `label(name, future)`, one of OpenDAL 0.58/0.59/0.60 by feature (`.github/scripts/opendal-compat.sh 0.59` runs its tests on another), the instrumented `HttpTransport`, the `Exporter` hook, OpenTelemetry metrics (feature `otel`). Internals are public only under the hidden `__internal` feature that oprobe-core enables. |
 | `crates/oprobe-core/src/operator/` | `OperatorSpec` (`op.toml`, `oprobe.operator/6`). `build.rs` builds the layer stack; `diff.rs` renders a diff as Rust and TOML; `resolve.rs` resolves the OPERATOR argument. |
-| `crates/oprobe-core/src/app/` | The service layer: `plan`, `run` (1..n operators), `prove`, `show`, `list`, `rm`, `lab`. |
+| `crates/oprobe-core/src/app/` | The service layer: `plan`, `run` (1..n operators), `prove` (`prove/walk.rs`: the whole operator), `show`, `list`, `rm`, `lab`. |
 | `crates/oprobe-core/src/engine/` | Sessions, datasets, the runner and its schedule, the six workload presets, cleanup. |
 | `crates/oprobe-core/src/analysis/` | Findings, each with a `remedy` (`findings.rs`); limit fitting (`limits.rs`); statistics and intervals (`stats.rs`); two production traces compared (`change.rs`); the finding catalog (`catalog.rs`). |
 | `crates/oprobe-core/src/model/` | Run ids, the report (`oprobe.report/11`), the run spec, the report builder. |
-| `crates/oprobe-core/src/report/` | `view.rs` (the one presentation model used by the CLI and the app) and the terminal renderer. |
+| `crates/oprobe-core/src/report/` | `view.rs` (the one presentation model used by the CLI and the app), `insight.rs` (the numbers of the explaining charts) and the terminal renderer. |
 | `crates/oprobe-core/src/store/` | The config file, the run store (`runfile.rs`: `oprobe.run/11`), prove results (`oprobe.prove/11`) and their child trials. |
 | `crates/oprobe-core/src/{guard,errors,events,output}.rs` | Safety rails; error classification (`ErrorCode`, exit codes); the event bus; output formats (`text`, `json`). |
 | `crates/oprobe-core/src/lab/` | The in-process S3-compatible fault-injection server. |

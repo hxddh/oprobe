@@ -67,6 +67,12 @@ pub struct Proved {
     pub environment: String,
     /// A's and B's latency distributions, each pooled over its trials (core's
     /// `App::prove_tails`; `None` when the trials are not in the store) (9.9 O5).
+    /// The steps of a proof of the whole operator (empty for one change).
+    pub steps: Vec<crate::app::prove::ProveStep>,
+    /// The time of each stage before and after, with its interval.
+    pub stages: Vec<crate::app::prove::StageDelta>,
+    /// The means of the total proof's A and B (`None` when a step's proof is the result).
+    pub total: Option<(crate::app::prove::ArmMeans, crate::app::prove::ArmMeans)>,
     pub tails: Option<(
         crate::report::view::LatencyCdf,
         crate::report::view::LatencyCdf,
@@ -99,7 +105,13 @@ impl Proved {
         });
         let max_pairs = p.planned_pairs();
         let forest = crate::report::charts::Forest::of(&p);
+        let total = (!p.steps.is_empty() && p.proof_step.is_none())
+            .then(|| p.arms())
+            .flatten();
         Self {
+            total,
+            steps: p.steps,
+            stages: p.stages,
             forest,
             prove_id: p.prove_id,
             run_id: p.run_id,
@@ -217,6 +229,9 @@ pub struct State {
     pub cleaning: bool,
     /// Prove's A/B trials as they finish (core pairs them: `app::prove::ab_pairs`).
     pub trials: Vec<crate::app::prove::ProveTrial>,
+    /// The step a proof of the whole operator is at, its finding (`None`: the total proof)
+    /// and what its pairs are judged on.
+    pub step: Option<(u64, Option<String>, crate::app::ProveObjective)>,
     /// The A/B pairs the running prove planned at most (`--pairs`).
     pub prove_pairs: usize,
     /// The running prove's plan (core's `ProofEstimate`), once it is made.
@@ -260,7 +275,7 @@ impl State {
                 "operator.prove_progress",
                 &[
                     &self.trials_done,
-                    &(e.sizing_trials_max_count + e.trials_max_count),
+                    &e.trials_max_count,
                     &clock_s(self.elapsed_s),
                     &clock_s(e.eta_max_s),
                 ],
@@ -424,6 +439,15 @@ impl Job {
                         if trial.kind != TrialKind::Sizing {
                             s.trials.push(trial.clone());
                         }
+                    }
+                    // The trials that follow are the next step's.
+                    EventKind::ProveStep {
+                        step,
+                        finding,
+                        objective,
+                    } => {
+                        s.step = Some((*step, finding.clone(), *objective));
+                        s.trials.clear();
                     }
                     _ => {}
                 }

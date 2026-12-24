@@ -26,6 +26,7 @@ pub(super) fn profile_command(spec: &crate::model::RunSpec, sets: &[(String, Str
 /// What steps 2 to 4 of a prove measured and decided.
 pub(super) struct Measured {
     pub(super) finding: Option<String>,
+    pub(super) stages: Vec<StageDelta>,
     pub(super) sets: Vec<(String, String)>,
     pub(super) sizing: Option<Sizing>,
     pub(super) obj: ProveObjective,
@@ -49,10 +50,12 @@ pub(super) fn save_step(
     req: &ProveRequest,
     prove_id: &str,
     m: Measured,
+    walked: Walked,
     orphans: &mut OrphanTrials,
 ) -> Result<ProveOutput> {
     let Measured {
         finding,
+        stages,
         sets,
         sizing,
         obj,
@@ -79,6 +82,8 @@ pub(super) fn save_step(
     let others = crate::analysis::findings::proof_candidates(&run.report.findings)
         .into_iter()
         .filter(|f| Some(&f.code) != finding.as_ref())
+        // A proof of the whole operator has tried them.
+        .filter(|f| !walked.steps.iter().any(|s| s.finding == f.code))
         .filter_map(|f| Some((f.code.to_string(), f.remedy.next.clone()?)))
         .collect();
     let mut changed = shown_base.clone();
@@ -151,6 +156,10 @@ pub(super) fn save_step(
         max_throttle_ratio: max_throttle,
         secondary,
         trials,
+        stages,
+        steps: walked.steps,
+        proof_step: walked.proof_step,
+        interrupted: walked.interrupted,
         diff,
         budget_exceeded,
         saved_to: None,

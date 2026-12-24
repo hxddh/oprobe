@@ -27,6 +27,9 @@ pub(crate) struct Opts<'a> {
     pub cancel: &'a Cancel,
     /// The prove this measurement is a trial of (its progress stays quiet).
     pub parent_id: Option<String>,
+    /// A profile a prove takes (of the operator it changed): its window drains, as a run's
+    /// does, where a trial's is cut at its end.
+    pub drain: bool,
     /// Warmed [`opendal::layers::TailCutLayer`] reused across candidate trials of one prove.
     pub tail_cut: Option<opendal::layers::TailCutLayer>,
     /// Where one prove's trials keep their shared dataset.
@@ -99,6 +102,7 @@ pub(crate) async fn measure_to_breach(
     req.trace_max_requests = super::profile::trace_max_requests(ctx);
     req.store = (!o.output.no_save).then(|| ctx.store());
     req.parent_id = o.parent_id;
+    req.drain = o.drain;
     req.tail_cut = o.tail_cut;
     req.dataset_root = o.dataset_root;
     req.pending_dir = Some(crate::store::pending::dir(&ctx.paths.data_dir));

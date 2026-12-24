@@ -148,6 +148,58 @@ fn the_trade_off_gate_keeps_its_error_rate_when_the_proof_runs_on() {
     assert!(rate <= 0.03, "false trade-off rate {rate}");
 }
 
+/// 14.0: the total proof says "better" when goodput or p99 is, so it has two chances of a false
+/// gain. With neither changed and 10 % noise per pair, at most 5 % of the proofs may claim one.
+#[test]
+fn a_total_proof_of_no_change_rarely_claims_a_gain() {
+    let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+    let mut uniform = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let mut normal = move || {
+        let (u, v) = (uniform().max(1e-12), uniform());
+        (-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos()
+    };
+    let (max_pairs, sims, noise) = (12usize, 4000, 0.10);
+    let mut false_gains = 0;
+    for _ in 0..sims {
+        let mut objective = AbTest::new(true, 3, max_pairs);
+        let mut other = AbTest::new(false, 3, max_pairs);
+        let mut k = 0u64;
+        loop {
+            let side = |kind, g: f64, l: f64| ProveTrial {
+                kind,
+                pair: Some(k),
+                ops_count: 100_000,
+                ..trial(g, l, true)
+            };
+            let mut around = |v: f64| v * (noise * normal()).exp();
+            let a = side(TrialKind::Baseline, around(100.0), around(10.0));
+            let b = side(TrialKind::Candidate, around(100.0), around(10.0));
+            other.push(ab_pair(ProveObjective::P99, &a, &b, k.is_multiple_of(2)));
+            let d = objective.push(ab_pair(
+                ProveObjective::Goodput,
+                &a,
+                &b,
+                k.is_multiple_of(2),
+            ));
+            k += 1;
+            if d != AbDecision::Continue {
+                break;
+            }
+        }
+        // `walk::either_metric`: the other metric is asked when the objective shows no gain.
+        false_gains += usize::from(
+            objective.verdict() == AbVerdict::Improved || other.verdict() == AbVerdict::Improved,
+        );
+    }
+    let rate = false_gains as f64 / sims as f64;
+    assert!(rate <= 0.05, "false gains {rate}");
+}
+
 fn trial(v: f64, p99: f64, feasible: bool) -> ProveTrial {
     ProveTrial {
         kind: TrialKind::Sizing,
@@ -165,6 +217,7 @@ fn trial(v: f64, p99: f64, feasible: bool) -> ProveTrial {
         feasible,
         p99_spread_ratio: 0.0,
         backend_bytes: 0,
+        stages: Vec::new(),
         logical_bytes: 0,
     }
 }
@@ -656,6 +709,10 @@ fn output(pairs: u64, verdict: ProveVerdict) -> ProveOutput {
         max_throttle_ratio: 0.001,
         secondary: Vec::new(),
         trials: Vec::new(),
+        stages: Vec::new(),
+        steps: Vec::new(),
+        proof_step: None,
+        interrupted: false,
         diff: crate::operator::diff::diff(&a, &b),
         budget_exceeded: pairs == 0,
         saved_to: None,
@@ -929,6 +986,7 @@ fn pair_trial(kind: TrialKind, pair: u64, goodput: f64, p99: f64, censored: bool
         feasible: true,
         p99_spread_ratio: 0.0,
         backend_bytes: 0,
+        stages: Vec::new(),
         logical_bytes: 0,
     }
 }

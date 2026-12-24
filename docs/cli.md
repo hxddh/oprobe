@@ -45,7 +45,7 @@ from the config file's `[operators.NAME]` also works. A URL's path is the root, 
 | Flag | Meaning |
 |---|---|
 | `--detail` | the whole profile instead of the brief, as `show RUN --detail` (`-o json`: each run's full `report` beside its brief) |
-| `--prove` | after the run, prove the remedy of its first provable finding (the finding its `next` names) with the defaults of [`prove`](#oprobe-prove-run-finding), and print the proof and the diff; one operator only (exit 2 for several). The exit code is the proof's. With nothing to prove, a warning says so and the run stands alone. `-o json` prints one document: the run set with the proof as its `prove` |
+| `--prove` | after the run, prove the whole operator with the defaults of [`prove`](#oprobe-prove-run-finding), and print the proof and the diff; one operator only (exit 2 for several). The exit code is the proof's. With nothing to prove, a warning says so and the run stands alone. `-o json` prints one document: the run set with the proof as its `prove` |
 
 In a terminal, a plain `run` whose run has a provable finding asks "prove it now? [Y/n]" after
 the brief (not with `--non-interactive`, `-q` or `-o json`).
@@ -119,19 +119,21 @@ oprobe run s3://test-bucket/x --replay prod.oprobe
 
 `oprobe run lab://demo`, with the same workload and safety flags as `run`. Every 40th request
 of the lab is a straggler that waits 250 ms, and it throttles above 40 requests in flight. Its default
-workload is small files (64 × 64 KiB) with 16 workers for 8 s; `oprobe prove last` then proves
-the remedy its `next` names in about a minute.
+workload is small files (64 × 64 KiB) with 16 workers for 8 s; `oprobe prove last` then
+proves the whole operator in about a minute.
 
 ## `oprobe prove RUN [FINDING]`
 
-A/B-test a change of a run's operator. The change is the remedy of `FINDING` (default: the first
-finding with a remedy, the one the run's `next` names), or `--with`. When the remedy has a size, short trials pick it first. Then the current
+Prove a change of a run's operator with an A/B test. Without `FINDING` or `--with` it proves
+[the whole operator](#the-whole-operator); with one of them, that change alone. When a remedy has
+a size, short trials pick it first. Then the current
 operator and the changed one run interleaved until a sequential test decides on the objective, or
 the budget ends. One sentence leads, in plain words: the change, the objective from A to B, the
 other metric and how sure ("Set `layers.concurrent_limit.http = 8`: p99 ≥ 252ms → 64.0ms, goodput
 unchanged, high confidence."), or why the operator stays as it is. `--detail` adds the statistics
 after it: the verdict with its 95 % interval, the pairs and the noise, the sizing, every metric's
-change as a forest row (`├──●──┤` over its interval, `┊` no change, `░` the noise) and every note (`oprobe show PROVE_ID` prints them too). Then, when the change is proven
+change as a forest row (`├──●──┤` over its interval, `┊` no change, `░` the noise), the time of
+each stage before and after with its interval, and every note (`oprobe show PROVE_ID` prints them too). Then, when the change is proven
 (`improved`, `trade_off`), the layer diff (Rust and TOML) and `next:`, the changed operator on
 the run's workload (as `next[0]` in the JSON), with, for an `improved` change not saved, `save:`
 the same proof with `--save op.toml`; otherwise `change not proven: …`, no code to paste (the
@@ -140,6 +142,38 @@ run's next finding). For agents, the JSON carries the lead as `lead` and the
 change typed as `settings` (`[{"path": "layers.concurrent_limit.http", "value": 8}]`: numbers
 and booleans as such), beside `diff`. `-o json` prints the prove result (`schemas/prove.json`). Exit 3 when the change
 is worse on the objective.
+
+### The whole operator
+
+`oprobe prove RUN` tries every remedy the run's findings name, main cause first:
+
+1. Each remedy is sized and A/B-tested on top of the changes kept so far, on its own objective.
+   One that is `improved` is kept; every other verdict drops it.
+2. After a change is kept, the changed operator is profiled again: removing one bottleneck can show
+   another, and a remedy that no longer applies is not tried. A change that was dropped is tried
+   once more after another one was kept.
+3. The **total proof**: the run's operator against the final one, in new interleaved pairs. The
+   final operator is better only when goodput or p99 is better and the other is no worse; a gain
+   that costs the other metric is a `trade_off`, for you to decide. When the only kept change was
+   proven on the run's own operator with no other step after it, that proof is the total proof.
+
+```text
+Set `layers.retry.jitter = on`, `layers.concurrent_limit.http = 24`: p99 ≥ 1.30s → ≥ 139ms, goodput unchanged, high confidence.
+  ✓ kept      throttling: layers.retry.jitter=on layers.concurrent_limit.http=24
+             p99 ≥ 1.30s → ≥ 138ms, goodput unchanged; queue +63.1ms per operation
+  ✗ dropped   small_ranges: read.concurrent=2
+             goodput 380 → 385 ops/s: within the noise; queue +17.4ms per operation
+total proof: the run's operator against the one with the 1 kept change, in 3 new pairs
+```
+
+Each step says what it changed, why it was kept or dropped and which stage's time moved. One diff
+holds all kept changes. The first line prints how long it may take; `--max-duration`,
+`--max-requests` and `--max-bytes` are budgets of the whole walk. Stopped by a budget (exit 4) or
+Ctrl-C, it reports what was proven until then and says that the final operator was not proven as a
+whole. In the JSON, `steps` lists every step with its own trials and verdict, and `stages` the time
+of each stage before and after. `--save` writes the final operator when it is `improved`.
+
+### Trials
 
 The proof is made of **trials**: short runs of the current operator (A) and the changed one (B),
 plus the sizing trials. It starts by printing how many trials it may take and the ETA of the
@@ -243,7 +277,7 @@ the service at its limit). The objective's change prints with its 95 % interval
 
 | Flag | Meaning |
 |---|---|
-| `--with PATH=VALUE` | the change to prove instead of the finding's remedy, repeatable |
+| `--with PATH=VALUE` | prove this change alone, repeatable |
 | `--objective goodput\|p99` | what the change is judged on: successful operations (or bytes) per second, or the worst per-operation p99 latency. Default: the finding's objective (`p99` for `throttling` and `rate_limit`), else goodput |
 | `--max-throttle RATIO` | share of throttled requests a change may cause, e.g. `0.1%` or `0.001` |
 | `--trial DURATION` | measurement window of one trial (default `1s`, lengthened to hold four operations at the run's median latency, with a note; at most the run's own window) |
@@ -259,7 +293,9 @@ Every trial is saved as a run, a child of the prove, and hidden from `show --lis
 stopped before its result is saved (Ctrl-C) deletes its trials.
 
 ```bash
-oprobe prove last throttling
+oprobe prove last                                 # the whole operator
+oprobe prove last --save op.toml
+oprobe prove last throttling                      # one remedy alone
 oprobe prove last throttling --save op.toml
 oprobe prove last --with layers.tail_cut=on --objective p99
 oprobe prove 20261122-0915 small_ranges --max-duration 10m

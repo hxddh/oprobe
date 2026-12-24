@@ -152,6 +152,32 @@
       ],
       "type": "object"
     },
+    "CacheEffect": {
+      "description": "What `CacheLayer` did.",
+      "properties": {
+        "hit_ratio": {
+          "format": "double",
+          "type": "number"
+        },
+        "requests_saved_count": {
+          "description": "Lookups answered without a request.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "saved_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "hit_ratio",
+        "requests_saved_count",
+        "saved_bytes"
+      ],
+      "type": "object"
+    },
     "Case": {
       "description": "A run's case: its state and what it stands on.",
       "properties": {
@@ -364,6 +390,176 @@
         }
       ]
     },
+    "ConcurrentLimitEffect": {
+      "description": "What `ConcurrentLimitLayer`'s HTTP limit did.",
+      "properties": {
+        "limit_count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "used_ratio": {
+          "description": "Requests in flight on average, as a share of the limit.",
+          "format": "double",
+          "type": "number"
+        },
+        "wait_mean_ms": {
+          "description": "The mean wait of those that did.",
+          "format": "double",
+          "type": "number"
+        },
+        "waited_request_ratio": {
+          "format": "double",
+          "type": "number"
+        },
+        "waited_requests_count": {
+          "description": "Requests that waited for a permit.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "limit_count",
+        "waited_requests_count",
+        "waited_request_ratio",
+        "wait_mean_ms",
+        "used_ratio"
+      ],
+      "type": "object"
+    },
+    "ConnLane": {
+      "description": "One connection over the window.",
+      "properties": {
+        "busy_ratio": {
+          "description": "Share of its time in the window, from its first request's start to the window's end, that\na request was on it.",
+          "format": "double",
+          "type": "number"
+        },
+        "conn_id": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "dial_ms": {
+          "format": "double",
+          "type": "number"
+        },
+        "dialed_at_s": {
+          "description": "When it was dialed, in seconds from the window start; absent when it was open before.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "requests_count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "conn_id",
+        "requests_count",
+        "dial_ms",
+        "busy_ratio"
+      ],
+      "type": "object"
+    },
+    "Connections": {
+      "description": "What the connections did.",
+      "properties": {
+        "busy_ratio": {
+          "description": "The mean of the connections' own busy shares.",
+          "format": "double",
+          "type": "number"
+        },
+        "connections_count": {
+          "description": "Connections that carried a request in the window.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "lanes": {
+          "description": "The connections in the order of their first request, at most [`MAX_LANES`].",
+          "items": {
+            "$ref": "#/$defs/ConnLane"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "connections_count",
+        "busy_ratio",
+        "lanes"
+      ],
+      "type": "object"
+    },
+    "CutEffect": {
+      "description": "What a layer that cuts requests short did (`TailCutLayer`, `TimeoutLayer`).",
+      "properties": {
+        "cut_requests_count": {
+          "description": "Requests it cut.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "failed_ops_count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rescued_ops_count": {
+          "description": "Operations with a cut request that then succeeded.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "cut_requests_count",
+        "rescued_ops_count",
+        "failed_ops_count"
+      ],
+      "type": "object"
+    },
+    "Efficiency": {
+      "description": "How much of the work reached the application.",
+      "properties": {
+        "cpu_s_per_gib": {
+          "description": "CPU time of the client per GiB the application read and wrote; absent for a range and\nwhen little was moved.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "first_attempt_success_ratio": {
+          "description": "Operations that succeeded without a failed, retried or cut request; absent when the\nattempts of an operation were not linked.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "wasted_bytes_ratio": {
+          "description": "The body bytes those moved, of all body bytes moved.",
+          "format": "double",
+          "type": "number"
+        },
+        "wasted_request_ratio": {
+          "description": "Requests whose answer the application did not get (refused, failed or cut), of all.",
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "wasted_request_ratio",
+        "wasted_bytes_ratio"
+      ],
+      "type": "object"
+    },
     "GroupRow": {
       "description": "One group of a `--by` table.",
       "properties": {
@@ -445,6 +641,48 @@
       ],
       "type": "object"
     },
+    "Headroom": {
+      "description": "How far the run was from its limits, and what its tail is made of.",
+      "properties": {
+        "ceiling_used_ratio": {
+          "description": "The same as a share of the fitted ceiling, when the run fitted one.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "inflight_mean": {
+          "description": "Requests in flight on average.",
+          "format": "double",
+          "type": "number"
+        },
+        "p99_stage": {
+          "description": "The stage the operations above the p99 spent most of their time in, and its share.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "p99_stage_ratio": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "slowest_time_ratio": {
+          "description": "Share of all operation time spent in the slowest 1 % of operations.",
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "inflight_mean",
+        "slowest_time_ratio"
+      ],
+      "type": "object"
+    },
     "Held": {
       "description": "Where a run of a proven operator landed against the proof's interval.",
       "oneOf": [
@@ -500,6 +738,136 @@
       ],
       "type": "object"
     },
+    "InflightCurve": {
+      "description": "What more requests in flight bought.",
+      "properties": {
+        "knee_count": {
+          "description": "The fewest requests in flight that served within 5 % of the most any level did; absent\nwhile throughput still rose at the highest level held.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "points": {
+          "items": {
+            "$ref": "#/$defs/InflightPoint"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "points"
+      ],
+      "type": "object"
+    },
+    "InflightPoint": {
+      "description": "What `level` requests in flight brought.",
+      "properties": {
+        "held_s": {
+          "description": "The seconds the run held the level.",
+          "format": "double",
+          "type": "number"
+        },
+        "inflight_count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "served_per_s": {
+          "description": "Requests answered per second while at the level.",
+          "format": "double",
+          "type": "number"
+        },
+        "ttfb_p50_ms": {
+          "description": "The median time to first byte of the requests sent at the level.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "inflight_count",
+        "served_per_s",
+        "held_s"
+      ],
+      "type": "object"
+    },
+    "Insight": {
+      "description": "See the module.",
+      "properties": {
+        "bands": {
+          "items": {
+            "$ref": "#/$defs/LatencyBand"
+          },
+          "type": "array"
+        },
+        "connections": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Connections"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "efficiency": {
+          "$ref": "#/$defs/Efficiency"
+        },
+        "headroom": {
+          "$ref": "#/$defs/Headroom"
+        },
+        "inflight": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/InflightCurve"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "layers": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LayerEffects"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Absent for a production trace, which does not know the application's layers."
+        },
+        "sampled": {
+          "description": "Read from a sample of the operations, each weighted by those it stands for: counts are\nestimates.",
+          "type": "boolean"
+        },
+        "sizes": {
+          "items": {
+            "$ref": "#/$defs/SizeBucket"
+          },
+          "type": "array"
+        },
+        "stage_timeline": {
+          "items": {
+            "$ref": "#/$defs/StageInterval"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "sampled",
+        "bands",
+        "stage_timeline",
+        "efficiency",
+        "headroom"
+      ],
+      "type": "object"
+    },
     "Interval": {
       "description": "An estimate with a confidence interval.",
       "properties": {
@@ -521,6 +889,115 @@
         "low",
         "high"
       ],
+      "type": "object"
+    },
+    "LatencyBand": {
+      "description": "Where the operations of one latency band spent their time.",
+      "properties": {
+        "from_quantile": {
+          "description": "The band's quantiles: `[from, to)` of the operations ordered by latency.",
+          "format": "double",
+          "type": "number"
+        },
+        "mean_ms": {
+          "format": "double",
+          "type": "number"
+        },
+        "ops_count": {
+          "description": "Operations of the window in the band.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rows_count": {
+          "description": "Trace rows it is read from.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "stages": {
+          "description": "The stages of the band's mean operation; they add up to `mean_ms`.",
+          "items": {
+            "$ref": "#/$defs/StageTime"
+          },
+          "type": "array"
+        },
+        "to_quantile": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "from_quantile",
+        "to_quantile",
+        "ops_count",
+        "rows_count",
+        "mean_ms",
+        "stages"
+      ],
+      "type": "object"
+    },
+    "LayerEffects": {
+      "description": "What each layer of the operator did in the window. A layer the operator does not have is\nabsent.",
+      "properties": {
+        "cache": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CacheEffect"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "concurrent_limit": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConcurrentLimitEffect"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "not_observed": {
+          "description": "Layers the operator has whose effect the profile does not see apart.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "retry": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RetryEffect"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tail_cut": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CutEffect"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "timeout": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CutEffect"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
       "type": "object"
     },
     "NextStep": {
@@ -767,6 +1244,119 @@
     "Report": {
       "$ref": "report.json"
     },
+    "RetryEffect": {
+      "description": "What `RetryLayer` did.",
+      "properties": {
+        "gave_up_ops_count": {
+          "description": "Operations that failed after their last retry.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rescued_ops_count": {
+          "description": "Operations that failed at first and succeeded on a retry.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "retries_count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "wait_mean_ms": {
+          "description": "The mean wait of an operation that was retried.",
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "retries_count",
+        "rescued_ops_count",
+        "gave_up_ops_count",
+        "wait_mean_ms"
+      ],
+      "type": "object"
+    },
+    "SizeBucket": {
+      "description": "The successful requests of one direction and size.",
+      "properties": {
+        "direction": {
+          "description": "`read` or `write`.",
+          "type": "string"
+        },
+        "from_bytes": {
+          "description": "`[from, to)` body bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "requests_count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "stream_mib_per_s": {
+          "description": "Bytes over transfer time, of one stream (a write's over its whole request, as its body\nis still on its way while the answer is awaited: at least this fast); absent when the bodies arrived with the\nheaders and the transfer took no time to measure.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "to_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "transfer_p50_ms": {
+          "description": "Median time its body took.",
+          "format": "double",
+          "type": "number"
+        },
+        "wait_p50_ms": {
+          "description": "Median wait for the first byte (a write's: after its body was sent).",
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "direction",
+        "from_bytes",
+        "to_bytes",
+        "requests_count",
+        "wait_p50_ms",
+        "transfer_p50_ms"
+      ],
+      "type": "object"
+    },
+    "StageInterval": {
+      "description": "One interval of the stage timeline.",
+      "properties": {
+        "len_s": {
+          "format": "double",
+          "type": "number"
+        },
+        "ops_in_stage": {
+          "description": "Operations in each stage on average over the interval, in the order of [`STAGES`]; they\nadd up to the operations in flight. An operation's stages are spread evenly over it.",
+          "items": {
+            "format": "double",
+            "type": "number"
+          },
+          "type": "array"
+        },
+        "t_s": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "t_s",
+        "len_s",
+        "ops_in_stage"
+      ],
+      "type": "object"
+    },
     "StageQ": {
       "description": "p50 / p99 of one request stage (ms).",
       "properties": {
@@ -906,6 +1496,24 @@
       ],
       "type": "object"
     },
+    "StageTime": {
+      "description": "The time of one stage of the mean operation.",
+      "properties": {
+        "mean_ms": {
+          "format": "double",
+          "type": "number"
+        },
+        "stage": {
+          "description": "`queue`, `cache`, `connect`, `upload`, `server`, `download`, `retry`, `client`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "stage",
+        "mean_ms"
+      ],
+      "type": "object"
+    },
     "VerbView": {
       "description": "One verb (`read.range`, `write.multipart`) with its numbers and where its time went.",
       "properties": {
@@ -1030,7 +1638,7 @@
       "type": "object"
     }
   },
-  "$id": "https://raw.githubusercontent.com/hxddh/oprobe/v13.0.0/schemas/show.json",
+  "$id": "https://raw.githubusercontent.com/hxddh/oprobe/v14.0.0/schemas/show.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "The result of `oprobe show RUN -o json`: the report, where the run is stored, and `--by` / `--since --until` when given",
   "properties": {
@@ -1055,6 +1663,17 @@
         }
       ],
       "description": "The run's case (10.0 P4): found, proved, saved, verified, observed in production."
+    },
+    "insight": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Insight"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Where the time of each interval and latency band went, what more in flight and larger\nrequests buy, the connections, what each layer did, the waste and the headroom, from\nthe trace rows of the run or of its range (absent without rows)."
     },
     "next": {
       "description": "Suggested next steps.",

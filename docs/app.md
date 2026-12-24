@@ -243,7 +243,16 @@ Each finding carries the evidence it rests on:
 | `tail_stragglers`, `hung_requests` | the latency tail plot, with p50, p99 and p99.9 marked |
 | `errors` | failed operations per second |
 
-**Operator.** The run's layer stack beside each finding's remedy. A finding's **Prove** (and
+Below the findings, the charts that explain a run ([what each says](reading-the-profile.md#what-the-charts-say)):
+the operations in each stage over time and where each latency band's time goes; behind **What more
+load and larger requests buy**, throughput and TTFB against the requests in flight, and wait and
+transfer by request size; and under Connections, the busiest connections as lanes. They work on production traces too, and follow a selected time range.
+
+**Operator.** The run's layer stack beside each finding's remedy, with what each layer did in the
+run. **Prove** with nothing chosen proves the whole operator, as `oprobe prove RUN` does: it shows
+the step it is at, then a step-by-step chart of goodput and p99 with what was kept or dropped and
+why, each stage's time before and after, and each step's sizing curves (the objective, and what it
+cost the other metric). A finding's **Prove** (and
 **Prove this remedy** in Profile; the CLI's `oprobe run … --prove` does the same right after a run) proves that finding as its `next` command (`oprobe prove RUN CODE`, with its objective) does: prove
 sizes the remedy from the run (a limit from the fitted throttling limit, say) and then proves
 it. Toggle a layer or change a value (a limit, a chunk size) yourself and **Prove** proves your
@@ -260,7 +269,7 @@ Compare says what the prove expected and what this run observed. A change that n
 `TailCutLayer` warms up for 2 s, so the layer has its first samples, in that run as in the
 trials.
 
-On a **production trace** there is no workload to prove a change on, and **Reproduce This
+On a **production trace** without a recorded workload there is nothing to run trials on, and **Reproduce This
 Workload** takes Prove's place. It opens New Run on a run like the trace's against the same
 service: its operation mix, the sizes it read in ranges and wrote, its hot keys (as
 `hotset:F/P`, when the trace showed a hot key), its concurrency and object size, the command

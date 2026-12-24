@@ -341,7 +341,8 @@ impl Plot {
             .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| {
                 (a.min(*v), b.max(*v))
             });
-        if self.x_fmt == Unit::Clock {
+        // Bands alone (stages, connections): their fact says what they show.
+        if self.x_fmt == Unit::Clock && (lo.is_finite() || self.bands.is_empty()) {
             if !lo.is_finite() {
                 return crate::ui::i18n::trf(
                     "chart.a11y_empty",

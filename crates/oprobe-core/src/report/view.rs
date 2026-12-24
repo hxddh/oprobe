@@ -2031,10 +2031,44 @@ pub struct SizingView {
     pub value: String,
     /// The objective at this value.
     pub objective: f64,
+    /// The other metric there (p99 of a goodput objective, goodput of a p99 one).
+    pub other: f64,
     pub throttled_ratio: f64,
+    /// Backend requests per operation at this value.
+    pub requests_per_op: f64,
     pub feasible: bool,
     /// The chosen knee.
     pub chosen: bool,
+}
+
+impl SizingView {
+    /// The sizing trials among `trials`, on `objective`, with the value chosen marked.
+    pub fn of(
+        trials: &[crate::app::prove::ProveTrial],
+        chosen: Option<&crate::app::prove::Sizing>,
+        objective: crate::app::prove::ProveObjective,
+    ) -> Vec<Self> {
+        use crate::app::prove::{ProveObjective, TrialKind};
+        trials
+            .iter()
+            .filter(|t| t.kind == TrialKind::Sizing)
+            .map(|t| {
+                let (objective, other) = match objective {
+                    ProveObjective::Goodput => (t.goodput_ops_per_s, t.p99_ms),
+                    ProveObjective::P99 => (t.p99_ms, t.goodput_ops_per_s),
+                };
+                Self {
+                    value: t.value.clone().unwrap_or_default(),
+                    objective,
+                    other,
+                    throttled_ratio: t.throttled_request_ratio,
+                    requests_per_op: t.requests_count as f64 / t.ops_count.max(1) as f64,
+                    feasible: t.feasible,
+                    chosen: t.value.is_some() && t.value.as_ref() == chosen.map(|s| &s.value),
+                }
+            })
+            .collect()
+    }
 }
 
 /// A prove as every front end shows it: the sizing trials, the A/B pairs, the verdict and
@@ -2065,19 +2099,7 @@ impl ProveView {
             ProveObjective::Goodput => t.goodput_ops_per_s,
             ProveObjective::P99 => t.p99_ms,
         };
-        let chosen = p.sizing.as_ref().map(|s| s.value.clone());
-        let sizing = p
-            .trials
-            .iter()
-            .filter(|t| t.kind == TrialKind::Sizing)
-            .map(|t| SizingView {
-                value: t.value.clone().unwrap_or_default(),
-                objective: obj(t),
-                throttled_ratio: t.throttled_request_ratio,
-                feasible: t.feasible,
-                chosen: t.value.is_some() && t.value == chosen,
-            })
-            .collect();
+        let sizing = SizingView::of(&p.trials, p.sizing.as_ref(), p.objective);
         let mut pairs = Vec::new();
         for i in 0..p.pairs_count {
             let a = p
@@ -2915,48 +2937,51 @@ impl ConcurrencyView {
     }
 }
 
-/// Requests served per second at each number of requests in flight, from the request rows: the
-/// time the run spent at each level, and the requests answered (not throttled, not failed)
-/// while it was there: `(level, per second, seconds held)`. Levels held under 50 ms are left
-/// out.
-fn served_by_inflight(run: &Run) -> Vec<(u64, f64, f64)> {
-    // (time, +1 start / −1 end, served at the end)
-    let mut events: Vec<(i64, i8, bool)> = Vec::with_capacity(run.reqs.len() * 2);
-    for q in run.reqs.iter().filter(|q| q.t_us() >= 0) {
-        let served = q.status() > 0 && q.status() < 400 && !q.is_throttle();
-        events.push((q.t_us(), 1, false));
-        events.push((q.t_us() + q.total_us() as i64, -1, served));
+/// Requests served per second with each number of requests in flight, from the request rows, by
+/// Little's law: that many requests in flight, over what one answered took of a slot (the
+/// refused ones' time included). `(level, per second, seconds held)`; levels held under 50 ms
+/// are left out. Counting the answers that ended at a level instead (to 13.0) read the levels
+/// just under a steady one as twice as fast: several answers ending together pass through them.
+/// The wait for a permit is not in flight.
+pub(crate) fn served_by_inflight(run: &Run) -> Vec<(u64, f64, f64)> {
+    // (time, end before start, the request)
+    let mut events: Vec<(i64, bool, usize)> = Vec::with_capacity(run.reqs.len() * 2);
+    for (i, q) in run.reqs.iter().enumerate().filter(|(_, q)| q.t_us() >= 0) {
+        let sent = q.t_us() + q.queue_us() as i64;
+        let end = (q.t_us() + q.total_us() as i64).max(sent);
+        events.push((sent, true, i));
+        events.push((end, false, i));
     }
     // Ends before starts at one instant: a request that ends as another starts frees its slot.
-    events.sort_by_key(|e| (e.0, e.1));
-    let mut time: std::collections::BTreeMap<u64, f64> = Default::default();
-    let mut served: std::collections::BTreeMap<u64, u64> = Default::default();
+    events.sort_unstable();
+    let mut held: std::collections::BTreeMap<u64, f64> = Default::default();
+    // (answered, µs of a slot) of the requests sent at each level, themselves counted.
+    let mut sent: std::collections::BTreeMap<u64, (u64, f64)> = Default::default();
     let (mut level, mut last) = (0u64, None::<i64>);
-    // The level held just before the instant: what a request ending then was served at
-    // (several ending at once all were).
-    let mut held = 0u64;
-    for (t, delta, ok) in events {
-        if last != Some(t) {
-            if let Some(prev) = last
-                && level > 0
-            {
-                *time.entry(level).or_default() += (t - prev) as f64 / 1e6;
-            }
-            held = level;
-            last = Some(t);
+    for (t, start, i) in events {
+        if let Some(prev) = last
+            && level > 0
+            && t > prev
+        {
+            *held.entry(level).or_default() += (t - prev) as f64 / 1e6;
         }
-        if delta < 0 {
-            if ok {
-                *served.entry(held.max(1)).or_default() += 1;
-            }
+        last = Some(t);
+        if !start {
             level = level.saturating_sub(1);
-        } else {
-            level += 1;
+            continue;
         }
+        level += 1;
+        let q = &run.reqs[i];
+        let e = sent.entry(level).or_default();
+        e.0 += u64::from(q.status() > 0 && q.status() < 400 && !q.is_throttle());
+        e.1 += q.total_us().saturating_sub(q.queue_us()) as f64;
     }
-    time.into_iter()
+    held.into_iter()
         .filter(|(_, s)| *s >= 0.05)
-        .map(|(n, s)| (n, served.get(&n).copied().unwrap_or(0) as f64 / s, s))
+        .filter_map(|(n, s)| {
+            let (ok, us) = sent.get(&n).copied().filter(|x| x.1 > 0.0)?;
+            Some((n, n as f64 * ok as f64 / (us / 1e6), s))
+        })
         .collect()
 }
 

@@ -17,13 +17,14 @@ use std::rc::Rc;
 use nsh_base::{button, theme};
 use nsh_core::prelude::*;
 
+use super::insight;
 use super::shell::{Pane, fill, idle, page, veiled};
 use crate::report::view::{OpLine, ReqLine, ThroughputChart};
 use crate::ui::chart::{TimeLink, chart, linked_chart};
 use crate::ui::data::{self, FindingRow, ProfileModel, RangeModel, VerbRow, Waterfall};
 use crate::ui::fmt;
 use crate::ui::heatmap::{Cell, heatmap};
-use crate::ui::i18n::{finding_title, tr, tr_dyn};
+use crate::ui::i18n::{finding_title, stage as stage_name, tr, tr_dyn};
 use crate::ui::kit::{
     self, Col, Kind, Tone, badge, body, btn, caption, empty, meter, mono, prop, section, small,
     stage_token, strong, swatch, tile, tile_row, token,
@@ -77,6 +78,7 @@ struct Ctx {
 struct Opened {
     run: Signal<String>,
     conns: Signal<bool>,
+    load: Signal<bool>,
     details: Signal<bool>,
     setup: Signal<bool>,
 }
@@ -86,6 +88,7 @@ impl Opened {
         Opened {
             run: signal(String::new()),
             conns: signal(false),
+            load: signal(false),
             details: signal(false),
             setup: signal(false),
         }
@@ -96,6 +99,7 @@ impl Opened {
             batch(|| {
                 self.run.set(run.to_owned());
                 self.conns.set(false);
+                self.load.set(false);
                 self.details.set(false);
                 self.setup.set(false);
             });
@@ -174,6 +178,7 @@ fn content(s: Store, m: Rc<ProfileModel>, open: Opened) -> View {
         } else {
             conns(&m, cx)
         })
+        .child(load(&m, cx, open))
         .child(traffic(&m, cx))
         .child(kit::disclosure(
             tr("profile.details"),
@@ -1429,13 +1434,6 @@ pub fn stage_bar(stages: &[crate::ui::data::StageBar]) -> View {
         }))
 }
 
-/// A stage's name in the app's language.
-fn stage_name(key: &str) -> String {
-    tr_dyn(&format!("stage.{key}"))
-        .map(str::to_owned)
-        .unwrap_or_else(|| key.to_owned())
-}
-
 /// Each stage's share as a row: its swatch, name, a meter and the share.
 fn stage_rows(stages: &[crate::ui::data::StageBar]) -> Vec<View> {
     let max = stages.iter().map(|s| s.ratio).fold(0.0, f64::max).max(1e-9);
@@ -1459,11 +1457,53 @@ fn stage_rows(stages: &[crate::ui::data::StageBar]) -> Vec<View> {
         .collect()
 }
 
+/// What more requests in flight and larger requests buy: behind a disclosure, and only of a
+/// run whose rows say (the sizes of the selected range when there is one).
+fn load(m: &Rc<ProfileModel>, cx: Ctx, open: Opened) -> Option<View> {
+    let i = m.insight.as_ref()?;
+    if i.inflight.is_none() && i.sizes.is_empty() {
+        return None;
+    }
+    let m = m.clone();
+    Some(kit::disclosure(
+        tr("insight.load"),
+        "load",
+        open.load,
+        move || {
+            let m = m.clone();
+            view().child(dynamic(move || {
+                let r = cx.range.get();
+                let m = m.clone();
+                untracked(move || {
+                    let whole = m.insight.as_ref();
+                    let of = match &r {
+                        Some(r) => r.insight.as_ref(),
+                        None => whole,
+                    };
+                    view()
+                        .gap_3()
+                        .child(
+                            whole
+                                .and_then(|i| i.inflight.as_ref())
+                                .and_then(insight::inflight),
+                        )
+                        .child(of.and_then(|i| insight::sizes(&i.sizes)))
+                        .into_element()
+                })
+            }))
+        },
+    ))
+}
+
 /// Where the time went: every operation's stages, and the slowest 1 %'s real split as a
 /// second bar, of the range when one is selected (9.9 O1: the tail stayed the whole run's).
 fn time_went(m: &ProfileModel, cx: Ctx) -> View {
     let all = m.stages.clone();
     let tail = m.tail_stages.clone();
+    let whole = m
+        .insight
+        .as_ref()
+        .map(|i| (i.efficiency.clone(), i.headroom.clone()));
     view().test_id("time").child(dynamic(move || {
         let r = cx.range.get();
         let stages: Vec<crate::ui::data::StageBar> = match &r {
@@ -1490,6 +1530,13 @@ fn time_went(m: &ProfileModel, cx: Ctx) -> View {
                 .collect(),
             None => tail.clone(),
         };
+        let ins = match &r {
+            Some(r) => r
+                .insight
+                .as_ref()
+                .map(|i| (i.efficiency.clone(), i.headroom.clone())),
+            None => whole.clone(),
+        };
         untracked(move || {
             section(tr("profile.time"))
                 .child(stage_bar(&stages))
@@ -1503,6 +1550,7 @@ fn time_went(m: &ProfileModel, cx: Ctx) -> View {
                         .child(stage_bar(&tail))
                         .children(stage_rows(&tail))
                 }))
+                .child(ins.map(|(e, h)| insight::lines(&e, &h).pt_2()))
                 .into_element()
         })
     }))
@@ -2000,6 +2048,26 @@ fn timeline_charts(m: &ProfileModel, i: usize, cx: Ctx) -> View {
             )
         }))
         .child(
+            m.insight
+                .as_ref()
+                .and_then(|i| {
+                    let p = plots::stage_timeline(&i.stage_timeline, m.window_s)?;
+                    Some((p, i.sampled))
+                })
+                .map(|(p, sampled)| {
+                    view()
+                        .gap_1()
+                        .child(linked_chart(
+                            every("insight.stages"),
+                            110.0,
+                            move || Some(p.clone()),
+                            link,
+                            "chart-stages",
+                        ))
+                        .child(sampled.then(|| small(tr("insight.sampled"))))
+                }),
+        )
+        .child(
             plots::throughput(all)
                 .filter(|_| {
                     layout.throughput == ThroughputChart::Own
@@ -2155,6 +2223,15 @@ fn distribution(m: &Rc<ProfileModel>, cx: Ctx) -> View {
             section(tr("profile.distribution"))
                 .test_id("distribution")
                 .child(chart(heading, 150.0, move || Some(p.clone())))
+                // Every verb's operations: a verb's own bands are its waterfall's to show.
+                .child(
+                    match (&r, &verb) {
+                        (_, Some(_)) => None,
+                        (Some(r), None) => r.insight.as_ref(),
+                        (None, None) => m.insight.as_ref(),
+                    }
+                    .and_then(|i| insight::anatomy(&i.bands)),
+                )
                 .into_element()
         })
     }))
@@ -2738,4 +2815,29 @@ fn conns(m: &ProfileModel, cx: Ctx) -> View {
                 ),
             )
         }))
+        .child(
+            m.insight
+                .as_ref()
+                .and_then(|i| i.connections.as_ref())
+                .and_then(|c| Some((plots::conn_lanes(c, m.window_s)?, c)))
+                .map(|(p, c)| {
+                    let (shown, all) = (c.lanes.len(), c.connections_count);
+                    // A lane is a few points high, and the whole at most a chart.
+                    let h = (shown as f32 * 8.0 + 30.0).clamp(80.0, 260.0);
+                    view()
+                        .gap_1()
+                        .test_id("conn-lanes")
+                        .child(linked_chart(
+                            tr("insight.lanes").to_owned(),
+                            h,
+                            move || Some(p.clone()),
+                            cx.link,
+                            "chart-lanes",
+                        ))
+                        .child(
+                            (all > shown as u64)
+                                .then(|| small(fill("insight.lanes_of", &[&shown, &all]))),
+                        )
+                }),
+        )
 }

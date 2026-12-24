@@ -26,7 +26,7 @@ The app's Profile view shows the same sections with charts ([app](app.md)).
         peers, after a short retry backoff (TailCutLayer + RetryLayer::with_min_delay)
       next: oprobe prove 20261123-135409-4b57 tail_stragglers
   1733.6 ops/s · 97.6 MiB/s · p50 9.65ms · p99 261ms · errors 0.00%
-  full profile: oprobe show 20261123-135409-4b57 --detail · terms: https://github.com/hxddh/oprobe/blob/v13.0.0/docs/concepts.md#glossary
+  full profile: oprobe show 20261123-135409-4b57 --detail · terms: https://github.com/hxddh/oprobe/blob/v14.0.0/docs/concepts.md#glossary
 ```
 
 (`oprobe demo`; your numbers differ from run to run.)
@@ -40,8 +40,8 @@ The app's Profile view shows the same sections with charts ([app](app.md)).
   its confidence, and the remedy as an `op.toml` path, with no number: only `prove` sizes a
   change.
 - **Key numbers**: goodput (successful operations per second), throughput, latency percentiles.
-- **Next**: the command that proves the remedy of the first finding that has one. Once that
-  remedy is proved, the finding's `next` is the run that verifies it (the changed or saved
+- **Next**: `oprobe prove RUN`, which tries every remedy and proves the whole operator; each
+  finding's `next` proves its remedy alone. Once a remedy is proved, the finding's `next` is the run that verifies it (the changed or saved
   operator on this workload); once a run of the proven operator matches the proof
   ("verified: matches the proof"), the findings whose remedy it already runs say so
   (`applied in this run (…): what is left is the service's`) and nothing is proved again.
@@ -83,6 +83,25 @@ per API and, when the requests recorded them, the request signals below. Its las
 (its counts read `-`, its latencies are per operation that waited): every share of `--by
 stage` is of the requests' time and that wait together, so a throttled run's backoff shows
 there as it does under "where the time goes".
+
+### What the charts say
+
+`show --detail`, `show -o json` (`insight`) and the app's Profile show the same numbers, for a
+run and for a production trace. `*` marks a point read from fewer than 10 rows: a hint. What was
+not observed is left out, never 0.
+
+| Section | The question it answers |
+|---|---|
+| where each latency band's time goes | what the slow operations wait for that the fast ones do not: the mean operation of each band (up to p50, p50–p90, p90–p99, p99–p99.9, beyond), split into stages that add up to it |
+| operations in each stage | how the time changed over the run: the average number of operations in each stage per interval; the stages add up to the operations in flight |
+| what more requests in flight buy | requests served per second and the median TTFB at each number of requests in flight that the run held. The knee is the fewest that give 90 % of the best rate; when the rate still rises at the most, it says so |
+| wait and transfer by request size | the median wait and transfer time per request size, and the rate of one stream: long waits and short transfers favour larger or concurrent ranges |
+| efficiency and headroom | operations that succeeded at the first attempt, requests and bytes that were wasted (retried, thrown away, re-read), CPU per GiB; requests in flight against the fitted ceiling; the share of the time the slowest 1 % take, and its main stage |
+| connections | the busiest connections as lanes over time (app), and how much of their time they carried a request |
+| operator | what each layer did: attempts and operations rescued by the retry layer, time queued for a permit, requests cut by a timeout or the tail cut, bytes served from the cache |
+
+One run shows what happened at its own load. A curve from it is a hint of where a limit is; only
+`prove` measures the effect of a change.
 
 ### Request signals
 

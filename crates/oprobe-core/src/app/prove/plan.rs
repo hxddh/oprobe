@@ -67,8 +67,13 @@ const TRIAL_REPLAY_OPS: f64 = 200.0;
 pub struct ProofEstimate {
     /// The command that runs this proof.
     pub command: String,
-    /// The change, as `PATH=VALUE` pairs (a sized value at its starting point).
+    /// The change, as `PATH=VALUE` pairs (a sized value at its starting point); of a proof of
+    /// the whole operator, its first.
     pub change: Vec<String>,
+    /// A proof of the whole operator: the findings whose remedies it tries, in order. What the
+    /// changed operator turns up is added, and a remedy no longer needed is left out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<String>,
     /// Sizing trials at most (0 when the change has no size to search).
     pub sizing_trials_max_count: u64,
     /// The fewest and the most A/B pairs (a pair is two trials: A and B, in either order).
@@ -337,6 +342,7 @@ impl ProofEstimate {
         Self {
             command,
             change,
+            findings: Vec::new(),
             sizing_trials_max_count: s_max,
             pairs_min_count: p_min.min(p_max),
             pairs_max_count: p_max.max(p_min),
@@ -398,7 +404,12 @@ impl ProofEstimate {
             }
             None => String::new(),
         };
-        format!("{trials} ({sizing}{pairs} of A and B{cut}) · ETA {eta}{budget}")
+        let whole = if self.findings.is_empty() {
+            String::new()
+        } else {
+            format!("{} · ", self.findings.join(", "))
+        };
+        format!("{whole}{trials} ({sizing}{pairs} of A and B{cut}) · ETA {eta}{budget}")
     }
 
     /// The proof's plan as text (`prove --dry-run`).
@@ -1228,6 +1239,13 @@ pub(super) fn plan_step(
     run: &Run,
     req: &ProveRequest,
 ) -> Result<std::result::Result<Planned, Box<crate::app::run::PlanOutput>>> {
+    refuse_run(run, req)?;
+    let change = choose_change(run, req)?;
+    plan_change(ctx, run, req, change)
+}
+
+/// Refuse a run or a request no proof can stand on.
+pub(super) fn refuse_run(run: &Run, req: &ProveRequest) -> Result<()> {
     if run.report.is_trace() {
         return Err(OprobeError::new(
             ErrorCode::UsageInvalidArgument,
@@ -1277,12 +1295,22 @@ pub(super) fn plan_step(
         ))
         .into());
     }
+    Ok(())
+}
+
+/// The rest of step 1 for a `change` already chosen: `run` is the base it is proved on, which
+/// in a proof of the whole operator is the operator as far as it got ([`walk`]).
+pub(super) fn plan_change(
+    ctx: &Ctx,
+    run: &Run,
+    req: &ProveRequest,
+    change: Change,
+) -> Result<std::result::Result<Planned, Box<crate::app::run::PlanOutput>>> {
     let max_pairs = req.pairs;
     let defaults = crate::config::defaults().prove;
     let max_throttle = req
         .max_throttle_ratio
         .unwrap_or(defaults.max_throttle_ratio);
-    let change = choose_change(run, req)?;
     // A `--save` that cannot be written fails now, not after the trials.
     if let Some(dest) = &req.save {
         ctx.app().check_save(

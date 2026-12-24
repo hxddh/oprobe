@@ -11,6 +11,7 @@ use std::rc::Rc;
 use nsh_base::theme;
 use nsh_core::prelude::*;
 
+use super::proved;
 use super::shell::{Pane, fill, idle, page, veiled};
 use crate::app::{ProveObjective, ProveVerdict};
 use crate::ui::chart::chart;
@@ -163,11 +164,19 @@ fn section_of(
             g.push(f);
         }
     }
-    sec.children(
-        groups
-            .into_iter()
-            .map(|g| group().children(g.into_iter().enumerate().map(|(i, f)| row(f, i == 0)))),
-    )
+    // What each layer did in this run, beside its settings.
+    let did = |g: &[&Field]| {
+        let e = m.insight.as_ref()?.layers.as_ref()?;
+        let name = g.first()?.path.strip_prefix("layers.")?;
+        super::insight::layer_effect(e, name)
+            .map(|t| small(t).pb_2().test_id(&format!("effect-{name}")))
+    };
+    sec.children(groups.into_iter().map(|g| {
+        let effect = did(&g);
+        group()
+            .children(g.into_iter().enumerate().map(|(i, f)| row(f, i == 0)))
+            .child(effect)
+    }))
 }
 
 /// A grouped inset surface for rows of settings.
@@ -418,6 +427,7 @@ fn prove(
             dynamic(move || {
                 let edited = s.edits.with(|e| !e.is_empty());
                 let finding = s.prove_finding.get();
+                let alone = !edited && finding.is_some();
                 untracked(|| {
                     let what = if edited {
                         tr("operator.proves_edits").to_owned()
@@ -426,7 +436,22 @@ fn prove(
                     } else {
                         tr("operator.proves_top").to_owned()
                     };
-                    body(what).test_id("prove-target")
+                    // Back from one finding to the whole operator.
+                    let back = (alone && !s.proving()).then(|| {
+                        btn(
+                            tr("operator.prove_whole"),
+                            || Kind::Ghost,
+                            move || s.prove_finding.set(None),
+                        )
+                        .test_id("prove-whole")
+                    });
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(body(what).test_id("prove-target"))
+                        .child(back)
                 })
             })
         }))
@@ -436,30 +461,43 @@ fn prove(
                 .flex_wrap()
                 .items_center()
                 .gap_3()
-                .child(small(tr("operator.objective")))
-                .child(segmented(
-                    vec![
-                        (
-                            ProveObjective::Goodput,
-                            SharedString::from(tr("metric.goodput")),
-                        ),
-                        (ProveObjective::P99, SharedString::from(tr("metric.p99"))),
-                    ],
-                    move || s.objective.get(),
-                    // Fixed while a prove runs: its trials are paired on the objective it
-                    // started with (9.10 B7).
-                    move |o| {
-                        if !s.proving() {
-                            s.objective.set(o)
-                        }
-                    },
-                ))
+                .child(dynamic(move || {
+                    // Of one change; the whole operator's steps have each their own.
+                    if s.edits.with(|e| e.is_empty()) && s.prove_finding.with(|f| f.is_none()) {
+                        return small(tr("operator.objective_per_step"))
+                            .test_id("prove-objective-per-step")
+                            .into_element();
+                    }
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_3()
+                        .child(small(tr("operator.objective")))
+                        .child(segmented(
+                            vec![
+                                (
+                                    ProveObjective::Goodput,
+                                    SharedString::from(tr("metric.goodput")),
+                                ),
+                                (ProveObjective::P99, SharedString::from(tr("metric.p99"))),
+                            ],
+                            move || s.objective.get(),
+                            // Fixed while a prove runs: its trials are paired on the objective it
+                            // started with (9.10 B7).
+                            move |o| {
+                                if !s.proving() {
+                                    s.objective.set(o)
+                                }
+                            },
+                        ))
+                        .into_element()
+                }))
                 .child(small(tr("operator.budget")))
                 .child(
                     field(
                         "prove-budget",
                         tr("operator.budget"),
-                        "2m",
+                        "5m",
                         move || s.prove_budget.get(),
                         move |v| s.prove_budget.set(v),
                     )
@@ -507,6 +545,10 @@ fn prove(
             let live_p99 = s.objective.get() == ProveObjective::P99;
             untracked(|| {
                 st.map(|st| {
+                    let live_p99 = st
+                        .step
+                        .as_ref()
+                        .map_or(live_p99, |x| x.2 == ProveObjective::P99);
                     let p99 = match &st.outcome {
                         Some(Outcome::Proved(p)) => p.objective == ProveObjective::P99,
                         _ => live_p99,
@@ -532,6 +574,15 @@ fn prove_state(s: Store, st: crate::ui::jobs::State, p99: bool, has_file: bool) 
                 .tabular_nums()
                 .test_id("prove-progress"),
         );
+        if let Some((n, finding, _)) = &st.step {
+            v = v.child(
+                strong(match finding {
+                    Some(code) => fill("operator.prove_step", &[&(n + 1), &finding_title(code)]),
+                    None => tr("operator.prove_total").to_owned(),
+                })
+                .test_id("prove-step"),
+            );
+        }
     }
     // The pairs as the prove recorded them once it ends, else as they stream in.
     // The interval is the one of the prove's plan (its sequential boundary).
@@ -616,6 +667,11 @@ fn prove_state(s: Store, st: crate::ui::jobs::State, p99: bool, has_file: bool) 
                     Some(f) => crate::ui::forest::forest(f),
                     None => view().child(small(crate::ui::jobs::secondary_line(&p.secondary))),
                 })
+                .child(proved::steps(
+                    &p.steps,
+                    p.total.as_ref().map(|(a, b)| (a, b)),
+                ))
+                .child(proved::stages(&p.stages))
                 // 9.9 O5: the whole tail of A and of B, pooled over their trials.
                 .child(
                     p.tails
@@ -631,15 +687,30 @@ fn prove_state(s: Store, st: crate::ui::jobs::State, p99: bool, has_file: bool) 
                             ))
                         }),
                 )
-                .child(plots::sizing(&p.sizing, p99).map(|plot| {
-                    let heading = match &p.sized_path {
-                        Some(path) => fill("plot.sizing_of", &[path]),
-                        None => tr("plot.sizing").to_owned(),
-                    };
-                    view()
-                        .test_id("prove-sizing")
-                        .child(chart(heading, 120.0, move || Some(plot.clone())))
-                }))
+                .child(proved::sizing(
+                    &p.sizing,
+                    p.sized_path.as_deref(),
+                    p.objective,
+                ))
+                // The sizes each step of the whole operator tried (one whose own proof is the
+                // result is drawn above).
+                .children(
+                    p.steps
+                        .iter()
+                        .filter(|_| p.sizing.is_empty())
+                        .filter_map(|x| {
+                            let v = crate::report::view::SizingView::of(
+                                &x.trials,
+                                x.sizing.as_ref(),
+                                x.objective,
+                            );
+                            proved::sizing(
+                                &v,
+                                x.sizing.as_ref().map(|z| z.path.as_str()),
+                                x.objective,
+                            )
+                        }),
+                )
                 .child((!p.notes.is_empty() || !p.environment.is_empty()).then(|| {
                     view()
                         .gap_1()

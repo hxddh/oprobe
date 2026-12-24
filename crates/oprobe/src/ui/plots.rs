@@ -1069,7 +1069,20 @@ pub fn prove(ab: &[AbPair], p99: bool, max_pairs: usize) -> Option<Plot> {
 /// Prove's sizing sweep: the objective at each value tried, in the order tried, the values
 /// that kept the run feasible joined and the others marked apart, the chosen knee ruled with
 /// its value. The readout names each trial's value.
-pub fn sizing(trials: &[crate::report::view::SizingView], p99: bool) -> Option<Plot> {
+///
+/// `other` draws the metric that is not the objective, at the same values.
+pub fn sizing(trials: &[crate::report::view::SizingView], p99: bool, other: bool) -> Option<Plot> {
+    let trials: &[crate::report::view::SizingView] = &trials
+        .iter()
+        .cloned()
+        .map(|mut t| {
+            if other {
+                t.objective = t.other;
+            }
+            t
+        })
+        .collect::<Vec<_>>();
+    let p99 = p99 != other;
     if trials.is_empty() {
         return None;
     }
@@ -1118,10 +1131,15 @@ pub fn sizing(trials: &[crate::report::view::SizingView], p99: bool) -> Option<P
     let max_x = xs.iter().copied().fold(0.0, f64::max);
     let feasible = pts(true);
     // A single point draws no line: a dot then.
+    let name = match (other, p99) {
+        (false, _) => tr("plot.sizing_feasible"),
+        (true, true) => tr("metric.p99"),
+        (true, false) => tr("metric.goodput"),
+    };
     let mut lines = vec![if feasible.len() == 1 {
-        Line::dots(tr("plot.sizing_feasible"), "series-a", feasible)
+        Line::dots(name, "series-a", feasible)
     } else {
-        Line::joined(tr("plot.sizing_feasible"), "series-a", feasible)
+        Line::joined(name, "series-a", feasible)
     }];
     let infeasible = pts(false);
     if !infeasible.is_empty() {
@@ -1149,7 +1167,18 @@ pub fn sizing(trials: &[crate::report::view::SizingView], p99: bool) -> Option<P
             .zip(&xs)
             .map(|(t, x)| {
                 let (lo, hi) = span(*x);
-                (lo, hi, trf("plot.sizing_value", &[&t.value]))
+                (
+                    lo,
+                    hi,
+                    trf(
+                        "plot.sizing_note",
+                        &[
+                            &trf("plot.sizing_value", &[&t.value]),
+                            &crate::ui::fmt::ratio(t.throttled_ratio),
+                            &crate::ui::fmt::sig3(t.requests_per_op),
+                        ],
+                    ),
+                )
             })
             .collect(),
         y2: None,
@@ -1250,6 +1279,191 @@ pub fn tail_overlay(ms: &[&ProfileModel]) -> Option<Plot> {
         .map(|(l, m)| (l, &m.cdf))
         .collect();
     tail(&series, None)
+}
+
+/// The operations in each stage over the run, stacked: their sum is the operations in flight
+/// (14.0). What each interval held is in the readout.
+pub fn stage_timeline(v: &[crate::report::insight::StageInterval], window_s: f64) -> Option<Plot> {
+    use crate::report::insight::STAGES;
+    if v.len() < 2 {
+        return None;
+    }
+    let total = |t: &crate::report::insight::StageInterval| t.ops_in_stage.iter().sum::<f64>();
+    let top = v.iter().map(total).fold(0.0, f64::max);
+    if top <= 0.0 {
+        return None;
+    }
+    let name = |k: usize| crate::ui::i18n::stage(STAGES[k]);
+    let mut below = vec![0.0f64; v.len()];
+    let mut bands = Vec::new();
+    // A stage that never holds a hundredth of the operations draws nothing.
+    let used: Vec<usize> = (0..STAGES.len())
+        .filter(|k| v.iter().any(|t| t.ops_in_stage[*k] >= top * 0.01))
+        .collect();
+    for k in &used {
+        let pts = v
+            .iter()
+            .zip(&mut below)
+            .map(|(t, b)| {
+                let lo = *b;
+                *b += t.ops_in_stage[*k];
+                (t.t_s, lo, *b)
+            })
+            .collect();
+        bands.push(Band {
+            label: name(*k),
+            token: crate::ui::kit::stage_token(STAGES[*k]),
+            pts,
+            step: true,
+            alpha: 0.85,
+        });
+    }
+    let mut plot = Plot::over_time(window_s, Scale::zero_based(top), Unit::Count, Vec::new());
+    plot.step_w = v.last().map_or(1.0, |t| t.len_s);
+    plot.bands = bands;
+    plot.notes = v
+        .iter()
+        .map(|t| {
+            let parts: Vec<String> = used
+                .iter()
+                .filter(|k| t.ops_in_stage[**k] >= 0.05)
+                .map(|k| format!("{} {}", name(*k), crate::ui::fmt::sig3(t.ops_in_stage[*k])))
+                .collect();
+            (t.t_s, t.t_s + t.len_s, parts.join(" · "))
+        })
+        .collect();
+    // The stage most of the run was in.
+    plot.fact = used
+        .iter()
+        .map(|k| {
+            (
+                *k,
+                v.iter().map(|t| t.ops_in_stage[*k] * t.len_s).sum::<f64>(),
+            )
+        })
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(k, sum)| {
+            let all: f64 = v.iter().map(|t| total(t) * t.len_s).sum();
+            trf(
+                "chart.fact_stage",
+                &[&name(k), &crate::ui::fmt::ratio(sum / all.max(1e-9))],
+            )
+        });
+    Some(plot)
+}
+
+/// What more requests in flight bought: requests served per second at each level, and the
+/// median time to first byte there; the knee ruled on both (14.0).
+pub fn inflight_curve(c: &crate::report::insight::InflightCurve) -> (Option<Plot>, Option<Plot>) {
+    let held: Vec<u64> = c
+        .points
+        .iter()
+        .map(|p| (p.held_s * 1e3).round() as u64)
+        .collect();
+    let top = c.points.iter().map(|p| p.inflight_count).max().unwrap_or(1) as f64;
+    let of = |label: &str, token: &'static str, unit: Unit, pts: Vec<(f64, f64)>, w: Vec<u64>| {
+        let hi = pts.iter().map(|p| p.1).fold(0.0, f64::max);
+        (pts.len() > 2 && hi > 0.0).then(|| Plot {
+            x: Scale::zero_based(top + 1.0),
+            y: Scale::zero_based(hi),
+            step_w: 1.0,
+            x_fmt: Unit::Count,
+            y_fmt: unit,
+            lines: vec![Line::dots(label, token, pts).weighted(&w)],
+            bands: Vec::new(),
+            rules: c
+                .knee_count
+                .map(|k| Rule::at_x(k as f64, "warn", trf("plot.knee", &[&k])))
+                .into_iter()
+                .collect(),
+            notes: Vec::new(),
+            y2: None,
+            strips: Vec::new(),
+            fact: Some(match c.knee_count {
+                Some(k) => trf("chart.fact_knee", &[&k]),
+                None => tr("chart.fact_no_knee").to_owned(),
+            }),
+        })
+    };
+    let served = c
+        .points
+        .iter()
+        .map(|p| (p.inflight_count as f64, p.served_per_s))
+        .collect();
+    let (pts, w): (Vec<_>, Vec<_>) = c
+        .points
+        .iter()
+        .zip(&held)
+        .filter_map(|(p, h)| p.ttfb_p50_ms.map(|v| ((p.inflight_count as f64, v), *h)))
+        .unzip();
+    (
+        of(
+            tr("plot.served"),
+            "series-a",
+            Unit::Rate,
+            served,
+            held.clone(),
+        ),
+        of(tr("plot.ttfb_typical"), "stage-server", Unit::Ms, pts, w),
+    )
+}
+
+/// The connections as lanes over the run: when each was dialed, busy and idle, in the order of
+/// their first request (14.0).
+pub fn conn_lanes(c: &crate::report::insight::Connections, window_s: f64) -> Option<Plot> {
+    if c.lanes.is_empty() {
+        return None;
+    }
+    let n = c.lanes.len() as f64;
+    // Spans as one step band: between two of them the band has no height.
+    let band = |label: &str, token: &'static str, of: &dyn Fn(usize) -> Vec<(f64, f64)>| {
+        (0..c.lanes.len())
+            .filter_map(|i| {
+                let y = n - i as f64 - 1.0;
+                let mut pts = Vec::new();
+                for (a, b) in of(i) {
+                    pts.push((a, y + 0.12, y + 0.88));
+                    pts.push((b, y, y));
+                }
+                (!pts.is_empty()).then_some(pts)
+            })
+            .enumerate()
+            .map(|(k, pts)| Band {
+                // One legend entry for all lanes.
+                label: if k == 0 {
+                    label.to_owned()
+                } else {
+                    String::new()
+                },
+                token,
+                pts,
+                step: true,
+                alpha: 0.85,
+            })
+            .collect::<Vec<Band>>()
+    };
+    let mut plot = Plot::over_time(
+        window_s,
+        Scale {
+            min: 0.0,
+            max: n,
+            log: false,
+        },
+        Unit::Count,
+        Vec::new(),
+    );
+    plot.bands = band(tr("plot.conn_busy"), "series-a", &|i| {
+        c.lanes[i].busy_s.clone()
+    });
+    plot.bands
+        .extend(band(tr("plot.conn_dial"), "stage-connect", &|i| {
+            c.lanes[i].dial_s.clone()
+        }));
+    plot.fact = Some(trf(
+        "chart.fact_conns",
+        &[&c.connections_count, &crate::ui::fmt::ratio(c.busy_ratio)],
+    ));
+    Some(plot)
 }
 
 #[cfg(test)]
@@ -1833,6 +2047,8 @@ mod tests {
         let t = |v: &str, o: f64, feasible: bool, chosen: bool| SizingView {
             value: v.into(),
             objective: o,
+            other: 20.0,
+            requests_per_op: 1.0,
             throttled_ratio: 0.0,
             feasible,
             chosen,
@@ -1843,6 +2059,7 @@ mod tests {
                 t("16", 180.0, true, true),
                 t("32", 90.0, false, false),
             ],
+            false,
             false,
         )
         .unwrap();
@@ -1856,10 +2073,11 @@ mod tests {
         assert_eq!(p.rules[0].label, "16");
         assert!(p.note_at(31.0).unwrap().contains("32"));
         assert!(p.note_at(9.0).unwrap().contains("8"));
-        assert!(sizing(&[], false).is_none());
+        assert!(sizing(&[], false, false).is_none());
         // Values that are not numbers keep the order they were tried in.
         let p = sizing(
             &[t("4MiB", 100.0, true, false), t("16MiB", 120.0, true, true)],
+            false,
             false,
         )
         .unwrap();

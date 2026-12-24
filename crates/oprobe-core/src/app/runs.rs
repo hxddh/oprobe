@@ -22,6 +22,9 @@ pub struct ProveSummary {
     pub run_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finding: Option<String>,
+    /// A proof of the whole operator (`oprobe prove RUN`): the findings whose changes it kept.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kept: Option<Vec<String>>,
     pub objective: super::prove::ProveObjective,
     pub verdict: super::prove::ProveVerdict,
     /// The objective's relative change (estimate).
@@ -105,7 +108,12 @@ impl CommandOutput for RunList {
                     vec![
                         p.prove_id.clone(),
                         p.run_id.clone(),
-                        p.finding.clone().unwrap_or_else(|| "--with".into()),
+                        match (&p.kept, &p.finding) {
+                            (Some(k), _) if k.is_empty() => "none kept".into(),
+                            (Some(k), _) => k.join(" + "),
+                            (None, Some(f)) => f.clone(),
+                            (None, None) => "--with".into(),
+                        },
                         format!("{:?}", p.verdict).to_lowercase(),
                         format!(
                             "{} {:+.1}%",
@@ -248,6 +256,12 @@ pub(crate) fn list(app: &App, all: bool) -> Result<RunList> {
                 prove_id: v["prove_id"].as_str()?.to_owned(),
                 run_id: v["run_id"].as_str()?.to_owned(),
                 finding: v["finding"].as_str().map(str::to_owned),
+                kept: v["steps"].as_array().filter(|s| !s.is_empty()).map(|s| {
+                    s.iter()
+                        .filter(|s| s["outcome"] == "kept")
+                        .filter_map(|s| s["finding"].as_str().map(str::to_owned))
+                        .collect()
+                }),
                 objective: serde_json::from_value(v["objective"].clone()).ok()?,
                 verdict: serde_json::from_value(v["verdict"].clone()).ok()?,
                 objective_delta_ratio: v["objective_delta"]["estimate"].as_f64().unwrap_or(0.0),
@@ -295,6 +309,11 @@ pub struct Profile {
     /// `--since/--until`: the numbers of that time range, recomputed from the trace rows.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub range: Option<crate::report::range::RangeView>,
+    /// Where the time of each interval and latency band went, what more in flight and larger
+    /// requests buy, the connections, what each layer did, the waste and the headroom, from
+    /// the trace rows of the run or of its range (absent without rows).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub insight: Option<crate::report::insight::Insight>,
     /// The run's case (10.0 P4): found, proved, saved, verified, observed in production.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub case: Option<super::Case>,
@@ -616,6 +635,7 @@ impl Profile {
             .with_hint(no_rows_hint(&self.run.report, "--since/--until"))
             .into());
         };
+        self.insight = crate::report::insight::Insight::of(run, Some((a, b)));
         self.range = Some(crate::report::range::RangeView::of(run, a, b));
         Ok(self)
     }
@@ -1235,6 +1255,9 @@ pub(crate) fn show(app: &App, r: &RunRef) -> Result<Profile> {
             requests_count: run.reqs.len() as u64,
         },
         by: None,
+        insight: kept_rows(&run)
+            .then(|| crate::report::insight::Insight::of(&run, None))
+            .flatten(),
         full: Some(Box::new(run)),
         detail: false,
         range: None,
@@ -1331,8 +1354,9 @@ fn settle_case(
             )
         }
     };
-    if let Some(code) = &prove.finding {
-        for f in report.findings.iter_mut().filter(|f| &f.code == code) {
+    let proved = prove.findings();
+    for f in &mut report.findings {
+        if proved.contains(&f.code.as_str()) {
             f.remedy.next = Some(step.cli.clone());
         }
     }
@@ -1667,6 +1691,7 @@ mod tests {
             prove_id: id.into(),
             run_id: "20261120-143005-a1b2".into(),
             finding: Some("throttling".into()),
+            kept: None,
             objective: crate::app::ProveObjective::Goodput,
             verdict: crate::app::ProveVerdict::Improved,
             objective_delta_ratio: 0.12,
