@@ -409,8 +409,14 @@ fn insight_shows_what_the_lab_injected() {
     assert!(c["waited_request_ratio"].as_f64().unwrap() > 0.9, "{c:#}");
     assert!(c["used_ratio"].as_f64().unwrap() > 0.7, "{c:#}");
     assert_eq!(i["connections"]["connections_count"], 4);
-    let top = i["inflight"]["points"].as_array().unwrap().last().unwrap();
-    assert_eq!(top["inflight_count"], 4);
+    // A cap that is always full holds one or two levels: a curve needs three, and is left out
+    // without them. None goes past the cap.
+    let curve = i["inflight"]["points"].as_array();
+    assert!(
+        curve.is_none_or(|p| p.last().unwrap()["inflight_count"] == 4),
+        "{:#}",
+        i["inflight"]
+    );
 
     // Four servers behind a queue, asked for up to 16: past about four, more in flight only
     // waits longer.

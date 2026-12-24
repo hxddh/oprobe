@@ -1083,7 +1083,9 @@ is worse on the objective.
 `oprobe prove RUN` tries every remedy the run's findings name, main cause first:
 
 1. Each remedy is sized and A/B-tested on top of the changes kept so far, on its own objective.
-   One that is `improved` is kept; every other verdict drops it.
+   One that is `improved` is kept; every other verdict drops it. The cap of a limit
+   (`throttling`, `rate_limit`) is kept as a `trade_off` too, so that what follows is measured
+   without refusals; the total proof then says what the whole costs.
 2. After a change is kept, the changed operator is profiled again: removing one bottleneck can show
    another, and a remedy that no longer applies is not tried. A change that was dropped is tried
    once more after another one was kept.

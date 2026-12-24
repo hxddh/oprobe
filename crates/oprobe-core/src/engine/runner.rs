@@ -93,6 +93,9 @@ async fn join_workers(mut set: JoinSet<()>) -> Result<()> {
     first_err.map_or(Ok(()), Err)
 }
 
+/// A trial whose window opened this late (or half the window) had a client that stood still: the
+/// layer's own shortest stall.
+const LATE_WINDOW: Duration = Duration::from_millis(100);
 /// Where the warm-up's write slots start: past any slot of the window (four per worker).
 const WARMUP_SLOTS: u64 = 1 << 32;
 
@@ -610,19 +613,25 @@ impl Session {
             && self.profile.workload.shape.is_none()
             && self.profile.workload.replay.is_none()
             && !opts.warmup.is_zero();
+        // How late that window opened: a client that stood still across the end of the warm-up
+        // woke past it, on a Windows runner past the window's own end (a trial of 0 requests),
+        // and the recorder watches for stalls only from the opening on.
+        let mut opened_late = Duration::ZERO;
         let result = async {
             if steady {
                 recorder.set_phase(Phase::Warmup);
                 let open = async {
+                    let started = Instant::now();
                     tokio::select! {
                         _ = tokio::time::sleep(opts.warmup) => {}
                         _ = self.cancel.cancelled() => {}
                     }
                     recorder.set_phase(Phase::Measure);
                     recorder.watch_client();
-                    super::selfobs::SelfProbe::start()
+                    let late = started.elapsed().saturating_sub(opts.warmup);
+                    (super::selfobs::SelfProbe::start(), late)
                 };
-                let (probe, measured) = tokio::join!(
+                let ((probe, late), measured) = tokio::join!(
                     open,
                     self.drive(
                         &ctx,
@@ -636,6 +645,7 @@ impl Session {
                         tree.as_ref(),
                     )
                 );
+                opened_late = late;
                 let obs = probe.finish(recorder.observer_per_op_us()).await;
                 measured?;
                 recorder.set_phase(Phase::Verify);
@@ -697,6 +707,10 @@ impl Session {
         let obs = result?;
         let mut snap = recorder.snapshot();
         snap.self_obs = Some(obs);
+        // A stall, as any in the window: a prove measures the trial again.
+        if opened_late >= LATE_WINDOW.min(opts.duration / 2) {
+            snap.client.stalled_ms += opened_late.as_secs_f64() * 1e3;
+        }
         snap.phase = Phase::Done;
         snap.interrupted = self.cancel.is_cancelled();
         *self.last_trace.lock().unwrap_or_else(|e| e.into_inner()) = Some(recorder.take_trace());
@@ -1566,6 +1580,33 @@ mod tests {
         assert!(snap.summary.ops >= 8, "{:?}", snap.summary);
         assert!(snap.summary.censored_ops >= 1, "{:?}", snap.summary);
         assert!((snap.elapsed_s - 1.0).abs() < 0.2, "{}", snap.elapsed_s);
+    }
+
+    /// 14.0: a client that stands still from the warm-up to past the window's end measured
+    /// nothing, and says that it stalled: the trial read as one of an operator that serves
+    /// nothing, and ended the proof.
+    #[tokio::test]
+    async fn a_stall_across_the_opening_of_the_window_is_a_stall() {
+        let lab = crate::lab::LabServer::spawn("127.0.0.1:0", crate::lab::LabConfig::default())
+            .await
+            .unwrap();
+        let mut p = lab.profile("b");
+        p.workload = profile("memory://").workload;
+        p.workload.concurrency = 4;
+        let s = Session::open(p, Cancel::new(), quiet()).await.unwrap();
+        let knobs = Knobs::of(&s.profile);
+        let mut o = opts(300, None);
+        o.warmup = Duration::from_millis(300);
+        o.censor_at_end = true;
+        // One thread runs everything here: this block is the whole client's.
+        let block = async {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            std::thread::sleep(Duration::from_millis(700));
+        };
+        let (snap, ()) = tokio::join!(s.run(&knobs, &o, None), block);
+        s.close().await;
+        let snap = snap.unwrap();
+        assert!(snap.client.stalled_ms >= 400.0, "{:?}", snap.client);
     }
 
     /// v10 P1.1: a prove trial ends at its window. An operation still in flight at the deadline
