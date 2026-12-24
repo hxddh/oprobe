@@ -590,7 +590,7 @@ fn sizes(reqs: &[&ReqRow], weight: &dyn Fn(&ReqRow) -> f64) -> Vec<SizeBucket> {
                 wait_p50_ms: median(|r| r.2),
                 transfer_p50_ms,
                 stream_mib_per_s: (transfer_p50_ms >= 0.1 && secs > 0.0)
-                    .then(|| bytes / secs / (1024.0 * 1024.0)),
+                    .then_some(bytes / secs / (1024.0 * 1024.0)),
             }
         })
         .collect()
@@ -840,11 +840,11 @@ impl Rows<'_> {
         let logical = (r.bytes.logical_read + r.bytes.logical_write) as f64;
         let p = &r.self_stats.process;
         Efficiency {
-            first_attempt_success_ratio: (linked && ops > 0.0).then(|| clean / ops),
+            first_attempt_success_ratio: (linked && ops > 0.0).then_some(clean / ops),
             wasted_request_ratio: self.count(is_wasted) / self.count(|_| true).max(1.0) + 0.0,
             wasted_bytes_ratio: bytes(is_wasted) / bytes(|_| true).max(1.0) + 0.0,
             cpu_s_per_gib: (self.whole && p.cpu_ratio > 0.0 && logical >= 1048576.0 * 64.0)
-                .then(|| p.cpu_ratio * r.run.window_s / (logical / (1u64 << 30) as f64)),
+                .then_some(p.cpu_ratio * r.run.window_s / (logical / (1u64 << 30) as f64)),
         }
     }
 }
