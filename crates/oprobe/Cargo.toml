@@ -93,7 +93,7 @@ nsh-engine = { version = "0.10", default-features = false }
 nsh-testing = { version = "0.10", default-features = false }
 opendal-http-transport-reqwest = "0.60"
 tempfile.workspace = true
-jsonschema = { version = "0.66", default-features = false }
+jsonschema = { version = "0.67", default-features = false }
 opendal-core = { workspace = true, features = ["services-memory"] }
 await-tree.workspace = true
 toml.workspace = true
