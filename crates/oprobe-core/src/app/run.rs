@@ -258,17 +258,15 @@ pub struct RunSet {
     /// runs, which stand.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<crate::errors::ErrorBody>,
-    /// `run --prove`: the proof of the run's top provable remedy (absent when there was none).
+    /// `run --prove`: the proof of the run's whole operator (absent when there was none).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prove: Option<Box<super::prove::ProveOutput>>,
 }
 
 impl RunSet {
-    /// What `run --prove` proves: the run's id and its first finding whose remedy a prove can
-    /// A/B test, a low-confidence lead only when there is nothing else (the one the run's `next`
-    /// names). `None` for several runs, a run a
-    /// budget cut short, or a run with no such finding.
-    pub fn provable(&self) -> Option<(String, String)> {
+    /// What `run --prove` proves: the run whose findings name a remedy a prove can A/B test.
+    /// `None` for several runs, a run a budget cut short, or a run with no such finding.
+    pub fn provable(&self) -> Option<String> {
         let [one] = self.runs.as_slice() else {
             return None;
         };
@@ -277,7 +275,7 @@ impl RunSet {
         }
         crate::analysis::findings::proof_candidates(&one.report.findings)
             .first()
-            .map(|f| (one.run_id.clone(), f.code.to_string()))
+            .map(|_| one.run_id.clone())
     }
 
     /// The runs, with the comparison when there are several.
@@ -730,6 +728,7 @@ pub(crate) async fn measure_guarded(
             output,
             cancel,
             parent_id: None,
+            drain: true,
             tail_cut: None,
             dataset_root: None,
         },

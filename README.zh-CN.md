@@ -16,7 +16,7 @@
 
 1. **Profile（剖析）。** 让一个工作负载流经某个 operator（`oprobe run s3://bucket/prefix`），或者打开 [`oprobe-trace`](docs/embedding.md) 在生产环境写下的 `.oprobe` 文件。
 2. **Explain（解释）。** 每条发现都给出原因、作为证据的请求本身，以及**唯一一个** OpenDAL 补救措施。它不给数字：单次运行没有改变负载，无法为改动定量。
-3. **Prove（证明）。** `oprobe prove` 交错运行当前 operator 与加上补救措施后的 operator（A B A B …），在补救措施有大小时扫描这一个维度，并按该发现的目标（限流类用 p99，其余用 goodput；也可自行指定）做出判断。改动更好时，结果是一份可以直接复制的**已证明的 layer diff**；否则会说明改动未被证明。`oprobe run … --prove` 一条命令完成这三步；在终端里，有可证明发现的运行会询问 "prove it now? [Y/n]"。
+3. **Prove（证明）。** `oprobe prove` 交错运行当前 operator 与加上补救措施后的 operator（A B A B …），在补救措施有大小时扫描这一个维度，并按该发现的目标（限流类用 p99，其余用 goodput；也可自行指定）做出判断。改动更好时，结果是一份可以直接复制的**已证明的 layer diff**；否则会说明改动未被证明。不指定发现时，它逐项尝试每条补救措施，只保留有效的，最后把最终 operator 与原来的整体对比，给出总证明。`oprobe run … --prove` 一条命令完成这三步；在终端里，有可证明发现的运行会询问 "prove it now? [Y/n]"。
 
 ## 60 秒上手
 
@@ -25,7 +25,7 @@
 curl -fsSL https://github.com/hxddh/oprobe/releases/latest/download/install.sh | sh
 
 oprobe demo                      # 剖析本机上一个“行为不良”的 S3 实验室，无需任何账号
-oprobe prove last                # 对首要发现的补救措施做 A/B 测试（约一分钟）
+oprobe prove last                # 逐项尝试补救措施，并对整个 operator 给出总证明（一两分钟）
 oprobe run lab://throttle --prove   # 或者一条命令完成剖析与证明
 oprobe                           # 应用：运行记录、Profile、Operator、对比
 ```
@@ -47,15 +47,15 @@ oprobe                           # 应用：运行记录、Profile、Operator、
         one had started its body
       next: oprobe prove 20261130-102347-bb72 tail_stragglers
   1001.7 ops/s · 56.4 MiB/s · p50 9.71ms · p99 261ms · errors 0.00%
-  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v13.0.0/docs/concepts.md#glossary
+  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v14.0.0/docs/concepts.md#glossary
 ```
 
-`prove last` 交替运行当前 operator（A）与补救后的 operator（B）的试验，最后给出 diff（这次用时 31 秒）：
+`prove last` 逐项尝试补救措施，交替运行当前 operator（A）与改动后的 operator（B），说明保留或放弃了什么、为什么，最后给出一份 diff（这次用时 20 秒；`--detail` 附上统计数据）：
 
 ```text
-improved on goodput: +35.0 %, 95 % interval [+22.2, +49.2] (3 pairs of trials, noise ±2.0 %) · lab://demo (local lab)
-secondary (not decisive; 95 % intervals): p99 -68.4 % [-70.0, -66.8] · requests/op +2.6 % [-2.4, +7.8] · bytes moved/byte +0.8 % [-4.1, +6.0] · throttled 0.00 % → 0.00 % · errors 0.00 % → 0.00 %
-note: TailCutLayer re-issues through RetryLayer: its first backoff is shortened so a cut request is retried at once; trials warm up 2 s so the layer has its first samples
+Set `layers.tail_cut = on`, `layers.retry.min_delay = 20ms`: goodput 962 ops/s → 1262 ops/s, p99 -68.4 %, moderate confidence.
+  ✓ kept      tail_stragglers: layers.tail_cut=on layers.retry.min_delay=20ms
+             goodput 962 → 1262 ops/s, p99 -68.4 %; server −3.68ms, retry +0.47ms per operation
 + TailCutLayer::builder().safety_factor(1.5).min_samples(32).min_deadline(Duration::from_millis(50)).max_deadline(Duration::from_secs(10)).build()
 ~ RetryLayer::new().with_min_delay(Duration::from_millis(20))
 op.toml:
@@ -127,7 +127,7 @@ version = "auto"                # auto | h1 | h2
 
 ```toml
 [dependencies]
-oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v13.0.0" }   # 尚未发布到 crates.io
+oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v14.0.0" }   # 尚未发布到 crates.io
 ```
 
 ```rust
@@ -165,7 +165,7 @@ oprobe prove last --with layers.retry.max_times=5 --max-duration 5m -o json > pr
 | macOS / Linux | `curl -fsSL https://github.com/hxddh/oprobe/releases/latest/download/install.sh \| sh`（`-s -- --cli` 只装命令行，不含应用） |
 | Windows | `irm https://github.com/hxddh/oprobe/releases/latest/download/install.ps1 \| iex` 或 `.msi` |
 | Debian / Ubuntu、Fedora / RHEL | 发布页上的 `.deb` / `.rpm` |
-| Rust（从源码） | `cargo install --locked --git https://github.com/hxddh/oprobe --tag v13.0.0 oprobe`（`--no-default-features --features cli` 只装命令行；Linux 上 `--features gui` 启用原生窗口） |
+| Rust（从源码） | `cargo install --locked --git https://github.com/hxddh/oprobe --tag v14.0.0 oprobe`（`--no-default-features --features cli` 只装命令行；Linux 上 `--features gui` 启用原生窗口） |
 
 macOS 和 Windows 安装包**没有代码签名**：首次打开需要确认一次（[方法](docs/install.md#first-open-of-unsigned-packages)）。每个文件在 `SHA256SUMS` 中都有 SHA-256，并带有 SLSA 构建来源证明；安装脚本会校验 SHA-256，并在 GitHub CLI 已登录时校验来源证明（[校验方法](docs/install.md#verifying-a-download)）。
 

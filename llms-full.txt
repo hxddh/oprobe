@@ -33,7 +33,8 @@ and proves that change with an interleaved A/B test on the objective you care ab
    (A B A B …), sizes the remedy where it has a size, and decides on the finding's objective (p99
    for throttling, goodput otherwise; or yours). When the change is better, the result is a
    **proven layer diff** you can copy; otherwise it says the change is not proven.
-   `oprobe run … --prove` does all three in one command, and in a terminal a run with a provable
+   Without a finding named it does so for every remedy in turn, keeps what helps, and proves the
+   final operator against the original one. `oprobe run … --prove` does all three in one command, and in a terminal a run with a provable
    finding asks "prove it now? [Y/n]".
 
 ## Start in 60 seconds
@@ -43,7 +44,7 @@ and proves that change with an interleaved A/B test on the objective you care ab
 curl -fsSL https://github.com/hxddh/oprobe/releases/latest/download/install.sh | sh
 
 oprobe demo                      # profile a misbehaving S3 lab on your laptop: no account needed
-oprobe prove last                # A/B-test the remedy the run's next step names (about a minute)
+oprobe prove last                # try every remedy, prove the whole operator (a minute or two)
 oprobe run lab://throttle --prove   # or profile and prove in one command
 oprobe                           # the app: runs, profile, operator, compare
 ```
@@ -67,14 +68,17 @@ each with its remedy as an `op.toml` path, and the next command:
         one had started its body
       next: oprobe prove 20261130-102347-bb72 tail_stragglers
   1001.7 ops/s · 56.4 MiB/s · p50 9.71ms · p99 261ms · errors 0.00%
-  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v13.0.0/docs/concepts.md#glossary
+  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v14.0.0/docs/concepts.md#glossary
 ```
 
-`prove last` runs trials of the current operator (A) and of the remedy (B), interleaved, and ends
-with one sentence and the diff (this run took 22 s; `--detail` adds the statistics):
+`prove last` tries each remedy: trials of the current operator (A) and of the changed one (B),
+interleaved. It ends with one sentence, what it kept or dropped and why, and one diff (this run took
+20 s; `--detail` adds the statistics):
 
 ```text
-Set `layers.tail_cut = on`, `layers.retry.min_delay = 20ms`: goodput 1007 ops/s → 1296 ops/s, p99 -68.4 %, moderate confidence.
+Set `layers.tail_cut = on`, `layers.retry.min_delay = 20ms`: goodput 962 ops/s → 1262 ops/s, p99 -68.4 %, moderate confidence.
+  ✓ kept      tail_stragglers: layers.tail_cut=on layers.retry.min_delay=20ms
+             goodput 962 → 1262 ops/s, p99 -68.4 %; server −3.68ms, retry +0.47ms per operation
 + TailCutLayer::builder().safety_factor(1.5).min_samples(32).min_deadline(Duration::from_millis(50)).max_deadline(Duration::from_secs(10)).build()
 ~ RetryLayer::new().with_min_delay(Duration::from_millis(20))
 op.toml:
@@ -150,7 +154,7 @@ Add one layer to your own operator and save a profile the workbench opens like a
 
 ```toml
 [dependencies]
-oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v13.0.0" }   # not on crates.io yet
+oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v14.0.0" }   # not on crates.io yet
 ```
 
 ```rust
@@ -205,7 +209,7 @@ oprobe prove last --with layers.retry.max_times=5 --max-duration 5m -o json > pr
 | macOS / Linux | `curl -fsSL https://github.com/hxddh/oprobe/releases/latest/download/install.sh \| sh` (`-s -- --cli` for the CLI without the app) |
 | Windows | `irm https://github.com/hxddh/oprobe/releases/latest/download/install.ps1 \| iex` or the `.msi` |
 | Debian / Ubuntu, Fedora / RHEL | `.deb` / `.rpm` from the release page |
-| Rust (from source) | `cargo install --locked --git https://github.com/hxddh/oprobe --tag v13.0.0 oprobe` (`--no-default-features --features cli` for the CLI only, `--features gui` for native windows on Linux) |
+| Rust (from source) | `cargo install --locked --git https://github.com/hxddh/oprobe --tag v14.0.0 oprobe` (`--no-default-features --features cli` for the CLI only, `--features gui` for native windows on Linux) |
 
 The macOS and Windows packages are **not code-signed**: the first open needs one confirmation
 ([how](docs/install.md#first-open-of-unsigned-packages)). Every asset has a SHA-256 in `SHA256SUMS`
@@ -259,7 +263,7 @@ with 16 workers for 8 seconds:
         one had started its body
       next: oprobe prove 20261130-102347-bb72 tail_stragglers
   1001.7 ops/s · 56.4 MiB/s · p50 9.71ms · p99 261ms · errors 0.00%
-  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v13.0.0/docs/concepts.md#glossary
+  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v14.0.0/docs/concepts.md#glossary
 ```
 
 The brief that `run` prints has three parts:
@@ -267,7 +271,8 @@ The brief that `run` prints has three parts:
 - **the verdict**: its level (OK, Review, Attention, Critical) and the top finding's cause;
 - **at most three findings**, costliest first, each with its cause, its evidence (counts and the
   requests themselves) and its remedy as an `op.toml` path, such as `layers.tail_cut`;
-- **the next command**, `oprobe prove RUN FINDING`.
+- **the next command**: each finding's `oprobe prove RUN FINDING`, and with several findings
+  `oprobe prove RUN`, which tries every remedy.
 
 Here every API has stragglers: each holds a worker for a quarter of a second, so the slowest 2.5 %
 of requests cost the run a third of its throughput.
@@ -284,8 +289,9 @@ oprobe prove last
 (`oprobe run lab://demo --prove` does steps 1 and 3 in one command; in a terminal, a run with a
 provable finding also asks "prove it now? [Y/n]".)
 
-`prove` takes the run's operator (A) and the same operator with the top finding's remedy (B);
-`oprobe prove last FINDING` proves another finding's. For a remedy with a size, such as a
+`prove` takes the run's operator (A) and the same operator with a remedy (B). It does so for every
+remedy the run names, main cause first, keeps the ones that help, and proves the final operator
+against the original one; `oprobe prove last FINDING` proves one remedy alone. For a remedy with a size, such as a
 concurrency limit, it first runs short sizing trials over that one value and picks the knee of
 the objective. Then it runs trials of A and B interleaved, pair by pair in a balanced order,
 until a sequential test against the noise floor decides, or the budget (`--max-duration`) runs
@@ -293,8 +299,9 @@ out. It starts with the
 number of trials and the ETA of the whole proof, and prints each trial as it ends (on stderr):
 
 ```text
-prove tail_stragglers · goodput · run 20261205-030601-72eb · prove 20261205-030611-2e6c
-6–24 trials (3–12 pairs of A and B) · ETA 22s – 54s
+prove the whole operator · run 20261205-030601-72eb · prove 20261205-030611-2e6c
+tail_stragglers · 6–24 trials (3–12 pairs of A and B) · ETA 22s – 54s
+step 1 tail_stragglers: layers.tail_cut=on layers.retry.min_delay=20ms
 · B #1 : 1369.9 ops/s · p99 ≥ 82.0ms · 0.00 % throttled
 · A #1 : 1044.9 ops/s · p99 ≥ 261ms · 0.00 % throttled
 · A #2 : 1041.0 ops/s · p99 ≥ 261ms · 0.00 % throttled
@@ -311,6 +318,8 @@ interval, the pairs, the noise and the notes between them:
 
 ```text
 Set `layers.tail_cut = on`, `layers.retry.min_delay = 20ms`: goodput 1007 ops/s → 1296 ops/s, p99 -68.4 %, moderate confidence.
+  ✓ kept      tail_stragglers: layers.tail_cut=on layers.retry.min_delay=20ms
+             goodput 1007 → 1296 ops/s, p99 -68.4 %; server −3.68ms, retry +0.47ms per operation
 + TailCutLayer::builder().safety_factor(1.5).min_samples(32).min_deadline(Duration::from_millis(50)).max_deadline(Duration::from_secs(10)).build()
 ~ RetryLayer::new().with_min_delay(Duration::from_millis(20))
 op.toml:
@@ -542,15 +551,21 @@ large a limit should be or how much it would help; claiming so would be a guess.
 ## Prove
 
 `oprobe prove RUN [FINDING]` is the only source of numbers (`oprobe run … --prove` runs it right
-after the run, on its first provable finding):
+after the run). Without a finding it takes the steps below for every remedy in turn, keeps what is
+`improved`, profiles the changed operator again after each kept change, and ends with a **total
+proof** of the run's operator against the final one ([the whole operator](cli.md#the-whole-operator)).
+Two metrics can each call the final operator better, so each is held to half the error: the chance
+that a total proof claims a gain where there is none stays under 5 %. For one change:
 
-1. **Choose the change**: the finding's remedy (the top finding by default), or `--with PATH=VALUE`.
+1. **Choose the change**: the finding's remedy, or `--with PATH=VALUE`.
 2. **Size it**: when the remedy has a size (a limit, a chunk), short trials over that one value
    find the knee of the objective, within `--max-throttle`. For a `rate_limit` finding the
    value must also stay under the rate the finding fitted: a cap whose own trial sends more
    requests per second than that is not chosen, even when its two seconds saw no throttle (a
    token bucket's burst hides the limit from a short trial).
-3. **A/B test**: trials of A and B run in pairs. The order is balanced: the pairs come in blocks
+3. **A/B test**: trials of A and B run in pairs. A trial's load starts before its window and goes
+   on past it. What ends in the window is counted, whenever it began, so a remedy that queues or
+   retries is not charged for the operations its window cut. The order is balanced: the pairs come in blocks
    of two, one `AB` and one `BA`, and which comes first in a block is drawn from the run's seed.
    A sequential test on the objective, against a noise floor learned from each side's
    consecutive trials (the A/A spread until B has its own), stops as soon as it can decide, or
@@ -965,7 +980,7 @@ from the config file's `[operators.NAME]` also works. A URL's path is the root, 
 | Flag | Meaning |
 |---|---|
 | `--detail` | the whole profile instead of the brief, as `show RUN --detail` (`-o json`: each run's full `report` beside its brief) |
-| `--prove` | after the run, prove the remedy of its first provable finding (the finding its `next` names) with the defaults of [`prove`](#oprobe-prove-run-finding), and print the proof and the diff; one operator only (exit 2 for several). The exit code is the proof's. With nothing to prove, a warning says so and the run stands alone. `-o json` prints one document: the run set with the proof as its `prove` |
+| `--prove` | after the run, prove the whole operator with the defaults of [`prove`](#oprobe-prove-run-finding), and print the proof and the diff; one operator only (exit 2 for several). The exit code is the proof's. With nothing to prove, a warning says so and the run stands alone. `-o json` prints one document: the run set with the proof as its `prove` |
 
 In a terminal, a plain `run` whose run has a provable finding asks "prove it now? [Y/n]" after
 the brief (not with `--non-interactive`, `-q` or `-o json`).
@@ -1039,19 +1054,21 @@ oprobe run s3://test-bucket/x --replay prod.oprobe
 
 `oprobe run lab://demo`, with the same workload and safety flags as `run`. Every 40th request
 of the lab is a straggler that waits 250 ms, and it throttles above 40 requests in flight. Its default
-workload is small files (64 × 64 KiB) with 16 workers for 8 s; `oprobe prove last` then proves
-the remedy its `next` names in about a minute.
+workload is small files (64 × 64 KiB) with 16 workers for 8 s; `oprobe prove last` then
+proves the whole operator in about a minute.
 
 ## `oprobe prove RUN [FINDING]`
 
-A/B-test a change of a run's operator. The change is the remedy of `FINDING` (default: the first
-finding with a remedy, the one the run's `next` names), or `--with`. When the remedy has a size, short trials pick it first. Then the current
+Prove a change of a run's operator with an A/B test. Without `FINDING` or `--with` it proves
+[the whole operator](#the-whole-operator); with one of them, that change alone. When a remedy has
+a size, short trials pick it first. Then the current
 operator and the changed one run interleaved until a sequential test decides on the objective, or
 the budget ends. One sentence leads, in plain words: the change, the objective from A to B, the
 other metric and how sure ("Set `layers.concurrent_limit.http = 8`: p99 ≥ 252ms → 64.0ms, goodput
 unchanged, high confidence."), or why the operator stays as it is. `--detail` adds the statistics
 after it: the verdict with its 95 % interval, the pairs and the noise, the sizing, every metric's
-change as a forest row (`├──●──┤` over its interval, `┊` no change, `░` the noise) and every note (`oprobe show PROVE_ID` prints them too). Then, when the change is proven
+change as a forest row (`├──●──┤` over its interval, `┊` no change, `░` the noise), the time of
+each stage before and after with its interval, and every note (`oprobe show PROVE_ID` prints them too). Then, when the change is proven
 (`improved`, `trade_off`), the layer diff (Rust and TOML) and `next:`, the changed operator on
 the run's workload (as `next[0]` in the JSON), with, for an `improved` change not saved, `save:`
 the same proof with `--save op.toml`; otherwise `change not proven: …`, no code to paste (the
@@ -1060,6 +1077,38 @@ run's next finding). For agents, the JSON carries the lead as `lead` and the
 change typed as `settings` (`[{"path": "layers.concurrent_limit.http", "value": 8}]`: numbers
 and booleans as such), beside `diff`. `-o json` prints the prove result (`schemas/prove.json`). Exit 3 when the change
 is worse on the objective.
+
+### The whole operator
+
+`oprobe prove RUN` tries every remedy the run's findings name, main cause first:
+
+1. Each remedy is sized and A/B-tested on top of the changes kept so far, on its own objective.
+   One that is `improved` is kept; every other verdict drops it.
+2. After a change is kept, the changed operator is profiled again: removing one bottleneck can show
+   another, and a remedy that no longer applies is not tried. A change that was dropped is tried
+   once more after another one was kept.
+3. The **total proof**: the run's operator against the final one, in new interleaved pairs. The
+   final operator is better only when goodput or p99 is better and the other is no worse; a gain
+   that costs the other metric is a `trade_off`, for you to decide. When the only kept change was
+   proven on the run's own operator with no other step after it, that proof is the total proof.
+
+```text
+Set `layers.retry.jitter = on`, `layers.concurrent_limit.http = 24`: p99 ≥ 1.30s → ≥ 139ms, goodput unchanged, high confidence.
+  ✓ kept      throttling: layers.retry.jitter=on layers.concurrent_limit.http=24
+             p99 ≥ 1.30s → ≥ 138ms, goodput unchanged; queue +63.1ms per operation
+  ✗ dropped   small_ranges: read.concurrent=2
+             goodput 380 → 385 ops/s: within the noise; queue +17.4ms per operation
+total proof: the run's operator against the one with the 1 kept change, in 3 new pairs
+```
+
+Each step says what it changed, why it was kept or dropped and which stage's time moved. One diff
+holds all kept changes. The first line prints how long it may take; `--max-duration`,
+`--max-requests` and `--max-bytes` are budgets of the whole walk. Stopped by a budget (exit 4) or
+Ctrl-C, it reports what was proven until then and says that the final operator was not proven as a
+whole. In the JSON, `steps` lists every step with its own trials and verdict, and `stages` the time
+of each stage before and after. `--save` writes the final operator when it is `improved`.
+
+### Trials
 
 The proof is made of **trials**: short runs of the current operator (A) and the changed one (B),
 plus the sizing trials. It starts by printing how many trials it may take and the ETA of the
@@ -1163,7 +1212,7 @@ the service at its limit). The objective's change prints with its 95 % interval
 
 | Flag | Meaning |
 |---|---|
-| `--with PATH=VALUE` | the change to prove instead of the finding's remedy, repeatable |
+| `--with PATH=VALUE` | prove this change alone, repeatable |
 | `--objective goodput\|p99` | what the change is judged on: successful operations (or bytes) per second, or the worst per-operation p99 latency. Default: the finding's objective (`p99` for `throttling` and `rate_limit`), else goodput |
 | `--max-throttle RATIO` | share of throttled requests a change may cause, e.g. `0.1%` or `0.001` |
 | `--trial DURATION` | measurement window of one trial (default `1s`, lengthened to hold four operations at the run's median latency, with a note; at most the run's own window) |
@@ -1179,7 +1228,9 @@ Every trial is saved as a run, a child of the prove, and hidden from `show --lis
 stopped before its result is saved (Ctrl-C) deletes its trials.
 
 ```bash
-oprobe prove last throttling
+oprobe prove last                                 # the whole operator
+oprobe prove last --save op.toml
+oprobe prove last throttling                      # one remedy alone
 oprobe prove last throttling --save op.toml
 oprobe prove last --with layers.tail_cut=on --objective p99
 oprobe prove 20261122-0915 small_ranges --max-duration 10m
@@ -1338,7 +1389,7 @@ The app's Profile view shows the same sections with charts ([app](app.md)).
         peers, after a short retry backoff (TailCutLayer + RetryLayer::with_min_delay)
       next: oprobe prove 20261123-135409-4b57 tail_stragglers
   1733.6 ops/s · 97.6 MiB/s · p50 9.65ms · p99 261ms · errors 0.00%
-  full profile: oprobe show 20261123-135409-4b57 --detail · terms: https://github.com/hxddh/oprobe/blob/v13.0.0/docs/concepts.md#glossary
+  full profile: oprobe show 20261123-135409-4b57 --detail · terms: https://github.com/hxddh/oprobe/blob/v14.0.0/docs/concepts.md#glossary
 ```
 
 (`oprobe demo`; your numbers differ from run to run.)
@@ -1352,8 +1403,8 @@ The app's Profile view shows the same sections with charts ([app](app.md)).
   its confidence, and the remedy as an `op.toml` path, with no number: only `prove` sizes a
   change.
 - **Key numbers**: goodput (successful operations per second), throughput, latency percentiles.
-- **Next**: the command that proves the remedy of the first finding that has one. Once that
-  remedy is proved, the finding's `next` is the run that verifies it (the changed or saved
+- **Next**: `oprobe prove RUN`, which tries every remedy and proves the whole operator; each
+  finding's `next` proves its remedy alone. Once a remedy is proved, the finding's `next` is the run that verifies it (the changed or saved
   operator on this workload); once a run of the proven operator matches the proof
   ("verified: matches the proof"), the findings whose remedy it already runs say so
   (`applied in this run (…): what is left is the service's`) and nothing is proved again.
@@ -1395,6 +1446,25 @@ per API and, when the requests recorded them, the request signals below. Its las
 (its counts read `-`, its latencies are per operation that waited): every share of `--by
 stage` is of the requests' time and that wait together, so a throttled run's backoff shows
 there as it does under "where the time goes".
+
+### What the charts say
+
+`show --detail`, `show -o json` (`insight`) and the app's Profile show the same numbers, for a
+run and for a production trace. `*` marks a point read from fewer than 10 rows: a hint. What was
+not observed is left out, never 0.
+
+| Section | The question it answers |
+|---|---|
+| where each latency band's time goes | what the slow operations wait for that the fast ones do not: the mean operation of each band (up to p50, p50–p90, p90–p99, p99–p99.9, beyond), split into stages that add up to it |
+| operations in each stage | how the time changed over the run: the average number of operations in each stage per interval; the stages add up to the operations in flight |
+| what more requests in flight buy | requests served per second and the median TTFB at each number of requests in flight that the run held. The knee is the fewest that give 90 % of the best rate; when the rate still rises at the most, it says so |
+| wait and transfer by request size | the median wait and transfer time per request size, and the rate of one stream: long waits and short transfers favour larger or concurrent ranges |
+| efficiency and headroom | operations that succeeded at the first attempt, requests and bytes that were wasted (retried, thrown away, re-read), CPU per GiB; requests in flight against the fitted ceiling; the share of the time the slowest 1 % take, and its main stage |
+| connections | the busiest connections as lanes over time (app), and how much of their time they carried a request |
+| operator | what each layer did: attempts and operations rescued by the retry layer, time queued for a permit, requests cut by a timeout or the tail cut, bytes served from the cache |
+
+One run shows what happened at its own load. A curve from it is a hint of where a limit is; only
+`prove` measures the effect of a change.
 
 ### Request signals
 
@@ -1654,7 +1724,7 @@ With `opendal-core` alone (no `opendal` facade), install an executor before buil
 
 ```toml
 [dependencies]
-oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v13.0.0" }
+oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v14.0.0" }
 ```
 
 `oprobe-trace` is not on crates.io yet: the git dependency above is the one that resolves today
@@ -1694,7 +1764,7 @@ let op = op.layer(cache_layer).layer(handle.cache_layer());
 oprobe-trace builds against one OpenDAL minor, 0.60 by default. For another, turn the default off:
 
 ```toml
-oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v13.0.0", default-features = false, features = ["opendal-0-59"] }
+oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v14.0.0", default-features = false, features = ["opendal-0-59"] }
 ```
 
 `opendal-0-58`, `opendal-0-59` and `opendal-0-60` are exclusive: with none or two of them the build
@@ -1949,8 +2019,10 @@ of a workload. Its findings are `errors`, `throttling` (and `rate_limit`, `key_l
 `hung_requests`, `tail_stragglers`, `cold_connections`, and, from the operations,
 `small_ranges`, `slow_multipart` (when the operations issued their requests one after another)
 and `repeated_reads`. The ones that need a load oprobe varied or its own client are not:
-`bandwidth_cap` and `client_bound`. A trace has no workload to replay, so `oprobe prove` refuses
-it. Reproduce the traffic instead and prove that run: the trace's findings name the command
+`bandwidth_cap` and `client_bound`. `show FILE --detail` and the app draw the same charts as for a
+run. `oprobe prove` needs trials, which a trace alone cannot run: prove a run that repeats the
+traffic. With [`Config::record_workload`](#recording-the-workload) that is `oprobe run URL --replay
+FILE`, the application's own operations. Without it, the trace's findings name a run like it
 (`oprobe run URL -c N --object-size S --set mix=… --set access=hotset:F/P`), a workload like the
 trace's (its operation mix, range and write sizes, its hot keys when it found one, its
 concurrency), and the app's **Reproduce This Workload** opens it in New Run.
@@ -2299,7 +2371,16 @@ Each finding carries the evidence it rests on:
 | `tail_stragglers`, `hung_requests` | the latency tail plot, with p50, p99 and p99.9 marked |
 | `errors` | failed operations per second |
 
-**Operator.** The run's layer stack beside each finding's remedy. A finding's **Prove** (and
+Below the findings, the charts that explain a run ([what each says](reading-the-profile.md#what-the-charts-say)):
+the operations in each stage over time and where each latency band's time goes; behind **What more
+load and larger requests buy**, throughput and TTFB against the requests in flight, and wait and
+transfer by request size; and under Connections, the busiest connections as lanes. They work on production traces too, and follow a selected time range.
+
+**Operator.** The run's layer stack beside each finding's remedy, with what each layer did in the
+run. **Prove** with nothing chosen proves the whole operator, as `oprobe prove RUN` does: it shows
+the step it is at, then a step-by-step chart of goodput and p99 with what was kept or dropped and
+why, each stage's time before and after, and each step's sizing curves (the objective, and what it
+cost the other metric). A finding's **Prove** (and
 **Prove this remedy** in Profile; the CLI's `oprobe run … --prove` does the same right after a run) proves that finding as its `next` command (`oprobe prove RUN CODE`, with its objective) does: prove
 sizes the remedy from the run (a limit from the fitted throttling limit, say) and then proves
 it. Toggle a layer or change a value (a limit, a chunk size) yourself and **Prove** proves your
@@ -2316,7 +2397,7 @@ Compare says what the prove expected and what this run observed. A change that n
 `TailCutLayer` warms up for 2 s, so the layer has its first samples, in that run as in the
 trials.
 
-On a **production trace** there is no workload to prove a change on, and **Reproduce This
+On a **production trace** without a recorded workload there is nothing to run trials on, and **Reproduce This
 Workload** takes Prove's place. It opens New Run on a run like the trace's against the same
 service: its operation mix, the sizes it read in ranges and wrote, its hot keys (as
 `hotset:F/P`, when the trace showed a hot key), its concurrency and object size, the command
@@ -2414,7 +2495,7 @@ JSON.
 | macOS, Linux (CLI only) | `curl -fsSL https://github.com/hxddh/oprobe/releases/latest/download/install.sh \| sh -s -- --cli` |
 | Windows | `irm https://github.com/hxddh/oprobe/releases/latest/download/install.ps1 \| iex`, or the `.msi` |
 | Debian, Ubuntu, Fedora, RHEL | the `.deb` / `.rpm` from the release page |
-| Rust ≥ 1.97 (from source) | `cargo install --locked --git https://github.com/hxddh/oprobe --tag v13.0.0 oprobe` |
+| Rust ≥ 1.97 (from source) | `cargo install --locked --git https://github.com/hxddh/oprobe --tag v14.0.0 oprobe` |
 
 Then try it with no account: `oprobe demo` ([getting started](getting-started.md)).
 
@@ -2503,9 +2584,9 @@ sudo dnf install ./oprobe-<ver>-1.x86_64.rpm
 ## From source
 
 ```bash
-cargo install --locked --git https://github.com/hxddh/oprobe --tag v13.0.0 oprobe                                         # the app in the terminal
-cargo install --locked --git https://github.com/hxddh/oprobe --tag v13.0.0 oprobe --features gui                          # plus native windows (Linux: libgtk-4-dev)
-cargo install --locked --git https://github.com/hxddh/oprobe --tag v13.0.0 oprobe --no-default-features --features cli    # the CLI only
+cargo install --locked --git https://github.com/hxddh/oprobe --tag v14.0.0 oprobe                                         # the app in the terminal
+cargo install --locked --git https://github.com/hxddh/oprobe --tag v14.0.0 oprobe --features gui                          # plus native windows (Linux: libgtk-4-dev)
+cargo install --locked --git https://github.com/hxddh/oprobe --tag v14.0.0 oprobe --no-default-features --features cli    # the CLI only
 ```
 
 oprobe is not on crates.io. To embed oprobe's instrumentation in your own program use

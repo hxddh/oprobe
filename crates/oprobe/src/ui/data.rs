@@ -248,6 +248,8 @@ pub struct ProfileModel {
     pub segments: Option<crate::report::charts::LimitSegments>,
     /// Each stage's mean time per operation (C6: Compare's change by stage).
     pub stage_ms: Vec<(String, f64)>,
+    /// What the rows say beyond the totals (core's `Insight`; `None` without them).
+    pub insight: Option<crate::report::insight::Insight>,
     pub setup: view::SetupView,
     pub trust: view::TrustView,
     /// The backend's requests by API, busiest first.
@@ -367,6 +369,7 @@ impl ProfileModel {
 #[derive(Clone, Debug, PartialEq)]
 pub struct RangeModel {
     pub view: view::RangeView,
+    pub insight: Option<crate::report::insight::Insight>,
     pub verbs: Vec<VerbRow>,
     pub slowest: Vec<Waterfall>,
 }
@@ -380,6 +383,7 @@ pub fn range_of(run: &Run, t0: f64, t1: f64) -> RangeModel {
         .map(waterfall_of)
         .collect();
     RangeModel {
+        insight: crate::report::insight::Insight::of(run, Some((t0, t1))),
         verbs: v.verbs.iter().cloned().map(verb_row).collect(),
         slowest,
         view: v,
@@ -601,6 +605,7 @@ fn of_rows(rows: Arc<Run>, loaded: bool) -> ProfileModel {
         cdf: view::LatencyCdf::of(r, full),
         verbs: view::verbs(r).into_iter().map(verb_row).collect(),
         concurrency,
+        insight: full.and_then(|x| crate::report::insight::Insight::of(x, None)),
         setup: view::SetupView::of(r),
         trust: view::TrustView::of(r),
         apis: view::apis(r),

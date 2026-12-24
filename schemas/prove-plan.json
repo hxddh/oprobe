@@ -287,7 +287,7 @@
           ]
         },
         "change": {
-          "description": "The change, as `PATH=VALUE` pairs (a sized value at its starting point).",
+          "description": "The change, as `PATH=VALUE` pairs (a sized value at its starting point); of a proof of\nthe whole operator, its first.",
           "items": {
             "type": "string"
           },
@@ -305,6 +305,13 @@
           "description": "Wall time of the whole proof: at least (the fewest trials) and at most (every trial,\nwithin the budget).",
           "format": "double",
           "type": "number"
+        },
+        "findings": {
+          "description": "A proof of the whole operator: the findings whose remedies it tries, in order. What the\nchanged operator turns up is added, and a remedy no longer needed is left out.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "pairs_max_count": {
           "format": "uint64",
@@ -363,7 +370,7 @@
       "type": "object"
     }
   },
-  "$id": "https://raw.githubusercontent.com/hxddh/oprobe/v13.0.0/schemas/prove-plan.json",
+  "$id": "https://raw.githubusercontent.com/hxddh/oprobe/v14.0.0/schemas/prove-plan.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "The result of `oprobe prove --dry-run -o json`: the estimate of the whole proof and the plan of one trial, nothing sent",
   "properties": {

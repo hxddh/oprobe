@@ -43,6 +43,22 @@ pub struct ProveOutput {
     pub secondary: Vec<SecondaryMetric>,
     /// Every trial: sizing, then the A/B pairs.
     pub trials: Vec<ProveTrial>,
+    /// Where the change moved the time of the mean operation, stage by stage, the largest
+    /// move first (14.0; empty in earlier results). Shown, never decisive.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stages: Vec<StageDelta>,
+    /// A proof of the whole operator (`oprobe prove RUN`): each change it tried, in order, each
+    /// on the operator as far as the ones kept before it had brought it (14.0). Empty for a
+    /// proof of one finding or of `--with`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<ProveStep>,
+    /// The step (its index in `steps`) whose proof this result is; absent when the final
+    /// operator was proven anew against the run's, in trials of its own (the total proof).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof_step: Option<u64>,
+    /// The proof was interrupted: the result is what had been proven by then.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interrupted: bool,
     /// The operator change as Rust and TOML.
     pub diff: OperatorDiff,
     /// A budget (`--max-duration`, `--max-requests`, `--max-bytes`) stopped the
@@ -81,6 +97,28 @@ pub struct ProveOutput {
 }
 
 impl ProveOutput {
+    /// The means of the A and of the B trials of the result's pairs (`None` without a pair).
+    pub fn arms(&self) -> Option<(ArmMeans, ArmMeans)> {
+        let of = |k| {
+            let v = ab::paired(&self.trials, k, self.pairs_count);
+            (!v.is_empty()).then(|| ArmMeans::of(&v))
+        };
+        Some((of(TrialKind::Baseline)?, of(TrialKind::Candidate)?))
+    }
+
+    /// The findings whose remedies are in the proven operator: the kept steps' of a proof of
+    /// the whole operator, else the one finding proved.
+    pub fn findings(&self) -> Vec<&str> {
+        if self.steps.is_empty() {
+            return self.finding.as_deref().into_iter().collect();
+        }
+        self.steps
+            .iter()
+            .filter(|s| s.outcome == StepOutcome::Kept)
+            .map(|s| s.finding.as_str())
+            .collect()
+    }
+
     /// Parse a stored or `-o json` prove result, verifying its schema version.
     pub fn from_json_slice(raw: &[u8]) -> Result<Self, String> {
         let mut v: serde_json::Value = serde_json::from_slice(raw).map_err(|e| e.to_string())?;
@@ -233,7 +271,13 @@ impl ProveOutput {
     pub(crate) fn render(&self, detail: bool) -> String {
         let d = &self.objective_delta;
         let measured = self.pairs_count > 0;
-        let lead = format!("{}\n", bold(&self.lead_sentence()));
+        let mut lead = format!("{}\n", bold(&self.lead_sentence()));
+        for s in &self.steps {
+            lead += &s.line();
+        }
+        if !self.steps.is_empty() {
+            lead += &dim(&format!("{}\n", self.whole_line()));
+        }
         if !detail {
             let mut o = lead;
             // Nothing was compared: the notes say why.
@@ -312,10 +356,33 @@ impl ProveOutput {
                 o += &dim(&format!("  {row}\n"));
             }
         }
+        o += &stage_text(&self.stages, &self.trials);
         for n in &self.notes {
             o += &dim(&format!("note: {n}\n"));
         }
         o + &self.change_text(measured)
+    }
+
+    /// What the steps of a proof of the whole operator add up to.
+    fn whole_line(&self) -> String {
+        let kept = self.steps.iter().filter(|s| s.kept()).count();
+        let n = self.steps.len();
+        match self.proof_step {
+            None => format!(
+                "total proof: the run's operator against the one with the {kept} kept change{}, in {} new pairs",
+                if kept == 1 { "" } else { "s" },
+                self.pairs_count
+            ),
+            Some(i) if kept > 0 => format!(
+                "proven in step {}: {n} change{} tried, {kept} kept",
+                i + 1,
+                if n == 1 { "" } else { "s" }
+            ),
+            Some(_) => format!(
+                "none of the {n} change{} tried was kept",
+                if n == 1 { "" } else { "s" }
+            ),
+        }
     }
 
     /// The change: not tested, not proven, or the proven diff (and where it was saved).
@@ -401,7 +468,9 @@ impl CommandOutput for ProveOutput {
     }
 
     fn exit_code(&self) -> u8 {
-        if self.budget_exceeded {
+        if self.interrupted {
+            exit::INTERRUPTED
+        } else if self.budget_exceeded {
             exit::BUDGET
         } else if self.verdict == ProveVerdict::Worse {
             exit::GATE

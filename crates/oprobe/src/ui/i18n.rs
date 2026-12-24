@@ -126,6 +126,13 @@ pub fn tr_dyn(key: &str) -> Option<&'static str> {
     find(current(), key).or_else(|| find(Lang::En, key))
 }
 
+/// The name of an operation's or a request's stage.
+pub fn stage(key: &str) -> String {
+    tr_dyn(&format!("stage.{key}"))
+        .map(str::to_owned)
+        .unwrap_or_else(|| key.to_owned())
+}
+
 /// `key` with each `{}` filled by the next of `args`.
 pub fn trf(key: &'static str, args: &[&dyn Display]) -> String {
     let mut out = String::new();
@@ -970,6 +977,104 @@ static EN: &[(&str, &str)] = &[
     ("plot.cpu", "Client CPU (cores)"),
     ("plot.max", "max"),
     ("plot.missed", "missed arrivals"),
+    ("insight.anatomy", "Where each latency band's time goes"),
+    ("insight.mostly", "mostly {} ({})"),
+    ("insight.few", "* fewer than {}: a hint, not a measure"),
+    ("insight.load", "What more load and larger requests buy"),
+    ("insight.served", "Requests served by requests in flight"),
+    ("insight.ttfb", "Time to first byte by requests in flight"),
+    (
+        "insight.sizes",
+        "Wait and transfer by request size (medians)",
+    ),
+    ("insight.read", "read"),
+    ("insight.write", "write"),
+    (
+        "insight.size_row",
+        "{} requests · waits {} · transfers {} · one stream {}",
+    ),
+    ("insight.efficiency", "Efficiency"),
+    ("insight.headroom", "Headroom"),
+    (
+        "insight.first_attempt",
+        "{} of operations succeeded at the first attempt",
+    ),
+    ("insight.wasted", "{} of requests and {} of bytes wasted"),
+    ("insight.cpu", "{} CPU s/GiB"),
+    (
+        "insight.inflight_of",
+        "{} requests in flight on average, {} of the fitted ceiling",
+    ),
+    ("insight.inflight", "{} requests in flight on average"),
+    ("insight.slowest", "the slowest 1% take {} of the time"),
+    ("insight.p99_stage", "mostly {} ({})"),
+    ("insight.stages", "Operations in each stage"),
+    ("insight.lanes", "Connections: dialed, busy, idle"),
+    ("insight.lanes_of", "The first {} of {} connections"),
+    (
+        "insight.sampled",
+        "Read from a sample of the operations, each weighted by those it stands for.",
+    ),
+    ("effect.cut_none", "In this run: cut nothing"),
+    (
+        "effect.cut",
+        "In this run: cut {} requests; {} operations then succeeded, {} failed",
+    ),
+    (
+        "effect.limit",
+        "In this run: {} of requests waited for a permit, {} on average; {} of the limit in use",
+    ),
+    ("effect.retry_none", "In this run: retried nothing"),
+    (
+        "effect.retry",
+        "In this run: {} retries; {} operations rescued, {} given up; waited {} per retried operation",
+    ),
+    (
+        "effect.cache",
+        "In this run: {} of lookups hit; saved {} requests and {}",
+    ),
+    (
+        "effect.not_observed",
+        "In this run: its effect is not observed on its own",
+    ),
+    ("plot.served", "served"),
+    ("plot.knee", "knee {}"),
+    ("plot.conn_busy", "busy"),
+    ("plot.conn_dial", "dialing"),
+    ("chart.fact_stage", "most of the time in {} ({})"),
+    (
+        "chart.fact_knee",
+        "nothing more is served past {} in flight",
+    ),
+    (
+        "chart.fact_no_knee",
+        "throughput still rises at the most in flight",
+    ),
+    ("chart.fact_conns", "{} connections, busy {} of their time"),
+    ("prove.steps", "Step by step"),
+    ("prove.step_run", "This run's operator"),
+    ("prove.kept", "kept"),
+    ("prove.not_kept", "a trade-off, not kept"),
+    ("prove.dropped", "dropped"),
+    (
+        "prove.total",
+        "Total proof: this run's operator against the final one",
+    ),
+    (
+        "prove.stages",
+        "Time per operation by stage, before (A) and after (B)",
+    ),
+    ("operator.prove_step", "Step {}: {}"),
+    ("operator.prove_total", "Total proof"),
+    (
+        "operator.objective_per_step",
+        "Each change is judged on its own objective; the whole must improve one of goodput and p99 and not cost the other.",
+    ),
+    ("operator.prove_whole", "Whole operator instead"),
+    (
+        "plot.sizing_note",
+        "{} · throttled {} · {} requests per operation",
+    ),
     ("plot.sizing", "Sizing sweep"),
     ("plot.sizing_of", "Sizing sweep · {}"),
     ("plot.sizing_feasible", "objective"),
@@ -1074,7 +1179,7 @@ static EN: &[(&str, &str)] = &[
     ),
     (
         "operator.proves_top",
-        "Proves the remedy of the first finding that has one, sized from this run.",
+        "Proves the whole operator: each finding's remedy in turn, what helps kept, then this run's operator against the final one.",
     ),
     // Brush, drill-down and honest charts (6.3 B5–B7, A4)
     ("plot.attempted", "attempted"),
@@ -1946,6 +2051,83 @@ static ZH: &[(&str, &str)] = &[
     ("plot.cpu", "客户端 CPU（核）"),
     ("plot.max", "最大值"),
     ("plot.missed", "错过的到达"),
+    ("insight.anatomy", "各延迟段的时间去向"),
+    ("insight.mostly", "主要在{}（{}）"),
+    ("insight.few", "* 少于 {} 个：仅供参考"),
+    ("insight.load", "更高并发与更大请求的收益"),
+    ("insight.served", "各在途数下完成的请求"),
+    ("insight.ttfb", "各在途数下的首字节时间"),
+    ("insight.sizes", "各请求大小的等待与传输（中位数）"),
+    ("insight.read", "读"),
+    ("insight.write", "写"),
+    (
+        "insight.size_row",
+        "{} 个请求 · 等待 {} · 传输 {} · 单流 {}",
+    ),
+    ("insight.efficiency", "效率"),
+    ("insight.headroom", "余量"),
+    ("insight.first_attempt", "{} 的操作一次成功"),
+    ("insight.wasted", "浪费了 {} 的请求、{} 的字节"),
+    ("insight.cpu", "每 GiB 用 {} CPU 秒"),
+    ("insight.inflight_of", "平均在途 {} 个请求，占拟合上限的 {}"),
+    ("insight.inflight", "平均在途 {} 个请求"),
+    ("insight.slowest", "最慢的 1% 占用 {} 的时间"),
+    ("insight.p99_stage", "其中主要是{}（{}）"),
+    ("insight.stages", "各阶段中的操作数"),
+    ("insight.lanes", "连接：建连、忙、空闲"),
+    ("insight.lanes_of", "前 {} 条连接，共 {} 条"),
+    (
+        "insight.sampled",
+        "由抽样的操作计算，每个按其代表的数量加权。",
+    ),
+    ("effect.cut_none", "本次运行：没有切断请求"),
+    (
+        "effect.cut",
+        "本次运行：切断 {} 个请求；随后 {} 个操作成功，{} 个失败",
+    ),
+    (
+        "effect.limit",
+        "本次运行：{} 的请求等待过许可，平均 {}；上限用了 {}",
+    ),
+    ("effect.retry_none", "本次运行：没有重试"),
+    (
+        "effect.retry",
+        "本次运行：重试 {} 次；救回 {} 个操作，放弃 {} 个；每个重试过的操作等待 {}",
+    ),
+    (
+        "effect.cache",
+        "本次运行：{} 的查找命中；省下 {} 个请求、{}",
+    ),
+    ("effect.not_observed", "本次运行：无法单独观测它的作用"),
+    ("plot.served", "完成"),
+    ("plot.knee", "拐点 {}"),
+    ("plot.conn_busy", "忙"),
+    ("plot.conn_dial", "建连"),
+    ("chart.fact_stage", "多数时间在{}（{}）"),
+    ("chart.fact_knee", "在途超过 {} 个后不再多完成"),
+    ("chart.fact_no_knee", "在途最多时吞吐仍在上升"),
+    ("chart.fact_conns", "{} 条连接，{} 的时间在忙"),
+    ("prove.steps", "逐步改进"),
+    ("prove.step_run", "本次运行的 Operator"),
+    ("prove.kept", "保留"),
+    ("prove.not_kept", "有得有失，未保留"),
+    ("prove.dropped", "放弃"),
+    (
+        "prove.total",
+        "总证明：本次运行的 Operator 对最终的 Operator",
+    ),
+    (
+        "prove.stages",
+        "每个操作在各阶段的时间，改前（A）与改后（B）",
+    ),
+    ("operator.prove_step", "第 {} 步：{}"),
+    ("operator.prove_total", "总证明"),
+    (
+        "operator.objective_per_step",
+        "每项改动按各自的目标判断；整体必须改善 goodput 或 p99 之一，且另一项不变差。",
+    ),
+    ("operator.prove_whole", "改为证明整个 Operator"),
+    ("plot.sizing_note", "{} · 限流 {} · 每个操作 {} 个请求"),
     ("plot.sizing", "规模扫描"),
     ("plot.sizing_of", "规模扫描 · {}"),
     ("plot.sizing_feasible", "目标值"),
@@ -2020,7 +2202,7 @@ static ZH: &[(&str, &str)] = &[
     ),
     (
         "operator.proves_top",
-        "证明第一个有改法的发现的改法，取值按这次运行确定。",
+        "证明整个 Operator：逐项尝试每个发现的改法，保留有效的，最后用本次运行的 Operator 对比最终的 Operator。",
     ),
     // 刷选、下钻与如实的图表（6.3 B5–B7、A4）
     ("plot.attempted", "尝试"),

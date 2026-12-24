@@ -78,7 +78,7 @@ pub async fn run(operators: Vec<String>, f: RunFlags, ctx: &Ctx) -> Result<u8> {
             }
             // In JSON, one document: the proof goes beside the runs.
             if ctx.out.format.is_machine() {
-                if let (true, Some((run, finding))) = (f.prove, provable) {
+                if let (true, Some(run)) = (f.prove, provable) {
                     let scheme = r
                         .runs
                         .first()
@@ -87,7 +87,7 @@ pub async fn run(operators: Vec<String>, f: RunFlags, ctx: &Ctx) -> Result<u8> {
                                 .ok()
                         })
                         .map_or_else(|| "s3".to_owned(), |t| t.scheme);
-                    let proved = prove_after(run, finding, &f.safety, ctx, cancel).await;
+                    let proved = prove_after(run, &f.safety, ctx, cancel).await;
                     beside_runs(&mut r, proved, &scheme);
                 }
                 return ctx.out.finish(r.as_ref());
@@ -98,13 +98,13 @@ pub async fn run(operators: Vec<String>, f: RunFlags, ctx: &Ctx) -> Result<u8> {
             if let Some(e) = &r.error {
                 ctx.out.error(e);
             }
-            let Some((run, finding)) = provable else {
+            let Some(run) = provable else {
                 return Ok(code);
             };
             if !f.prove && !(!ctx.out.non_interactive && !ctx.out.quiet && ask_prove()) {
                 return Ok(code);
             }
-            match prove_after(run, finding, &f.safety, ctx, cancel).await? {
+            match prove_after(run, &f.safety, ctx, cancel).await? {
                 ProveOutcome::Proved(p) => ctx.out.finish(p.as_ref()),
                 ProveOutcome::Plan(p) => ctx.out.finish(p.as_ref()),
             }
@@ -136,11 +136,10 @@ fn ask_prove() -> bool {
     !matches!(line.trim().to_ascii_lowercase().as_str(), "n" | "no")
 }
 
-/// `run --prove`: prove `finding`'s remedy on run `run` with the defaults of `oprobe prove`
+/// `run --prove`: prove run `run`'s whole operator with the defaults of `oprobe prove`
 /// and the run's safety rails (its wall-time budget was the run's).
 async fn prove_after(
     run: String,
-    finding: String,
     s: &SafetyArgs,
     ctx: &Ctx,
     cancel: Cancel,
@@ -148,7 +147,7 @@ async fn prove_after(
     use crate::app::prove::ProveRequest;
     let req = ProveRequest {
         run,
-        finding: Some(finding),
+        finding: None,
         with: Vec::new(),
         objective: None,
         max_throttle_ratio: None,

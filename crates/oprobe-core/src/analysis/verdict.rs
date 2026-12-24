@@ -127,6 +127,28 @@ fn interval(d: f64, h: f64) -> Interval {
     }
 }
 
+/// The mean difference `b − a` of paired values with its 95 % interval, at the sequential
+/// boundary of a proof planned for `max_pairs` (as [`sequential`]); without a second pair it
+/// has no spread to read, and the interval is the difference itself.
+pub(crate) fn paired_difference(a: &[f64], b: &[f64], max_pairs: usize) -> Interval {
+    let d: Vec<f64> = a.iter().zip(b).map(|(x, y)| y - x).collect();
+    if d.is_empty() {
+        return Interval::default();
+    }
+    let (m, v) = mean_var(&d);
+    let n = d.len();
+    let h = if n < 2 {
+        0.0
+    } else {
+        critical(max_pairs, n).max(t975((n - 1) as f64)) * (v / n as f64).sqrt()
+    };
+    Interval {
+        estimate: m,
+        low: m - h,
+        high: m + h,
+    }
+}
+
 /// Wilson score interval (95 %) of `k` successes in `n` trials: always inside `[0, 1]`.
 pub(crate) fn wilson(k: f64, n: f64) -> (f64, f64) {
     if n <= 0.0 {

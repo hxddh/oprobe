@@ -20,7 +20,7 @@ With `opendal-core` alone (no `opendal` facade), install an executor before buil
 
 ```toml
 [dependencies]
-oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v13.0.0" }
+oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v14.0.0" }
 ```
 
 `oprobe-trace` is not on crates.io yet: the git dependency above is the one that resolves today
@@ -60,7 +60,7 @@ let op = op.layer(cache_layer).layer(handle.cache_layer());
 oprobe-trace builds against one OpenDAL minor, 0.60 by default. For another, turn the default off:
 
 ```toml
-oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v13.0.0", default-features = false, features = ["opendal-0-59"] }
+oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v14.0.0", default-features = false, features = ["opendal-0-59"] }
 ```
 
 `opendal-0-58`, `opendal-0-59` and `opendal-0-60` are exclusive: with none or two of them the build
@@ -315,8 +315,10 @@ of a workload. Its findings are `errors`, `throttling` (and `rate_limit`, `key_l
 `hung_requests`, `tail_stragglers`, `cold_connections`, and, from the operations,
 `small_ranges`, `slow_multipart` (when the operations issued their requests one after another)
 and `repeated_reads`. The ones that need a load oprobe varied or its own client are not:
-`bandwidth_cap` and `client_bound`. A trace has no workload to replay, so `oprobe prove` refuses
-it. Reproduce the traffic instead and prove that run: the trace's findings name the command
+`bandwidth_cap` and `client_bound`. `show FILE --detail` and the app draw the same charts as for a
+run. `oprobe prove` needs trials, which a trace alone cannot run: prove a run that repeats the
+traffic. With [`Config::record_workload`](#recording-the-workload) that is `oprobe run URL --replay
+FILE`, the application's own operations. Without it, the trace's findings name a run like it
 (`oprobe run URL -c N --object-size S --set mix=… --set access=hotset:F/P`), a workload like the
 trace's (its operation mix, range and write sizes, its hot keys when it found one, its
 concurrency), and the app's **Reproduce This Workload** opens it in New Run.

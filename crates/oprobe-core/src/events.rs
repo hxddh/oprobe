@@ -79,6 +79,16 @@ pub enum EventKind {
         #[serde(flatten)]
         trial: crate::app::prove::ProveTrial,
     },
+    /// A proof of the whole operator starts its next step: the trials that follow are of it.
+    ProveStep {
+        /// 0-based.
+        step: u64,
+        /// The finding whose remedy it tries; absent for the total proof.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        finding: Option<String>,
+        /// What its pairs are judged on.
+        objective: crate::app::prove::ProveObjective,
+    },
     /// A prove's plan, before its first trial: how many trials and how long (as
     /// `prove --dry-run`).
     Estimate {

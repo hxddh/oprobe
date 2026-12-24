@@ -1709,9 +1709,12 @@ fn small_ranges(c: &Ctx, have_cap: bool) -> Option<Finding> {
     let per_op = reads.len() as f64 / read_ops.min(ops).max(1.0);
     let bytes: f64 = reads.iter().map(|q| q.bytes_down() as f64).sum();
     let mean = bytes / reads.len() as f64;
+    // The time at the service: the wait for a permit of the operator's own limit is not a
+    // request's (behind a cap that queues each request as long as it takes, the first byte was
+    // 48 % of the time and the sequential ranges went unreported).
     let total: f64 = reads
         .iter()
-        .map(|q| q.total_us() as f64)
+        .map(|q| q.total_us().saturating_sub(q.queue_us()) as f64)
         .sum::<f64>()
         .max(1.0);
     let ttfb: f64 = reads

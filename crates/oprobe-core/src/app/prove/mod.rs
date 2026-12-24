@@ -1,5 +1,6 @@
-//! `oprobe prove RUN [FINDING] [--with PATH=VALUE]…` (design v6 §8 "Prove"): the only source
-//! of numbers.
+//! `oprobe prove RUN [FINDING] [--with PATH=VALUE]…` (design v6 §8 "Prove", v14): the only
+//! source of numbers. `oprobe prove RUN` proves the whole operator ([`walk`]), one change after
+//! another; each of them, and `prove RUN FINDING` or `--with`, goes so:
 //!
 //! 1. **Choose the change**: the finding's remedy, or `--with`.
 //! 2. **Size it**: when the remedy is a size (a limit, a gap, a concurrency), a bracket search
@@ -34,7 +35,8 @@ use super::input::{OutputOptions, Safety};
 use crate::analysis::stats::Interval;
 use crate::analysis::verdict::{
     AbDecision, AbTest, AbVerdict, MIN_EFFECT, P99_CLIFF_RATIO, candidate_first, count_resolution,
-    log_ratio, noise_floor_of_pairs, p99_on_a_cliff, p99_rank_band, p99_spread, ratio_difference,
+    log_ratio, noise_floor_of_pairs, p99_on_a_cliff, p99_rank_band, p99_spread, paired_difference,
+    ratio_difference,
 };
 pub use crate::analysis::verdict::{AbPair, MAX_PAIRS, MIN_DECISIVE_PAIRS};
 use crate::config::Profile;
@@ -54,11 +56,13 @@ mod size;
 #[cfg(test)]
 mod tests;
 mod trials;
+mod walk;
 
 pub use self::ab::{Converged, ab_pairs, convergence};
 pub use self::output::ProveOutput;
 pub use self::plan::ProofEstimate;
-use self::{ab::*, output::*, plan::*, save::*, size::*, trials::*};
+pub use self::walk::{ArmMeans, ProveStep, StageDelta, StepOutcome};
+use self::{ab::*, output::*, plan::*, save::*, size::*, trials::*, walk::*};
 
 /// Schema id of [`ProveOutput`].
 pub const PROVE_SCHEMA: &str = "oprobe.prove/11";
@@ -135,7 +139,8 @@ impl ProveObjective {
 pub struct ProveRequest {
     /// The run whose operator to change (RUNREF)
     pub run: String,
-    /// The finding whose remedy to prove (default: the first finding with a remedy)
+    /// The finding whose remedy to prove alone (default: the whole operator: every remedy
+    /// in turn, what helps kept, the run's operator against the final one at the end)
     pub finding: Option<String>,
     /// The change to prove instead of the finding's remedy: `PATH=VALUE` pairs
     pub with: Vec<String>,
@@ -258,6 +263,17 @@ pub struct ProveTrial {
     /// Bytes the application read and wrote (9.4; absent in earlier results).
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub logical_bytes: u64,
+    /// The mean operation's time by stage (14.0; absent in earlier results).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stages: Vec<StageMs>,
+}
+
+/// The time one stage takes of a trial's mean operation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct StageMs {
+    /// `queue`, `cache`, `connect`, `upload`, `server`, `download`, `retry`, `client`.
+    pub stage: String,
+    pub ms_per_op: f64,
 }
 
 fn is_zero(v: &f64) -> bool {
@@ -397,20 +413,106 @@ pub(crate) async fn prove(ctx: &Ctx, req: ProveRequest, cancel: Cancel) -> Resul
     let run = ctx.store().load(&req.run)?;
     let unstored = unstored_secrets(ctx, &run.report.spec);
     let scheme = run.report.spec.profile.operator.scheme();
-    let shared = SharedDataset::new(RunId::new().to_string());
-    let res = prove_run(ctx, &run, req, cancel, &shared).await;
+    let s = Session::new(ctx, &req, cancel)?;
+    // Neither a finding nor a change named: the whole operator (14.0).
+    let res = if req.finding.is_none() && req.with.is_empty() {
+        walk::prove_operator(ctx, &run, &req, &s).await
+    } else {
+        prove_one(ctx, &run, &req, &s).await
+    };
     // Every way out of the trials, an error or an interruption included.
-    shared.delete(ctx).await;
+    s.shared.delete(ctx).await;
     res.map_err(|e| explain_unstored_secrets(e, &scheme, &unstored))
 }
 
-async fn prove_run(
+/// What every trial of one prove shares, whichever of its steps it belongs to: the id its runs
+/// are children of, the dataset they read, the budgets and Ctrl-C.
+pub(super) struct Session {
+    shared: SharedDataset,
+    safety: Safety,
+    guard: Option<std::sync::Arc<crate::guard::Guard>>,
+    cancel: Cancel,
+    /// When the wall-time budget of the whole proof ends.
+    deadline: Option<Instant>,
+}
+
+impl Session {
+    fn new(ctx: &Ctx, req: &ProveRequest, cancel: Cancel) -> Result<Self> {
+        let config = ctx.config()?;
+        let budget = proof_budget(req, config.defaults.budgets.max_duration.as_deref())?;
+        let mut safety = req.safety.clone();
+        // The budget also bounds the trials themselves (with room for the last one's cleanup).
+        safety.max_duration = budget.map(|b| format!("{}ms", (b.as_millis() as u64) * 2));
+        let guard = crate::engine::measure::guard_for(&super::run::budgets(ctx, &safety)?);
+        Ok(Self {
+            shared: SharedDataset::new(RunId::new().to_string()),
+            safety,
+            guard,
+            cancel,
+            deadline: budget.map(|b| Instant::now() + b),
+        })
+    }
+
+    fn prove_id(&self) -> &str {
+        &self.shared.prove_id
+    }
+
+    /// Until the prove result is saved, its trial runs belong to nothing: an interruption, an
+    /// error or a dropped future deletes them, or no `show --rm` could ever reach them.
+    fn orphans(&self, ctx: &Ctx) -> OrphanTrials {
+        OrphanTrials {
+            store: ctx.store(),
+            prove_id: self.prove_id().to_owned(),
+            armed: true,
+        }
+    }
+}
+
+/// One change: the finding's remedy, or `--with`.
+async fn prove_one(ctx: &Ctx, run: &Run, req: &ProveRequest, s: &Session) -> Result<ProveOutcome> {
+    let planned = match plan_step(ctx, run, req)? {
+        Ok(p) => p,
+        Err(plan) => return Ok(ProveOutcome::Plan(plan)),
+    };
+    let obj = objective_of(
+        req,
+        planned.change.finding.as_deref(),
+        planned.base.workload.replay.is_some(),
+    );
+    ctx.out.info(format!(
+        "{} {} · {} · run {} · prove {}",
+        bold("prove"),
+        planned.change.finding.as_deref().unwrap_or("change"),
+        obj.label(),
+        run.id(),
+        s.prove_id()
+    ));
+    ctx.out.info(dim(&planned.estimate.line()));
+    ctx.out.bus().emit(crate::events::EventKind::Estimate {
+        proof: planned.estimate.clone(),
+    });
+    let mut orphans = s.orphans(ctx);
+    let measured = proof(ctx, run, req, s, planned).await?;
+    let out = save_step(
+        ctx,
+        run,
+        req,
+        s.prove_id(),
+        measured,
+        Walked::default(),
+        &mut orphans,
+    )?;
+    Ok(ProveOutcome::Proved(Box::new(out)))
+}
+
+/// Steps 2 to 4 of a proof: size the planned change on `run`'s operator, run the pairs, decide.
+async fn proof(
     ctx: &Ctx,
     run: &Run,
-    req: ProveRequest,
-    cancel: Cancel,
-    shared: &SharedDataset,
-) -> Result<ProveOutcome> {
+    req: &ProveRequest,
+    s: &Session,
+    planned: Planned,
+) -> Result<Measured> {
     let Planned {
         max_pairs,
         max_throttle,
@@ -420,38 +522,23 @@ async fn prove_run(
         window_note,
         short_warmup,
         budget,
-        estimate,
+        estimate: _,
         times,
-    } = match plan_step(ctx, run, &req)? {
-        Ok(p) => p,
-        Err(plan) => return Ok(ProveOutcome::Plan(plan)),
-    };
+    } = planned;
     let defaults = crate::config::defaults().prove;
-    let prove_id = shared.prove_id.clone();
-    let mut safety = req.safety.clone();
-    // The budget also bounds the trials themselves (with room for the last one's cleanup).
-    safety.max_duration = budget.map(|b| format!("{}ms", (b.as_millis() as u64) * 2));
-    let guard = crate::engine::measure::guard_for(&super::run::budgets(ctx, &safety)?);
     let target_name =
         crate::operator::resolve::resolve(&run.report.spec.operator_ref, &*ctx.config()?)
             .ok()
             .and_then(|(_, s)| s.name());
-    // Until the prove result is saved, its trial runs belong to nothing: an interruption, an
-    // error or a dropped future deletes them, or no `show --rm` could ever reach them.
-    let mut orphans = OrphanTrials {
-        store: ctx.store(),
-        prove_id: prove_id.clone(),
-        armed: true,
-    };
     let mut t = Trials {
         ctx,
         run,
         base: base.clone(),
-        prove_id: prove_id.clone(),
-        shared,
-        safety,
-        guard,
-        cancel: cancel.clone(),
+        prove_id: s.prove_id().to_owned(),
+        shared: &s.shared,
+        safety: s.safety.clone(),
+        guard: s.guard.clone(),
+        cancel: s.cancel.clone(),
         pace: Pacing::new(budget),
         // The changed operator's trials are expected to take what a warmed one does; a cold
         // TailCutLayer's (its long warm-up) have their own expectation.
@@ -475,22 +562,10 @@ async fn prove_run(
         stalled: (0, 0),
     };
     let obj = objective_of(
-        &req,
+        req,
         change.finding.as_deref(),
         base.workload.replay.is_some(),
     );
-    ctx.out.info(format!(
-        "{} {} · {} · run {} · prove {}",
-        bold("prove"),
-        change.finding.as_deref().unwrap_or("change"),
-        obj.label(),
-        run.id(),
-        prove_id
-    ));
-    ctx.out.info(dim(&estimate.line()));
-    ctx.out.bus().emit(crate::events::EventKind::Estimate {
-        proof: estimate.clone(),
-    });
     // Step 2: size.
     let mut notes = change.notes.clone();
     notes.extend(window_note);
@@ -524,7 +599,7 @@ async fn prove_run(
     let ran = pairs + u64::from(ab.unjudged.is_some());
     // Ctrl-C between two trials stops the loop like one during a trial: the prove is
     // interrupted (exit 130, its trials deleted), not a result of the pairs that happened to run.
-    if cancel.is_cancelled() && t.breach.is_none() {
+    if s.cancel.is_cancelled() && t.breach.is_none() {
         return Err(OprobeError::new(ErrorCode::RunInterrupted, "prove interrupted").into());
     }
     // No trial ran at all (the wall-time budget): nothing to show. A breach saved its trial,
@@ -571,29 +646,22 @@ async fn prove_run(
         (max_throttle, t.limits.max_error),
         &mut notes,
     );
-    // Step 5: save.
-    let out = save_step(
-        ctx,
-        run,
-        &req,
-        &prove_id,
-        Measured {
-            finding: change.finding.clone(),
-            sets,
-            sizing,
-            obj,
-            decided,
-            pairs,
-            max_pairs,
-            max_throttle,
-            trials: std::mem::take(&mut t.out),
-            budget_exceeded,
-            notes,
-            trial_window,
-        },
-        &mut orphans,
-    )?;
-    Ok(ProveOutcome::Proved(Box::new(out)))
+    let stages = stage_deltas(&t.out, pairs, max_pairs);
+    Ok(Measured {
+        finding: change.finding.clone(),
+        stages,
+        sets,
+        sizing,
+        obj,
+        decided,
+        pairs,
+        max_pairs,
+        max_throttle,
+        trials: std::mem::take(&mut t.out),
+        budget_exceeded,
+        notes,
+        trial_window,
+    })
 }
 
 /// What a proof is judged on: the request's, else the finding's own (9.7 P1).

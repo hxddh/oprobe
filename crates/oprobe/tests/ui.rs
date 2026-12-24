@@ -1187,6 +1187,18 @@ fn the_profile_shows_every_captured_signal_where_it_explains_something() {
     );
     wait_long(&mut app, "id:finding-tail_stragglers >> text:APIs affected");
     wait_long(&mut app, "id:finding-tail_stragglers >> text:/^\\d.* ms$/");
+    // 14.0: the stages over the run on the shared axis, each latency band's stages, the waste
+    // and the headroom, the connections as lanes, and what larger requests buy on demand.
+    wait_long(&mut app, "id:chart-stages");
+    wait_long(&mut app, "id:latency-anatomy >> text:/^p99/");
+    wait_long(
+        &mut app,
+        "id:insight-lines >> text:/of requests and .* of bytes wasted/",
+    );
+    wait_long(&mut app, "id:chart-lanes");
+    assert!(!has(&app, "id:size-curve"));
+    app.press("id:load").unwrap();
+    wait_long(&mut app, "id:size-curve >> text:/waits .* · transfers/");
     // Details: the bytes on the wire, from the kernel's counters.
     app.press("id:details").unwrap();
     wait_long(&mut app, "id:details-body");
@@ -1200,6 +1212,29 @@ fn the_profile_shows_every_captured_signal_where_it_explains_something() {
     assert!(!has(&app, "id:await-tree-body"));
     app.press(toggle).unwrap();
     wait_long(&mut app, "id:await-tree-body");
+}
+
+/// 14.0: with nothing chosen, Prove tries every remedy and proves the whole operator; the result
+/// explains each step and where the time moved, and the layers say what they did in the run.
+#[test]
+fn prove_without_a_choice_proves_the_whole_operator_step_by_step() {
+    let cx = Ctx::new();
+    let id = seed_long(&cx, "lab://stragglers");
+    cx.launch(Some(id));
+    let mut app = cx.start();
+    choose(&mut app, "English");
+    wait_long(&mut app, "id:profile");
+    app.press_key("ctrl+2").unwrap();
+    wait_long(&mut app, "id:operator");
+    wait_long(&mut app, "id:effect-retry");
+    wait_long(&mut app, "text:/retried nothing/");
+    // Nothing chosen is the whole operator.
+    wait_long(&mut app, "id:prove-objective-per-step");
+    app.press("id:prove-start").unwrap();
+    wait_long(&mut app, "text:/^Step 1: /");
+    wait_long(&mut app, "id:prove-result");
+    wait_long(&mut app, "id:prove-step-0");
+    wait_long(&mut app, "id:prove-stages");
 }
 
 #[test]
@@ -1546,6 +1581,9 @@ fn wait_for_runs(cx: &Ctx, app: &mut Headless, n: usize) {
     .unwrap();
     let newest = svc.list().unwrap().runs[0].id.clone();
     wait_long(app, &format!("id:run-{newest}"));
+    // A run is stored before its test data is cleaned up; until then the toolbar has Stop where
+    // Run Again is.
+    app.wait_for_gone("id:stop", LONG).unwrap();
 }
 
 /// The stored runs' specs, oldest first.

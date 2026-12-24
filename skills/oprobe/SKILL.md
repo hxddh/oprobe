@@ -33,7 +33,8 @@ repository's `schemas/` (`run`, `plan`, `report`, `prove`, `prove-plan`, `show`,
    that references `${ENV_VARS}`.
 6. `run` names a remedy but **no number**. Only `prove` measures a change; never present a run's
    remedy as a guaranteed improvement.
-7. Change one thing at a time: `--set PATH=VALUE` on `run`, `--with PATH=VALUE` on `prove`.
+7. `oprobe prove RUN` tries every remedy and proves the final operator as a whole. For a change of
+   your own, change one thing at a time: `--set PATH=VALUE` on `run`, `--with PATH=VALUE` on `prove`.
 
 ## Workflow
 
@@ -45,7 +46,8 @@ oprobe run s3://bucket/prefix --existing data/ -c 16 -d 15s \
   --max-requests 20000 --max-duration 1m -o json            # profile (saves the run)
 oprobe show last --by stage -o json                   # where the time went, per stage
 oprobe show last --since 3s --until 8s -o json        # one time range (`range`), from the rows
-oprobe prove last throttling --objective p99 --max-duration 5m -o json   # findings[].remedy.next
+oprobe prove last --max-duration 5m -o json   # every remedy in turn, then the whole operator
+oprobe prove last throttling --objective p99 --max-duration 5m -o json   # one: findings[].remedy.next
 oprobe prove last --with layers.tail_cut=on --objective p99 -o json   # a change of your own
 oprobe run lab://throttle --prove -o json              # run, then prove its remedy: `prove` beside `runs`
 oprobe show --list -o json                            # history (prove trials hidden)
@@ -85,7 +87,9 @@ race on the same workload. Workload: `--preset small-files|large-objects|range-r
 - `prove` (`oprobe.prove/11`): `verdict` (`improved`, `trade_off`, `worse`, `inconclusive`), `objective`,
   `objective_delta` (estimate with interval), `pairs_count`, `secondary[]` (each with its
   `interval`; shown, never decisive), `lead` (the result in one sentence), `settings` (the change typed:
-  `[{path, value}]`) and `diff` with the change as `rust` and `toml`. Every result's `next[]`
+  `[{path, value}]`) `steps` (each change tried,
+  its `outcome` and `why`), `stages` (time per stage before and after) and `diff` with every kept
+  change as `rust` and `toml`. Every result's `next[]`
   gives each step as `cli` and as `argv`. Hand the user the diff only when
   `verdict` is `improved`: otherwise the change is not proven (the text says so, and the JSON
   keeps the diff for reference). `--objective` defaults to the finding's own (p99 for

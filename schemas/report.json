@@ -731,6 +731,7 @@
       "description": "One slice of a dimension (a prefix, a size bucket, cold or warm, a tenant).",
       "properties": {
         "error_ratio": {
+          "description": "Share of this slice's own operations that failed.",
           "format": "double",
           "type": "number"
         },
@@ -4319,7 +4320,7 @@
       "type": "object"
     }
   },
-  "$id": "https://raw.githubusercontent.com/hxddh/oprobe/v13.0.0/schemas/report.json",
+  "$id": "https://raw.githubusercontent.com/hxddh/oprobe/v14.0.0/schemas/report.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "The report (oprobe.report/11): the profile of one run, as `show -o json` and `run --detail -o json` carry it (the other schemas refer to it)",
   "properties": {

@@ -35,18 +35,21 @@ pub(crate) fn list_runs() -> NextStep {
     NextStep::new("list stored runs", "oprobe show --list")
 }
 
-/// The steps after a finished run: the first provable finding's next command (a lead last) (`oprobe prove RUN CODE`),
-/// the profile by stage, the details.
+/// `oprobe prove RUN`: every change the run's findings name, one after another.
+pub(crate) fn prove(run: &str) -> NextStep {
+    NextStep::new(
+        "try each remedy, keep what helps and prove the whole operator",
+        format!("oprobe prove {}", shell_quote(run)),
+    )
+}
+
+/// The steps after a finished run: the proof of its operator (`oprobe prove RUN`) when a
+/// finding has a remedy to prove, the profile by stage, the details.
 pub(crate) fn after_run(report: &crate::model::Report) -> Vec<NextStep> {
     let id = report.show_ref();
     let mut v = Vec::new();
-    if let Some(f) = crate::analysis::findings::proof_candidates(&report.findings).first()
-        && let Some(next) = &f.remedy.next
-    {
-        v.push(NextStep::new(
-            format!("prove the {} remedy with an A/B test", f.code),
-            next.clone(),
-        ));
+    if !crate::analysis::findings::proof_candidates(&report.findings).is_empty() {
+        v.push(prove(id));
     }
     v.push(by_stage(id));
     v.push(show(id));

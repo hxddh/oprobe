@@ -3,7 +3,9 @@
 
 pub mod compare;
 pub mod dialogs;
+pub mod insight;
 pub mod operator;
 pub mod profile;
+pub mod proved;
 pub mod shell;
 pub mod sidebar;

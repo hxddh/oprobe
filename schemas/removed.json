@@ -27,7 +27,7 @@
       "type": "object"
     }
   },
-  "$id": "https://raw.githubusercontent.com/hxddh/oprobe/v13.0.0/schemas/removed.json",
+  "$id": "https://raw.githubusercontent.com/hxddh/oprobe/v14.0.0/schemas/removed.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "The result of `oprobe show --rm RUN -o json`: the deleted run ids",
   "properties": {

@@ -116,6 +116,8 @@ pub struct Request {
     pub store: Option<RunStore>,
     /// The `oprobe prove` this measurement is a trial of (`report.run.parent_id`).
     pub parent_id: Option<String>,
+    /// Drain the window though a prove asked for it (a profile, not a trial).
+    pub drain: bool,
     pub on_stage: Option<StageFn>,
     pub finalize: Option<FinalizeFn>,
     /// The run's spec. `None`: `RunSpec::new(&profile, target)` with the target name, else the
@@ -145,6 +147,7 @@ impl Request {
             progress,
             store: None,
             parent_id: None,
+            drain: false,
             on_stage: None,
             finalize: None,
             spec: None,
@@ -352,6 +355,7 @@ pub async fn measure(req: Request) -> Result<Measured> {
         progress,
         store,
         parent_id,
+        drain,
         on_stage,
         finalize,
         spec,
@@ -501,7 +505,7 @@ pub async fn measure(req: Request) -> Result<Measured> {
     let mut options = RunOptions::from_profile(&session.profile);
     // A prove trial ends at its window: what is still in flight there is censored, not waited
     // for (design v10 P1.1).
-    options.censor_at_end = parent_id.is_some();
+    options.censor_at_end = parent_id.is_some() && !drain;
     let res = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(session.run(
         &knobs,
         &options,

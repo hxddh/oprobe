@@ -600,7 +600,47 @@ impl Session {
             })
         };
 
+        // A closed loop that ends at its deadline opens its window on a warm-up that goes on:
+        // its goodput is what completes between two moments of one steady load. Until 14.0 the
+        // warm-up's operations were cut, every worker started at once, and an operation of
+        // 140 ms lost 7 % of a 1 s window at its end (a cap read as a cost of 5 %).
+        let steady = opts.censor_at_end
+            && opts.max_ops.is_none()
+            && opts.rate.is_none()
+            && self.profile.workload.shape.is_none()
+            && self.profile.workload.replay.is_none()
+            && !opts.warmup.is_zero();
         let result = async {
+            if steady {
+                recorder.set_phase(Phase::Warmup);
+                let open = async {
+                    tokio::select! {
+                        _ = tokio::time::sleep(opts.warmup) => {}
+                        _ = self.cancel.cancelled() => {}
+                    }
+                    recorder.set_phase(Phase::Measure);
+                    recorder.watch_client();
+                    super::selfobs::SelfProbe::start()
+                };
+                let (probe, measured) = tokio::join!(
+                    open,
+                    self.drive(
+                        &ctx,
+                        knobs,
+                        opts,
+                        opts.warmup + opts.duration,
+                        None,
+                        true,
+                        trial,
+                        &recorder,
+                        tree.as_ref(),
+                    )
+                );
+                let obs = probe.finish(recorder.observer_per_op_us()).await;
+                measured?;
+                recorder.set_phase(Phase::Verify);
+                return Ok::<_, anyhow::Error>(obs);
+            }
             if !opts.warmup.is_zero() && !self.cancel.is_cancelled() {
                 recorder.set_phase(Phase::Warmup);
                 self.drive(
@@ -1205,6 +1245,9 @@ async fn run_one(
             None => fut.await,
         }
     };
+    // A window that opened on a warm-up still at work (a closed-loop trial) measures what ends
+    // in it, whenever it began.
+    let measured = || measured || (cutoff.is_some() && rec.is_measuring());
     // Cut at `cutoff`: the operation is dropped where it is (its requests are cancelled as a
     // timeout cancels them) and its latency is censored there, a lower bound.
     let res = match cutoff {
@@ -1212,7 +1255,7 @@ async fn run_one(
             Ok(r) => r,
             Err(_) => {
                 let lower_us = at.saturating_duration_since(intended).as_micros() as u64;
-                rec.censor_op(measured, scope.id, lower_us, &scope.take());
+                rec.censor_op(measured(), scope.id, lower_us, &scope.take());
                 ctx.service.note_cut();
                 return Outcome::Censored;
             }
@@ -1228,7 +1271,7 @@ async fn run_one(
     } else {
         Outcome::Ended
     };
-    let measured = measured && outcome == Outcome::Ended;
+    let measured = measured() && outcome == Outcome::Ended;
     let (lr, lw, error) = match res {
         Ok(o) => (o.logical_read, o.logical_write, None),
         Err(e) => {
@@ -1488,6 +1531,41 @@ mod tests {
             trace_slow_ops: false,
             censor_at_end: false,
         }
+    }
+
+    /// 14.0: a trial's window opens on the warm-up's load, still at work: the operations that
+    /// end in it are its operations, as those its end cuts are not. Without them an operation of
+    /// 400 ms lost 40 % of a 1 s window.
+    #[tokio::test]
+    async fn a_trial_counts_what_ends_in_its_window() {
+        let lab = crate::lab::LabServer::spawn(
+            "127.0.0.1:0",
+            crate::lab::LabConfig {
+                base_ttfb_delay: Duration::from_millis(400),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let mut p = lab.profile("b");
+        p.workload = profile("memory://").workload;
+        p.workload.concurrency = 4;
+        p.workload.mix = vec![crate::config::OpSpec {
+            weight: 1,
+            op: crate::config::OpKind::Read { size: None },
+        }];
+        let s = Session::open(p, Cancel::new(), quiet()).await.unwrap();
+        let knobs = Knobs::of(&s.profile);
+        let mut o = opts(1_000, None);
+        // Ended operations at 0.4, 0.8, 1.2 s and on; the window opens at 0.6 s.
+        o.warmup = Duration::from_millis(600);
+        o.censor_at_end = true;
+        let snap = s.run(&knobs, &o, None).await.unwrap();
+        s.close().await;
+        // 0.8, 1.2 and, on a quick machine, 1.6 s: the first four began in the warm-up.
+        assert!(snap.summary.ops >= 8, "{:?}", snap.summary);
+        assert!(snap.summary.censored_ops >= 1, "{:?}", snap.summary);
+        assert!((snap.elapsed_s - 1.0).abs() < 0.2, "{}", snap.elapsed_s);
     }
 
     /// v10 P1.1: a prove trial ends at its window. An operation still in flight at the deadline

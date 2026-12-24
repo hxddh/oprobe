@@ -427,6 +427,7 @@ impl Trials<'_> {
                 output: &output,
                 cancel: &self.cancel,
                 parent_id: Some(self.prove_id.clone()),
+                drain: false,
                 tail_cut: shared_tail_cut.as_ref().map(|(_, l)| l.clone()),
                 dataset_root,
             },
@@ -500,6 +501,10 @@ impl Trials<'_> {
             p99_spread_ratio: p99_spread_of(&r.latency_histogram),
             backend_bytes: r.bytes.backend_down + r.bytes.backend_up,
             logical_bytes: r.bytes.logical_read + r.bytes.logical_write,
+            stages: crate::report::charts::stage_ms_per_op(r, Some(&m.run))
+                .into_iter()
+                .map(|(stage, ms_per_op)| StageMs { stage, ms_per_op })
+                .collect(),
         };
         self.ctx
             .out

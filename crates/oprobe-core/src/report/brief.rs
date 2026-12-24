@@ -135,6 +135,21 @@ pub(crate) fn render_width(r: &Report, width: usize) -> String {
             lines.push(format!("      {} {c}", dim("next:")));
         }
     }
+    // One command for all of them; a finding's own proves it alone.
+    if findings
+        .iter()
+        .filter(|f| {
+            f.next
+                .as_deref()
+                .is_some_and(|n| n.starts_with("oprobe prove"))
+        })
+        .count()
+        > 1
+    {
+        let step = crate::app::next::prove(&v.run_id);
+        prose(&mut lines, &format!("{}:", step.title), "  ", "  ", dim);
+        lines.push(format!("  {} {}", dim("next:"), step.cli));
+    }
     if let Some(c) = &v.ceiling_command {
         // A clean run: nothing to add at this load, and where to look for the ceiling.
         prose(

@@ -38,6 +38,28 @@
       ],
       "type": "object"
     },
+    "ArmMeans": {
+      "description": "The performance of one side of a comparison: the mean over its trials.",
+      "properties": {
+        "goodput_ops_per_s": {
+          "format": "double",
+          "type": "number"
+        },
+        "p99_censored": {
+          "description": "`p99_ms` is a lower bound: a trial ended before its slowest operations did.",
+          "type": "boolean"
+        },
+        "p99_ms": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "goodput_ops_per_s",
+        "p99_ms"
+      ],
+      "type": "object"
+    },
     "BriefFinding": {
       "description": "One finding: the cause, and its one remedy.",
       "properties": {
@@ -964,6 +986,10 @@
             "null"
           ]
         },
+        "interrupted": {
+          "description": "The proof was interrupted: the result is what had been proven by then.",
+          "type": "boolean"
+        },
         "lead": {
           "default": "",
           "description": "The result in one plain sentence (the text's first line).",
@@ -1010,6 +1036,15 @@
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "proof_step": {
+          "description": "The step (its index in `steps`) whose proof this result is; absent when the final\noperator was proven anew against the run's, in trials of its own (the total proof).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "prove_id": {
           "description": "This prove (its trials are runs with this `parent_id`).",
@@ -1062,6 +1097,20 @@
             }
           ]
         },
+        "stages": {
+          "description": "Where the change moved the time of the mean operation, stage by stage, the largest\nmove first (14.0; empty in earlier results). Shown, never decisive.",
+          "items": {
+            "$ref": "#/$defs/StageDelta"
+          },
+          "type": "array"
+        },
+        "steps": {
+          "description": "A proof of the whole operator (`oprobe prove RUN`): each change it tried, in order, each\non the operator as far as the ones kept before it had brought it (14.0). Empty for a\nproof of one finding or of `--with`.",
+          "items": {
+            "$ref": "#/$defs/ProveStep"
+          },
+          "type": "array"
+        },
         "trials": {
           "description": "Every trial: sizing, then the A/B pairs.",
           "items": {
@@ -1093,6 +1142,104 @@
         "diff",
         "lead",
         "settings"
+      ],
+      "type": "object"
+    },
+    "ProveStep": {
+      "description": "One change a proof of the whole operator tried.",
+      "properties": {
+        "baseline": {
+          "$ref": "#/$defs/ArmMeans",
+          "description": "The operator as the changes kept before had brought it, and with this change."
+        },
+        "candidate": {
+          "$ref": "#/$defs/ArmMeans"
+        },
+        "change": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "finding": {
+          "description": "The finding whose remedy it is.",
+          "type": "string"
+        },
+        "notes": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "objective": {
+          "$ref": "#/$defs/ProveObjective"
+        },
+        "objective_delta": {
+          "$ref": "#/$defs/Interval"
+        },
+        "outcome": {
+          "$ref": "#/$defs/StepOutcome"
+        },
+        "pairs_count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "profile_run_id": {
+          "description": "The run whose finding this is: the run proved, or the profile taken after the last kept\nchange.",
+          "type": "string"
+        },
+        "secondary": {
+          "items": {
+            "$ref": "#/$defs/SecondaryMetric"
+          },
+          "type": "array"
+        },
+        "sizing": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Sizing"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "stages": {
+          "items": {
+            "$ref": "#/$defs/StageDelta"
+          },
+          "type": "array"
+        },
+        "trials": {
+          "items": {
+            "$ref": "#/$defs/ProveTrial"
+          },
+          "type": "array"
+        },
+        "verdict": {
+          "$ref": "#/$defs/ProveVerdict"
+        },
+        "why": {
+          "description": "Why it was kept or dropped, in one line.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "finding",
+        "change",
+        "outcome",
+        "why",
+        "objective",
+        "verdict",
+        "objective_delta",
+        "pairs_count",
+        "baseline",
+        "candidate",
+        "secondary",
+        "stages",
+        "trials",
+        "profile_run_id"
       ],
       "type": "object"
     },
@@ -1165,6 +1312,13 @@
         "run_id": {
           "description": "The stored trial run (a child of the prove).",
           "type": "string"
+        },
+        "stages": {
+          "description": "The mean operation's time by stage (14.0; absent in earlier results).",
+          "items": {
+            "$ref": "#/$defs/StageMs"
+          },
+          "type": "array"
         },
         "throttled_count": {
           "format": "uint64",
@@ -1473,6 +1627,72 @@
       ],
       "type": "object"
     },
+    "StageDelta": {
+      "description": "How the time one stage takes of the mean operation changed.",
+      "properties": {
+        "baseline_ms": {
+          "format": "double",
+          "type": "number"
+        },
+        "candidate_ms": {
+          "format": "double",
+          "type": "number"
+        },
+        "change_ms": {
+          "$ref": "#/$defs/Interval",
+          "description": "Milliseconds per operation more (positive) or fewer, with a 95 % interval over the pairs."
+        },
+        "stage": {
+          "description": "`queue`, `cache`, `connect`, `upload`, `server`, `download`, `retry`, `client`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "stage",
+        "baseline_ms",
+        "candidate_ms",
+        "change_ms"
+      ],
+      "type": "object"
+    },
+    "StageMs": {
+      "description": "The time one stage takes of a trial's mean operation.",
+      "properties": {
+        "ms_per_op": {
+          "format": "double",
+          "type": "number"
+        },
+        "stage": {
+          "description": "`queue`, `cache`, `connect`, `upload`, `server`, `download`, `retry`, `client`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "stage",
+        "ms_per_op"
+      ],
+      "type": "object"
+    },
+    "StepOutcome": {
+      "description": "What became of one step.",
+      "oneOf": [
+        {
+          "const": "kept",
+          "description": "Proven better, and part of the final operator. So is a trade-off of a limit's remedy\n(`throttling`, `rate_limit`): while the service refuses requests, every other change is\nmeasured against its refusals. The total proof says what the whole costs.",
+          "type": "string"
+        },
+        {
+          "const": "trade_off",
+          "description": "Better on its objective at a cost to the other metric: yours to choose, not kept.",
+          "type": "string"
+        },
+        {
+          "const": "dropped",
+          "description": "Not proven better.",
+          "type": "string"
+        }
+      ]
+    },
     "TailCut": {
       "additionalProperties": false,
       "description": "`TailCutLayer`: cancel (and, through `RetryLayer`, re-issue) a request slower than the\n`percentile` of the recent latencies × `safety_factor`, the deadline clamped to\n`[min_deadline, max_deadline]`.\n\nThe defaults are what oprobe measures with, not OpenDAL's (1.3, 200 samples, 500 ms, 30 s):\na shorter warm-up and floor so that short runs can see the layer work, and a ceiling at the\ntimeout that severs the same calls. Generated Rust spells out every value that differs from OpenDAL's default.",
@@ -1701,7 +1921,7 @@
       "type": "object"
     }
   },
-  "$id": "https://raw.githubusercontent.com/hxddh/oprobe/v13.0.0/schemas/run.json",
+  "$id": "https://raw.githubusercontent.com/hxddh/oprobe/v14.0.0/schemas/run.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "The result of `oprobe run -o json` (and `demo`): one run per operator, each with its brief (and its report with `--detail`), and the comparison when there are several; `oprobe show A B -o json` prints the same document",
   "properties": {
@@ -1743,7 +1963,7 @@
           "type": "null"
         }
       ],
-      "description": "`run --prove`: the proof of the run's top provable remedy (absent when there was none)."
+      "description": "`run --prove`: the proof of the run's whole operator (absent when there was none)."
     },
     "runs": {
       "items": {

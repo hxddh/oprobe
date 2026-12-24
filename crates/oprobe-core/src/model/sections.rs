@@ -81,6 +81,7 @@ pub struct DimensionSlice {
     pub share_ratio: f64,
     /// Share of this slice's own requests that were throttled.
     pub throttled_ratio: f64,
+    /// Share of this slice's own operations that failed.
     pub error_ratio: f64,
     pub p99_ms: f64,
 }
@@ -134,11 +135,9 @@ impl Dimensions {
             ops_count: s.ops_count,
             requests_count: s.requests_count,
             share_ratio: s.requests_count as f64 / total,
-            throttled_ratio: if s.ops_count == 0 {
-                0.0
-            } else {
-                s.throttled_count as f64 / s.ops_count as f64
-            },
+            // Throttled responses are requests: 13.0 divided them by the operations (95 of
+            // 11,243 requests read 5.0 %, of 1,900 operations).
+            throttled_ratio: s.throttled_count as f64 / s.requests_count.max(1) as f64,
             error_ratio: if s.ops_count == 0 {
                 0.0
             } else {

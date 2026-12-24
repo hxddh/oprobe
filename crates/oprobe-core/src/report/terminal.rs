@@ -409,26 +409,34 @@ pub(crate) fn apis_table(r: &Report, detail: bool) -> String {
 
 /// The full report of a report without trace rows.
 pub(crate) fn render(r: &Report) -> String {
-    render_with(r, None, false)
+    render_with(r, None, false, None)
 }
 
 /// The full report of a run (`oprobe runs show`), fitting 80 columns.
 #[cfg(test)]
 pub(crate) fn render_run(run: &Run) -> String {
-    render_with(&run.report, Some(run), false)
+    render_with(&run.report, Some(run), false, None)
 }
 
 /// The full report; `detail` adds every column, per-stage and per-verb breakdowns, remote
 /// addresses, the per-second timeline, effective knobs and the five slowest operations.
 pub(crate) fn render_run_with(run: &Run, detail: bool) -> String {
-    render_with(&run.report, Some(run), detail)
+    let insight = detail
+        .then(|| super::insight::Insight::of(run, None))
+        .flatten();
+    render_with(&run.report, Some(run), detail, insight.as_ref())
 }
 
 fn kv(out: &mut String, k: &str, v: &str) {
     let _ = writeln!(out, "  {} {v}", dim(&format!("{k:<11}")));
 }
 
-fn render_with(r: &Report, run: Option<&Run>, detail: bool) -> String {
+fn render_with(
+    r: &Report,
+    run: Option<&Run>,
+    detail: bool,
+    insight: Option<&super::insight::Insight>,
+) -> String {
     let mut out = String::new();
     let sm = &r.summary;
 
@@ -695,6 +703,10 @@ fn render_with(r: &Report, run: Option<&Run>, detail: bool) -> String {
         }
     }
 
+    if let Some(i) = insight {
+        out.push_str(&insight_section(i));
+    }
+
     section(&mut out, "OPERATIONS");
     out.push_str(&verbs_table(&r.verbs, detail));
 
@@ -893,6 +905,13 @@ fn render_with(r: &Report, run: Option<&Run>, detail: bool) -> String {
             match &l.rust {
                 Some(code) => {
                     let _ = writeln!(out, "  {} {code}{mark}", green("●"));
+                    // What it did in this run, beside what it is.
+                    let did = insight
+                        .and_then(|i| i.layers.as_ref())
+                        .and_then(|e| e.line(&l.name));
+                    if let Some(did) = did {
+                        let _ = writeln!(out, "      {}", dim(&did));
+                    }
                 }
                 None => {
                     let _ = writeln!(out, "  {} {}{mark}", dim("○"), dim(&l.name));
@@ -979,6 +998,171 @@ fn render_with(r: &Report, run: Option<&Run>, detail: bool) -> String {
             .join("\n")
             + "\n"
     }
+}
+
+/// At most `n` of `v`, evenly spaced, the first and the last among them.
+fn spaced<T>(v: &[T], n: usize) -> Vec<&T> {
+    if v.len() <= n || n < 2 {
+        return v.iter().collect();
+    }
+    (0..n).map(|i| &v[i * (v.len() - 1) / (n - 1)]).collect()
+}
+
+/// What the profile says beyond its totals ([`super::insight::Insight`]), for `--detail`: the
+/// stages of each latency band and interval, what more in flight and larger requests buy, the
+/// waste and the headroom. (What each layer did is beside the operator.)
+pub(crate) fn insight_section(i: &super::insight::Insight) -> String {
+    use super::insight::{FEW_ROWS, STAGES};
+    let mut out = String::new();
+    let few = |weak: bool| if weak { "*" } else { "" };
+    let mut marked = false;
+
+    section(
+        &mut out,
+        "WHERE EACH LATENCY BAND'S TIME GOES  (mean operation; the stages add up)",
+    );
+    // Only the stages something spent time in.
+    let used: Vec<usize> = (0..STAGES.len())
+        .filter(|s| i.bands.iter().any(|b| b.stages[*s].mean_ms >= 0.0005))
+        .collect();
+    let mut head = vec!["operations", "count", "mean"];
+    head.extend(used.iter().map(|s| STAGES[*s]));
+    let rows: Vec<Vec<String>> = i
+        .bands
+        .iter()
+        .map(|b| {
+            marked |= b.weak();
+            let mut row = vec![
+                format!("{}{}", b.label(), few(b.weak())),
+                b.ops_count.to_string(),
+                fmt_ms(b.mean_ms),
+            ];
+            row.extend(used.iter().map(|s| fmt_ms(b.stages[*s].mean_ms)));
+            row
+        })
+        .collect();
+    out.push_str(&table(&head, &rows, 2));
+
+    if i.stage_timeline.len() > 1 {
+        section(
+            &mut out,
+            "OPERATIONS IN EACH STAGE  (on average over the interval)",
+        );
+        let used: Vec<usize> = (0..STAGES.len())
+            .filter(|s| i.stage_timeline.iter().any(|t| t.ops_in_stage[*s] >= 0.05))
+            .collect();
+        let mut head = vec!["t", "all"];
+        head.extend(used.iter().map(|s| STAGES[*s]));
+        // Merged, not picked: a row is the mean over what it covers.
+        let k = i.stage_timeline.len().div_ceil(20);
+        let rows: Vec<Vec<String>> = i
+            .stage_timeline
+            .chunks(k)
+            .map(|c| {
+                let len: f64 = c.iter().map(|t| t.len_s).sum();
+                let mean = |s: usize| {
+                    c.iter().map(|t| t.ops_in_stage[s] * t.len_s).sum::<f64>() / len.max(1e-9)
+                };
+                let mut row = vec![
+                    format!("{:.1}s", c[0].t_s),
+                    format!("{:.1}", (0..STAGES.len()).map(mean).sum::<f64>()),
+                ];
+                row.extend(used.iter().map(|s| format!("{:.1}", mean(*s))));
+                row
+            })
+            .collect();
+        out.push_str(&table(&head, &rows, 2));
+    }
+
+    if let Some(c) = &i.inflight {
+        section(&mut out, "WHAT MORE REQUESTS IN FLIGHT BUY");
+        let rows: Vec<Vec<String>> = spaced(&c.points, 12)
+            .into_iter()
+            .map(|p| {
+                vec![
+                    p.inflight_count.to_string(),
+                    format!("{:.0}", p.served_per_s),
+                    p.ttfb_p50_ms.map_or("-".to_owned(), fmt_ms),
+                    format!("{:.2}s", p.held_s),
+                ]
+            })
+            .collect();
+        out.push_str(&table(
+            &["in flight", "served/s", "ttfb p50", "held"],
+            &rows,
+            2,
+        ));
+        let _ = writeln!(
+            out,
+            "  {}",
+            dim(&match c.knee_count {
+                Some(k) => format!("nothing more is served past {k} in flight"),
+                None => "throughput still rises at the most in flight".to_owned(),
+            })
+        );
+    }
+
+    if !i.sizes.is_empty() {
+        section(&mut out, "WAIT AND TRANSFER BY REQUEST SIZE  (medians)");
+        let rows: Vec<Vec<String>> = i
+            .sizes
+            .iter()
+            .map(|b| {
+                let weak = b.requests_count < FEW_ROWS;
+                marked |= weak;
+                vec![
+                    format!(
+                        "{} {}–{}{}",
+                        b.direction,
+                        fmt_bytes(b.from_bytes),
+                        fmt_bytes(b.to_bytes),
+                        few(weak)
+                    ),
+                    b.requests_count.to_string(),
+                    fmt_ms(b.wait_p50_ms),
+                    fmt_ms(b.transfer_p50_ms),
+                    b.stream_mib_per_s
+                        .map_or("-".to_owned(), |x| format!("{x:.1} MiB/s")),
+                ]
+            })
+            .collect();
+        out.push_str(&table(
+            &["size", "requests", "wait", "transfer", "one stream"],
+            &rows,
+            2,
+        ));
+    }
+
+    section(&mut out, "EFFICIENCY & HEADROOM");
+    for l in wrap_text(&i.efficiency.line(), WIDTH - 4) {
+        let _ = writeln!(out, "  {l}");
+    }
+    for l in wrap_text(&i.headroom.line(), WIDTH - 4) {
+        let _ = writeln!(out, "  {l}");
+    }
+    if let Some(c) = &i.connections {
+        let _ = writeln!(
+            out,
+            "  {} connections carried requests, busy {} of their time",
+            c.connections_count,
+            percent(c.busy_ratio, 0)
+        );
+    }
+    if marked {
+        let _ = writeln!(
+            out,
+            "  {}",
+            dim(&format!("* fewer than {FEW_ROWS}: a hint, not a measure"))
+        );
+    }
+    if i.sampled {
+        let _ = writeln!(
+            out,
+            "  {}",
+            dim("read from a sample of the operations, each weighted by those it stands for")
+        );
+    }
+    out
 }
 
 /// Rows the detailed timeline shows at most: a long run is merged into fewer, longer rows.
@@ -1154,7 +1338,7 @@ pub(crate) fn spread_section(s: &super::view::SpreadView) -> String {
         out,
         "  {}",
         dim(
-            "share: of all requests · hot keys: share of all throttling · others: share of the slice's own requests"
+            "share: of all requests · of throttling: of all throttled requests · throttled: of the slice's requests · errors: of its operations"
         )
     );
     out
@@ -1390,6 +1574,9 @@ pub(crate) fn range_section_with(run: &Run, v: &super::range::RangeView, detail:
             2,
         );
     }
+    if detail && let Some(i) = super::insight::Insight::of(run, Some((v.since_s, v.until_s))) {
+        out += &insight_section(&i);
+    }
     let slow: Vec<&OpRow> = v
         .slowest_op_ids
         .iter()
@@ -1431,7 +1618,8 @@ mod tests {
         let out = spread_section(&s);
         assert!(out.contains("75.0%"), "{out}");
         // A hot key has no errors and no p99: those columns are left out.
-        assert!(!out.contains("errors") && !out.contains("p99"), "{out}");
+        let head = out.lines().find(|l| l.contains("hot key")).unwrap();
+        assert!(!head.contains("errors") && !head.contains("p99"), "{out}");
     }
 
     use super::*;

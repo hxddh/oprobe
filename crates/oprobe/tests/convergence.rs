@@ -1171,24 +1171,102 @@ fn the_demo_proves_its_top_finding() {
     );
 }
 
-/// W1 (11.0): `run --prove` and the run's `next` prove the lab's own fault. 10.1 took the
+/// W1 (11.0): the proof a run offers keeps the remedy of the lab's own fault. 10.1 took the
 /// first provable finding: a low-confidence `throttling` on `lab://noisy` (its fault is
 /// errors), and splitting loopback reads at ~2 GB/s per stream on `lab://uplink` (its fault is
-/// the uploads). Each run's `next` is what `run --prove` proves.
+/// the uploads). Since 14.0 it tries every remedy; what the fault is not, it drops.
 #[test]
 fn the_proof_a_run_offers_is_its_labs_fault() {
     let env = Env::new();
     for (lab, want) in [("noisy", "errors"), ("uplink", "slow_multipart")] {
         let out = env.json(&["run", &format!("lab://{lab}")]);
-        let next = out["next"][0]["cli"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned();
+        let p = env.whole(&out);
         assert!(
-            next.starts_with("oprobe prove") && next.split_whitespace().nth(3) == Some(want),
-            "lab://{lab}: next is `{next}`, want a proof of {want}; findings {:#}",
-            out["runs"][0]["report"]["findings"]
+            kept(&p).iter().any(|s| s["finding"] == want),
+            "lab://{lab}: want the remedy of {want} kept: {:#}",
+            p["steps"]
         );
+        improved(&p);
+    }
+}
+
+/// The steps a proof of the whole operator kept.
+fn kept(p: &Value) -> Vec<&Value> {
+    p["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["outcome"] == "kept")
+        .collect()
+}
+
+impl Env {
+    /// The proof of the whole operator that `run`'s output (`oprobe run … -o json`) names as
+    /// its next step, run exactly as printed.
+    fn whole(&self, run: &Value) -> Value {
+        let id = run["runs"][0]["report"]["run"]["id"].as_str().unwrap();
+        let next = run["next"][0]["cli"].as_str().unwrap_or_default();
+        assert_eq!(next, format!("oprobe prove {id}"), "{:#}", run["next"]);
+        self.json(&["prove", id])
+    }
+}
+
+/// 14.0: a lab with several faults ends in one operator that is proven as a whole, and is no
+/// worse than the main cause's remedy alone. `lab://demo` has stragglers (its main cause) and,
+/// once they are cut, the 1 s backoff of the cut requests; the parquet scans run into the
+/// limit of 24 in flight, whose cap is what makes the rest worth measuring.
+#[test]
+fn stragglers_and_a_slow_retry_end_in_one_operator_proven_as_a_whole() {
+    whole_operator(&["run", "lab://demo"], "tail_stragglers");
+}
+
+#[test]
+fn a_limit_and_serial_ranges_end_in_one_operator_proven_as_a_whole() {
+    whole_operator(
+        &["run", "lab://parquet", "-c", "48", "-d", "5s"],
+        "throttling",
+    );
+}
+
+fn whole_operator(args: &[&str], main: &str) {
+    let env = Env::new();
+    let run = env.json(args);
+    let p = env.whole(&run);
+    improved(&p);
+    let kept = kept(&p);
+    assert_eq!(kept[0]["finding"], main, "{:#}", p["steps"]);
+    // Each step is explained: why it was kept or dropped, and where its time went.
+    for s in p["steps"].as_array().unwrap() {
+        assert!(!s["why"].as_str().unwrap().is_empty(), "{s:#}");
+    }
+    assert!(!p["stages"].as_array().unwrap().is_empty(), "{p:#}");
+    // The final operator beside the first remedy alone, in the medians of their trials.
+    let of = |trials: &Value, metric: &str| {
+        let mut v: Vec<f64> = trials
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|t| t["kind"] == "candidate")
+            .map(|t| t[metric].as_f64().unwrap())
+            .collect();
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    };
+    let (last, first) = (&p["trials"], &kept[0]["trials"]);
+    let (g1, g0) = (
+        of(last, "goodput_ops_per_s"),
+        of(first, "goodput_ops_per_s"),
+    );
+    let (l1, l0) = (of(last, "p99_ms"), of(first, "p99_ms"));
+    assert!(g1 >= 0.85 * g0, "{args:?}: goodput {g0} then {g1}");
+    assert!(l1 <= 1.25 * l0, "{args:?}: p99 {l0} ms then {l1} ms");
+    // One diff holds every change that was kept.
+    let toml = p["diff"]["toml"].as_str().unwrap();
+    for s in &kept {
+        for c in s["change"].as_array().unwrap() {
+            let path = c.as_str().unwrap().split('=').next().unwrap();
+            assert!(toml.contains(path.rsplit('.').next().unwrap()), "{toml}");
+        }
     }
 }
 
