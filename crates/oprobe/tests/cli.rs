@@ -905,8 +905,9 @@ fn run_prove_profiles_then_proves_the_remedy() {
     let run_id = v["runs"][0]["run_id"].as_str().unwrap();
     let p = &v["prove"];
     assert_eq!(p["run_id"], run_id, "{p:#}");
-    // The run's first finding whose `next` is a prove, a low-confidence lead last (W1, 11.0;
-    // on a slow runner the throttling lab can read as `rate_limit`: macOS CI).
+    // The first step is the run's first finding whose `next` is a prove, a low-confidence lead
+    // last (W1, 11.0); a limit keeps its rank, since every other number is measured under its
+    // refusals (14.0; on a slow runner the throttling lab can read as `rate_limit`: macOS CI).
     let first = v["runs"][0]["brief"]["findings"]
         .as_array()
         .unwrap()
@@ -916,21 +917,24 @@ fn run_prove_profiles_then_proves_the_remedy() {
                 .as_str()
                 .is_some_and(|n| n.starts_with("oprobe prove"))
         })
-        .min_by_key(|f| f["confidence"] == "low")
+        .min_by_key(|f| {
+            f["confidence"] == "low" && f["code"] != "throttling" && f["code"] != "rate_limit"
+        })
         .unwrap_or_else(|| panic!("{v:#}"));
-    assert_eq!(p["finding"], first["code"], "{p:#}");
+    let step = &p["steps"][0];
+    assert_eq!(step["finding"], first["code"], "{p:#}");
     assert!(p["verdict"].is_string(), "{p:#}");
     // For agents (10.0 P2.5): the lead sentence, the change typed as {path, value} (the value
     // is a number, not a string inside Rust or TOML), and each next step as argv.
     assert!(p["lead"].as_str().unwrap().len() > 10, "{p:#}");
-    // The settings carry the proved finding's own remedy path, typed (under load the first
-    // provable finding can be `cold_connections` rather than `throttling`).
+    // The settings carry the changes of the result, each step's own remedy path among them when
+    // it was kept.
+    let settings = p["settings"].as_array().unwrap();
     let path = first["remedy"]["path"].as_str().unwrap();
-    let set = p["settings"]
-        .as_array()
-        .unwrap()
+    let set = settings
         .iter()
         .find(|s| s["path"] == path)
+        .or_else(|| settings.first().filter(|_| step["outcome"] != "kept"))
         .unwrap_or_else(|| panic!("{path}: {p:#}"));
     // Typed: a number or a boolean is one, never a string; a word (`http.version = "h2"`, the
     // remedy of `cold_connections`) stays a string.
