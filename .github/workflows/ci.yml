@@ -281,10 +281,10 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           d="$RUNNER_TEMP/dist"; mkdir -p "$d"; v=0.0.0-ci
-          for f in universal-apple-darwin.tar.gz x86_64-unknown-linux-musl.tar.gz x86_64-pc-windows-msvc.zip x64.msi; do
+          for f in aarch64-apple-darwin.tar.gz x86_64-unknown-linux-musl.tar.gz x86_64-pc-windows-msvc.zip x64.msi; do
             echo "$f" > "$d/oprobe-$v-$f"
           done
-          for f in universal-apple-darwin.tar.gz x86_64-unknown-linux-musl.tar.gz x86_64-pc-windows-msvc.zip; do
+          for f in aarch64-apple-darwin.tar.gz x86_64-unknown-linux-musl.tar.gz x86_64-pc-windows-msvc.zip; do
             echo "cli $f" > "$d/oprobe-cli-$v-$f"
           done
           (cd "$d" && sha256sum -- * > SHA256SUMS)
@@ -463,7 +463,6 @@ jobs:
           - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, musl: true }
           - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, musl: true, cli: true }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, musl: true }
-          - { os: macos-latest, target: x86_64-apple-darwin, features: gui }
           - { os: windows-latest, target: aarch64-pc-windows-msvc, features: gui }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

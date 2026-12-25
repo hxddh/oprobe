@@ -44,6 +44,19 @@ pub struct WorkloadOp {
     /// The read asked for more than [`MAX_RANGES_PER_OP`] ranges.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
+    /// The unit of the application's work it was part of ([`WorkloadLog::units`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<u32>,
+}
+
+/// One unit of the application's work ([`crate::label`]): the outermost, with all it did.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(not(feature = "__internal"), non_exhaustive)]
+pub struct WorkloadUnit {
+    pub label: String,
+    /// Start, µs from the window start.
+    pub t_us: u64,
+    pub latency_us: u64,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -63,6 +76,9 @@ pub struct WorkloadLog {
     pub unfinished_count: u64,
     /// In order of their start.
     pub ops: Vec<WorkloadOp>,
+    /// The units that ran whole within `complete_us`, in order of their start.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub units: Vec<WorkloadUnit>,
 }
 
 /// Records a [`WorkloadLog`].
@@ -71,6 +87,9 @@ pub(crate) struct WorkloadRecorder {
     max_ops: usize,
     keys: HashMap<String, u32>,
     ops: Vec<WorkloadOp>,
+    /// The unit of each operation, by its id (0: none).
+    unit_of: Vec<u64>,
+    units: Vec<(u64, WorkloadUnit)>,
     ranges: usize,
     /// The earliest start of an operation the bound left out.
     left_out_us: Option<u64>,
@@ -82,13 +101,15 @@ impl WorkloadRecorder {
             max_ops,
             keys: HashMap::new(),
             ops: Vec::new(),
+            unit_of: Vec::new(),
+            units: Vec::new(),
             ranges: 0,
             left_out_us: None,
         }
     }
 
     /// An operation completed. `key` is the trace's hashed key: only its number is kept.
-    pub(crate) fn push(&mut self, mut op: WorkloadOp, key: &str) {
+    pub(crate) fn push(&mut self, mut op: WorkloadOp, key: &str, unit: Option<u64>) {
         if self.ops.len() >= self.max_ops {
             self.left_out_us = Some(self.left_out_us.map_or(op.t_us, |t| t.min(op.t_us)));
             return;
@@ -104,11 +125,27 @@ impl WorkloadRecorder {
         op.ranges = joined(op.ranges);
         self.ranges += op.ranges.len();
         self.ops.push(op);
+        self.unit_of.push(unit.unwrap_or(0));
+    }
+
+    /// Unit `id` ran to its end.
+    pub(crate) fn push_unit(&mut self, id: u64, label: &str, t_us: u64, latency_us: u64) {
+        if self.units.len() < self.max_ops {
+            let label = label.to_owned();
+            let unit = WorkloadUnit {
+                label,
+                t_us,
+                latency_us,
+            };
+            self.units.push((id, unit));
+        }
     }
 
     /// An upper bound of the log's size in a file, from its counts.
     pub(crate) fn json_len(&self) -> u64 {
-        128 + self.ops.len() as u64 * 150 + self.ranges as u64 * 32
+        128 + self.ops.len() as u64 * 165
+            + self.ranges as u64 * 32
+            + self.units.len() as u64 * 340
     }
 
     /// The log of a window of `window_us`; `unfinished_us` holds the starts of its operations
@@ -117,17 +154,30 @@ impl WorkloadRecorder {
     pub(crate) fn log(&self, window_us: u64, unfinished_us: &[u64]) -> WorkloadLog {
         let missed = self.left_out_us.iter().chain(unfinished_us).min();
         let complete_us = missed.map_or(window_us, |t| window_us.min(*t));
+        // A unit the log holds a part of is none: its operations stand on their own.
+        let mut units: Vec<&(u64, WorkloadUnit)> = self
+            .units
+            .iter()
+            .filter(|(_, u)| u.t_us.saturating_add(u.latency_us) <= complete_us)
+            .collect();
+        units.sort_by_key(|(id, u)| (u.t_us, *id));
+        let number: HashMap<u64, u32> = units.iter().map(|(id, _)| *id).zip(0..).collect();
         let mut ops: Vec<WorkloadOp> = self
             .ops
             .iter()
-            .filter(|o| o.t_us <= complete_us)
-            .cloned()
+            .zip(&self.unit_of)
+            .filter(|(o, _)| o.t_us <= complete_us)
+            .map(|(o, unit)| WorkloadOp {
+                unit: number.get(unit).copied(),
+                ..o.clone()
+            })
             .collect();
         ops.sort_by_key(|o| o.t_us);
         WorkloadLog {
             complete_us,
             unfinished_count: unfinished_us.len() as u64,
             ops,
+            units: units.into_iter().map(|(_, u)| u.clone()).collect(),
         }
     }
 
@@ -188,10 +238,11 @@ mod tests {
             error: None,
             ranges: Vec::new(),
             truncated: false,
+            unit: None,
         };
         // Completion order: the one started at 5 is left out, so 9 is past the complete part.
         for (t, key) in [(9, "b"), (1, "a"), (5, "a"), (20, "a")] {
-            w.push(op(t), key);
+            w.push(op(t), key, None);
         }
         let log = w.log(100, &[]);
         assert_eq!(log.complete_us, 5);
@@ -204,5 +255,16 @@ mod tests {
         assert_eq!(w.log(100, &[50]).complete_us, 5);
         w.reset();
         assert_eq!(w.log(100, &[]).complete_us, 100);
+        // A unit is whole or none: 8 ends past what the log holds, 9 never ended.
+        let mut w = WorkloadRecorder::new(10);
+        for (t, unit) in [(1, Some(7)), (2, Some(8)), (3, Some(9)), (4, None), (5, Some(7))] {
+            w.push(op(t), "a", unit);
+        }
+        w.push_unit(8, "scan", 2, 60);
+        w.push_unit(7, "scan", 0, 20);
+        let log = w.log(100, &[50]);
+        assert_eq!((log.units.len(), log.units[0].t_us), (1, 0));
+        let units: Vec<_> = log.ops.iter().map(|o| o.unit).collect();
+        assert_eq!(units, [Some(0), None, None, None, Some(0)]);
     }
 }

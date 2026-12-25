@@ -20,6 +20,7 @@ use super::ops::{OpCtx, error_class, execute, execute_planned, planned_verb, ver
 use super::upload::Aborts;
 use crate::config::{Knobs, OpKind, OpSpec, Profile, TargetSpec};
 use crate::guard::Guard;
+use crate::replay::Arrival;
 use crate::trace::{OpCompletion, OpScope, OpenLoopStats, Phase, Recorder, Snapshot, TraceRows};
 
 /// Cooperative cancellation shared with signal handlers, the app and the budget guard.
@@ -102,19 +103,20 @@ const WARMUP_SLOTS: u64 = 1 << 32;
 /// Write slots of in-flight open-loop operations: a slot (scratch key) is held by exactly one
 /// operation at a time, so concurrent writes never race on the same key (which would make the
 /// sampled integrity check compare against the wrong payload).
-struct SlotPool(Mutex<std::collections::VecDeque<u64>>);
+struct SlotPool(Mutex<(std::collections::VecDeque<u64>, u64)>);
 
 impl SlotPool {
     fn new(n: u64) -> Arc<Self> {
-        Arc::new(Self(Mutex::new((0..n.max(1)).collect())))
+        Arc::new(Self(Mutex::new(((0..n.max(1)).collect(), n.max(1)))))
     }
     fn take(self: &Arc<Self>) -> SlotLease {
-        let slot = self
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pop_front()
-            .expect("slot pool holds more slots than permits");
+        let mut pool = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        // The steps of a unit of work share its permit: they can outnumber the slots.
+        let slot = pool.0.pop_front().unwrap_or_else(|| {
+            pool.1 += 1;
+            pool.1 - 1
+        });
+        drop(pool);
         SlotLease(self.clone(), slot)
     }
 }
@@ -128,6 +130,7 @@ impl Drop for SlotLease {
             .0
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .0
             .push_back(self.1);
     }
 }
@@ -952,11 +955,7 @@ impl Session {
                         let wake = next.min(deadline).min(now + Duration::from_millis(100));
                         let left = wake - now;
                         if replay.is_some() && left < PRECISE_WAIT {
-                            // The runtime's timer wakes on whole milliseconds, up to one late:
-                            // a lateness the recorded application did not have. The system's
-                            // does not.
-                            let sleep = move || std::thread::sleep(left);
-                            let _ = tokio::task::spawn_blocking(sleep).await;
+                            precise_sleep(left).await;
                         } else if replay.is_some() {
                             tokio::time::sleep_until((wake - PRECISE_WAIT).into()).await;
                         } else {
@@ -1019,8 +1018,10 @@ impl Session {
                         if missed % 4096 == 4095 {
                             tokio::task::yield_now().await;
                         }
-                        missed += 1;
-                        missed_arrival(next, now);
+                        for _ in 0..src.ops_of(planned) {
+                            missed += 1;
+                            missed_arrival(next, now);
+                        }
                         match src.next(horizon) {
                             Some((d, op)) if t0 + d < deadline => {
                                 (next, planned) = (t0 + d, op);
@@ -1036,10 +1037,35 @@ impl Session {
                         }
                     }
                     max_lag = max_lag.max(next.elapsed());
-                    started.fetch_add(1, Ordering::Relaxed);
-                    issued += 1;
+                    let ops = src.ops_of(planned);
+                    started.fetch_add(ops, Ordering::Relaxed);
+                    issued += ops;
                     let job = match (&replay, planned) {
-                        (Some((_, plan)), Some(i)) => Job::Replay(plan.clone(), i),
+                        (Some((_, plan)), Some(Arrival::Unit(u))) => {
+                            let unit = UnitRun {
+                                ctx: ctx.clone(),
+                                plan: plan.clone(),
+                                unit: u,
+                                slots: slots.clone(),
+                                phase_slots,
+                                // It ends whole, a while past the window's end if need be: cut
+                                // there, the slowest units would have no duration.
+                                cutoff: cutoff.map(|at| at + plan.unit_grace()),
+                                in_window: measured && recorder.window_open(),
+                                rec: recorder.clone(),
+                                tree: tree.cloned(),
+                                cancel: self.cancel.clone(),
+                            };
+                            let (stopped, seed) = (stopped.clone(), rng.random());
+                            set.spawn(async move {
+                                let n = unit.run(next, seed).await;
+                                stopped.fetch_add(n, Ordering::Relaxed);
+                                drop(permit);
+                            });
+                            pending = src.next(horizon).map(|(d, op)| (t0 + d, op));
+                            continue;
+                        }
+                        (Some((_, plan)), Some(Arrival::Op(i))) => Job::Replay(plan.clone(), i),
                         _ => Job::Mix(pick_kind(&mut rng, &cum)),
                     };
                     let mut op_rng = SmallRng::seed_from_u64(rng.random());
@@ -1099,9 +1125,11 @@ impl Session {
                 // Arrivals that were due inside the window but never started: censored at
                 // (window end − intended start).
                 if !max_ops.is_some_and(|m| issued >= m) {
-                    while let Some((at, _)) = pending.filter(|(t, _)| *t < window_end) {
-                        missed += 1;
-                        missed_arrival(at, window_end);
+                    while let Some((at, op)) = pending.filter(|(t, _)| *t < window_end) {
+                        for _ in 0..src.ops_of(op) {
+                            missed += 1;
+                            missed_arrival(at, window_end);
+                        }
                         pending = src.next(horizon).map(|(d, op)| (t0 + d, op));
                     }
                 }
@@ -1238,14 +1266,14 @@ async fn run_one(
     let measured = scope.measured;
     let name = match job {
         Job::Mix(kind) => verb(kind),
-        Job::Replay(plan, i) => planned_verb(&plan.ops[*i].kind),
+        Job::Replay(plan, i) | Job::Step(plan, i) => planned_verb(&plan.ops[*i].kind),
     };
     rec.op_started_at(scope.id, started);
     let mut key = String::new();
     let fut = scope.run(async {
         match job {
             Job::Mix(kind) => execute(ctx, kind, rng, slot, &mut key).await,
-            Job::Replay(plan, i) => {
+            Job::Replay(plan, i) | Job::Step(plan, i) => {
                 execute_planned(ctx, &plan.ops[*i].kind, rng, slot, &mut key).await
             }
         }
@@ -1261,7 +1289,9 @@ async fn run_one(
     };
     // A window that opened on a warm-up still at work (a closed-loop trial) measures what ends
     // in it, whenever it began.
-    let measured = || measured || (cutoff.is_some() && rec.is_measuring());
+    // (Not a step of a unit: it is of the window its unit started in.)
+    let ends_in = cutoff.is_some() && !matches!(job, Job::Step(..));
+    let measured = || measured || (ends_in && rec.is_measuring());
     // Cut at `cutoff`: the operation is dropped where it is (its requests are cancelled as a
     // timeout cancels them) and its latency is censored there, a lower bound.
     let res = match cutoff {
@@ -1341,6 +1371,112 @@ enum Outcome {
 enum Job {
     Mix(OpKind),
     Replay(Arc<crate::replay::ReplayPlan>, usize),
+    /// An operation of a unit of work.
+    Step(Arc<crate::replay::ReplayPlan>, usize),
+}
+
+/// Wait `left` (under [`PRECISE_WAIT`]) on the system's timer: the runtime's wakes on whole
+/// milliseconds, up to one late, a lateness the recorded application did not have.
+async fn precise_sleep(left: Duration) {
+    let _ = tokio::task::spawn_blocking(move || std::thread::sleep(left)).await;
+}
+
+/// Wait until `due`; a wait shorter than a thread's wake-up is none.
+async fn wait_until(due: Instant) {
+    loop {
+        let left = due.saturating_duration_since(Instant::now());
+        if left < Duration::from_micros(50) {
+            return;
+        }
+        if left < PRECISE_WAIT {
+            return precise_sleep(left).await;
+        }
+        tokio::time::sleep_until((due - PRECISE_WAIT).into()).await;
+        // The runtime's timer may wake a little early for its wheel's tick.
+        tokio::task::yield_now().await;
+    }
+}
+
+/// One unit of recorded work replayed: it starts when it was recorded to, and each of its
+/// operations when as many of the unit's operations have ended as had when it was recorded,
+/// plus the time the application then took itself.
+struct UnitRun {
+    ctx: Arc<OpCtx>,
+    plan: Arc<crate::replay::ReplayPlan>,
+    unit: usize,
+    slots: Arc<SlotPool>,
+    phase_slots: u64,
+    cutoff: Option<Instant>,
+    in_window: bool,
+    rec: Arc<Recorder>,
+    tree: Option<await_tree::Registry>,
+    cancel: Cancel,
+}
+
+impl UnitRun {
+    /// Returns how many of its operations the cancellation kept from running or stopped.
+    async fn run(self, start: Instant, seed: u64) -> u64 {
+        use futures::stream::{FuturesUnordered, StreamExt};
+        let planned = &self.plan.units[self.unit];
+        let unit = crate::trace::Unit::start(planned.label.clone(), start, self.in_window);
+        let past_end = || self.cutoff.is_some_and(|at| Instant::now() >= at);
+        let (ended, cut) = unit
+            .run(async {
+                let mut running = FuturesUnordered::new();
+                let mut ends = vec![start];
+                let mut ended = 0u64;
+                let mut steps = planned.steps.iter().enumerate().peekable();
+                loop {
+                    while let Some((n, s)) = steps.next_if(|(_, s)| s.after < ends.len()) {
+                        let due = ends[s.after] + s.gap;
+                        let this = &self;
+                        running.push(async move {
+                            wait_until(due).await;
+                            if this.cancel.is_cancelled()
+                                || this.cutoff.is_some_and(|at| Instant::now() >= at)
+                            {
+                                return Outcome::Stopped;
+                            }
+                            let lease = this.slots.take();
+                            run_one(
+                                &this.ctx,
+                                &Job::Step(this.plan.clone(), s.op),
+                                &mut SmallRng::seed_from_u64(seed ^ (n as u64) << 32),
+                                lease.1 + this.phase_slots,
+                                due,
+                                this.cutoff,
+                                true,
+                                this.in_window && this.rec.window_open(),
+                                &this.rec,
+                                this.tree.as_ref(),
+                            )
+                            .await
+                        });
+                    }
+                    match running.next().await {
+                        Some(o) => {
+                            ended += u64::from(o != Outcome::Stopped);
+                            ends.push(Instant::now());
+                        }
+                        None => break,
+                    }
+                }
+                let last = ends[ends.len() - 1];
+                if ended == planned.steps.len() as u64 {
+                    wait_until(last + planned.tail).await;
+                }
+                (ended, past_end())
+            })
+            .await;
+        let stopped = planned.steps.len() as u64 - ended;
+        // One cut at the grace's end is kept: its duration so far is a lower bound.
+        unit.end(stopped > 0 && !cut);
+        if self.cancel.is_cancelled() {
+            stopped
+        } else {
+            0
+        }
+    }
 }
 
 /// Where open-loop arrivals come from: a rate (constant, Poisson, shaped), the operation
@@ -1359,10 +1495,18 @@ enum Source {
 impl Source {
     /// The next arrival (offset from the window start, and the operation it names) before
     /// `horizon`.
-    fn next(&mut self, horizon: Duration) -> Option<(Duration, Option<usize>)> {
+    fn next(&mut self, horizon: Duration) -> Option<(Duration, Option<Arrival>)> {
         match self {
             Self::Clock { clock, rng } => clock.next(rng, horizon).map(|d| (d, None)),
             Self::Log { arrivals, .. } => arrivals.next(horizon).map(|(d, i)| (d, Some(i))),
+        }
+    }
+
+    /// The operations arrival `a` brings.
+    fn ops_of(&self, a: Option<Arrival>) -> u64 {
+        match (self, a) {
+            (Self::Log { arrivals, .. }, Some(Arrival::Unit(u))) => arrivals.unit_ops(u),
+            _ => 1,
         }
     }
 

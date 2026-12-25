@@ -238,6 +238,9 @@ observation: whatever else changed between the two is in it. What it does about 
 
 - Operations are compared by kind (read, write, stat…, and size), at one mix common to both traces. More large
   reads than before are not a slowdown. Kinds in one trace alone are left out and named.
+- When both traces hold 200 or more [labelled](embedding.md#labels) units of work, and those cover 80 % of the
+  storage time, units are compared, by label: a change that sends reads at once can make every operation slower
+  and the work faster.
 - The interval comes from how much each trace varied within itself, over blocks of time.
 - A verdict needs a change of p50 or p99 of 10 % or more whose interval excludes none, or a rise
   of the failure ratio by a point or more. *Unchanged* rules out a change of 20 % (p99: 30 %).
@@ -253,6 +256,7 @@ The terms a profile and a proof print, in one line each.
 | Term | Meaning |
 |---|---|
 | **operation** | one OpenDAL call (`read`, `write`, `stat`, `list`, …); it may send several requests |
+| **unit of work** | one call of `oprobe_trace::label` in an application (a scan, a request it serves): what somebody waits for; it holds several operations |
 | **request** | one HTTP request to the service; retries and range parts are requests of one operation |
 | **throughput** | operations (or MiB) per second, failed ones included |
 | **goodput** | *successful* operations per second: the work that got done; `prove`'s objective for most findings |

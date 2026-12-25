@@ -753,6 +753,10 @@ pub struct Snapshot {
     /// Prefixes, hot keys, size buckets, cold vs warm reads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dimensions: Option<crate::dims::DimensionStats>,
+    /// The units of the application's work by label ([`crate::label`]), the one with the most
+    /// time first. Empty when nothing is labelled.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub units: Vec<crate::unit::UnitStats>,
     /// Every operation's latency (censored open-loop arrivals included, as in
     /// `summary.latency`) as a fine log-scale histogram.
     #[serde(default, skip_serializing_if = "LatencyHistogram::is_empty")]

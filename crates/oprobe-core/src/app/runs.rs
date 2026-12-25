@@ -1060,13 +1060,7 @@ fn same_workload(base: &crate::config::Profile, run: &crate::config::Profile) ->
     {
         a.warmup = crate::util::HumanDuration(need);
     }
-    match (
-        serde_json::to_value(&a),
-        serde_json::to_value(&run.workload),
-    ) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    }
+    a.compared() == run.workload.compared()
 }
 
 /// A run against the proof of its operator ([`judge_against`]).
@@ -1577,6 +1571,24 @@ mod tests {
         let mut other = run.clone();
         other.workload.concurrency += 1;
         assert!(!same_workload(&base, &other));
+    }
+
+    /// 15.0: the run a proof starts from replays on a URL, undeclared; the run that verifies it
+    /// replays on the operator saved. Both replay the same workload.
+    #[test]
+    fn whether_the_operator_was_declared_does_not_make_another_workload() {
+        let mut url = crate::config::Profile::from_url("lab://demo");
+        url.workload.replay = Some(
+            serde_json::from_value(serde_json::json!({
+                "file": "/p.oprobe", "fingerprint": "crc32c:1", "window": "5s", "undeclared": true,
+            }))
+            .unwrap(),
+        );
+        let mut saved = url.clone();
+        saved.workload.replay.as_mut().unwrap().undeclared = false;
+        assert!(same_workload(&url, &saved));
+        saved.workload.replay.as_mut().unwrap().fingerprint = "crc32c:2".into();
+        assert!(!same_workload(&url, &saved));
     }
 
     /// 11.1 U12: no runs yet points at the demo alone (`memory://` has no wire, connection or

@@ -761,6 +761,54 @@ impl OperatorSpec {
         Ok(())
     }
 
+    /// Start from what the application of a trace runs: what its `Config::declare` says (every
+    /// layer it does not name is off) and how the layer's own client was set. Returns what of
+    /// the declaration cannot be used; `None` when there is none to use.
+    pub(crate) fn apply_declared(
+        &mut self,
+        service: &crate::trace::ServiceRecord,
+    ) -> Option<Vec<String>> {
+        if let Some(v) = service.http_version {
+            self.http.version = v;
+        }
+        if let Some(on) = service.keep_alive {
+            self.http.keep_alive = on;
+        }
+        let names = |layer: &str| {
+            let path = format!("layers.{layer}");
+            let of = |p: &str| p == path || p.starts_with(&format!("{path}."));
+            service.declared.iter().any(|(p, _)| of(p))
+        };
+        let mut edits: Vec<(String, String)> = Vec::new();
+        if let Some(n) = service.max_inflight_count
+            && !names("concurrent_limit")
+        {
+            edits.push(("layers.concurrent_limit.http".into(), n.to_string()));
+        }
+        if service.declared.is_empty() {
+            let _ = self.apply_edits(&edits);
+            return None;
+        }
+        for layer in ["retry", "timeout"] {
+            if !names(layer) {
+                edits.push((format!("layers.{layer}"), "off".into()));
+            }
+        }
+        let (good, bad): (Vec<_>, Vec<_>) = service.declared.iter().cloned().partition(|(p, v)| {
+            let ours = ["layers.", "read.", "write."]
+                .iter()
+                .any(|t| p.starts_with(t));
+            ours && Self::check_edit(p, v).is_ok()
+        });
+        let mut unused: Vec<String> = bad.into_iter().map(|(p, _)| p).collect();
+        let paths: Vec<String> = good.iter().map(|(p, _)| p.clone()).collect();
+        edits.extend(good);
+        if self.apply_edits(&edits).is_err() {
+            unused.extend(paths);
+        }
+        Some(unused)
+    }
+
     /// Check one edit on its own (its path, its value's type and range), before it is applied
     /// with others: a layer switched on is not required to be complete yet, since the field it
     /// needs (`layers.concurrent_limit` needs `http`) may come in the same set.

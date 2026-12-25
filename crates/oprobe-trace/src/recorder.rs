@@ -661,6 +661,8 @@ struct Agg {
     censored: u64,
     /// Prefixes, hot keys, size buckets, cold vs warm (design v5 §3, M12).
     dims: crate::dims::DimAgg,
+    /// The units of the application's work.
+    units: crate::unit::UnitAgg,
 }
 
 impl Agg {
@@ -697,6 +699,7 @@ impl Agg {
             schedule: hist(),
             censored: 0,
             dims: crate::dims::DimAgg::default(),
+            units: crate::unit::UnitAgg::default(),
         }
     }
 
@@ -976,6 +979,8 @@ const WINDOW_OPEN: u64 = u64::MAX;
 
 /// Central sink shared by the transport, OpenDAL layers and workload workers.
 pub struct Recorder {
+    /// Itself, for the units its operations belong to ([`crate::unit::Unit`]).
+    itself: std::sync::Weak<Recorder>,
     phase: AtomicU8,
     /// [`Recorder::set_retries_linked`]: 0 unknown, 1 unlinked, 2 linked.
     retry_linking: AtomicU8,
@@ -1032,7 +1037,8 @@ pub struct Recorder {
 
 impl Recorder {
     pub fn new() -> Arc<Self> {
-        Arc::new(Self {
+        Arc::new_cyclic(|itself| Self {
+            itself: itself.clone(),
             phase: AtomicU8::new(0),
             retry_linking: AtomicU8::new(0),
             measuring: AtomicBool::new(false),
@@ -1201,6 +1207,7 @@ impl Recorder {
             + errors
             + slow
             + dims
+            + a.units.stats_json_len()
     }
 
     /// About how many bytes the kept trace rows take as JSON (a few rows of each shard are
@@ -1211,10 +1218,18 @@ impl Recorder {
             .map(|t| t.lock().unwrap_or_else(|e| e.into_inner()).estimated_json_len())
             .sum::<u64>()
             + self.workload().map_or(0, |w| w.json_len())
+            + self.agg().units.json_len()
     }
 
     /// Take the trace rows recorded in the measurement window.
     pub fn take_trace(&self) -> TraceRows {
+        let mut rows = self.take_op_rows();
+        rows.units = self.agg().units.rows();
+        rows
+    }
+
+    /// The rows of the operations and their requests alone (it takes no aggregate lock).
+    fn take_op_rows(&self) -> TraceRows {
         let parts: Vec<TraceRows> = self
             .trace
             .iter()
@@ -1816,6 +1831,33 @@ impl Recorder {
         }
     }
 
+    /// A unit of the application's work ended, having done `did` through this recorder.
+    pub(crate) fn complete_unit(
+        &self,
+        unit: &crate::unit::Unit,
+        did: crate::unit::Did,
+        ended: Instant,
+        cancelled: bool,
+    ) {
+        if !self.is_measuring() {
+            return;
+        }
+        let latency_us = ended.saturating_duration_since(unit.started).as_micros() as u64;
+        let (mut a, window_start) = self.agg_at();
+        let at = |t: Instant| t.saturating_duration_since(window_start).as_micros() as u64;
+        a.units
+            .add(&unit.label, did, at(ended), latency_us, cancelled);
+        // One that started before the window (a reset while it ran) is not the window's to
+        // replay: its operations stand on their own.
+        if !cancelled
+            && unit.is_outermost()
+            && unit.started >= window_start
+            && let Some(mut w) = self.workload()
+        {
+            w.push_unit(unit.id, &unit.label, at(unit.started), latency_us);
+        }
+    }
+
     fn complete_op_inner(&self, measured: bool, c: OpCompletion) {
         self.inflight_ops.fetch_sub(1, Ordering::Relaxed);
         if let Some(e) = self.exporter.get() {
@@ -1827,6 +1869,21 @@ impl Recorder {
                 e.on_cache(c.data.cache_lookups, c.data.cache_hits);
             }
             e.on_op(c.verb, c.latency_us, c.error.is_some());
+        }
+        if let Some(u) = &c.data.unit {
+            // Whole units: also the operations no window measures.
+            u.note(
+                &self.itself,
+                &crate::unit::UnitOp {
+                    verb: c.verb,
+                    key: &c.key,
+                    started: c.started,
+                    ran_us: c.latency_us.saturating_sub(c.schedule_us.unwrap_or(0)),
+                    bytes: c.logical_read + c.logical_write,
+                    requests: c.data.requests.len() as u64 + c.data.dropped_requests,
+                    failed: c.error.is_some(),
+                },
+            );
         }
         if let Some(g) = self.guard.get() {
             let bytes: u64 = c
@@ -1910,8 +1967,10 @@ impl Recorder {
                     error: c.error.clone(),
                     ranges: c.data.ranges.clone(),
                     truncated: c.data.ranges_truncated,
+                    unit: None,
                 },
                 &c.key,
+                c.data.unit.as_ref().map(|u| u.outermost().id),
             );
         }
         a.dims.record(&crate::dims::DimOp {
@@ -1922,7 +1981,7 @@ impl Recorder {
             requests: req_count,
             throttled_requests,
             failed: !ok,
-            label: c.data.label.as_ref(),
+            label: c.data.unit.as_ref().map(|u| &u.label),
         });
         a.logical_read += c.logical_read;
         a.logical_write += c.logical_write;
@@ -2126,7 +2185,7 @@ impl Recorder {
         // streams rows as operations complete (`RowSink`), so a stack patched in afterwards
         // from the slow-op samples never reached the file.
         row.await_tree = tree;
-        row.label = c.data.label.map(|l| l.to_string());
+        row.label = c.data.unit.as_ref().map(|u| u.label.to_string());
         let reqs: Vec<_> = c
             .data
             .requests
@@ -2599,6 +2658,7 @@ impl Recorder {
             slow_ops: a.slow.clone(),
             self_obs: None,
             dimensions: Some(a.dims.stats()).filter(|d| !d.prefixes.is_empty()),
+            units: a.units.stats(elapsed),
             latency_histogram: LatencyHistogram::from_counts(
                 a.all_latency
                     .iter_recorded()
@@ -2608,7 +2668,8 @@ impl Recorder {
         if let Some(rows) = rows {
             // Under the aggregate lock: a completion counted above holds its trace shard until
             // its row is in (see `complete_op_inner`), so taking every shard waits for it.
-            *rows = self.take_trace();
+            *rows = self.take_op_rows();
+            rows.units = a.units.rows();
             if self.records_workload() {
                 let start = self.window_start();
                 let unfinished: Vec<u64> = {

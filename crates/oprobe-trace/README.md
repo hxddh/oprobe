@@ -29,8 +29,12 @@ handle.save("prod.oprobe")?; // then: oprobe show prod.oprobe
   body sizes, `http.client.active_requests`, the retries with their
   backoff, and the times the client itself stood still. Operation
   metrics are OpenDAL's own metrics layers'.
-- **Labels:** `oprobe_trace::label("compaction", future).await` names what the application was
-  doing; `oprobe show FILE --by label` splits the storage time by it.
+- **Units of work:** each `oprobe_trace::label("scan", future).await` is one unit of what the
+  application does: the profile says how long units take, what they wait for, and which reads
+  waited for one another. `same_label(future)` keeps the label on a task you spawn.
+- **Replay:** `Config::record_workload` records what the application asked for, and
+  `Config::declare("layers.retry.max_times", 5)` how its operator is built, for
+  `oprobe run OPERATOR --replay FILE`.
 - **Faithful:** for HTTP services the layer installs an instrumented `HttpTransport` built like
   OpenDAL's default reqwest client (rustls with aws-lc-rs, the same pool defaults); the HTTP
   version, keep-alive, extra CA, proxy and in-flight cap are `Config` settings.

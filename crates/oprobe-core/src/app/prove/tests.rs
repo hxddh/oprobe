@@ -218,6 +218,8 @@ fn trial(v: f64, p99: f64, feasible: bool) -> ProveTrial {
         p99_spread_ratio: 0.0,
         backend_bytes: 0,
         stages: Vec::new(),
+        units_count: None,
+        unit_p50_ms: None,
         logical_bytes: 0,
     }
 }
@@ -987,6 +989,8 @@ fn pair_trial(kind: TrialKind, pair: u64, goodput: f64, p99: f64, censored: bool
         p99_spread_ratio: 0.0,
         backend_bytes: 0,
         stages: Vec::new(),
+        units_count: None,
+        unit_p50_ms: None,
         logical_bytes: 0,
     }
 }

@@ -84,6 +84,11 @@ pub struct ServiceRecord {
     /// reproduced against AWS, F3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<String>,
+    /// How the application says its operator is built ([`crate::Config::declare`]):
+    /// `(path, value)`, the value empty for a path that is not recorded. Empty when it did not
+    /// say.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub declared: Vec<(String, String)>,
 }
 
 impl ServiceRecord {
@@ -114,6 +119,8 @@ struct RowsRef<'a> {
     reqs: &'a [ReqRow],
     info: &'a TraceInfo,
     sampling: &'a SamplingStats,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    units: &'a [crate::unit::UnitRow],
 }
 
 /// The serialized size of `value`, without keeping it.
@@ -226,6 +233,7 @@ impl Pending {
                 reqs: &r.reqs,
                 info: &r.info,
                 sampling: &r.sampling,
+                units: &r.units,
             }),
             workload: rows.and_then(|r| r.workload.as_ref()),
         };
@@ -306,6 +314,8 @@ struct OwnedRows {
     reqs: Vec<ReqRow>,
     info: TraceInfo,
     sampling: SamplingStats,
+    #[serde(default)]
+    units: Vec<crate::unit::UnitRow>,
 }
 
 #[cfg_attr(not(feature = "__internal"), allow(dead_code))]
@@ -372,6 +382,7 @@ impl TraceFile {
                 info: r.info.clone(),
                 sampling: r.sampling,
                 workload: None,
+                units: r.units.clone(),
             },
             None => TraceRows::default(),
         }
@@ -386,6 +397,7 @@ impl TraceFile {
                 info: r.info,
                 sampling: r.sampling,
                 workload: None,
+                units: r.units,
             },
             None => TraceRows::default(),
         }

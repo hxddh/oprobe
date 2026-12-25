@@ -358,7 +358,12 @@ async fn the_loop_ends_with_whether_production_got_better() {
         "oprobe show {} AFTER.oprobe",
         oprobe_core::model::spec::shell_quote(f)
     );
-    assert_eq!(v["next"][0]["cli"], deploy, "{:#}", v["next"]);
+    let run = &v["runs"][0];
+    assert_eq!(
+        v["next"][0]["cli"], deploy,
+        "{:#}{:#}{:#}",
+        run["verified"], run["replay"], v["next"]
+    );
     let shown = case(&id);
     assert_eq!(shown["case"]["state"], "verified", "{:#}", shown["case"]);
     assert_eq!(shown["next"][0]["cli"], deploy, "{:#}", shown["next"]);
@@ -632,4 +637,187 @@ async fn a_replay_needs_a_recording_and_keeps_to_it() {
         &["run", "memory://", "--replay", f, "--read-only"],
     );
     assert_eq!(o.status.code(), Some(5), "{}", stderr(&o));
+}
+
+/// An application whose unit of work, a scan, stats an object and reads it in three ranges:
+/// one after another, or (`at_once`) together. It says how its operator is built.
+async fn scans(dir: &Path, lab: &LabHandle, name: &str, at_once: bool) -> PathBuf {
+    let opts = [
+        ("bucket", "app-bucket"),
+        ("root", "/prod"),
+        ("region", "us-east-1"),
+        ("endpoint", lab.endpoint_url.as_str()),
+        ("access_key_id", "oprobe-lab"),
+        ("secret_access_key", "oprobe-lab-secret"),
+        ("disable_config_load", "true"),
+    ];
+    let cfg = oprobe::trace::Config::default()
+        .proxy(None)
+        .record_workload(100_000)
+        .declare("layers.retry.max_times", 7)
+        .declare("layers.no_such_layer", 1);
+    let (layer, handle) = oprobe::trace::layer(cfg);
+    opendal::install_default();
+    let op = opendal::Operator::via_iter("s3", opts.map(|(k, v)| (k.to_owned(), v.to_owned())))
+        .unwrap()
+        .layer(layer);
+    for i in 0..8 {
+        op.write(&format!("k{i}"), vec![7u8; 60_000]).await.unwrap();
+    }
+    handle.save_and_reset(dir.join("setup.oprobe")).unwrap();
+    let end = Instant::now() + Duration::from_secs(4);
+    let tasks = (0..32usize).map(|w| {
+        let op = op.clone();
+        tokio::spawn(async move {
+            let mut n = w;
+            while Instant::now() < end {
+                n += 7;
+                let key = format!("k{}", n % 8);
+                oprobe::trace::label("scan", async {
+                    op.stat(&key).await.unwrap();
+                    let read = |i: u64| {
+                        let (op, key) = (&op, &key);
+                        async move {
+                            let at = i * 20_000;
+                            op.read_with(key).range(at..at + 5_000).await.unwrap()
+                        }
+                    };
+                    if at_once {
+                        tokio::join!(read(0), read(1), read(2));
+                    } else {
+                        for i in 0..3 {
+                            read(i).await;
+                        }
+                    }
+                })
+                .await;
+            }
+        })
+    });
+    for t in tasks.collect::<Vec<_>>() {
+        t.await.unwrap();
+    }
+    let file = dir.join(name);
+    handle.save(&file).unwrap();
+    file
+}
+
+/// 15.0: what somebody waits for is a unit of work, not an operation. Its waits are pointed
+/// out, two traces are compared by it, and a replay keeps its order and is proved on by it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_unit_of_work_is_explained_compared_and_replayed() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = LabConfig {
+        base_ttfb_delay: Duration::from_millis(100),
+        ..Default::default()
+    };
+    let lab = LabServer::spawn("127.0.0.1:0", cfg).await.unwrap();
+    let serial = scans(dir.path(), &lab, "serial.oprobe", false).await;
+    let at_once = scans(dir.path(), &lab, "at-once.oprobe", true).await;
+    let (f, g) = (serial.to_str().unwrap(), at_once.to_str().unwrap());
+
+    // What the trace says of itself: three reads, two of them sent only after another.
+    let finding = |r: &Value, code: &str| {
+        let all = r["findings"].as_array().unwrap();
+        all.iter().find(|x| x["code"] == code).cloned()
+    };
+    let v = json(&oprobe(dir.path(), &["show", f, "-o", "json"]));
+    let r = if v["report"].is_object() {
+        &v["report"]
+    } else {
+        &v
+    };
+    let u = &r["units"][0];
+    assert_eq!(u["label"], "scan", "{v}");
+    assert_eq!(
+        (&u["ops_per_unit_mean"], &u["waiting_reads_per_unit_mean"]),
+        (&4.0.into(), &2.0.into())
+    );
+    let waits = finding(r, "serial_reads").expect("the serial reads");
+    let said = waits["evidence"]["text"].as_str().unwrap();
+    assert!(said.starts_with("2 of the reads of a `scan`"), "{said}");
+    assert!(
+        said.contains("not whether a read needed the one before it"),
+        "{said}"
+    );
+    assert!(
+        waits["remedy"]["path"].is_null(),
+        "no layer does it: {waits}"
+    );
+    assert!(finding(r, "repeated_reads").is_some(), "{r}");
+    let warned = r["warnings"].to_string();
+    assert!(warned.contains("layers.no_such_layer"), "{warned}");
+    let text = oprobe(dir.path(), &["show", f, "--detail"]);
+    let text = String::from_utf8_lossy(&text.stdout).into_owned();
+    assert!(
+        text.contains("UNITS OF WORK") && text.contains("THE ORDER IN ONE `scan`"),
+        "{text}"
+    );
+    let v = json(&oprobe(dir.path(), &["show", g, "-o", "json"]));
+    let r = if v["report"].is_object() {
+        &v["report"]
+    } else {
+        &v
+    };
+    assert!(finding(r, "serial_reads").is_none(), "{r}");
+
+    // The code changed: the scan is faster by about half, whatever became of its operations.
+    let o = oprobe(dir.path(), &["show", f, g]);
+    let text = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(
+        text.contains("production, by unit of work: improved (p50 -"),
+        "{text}"
+    );
+
+    // Replayed on what the application declared, step after step.
+    let set = against(&lab);
+    let mut v = Value::Null;
+    for _ in 0..4 {
+        let o = oprobe(dir.path(), &run_args(f, &set, &["--detail", "-o", "json"]));
+        assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+        v = json(&o);
+        if v["runs"][0]["report"]["replay"]["matched"] == true {
+            break;
+        }
+    }
+    let r = &v["runs"][0]["report"];
+    let c = &r["replay"];
+    assert_eq!(c["matched"], true, "{c}");
+    let (was, is) = (&c["units"]["recorded"], &c["units"]["replayed"]);
+    assert_eq!(was["units_count"], is["units_count"], "{c}");
+    let ratio = is["p50_ms"].as_f64().unwrap() / was["p50_ms"].as_f64().unwrap();
+    assert!((0.9..1.1).contains(&ratio), "{c}");
+    let layers = &r["spec"]["profile"]["operator"]["layers"];
+    assert_eq!(layers["retry"]["max_times"], 7, "{layers}");
+    assert!(
+        finding(r, "repeated_reads").is_some(),
+        "lost by the replay: {}",
+        r["findings"]
+    );
+
+    // A proof is judged on the units: the trial holds enough of them.
+    let id = v["runs"][0]["run_id"].as_str().unwrap();
+    let args = [
+        "prove",
+        id,
+        "--with",
+        "layers.cache=true",
+        "--pairs",
+        "3",
+        "-o",
+        "json",
+    ];
+    let o = oprobe(dir.path(), &args);
+    let p = json(&o);
+    let trials = p["trials"].as_array().unwrap();
+    assert!(!trials.is_empty(), "{}{p}", stderr(&o));
+    for t in trials {
+        assert!(t["units_count"].as_u64().unwrap() >= 90, "{t}");
+        assert!(t["p99_ms"].as_f64() >= t["unit_p50_ms"].as_f64(), "{t}");
+    }
+    assert!(
+        p["notes"].to_string().contains("a unit's p50"),
+        "{}",
+        p["notes"]
+    );
 }

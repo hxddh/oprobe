@@ -347,7 +347,9 @@ fn a_lab_run_streams_into_the_sidebar_and_opens_in_profile() {
 #[test]
 fn operator_toggles_a_layer_and_proves_it_against_the_lab() {
     let cx = Ctx::new();
-    let id = cx.seed("lab://stragglers");
+    // A request cut is sent again after the default retry's wait, about a second: trials no
+    // longer than that, of two workers, could finish no operation at all, which judges no pair.
+    let id = seed_at(&cx, "lab://stragglers", 16);
     cx.launch(Some(id.clone()));
     let mut app = cx.start();
     choose(&mut app, "English");
@@ -1834,6 +1836,46 @@ fn a_trace_reproduces_its_workload_from_operator() {
     app.choose_menu_item("Compare With Selected").unwrap();
     wait_long(&mut app, "id:compare-table");
     wait_long(&mut app, "text:2 runs compared");
+}
+
+/// 15.0: a trace of an application that labels its work shows how long a unit takes and the
+/// order inside one, in both languages.
+#[test]
+fn a_labelled_trace_shows_its_units_of_work() {
+    let cx = Ctx::new();
+    let file = cx.dir.path().join("prod.oprobe");
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let (layer, handle) = oprobe::trace::layer(oprobe::trace::Config::default());
+        let op = opendal::Operator::new(opendal::services::Memory::default())
+            .unwrap()
+            .layer(layer);
+        op.write("a", vec![7u8; 4096]).await.unwrap();
+        for _ in 0..30 {
+            oprobe::trace::label("scan", async {
+                for i in 0..3u64 {
+                    op.read_with("a")
+                        .range(i * 100..i * 100 + 50)
+                        .await
+                        .unwrap();
+                }
+            })
+            .await;
+        }
+        handle.save(&file).unwrap();
+    });
+    cx.launch(Some(file.to_string_lossy().into_owned()));
+    let mut app = cx.start();
+    choose(&mut app, "English");
+    wait_long(&mut app, "id:units");
+    wait_long(&mut app, "text:/^30 units · p50 /");
+    wait_long(
+        &mut app,
+        "text:/^Each: 3.0 operations, 3.0 requests, 3.0 one after another, 2.0 reads/",
+    );
+    wait_long(&mut app, "id:unit-order");
+    wait_long(&mut app, "text:/^The order in one scan /");
+    wait_long(&mut app, "text:read sent after another read ended");
 }
 
 /// 11.0 speed budget: a store that changed on disk is re-read off the UI thread, and a list

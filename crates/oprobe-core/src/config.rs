@@ -576,6 +576,20 @@ impl Default for WorkloadSpec {
 }
 
 impl WorkloadSpec {
+    /// What two runs' workloads are compared by. Whether the application declared its operator
+    /// says nothing of the workload: a URL's run and that of the operator saved from its proof
+    /// replay the same.
+    pub(crate) fn compared(&self) -> serde_json::Map<String, serde_json::Value> {
+        let mut w = self.clone();
+        if let Some(r) = &mut w.replay {
+            r.undeclared = false;
+        }
+        match serde_json::to_value(&w) {
+            Ok(serde_json::Value::Object(m)) => m,
+            _ => serde_json::Map::new(),
+        }
+    }
+
     /// Expected open-loop arrivals over `window` (`None`: closed loop). The plan's estimate.
     pub(crate) fn expected_arrivals(&self, window: std::time::Duration) -> Option<f64> {
         match &self.shape {

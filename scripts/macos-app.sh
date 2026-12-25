@@ -1,8 +1,8 @@
 #!/bin/sh
-# Build oprobe.app around a (universal or single-arch) binary, sign it ad hoc and check that it
+# Build oprobe.app around a binary, sign it ad hoc and check that it
 # really opens as a user would open it: through LaunchServices (`open`), with no arguments.
 #   scripts/macos-app.sh <binary> <version> <out-dir>     -> <out-dir>/oprobe.app
-# Used by ci.yml (gui job) and release.yml (macos-universal job).
+# Used by ci.yml (gui job) and release.yml (macos-packages job).
 set -eu
 bin="$1"; version="$2"; out="$3"
 here=$(cd "$(dirname "$0")/.." && pwd)

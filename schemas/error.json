@@ -74,7 +74,7 @@
       "type": "string"
     }
   },
-  "$id": "https://raw.githubusercontent.com/hxddh/oprobe/v14.0.0/schemas/error.json",
+  "$id": "https://raw.githubusercontent.com/hxddh/oprobe/v15.0.0/schemas/error.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "The error document printed under `-o json`",
   "properties": {

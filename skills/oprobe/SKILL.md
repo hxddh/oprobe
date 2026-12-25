@@ -80,6 +80,8 @@ race on the same workload. Workload: `--preset small-files|large-objects|range-r
   `hung_requests` → `layers.timeout.io` (with a short `layers.retry.min_delay`), `small_ranges` → `read.gap` / `read.concurrent`,
   `slow_multipart` → `write.chunk` / `write.concurrent`, `repeated_reads` → `layers.cache`,
   `metadata_cost` → `list.limit` (a stat before each read: the application's, not a layer),
+  `serial_reads` → the application's code (reads of a labelled unit of work that waited for one
+  another; they *may* be able to run at once: check in the code whether a read needs the one before it),
   `cold_connections` → `http.keep_alive` / `http.version`, `client_bound` → none (the client is
   the bottleneck); also `errors` (→ `layers.retry.min_delay` + `layers.retry.jitter` when retries
   recovered the failures, raise `layers.throttle.burst` when ThrottleLayer refused writes larger
@@ -115,7 +117,10 @@ oprobe prove last --with layers.retry.max_times=5 --max-duration 5m -o json > pr
 To profile a service's real traffic, add the `oprobe-trace` layer to its operator
 (`let (layer, handle) = oprobe_trace::layer(oprobe_trace::Config::default());`), save with
 `handle.save("prod.oprobe")`, then `oprobe show prod.oprobe -o json`.
-`Config::record_workload(MAX_OPS)` also records what the application asked for: `oprobe run
+Wrap each unit of work somebody waits for in `oprobe_trace::label("scan", future)`: `units[]` then has its
+duration, round trips and share of time with the storage, and comparisons and proofs go by it.
+`Config::declare("layers.retry.max_times", 5)`, one call per setting, says how the operator is built, so a replay
+starts from it. `Config::record_workload(MAX_OPS)` also records what the application asked for: `oprobe run
 OPERATOR --replay prod.oprobe` issues it again on generated objects (give it a bucket for tests,
 not the production one), its `replay.matched` says whether it behaved as recorded, and
 `oprobe prove last` proves a remedy on it. Once the saved change is verified and deployed, save a

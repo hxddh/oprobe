@@ -157,7 +157,7 @@ macro_rules! internal_use {
 
 internal_mods!(
     dims, file, layer, log, net, observe, quantile, record, recorder, rows, sample, scope,
-    snapshot, stall, util, workload
+    snapshot, stall, unit, util, workload
 );
 
 #[cfg(feature = "otel")]
@@ -172,8 +172,8 @@ pub use observe::RetryNotify;
 pub use record::{Api, Protocol, RequestRecord, RequestTiming, ServiceLabels};
 pub use recorder::Exporter;
 pub use rows::{FailureCode, ReqDetail, TcpRow, TlsRow};
-pub use scope::label;
 pub use snapshot::Snapshot;
+pub use unit::{label, same_label};
 
 internal_use!(dims::{DimensionStats, HotKeyStats, SliceStats});
 internal_use!(snapshot::{ApiStats, ByteStats, CacheStats, ClientStats, ColdStartStats, ConnStats,
@@ -189,7 +189,8 @@ internal_use!(record::classify_http);
 internal_use!(recorder::{Budget, DialRecord, InflightGuard, OpCompletion, Recorder, RowSink});
 internal_use!(rows::{OpBreakdownUs, OpRow, ReqRow, TraceInfo, WireProtocol});
 internal_use!(sample::{OpSampler, SampleConfig, SamplingStats});
-internal_use!(workload::{RangeAsked, WorkloadLog, WorkloadOp});
+internal_use!(unit::{Unit, UnitExample, UnitRow, UnitStats, UnitStep});
+internal_use!(workload::{RangeAsked, WorkloadLog, WorkloadOp, WorkloadUnit});
 internal_use!(scope::{OpScope, ScopePropagatingExecutor});
 
 /// How [`layer`] instruments an operator. Start from [`Config::default`] and change what you
@@ -206,6 +207,7 @@ internal_use!(scope::{OpScope, ScopePropagatingExecutor});
 pub struct Config {
     max_rows: usize,
     workload_ops: usize,
+    declared: Vec<(String, String)>,
     transport: net::TransportConfig,
     https: bool,
     keep_http_transport: bool,
@@ -217,6 +219,7 @@ impl Default for Config {
         Self {
             max_rows: 10_000,
             workload_ops: 0,
+            declared: Vec::new(),
             transport: net::TransportConfig::default(),
             https: true,
             keep_http_transport: false,
@@ -230,6 +233,7 @@ impl std::fmt::Debug for Config {
         f.debug_struct("Config")
             .field("max_rows", &self.max_rows)
             .field("record_workload", &self.workload_ops)
+            .field("declared", &self.declared)
             .field("http_version", &self.transport.http)
             .field("keep_alive", &self.transport.keep_alive)
             .field("https", &self.https)
@@ -257,6 +261,36 @@ impl Config {
     /// named or hashed. It takes about 150 bytes of memory per operation.
     pub fn record_workload(mut self, max_ops: usize) -> Self {
         self.workload_ops = max_ops;
+        self
+    }
+
+    /// Say how the operator is built, one setting at a time, in `op.toml`'s words: OpenDAL does
+    /// not tell a layer what the others are, so without this oprobe starts from OpenDAL's
+    /// defaults when it replays the file, not from what production runs.
+    ///
+    /// ```
+    /// // op.layer(trace).layer(RetryLayer::new().with_max_times(5)), reads with .concurrent(4)
+    /// let cfg = oprobe_trace::Config::default()
+    ///     .declare("layers.retry.max_times", 5)
+    ///     .declare("read.concurrent", 4);
+    /// # let _ = cfg;
+    /// ```
+    ///
+    /// Name every layer the operator has: one that is not named is off (an operator without any
+    /// declares `("layers.retry", "off")`). The paths are `layers.*`, `read.*` and `write.*`
+    /// (`docs/operator.md`); the value of any other path is not written to the file, which never
+    /// holds a credential.
+    pub fn declare(mut self, path: impl Into<String>, value: impl ToString) -> Self {
+        let path = path.into();
+        let kept = ["layers.", "read.", "write."]
+            .iter()
+            .any(|p| path.starts_with(p));
+        let value = if kept {
+            value.to_string()
+        } else {
+            String::new()
+        };
+        self.declared.push((path, value));
         self
     }
 
@@ -384,6 +418,7 @@ pub struct TraceLayer {
     http_version: HttpVersion,
     keep_alive: bool,
     max_inflight_count: Option<usize>,
+    declared: Arc<[(String, String)]>,
 }
 
 impl std::fmt::Debug for TraceLayer {
@@ -421,6 +456,7 @@ impl opendal_core::raw::Layer for TraceLayer {
                 max_inflight_count: self.max_inflight_count,
                 http_transport: installed.then(|| file::HTTP_TRANSPORT_INSTALLED.to_owned()),
                 endpoint: None,
+                declared: self.declared.to_vec(),
             };
             if let Some(e) = self.recorder.exporter() {
                 e.on_service(&s.scheme, &s.name, &s.root);
@@ -655,6 +691,7 @@ pub fn layer(cfg: Config) -> (TraceLayer, Handle) {
             http_version,
             keep_alive,
             max_inflight_count,
+            declared: cfg.declared.into(),
         },
         Handle {
             recorder,

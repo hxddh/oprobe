@@ -15,7 +15,6 @@ use crate::record::RequestRecord;
 tokio::task_local! {
     static CURRENT: Arc<OpScope>;
     static CACHE_PROBE: Arc<AtomicU64>;
-    static LABEL: Arc<str>;
 }
 
 /// Run `fut` with an isolated per-lookup backend request counter (`0` if answered from cache).
@@ -201,34 +200,6 @@ pub async fn in_fetch<F: Future>(scope: Arc<OpScope>, probe: Arc<AtomicU64>, fut
     CURRENT.scope(scope, CACHE_PROBE.scope(probe, fut)).await
 }
 
-/// The longest label kept, in characters.
-const MAX_LABEL_CHARS: usize = 64;
-
-/// Name what the application is doing in `fut`: every operation started in it carries the
-/// label, so `oprobe show FILE --by label` tells which part of the application the time, the
-/// requests and the throttling belong to.
-///
-/// ```
-/// # async fn demo(op: opendal_core::Operator) -> opendal_core::Result<()> {
-/// oprobe_trace::label("compaction", async {
-///     op.read("part-0001").await?;
-///     op.delete("part-0001").await
-/// })
-/// .await
-/// # }
-/// ```
-///
-/// The innermost label counts. A task spawned inside `fut` does not inherit it (Tokio's
-/// task-locals do not): label the spawned future itself. Use a handful of fixed names, not one
-/// per request: past 64 labels the others are reported together.
-pub fn label<F: Future>(name: impl Into<Arc<str>>, fut: F) -> impl Future<Output = F::Output> {
-    let mut name: Arc<str> = name.into();
-    if let Some((end, _)) = name.char_indices().nth(MAX_LABEL_CHARS) {
-        name = name[..end].into();
-    }
-    LABEL.scope(name, fut)
-}
-
 static NEXT_OP_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Maximum backend requests retained per logical operation (counts are always exact).
@@ -271,8 +242,8 @@ pub struct OpScopeData {
     pub ranges: Vec<crate::workload::RangeAsked>,
     /// It asked for more than [`crate::workload::MAX_RANGES_PER_OP`].
     pub ranges_truncated: bool,
-    /// What the application was doing ([`crate::label`]).
-    pub label: Option<Arc<str>>,
+    /// The unit of the application's work it belongs to ([`crate::label`]).
+    pub unit: Option<Arc<crate::unit::Unit>>,
 }
 
 /// The most paths one operation remembers to hide (a batch delete names many).
@@ -315,7 +286,7 @@ impl OpScope {
             started,
             measured,
             data: Mutex::new(OpScopeData {
-                label: LABEL.try_with(|l| l.clone()).ok(),
+                unit: crate::unit::Unit::current(),
                 ..Default::default()
             }),
             tree: Mutex::new(None),

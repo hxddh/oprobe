@@ -2365,11 +2365,7 @@ fn reproduced(t: &Report, r: &Report) -> Option<String> {
 /// they ran the same workload.
 fn workload_differences(a: &Report, b: &Report) -> Vec<String> {
     let (wa, wb) = (&a.spec.profile.workload, &b.spec.profile.workload);
-    let (Ok(serde_json::Value::Object(ja)), Ok(serde_json::Value::Object(jb))) =
-        (serde_json::to_value(wa), serde_json::to_value(wb))
-    else {
-        return Vec::new();
-    };
+    let (ja, jb) = (wa.compared(), wb.compared());
     // Nested values field by field (`dataset.objects 64 vs 128`), not as JSON (9.11 B3).
     fn flat(
         prefix: &str,

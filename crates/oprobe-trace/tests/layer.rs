@@ -1045,3 +1045,120 @@ fn a_runtime_without_timers_runs_the_layer() {
     assert!(!HIT.load(Ordering::SeqCst));
     assert_eq!(handle.snapshot().summary.ops, 1);
 }
+
+/// 15.0: OpenDAL reads concurrent ranges on tasks of its own, which carry no label, and lets go
+/// of the reader after the application has the bytes.
+#[tokio::test(flavor = "multi_thread")]
+async fn ranges_opendal_reads_on_its_own_tasks_count_in_the_unit() {
+    let cfg = oprobe_trace::Config::default().record_workload(1_000);
+    let (trace, handle) = oprobe_trace::layer(cfg);
+    let op = Operator::new(Memory::default()).unwrap().layer(trace);
+    op.write("a", vec![0u8; 1 << 20]).await.unwrap();
+    for _ in 0..50 {
+        let op = op.clone();
+        let fetched = oprobe_trace::label("scan", async move {
+            op.stat("a").await.unwrap();
+            let r = op.reader("a").await.unwrap();
+            // What `concurrent` does with the executor of an application's operator.
+            let reads: Vec<_> = (0..4u64)
+                .map(|i| (r.clone(), i * 200_000..i * 200_000 + 1_000))
+                .map(|(r, range)| tokio::spawn(async move { r.read(range).await.unwrap() }))
+                .collect();
+            for x in reads {
+                x.await.unwrap();
+            }
+        });
+        fetched.await;
+    }
+    let s = handle.snapshot();
+    let u = &s.units[0];
+    assert_eq!((u.units_count, u.ops_per_unit), (50, 5.0), "{u:?}");
+}
+
+/// 15.0: each call of `label` is a unit of work, measured whole: what it did, how much of it
+/// waited in line, and its operations in the recorded workload.
+#[tokio::test]
+async fn each_call_of_label_is_a_unit_of_work() {
+    use std::time::Duration;
+    let cfg = oprobe_trace::Config::default()
+        .record_workload(1_000)
+        .declare("layers.retry.max_times", 5)
+        .declare("options.secret_access_key", "do-not-write");
+    let (trace, handle) = oprobe_trace::layer(cfg);
+    let op = Operator::new(Memory::default()).unwrap().layer(trace);
+    op.write("a", vec![0u8; 64]).await.unwrap();
+    let scan = || {
+        let op = op.clone();
+        oprobe_trace::label("scan", async move {
+            op.stat("a").await.unwrap();
+            for _ in 0..3 {
+                op.read_with("a").range(0..8).await.unwrap();
+            }
+            let other = op.clone();
+            let task = async move { other.read("a").await.unwrap() };
+            tokio::spawn(oprobe_trace::same_label(task)).await.unwrap();
+            oprobe_trace::label("footer", async { op.stat("a").await.unwrap() }).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        })
+    };
+    for _ in 0..4 {
+        scan().await;
+    }
+    let cut = tokio::time::timeout(Duration::from_millis(5), scan()).await;
+    assert!(cut.is_err());
+    // No storage, no unit; and one that never ran is none either.
+    oprobe_trace::label("idle", async {}).await;
+    drop(scan());
+
+    let path = temp_file("units");
+    handle.save(&path).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let units = doc["snapshot"]["units"].as_array().unwrap();
+    assert_eq!(units.len(), 2, "{units:?}");
+    let (scan, footer) = (&units[0], &units[1]);
+    assert_eq!(scan["label"], "scan");
+    assert_eq!(
+        (&scan["units_count"], &scan["cancelled_count"]),
+        (&4.into(), &1.into())
+    );
+    assert_eq!(scan["ops_per_unit_mean"], 6.0, "the inner label's too");
+    assert_eq!(scan["round_trips_per_unit_mean"], 6.0);
+    assert_eq!(scan["waiting_reads_per_unit_mean"], 3.0);
+    assert!(scan["p50_ms"].as_f64().unwrap() >= 20.0);
+    assert!(
+        scan["storage_ratio"].as_f64().unwrap() < 0.5,
+        "it slept: {scan}"
+    );
+    let steps = scan["example"]["steps"].as_array().unwrap();
+    assert_eq!((steps.len(), &steps[0]["verb"]), (6, &"stat".into()));
+    assert_eq!(
+        (&footer["label"], &footer["ops_per_unit_mean"]),
+        (&"footer".into(), &1.0.into())
+    );
+    assert_eq!(footer["units_count"], 5, "it ended before the scan was cut");
+    assert_eq!(doc["rows"]["units"].as_array().unwrap().len(), 9);
+
+    let log = &doc["workload"];
+    assert_eq!(
+        log["units"].as_array().unwrap().len(),
+        4,
+        "whole, outermost ones"
+    );
+    let of = |u: u64| {
+        let ops = log["ops"].as_array().unwrap();
+        ops.iter().filter(|o| o["unit"] == u).count()
+    };
+    assert_eq!([of(0), of(1), of(2), of(3)], [6; 4]);
+    assert!(!text.contains("do-not-write"));
+    let declared = &doc["service"]["declared"];
+    assert_eq!(
+        declared[0],
+        serde_json::json!(["layers.retry.max_times", "5"])
+    );
+    assert_eq!(
+        declared[1],
+        serde_json::json!(["options.secret_access_key", ""])
+    );
+    let _ = std::fs::remove_file(&path);
+}

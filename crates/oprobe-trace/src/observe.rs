@@ -32,6 +32,7 @@ use opendal_core::raw::*;
 use opendal_core::*;
 
 use crate::{Api, OpCompletion, OpScope, Recorder};
+use crate::unit::Unit;
 
 /// Parked operations at most (calls that failed and may be retried); beyond it the oldest
 /// complete as failed.
@@ -238,6 +239,12 @@ impl Drop for ActiveRead<'_> {
 struct ReadSlot {
     group: Mutex<Option<ReadGroup>>,
     obs: Observer,
+}
+
+impl crate::unit::EndsWithUnit for ReadSlot {
+    fn unit_ended(&self) {
+        self.flush_idle(true);
+    }
 }
 
 impl ReadSlot {
@@ -927,6 +934,7 @@ impl Service for OpService {
             obs: self.obs.clone(),
             path: path.to_owned(),
             slot: std::sync::OnceLock::new(),
+            unit: Unit::current(),
         })
     }
 
@@ -1080,6 +1088,9 @@ pub struct OpReader {
     obs: Observer,
     path: String,
     slot: std::sync::OnceLock<Arc<ReadSlot>>,
+    /// The unit of work that made the reader: OpenDAL reads concurrent ranges on tasks of its
+    /// own, which know no unit.
+    unit: Option<Arc<Unit>>,
 }
 
 fn read_verb(range: &BytesRange) -> &'static str {
@@ -1127,7 +1138,9 @@ impl oio::Read for OpReader {
         if OpScope::current().is_some() {
             return self.inner.open(range).await;
         }
-        let mut g = OpGuard::new(&self.obs, read_verb(&range), &self.path);
+        let mut g = Unit::or(self.unit.as_ref(), || {
+            OpGuard::new(&self.obs, read_verb(&range), &self.path)
+        });
         if let Some(st) = &g.st {
             note_range(&self.obs, &st.scope, &range);
         }
@@ -1203,7 +1216,14 @@ impl oio::Read for OpReader {
                     }
                 }
                 (flushed, Some(x.st.scope.clone()), retry)
-            } else if let Some(st) = self.obs.start(verb, &self.path) {
+            } else if let Some(st) =
+                Unit::or(self.unit.as_ref(), || self.obs.start(verb, &self.path))
+            {
+                // Its unit ends when the application has the bytes, which is before a task of
+                // OpenDAL's lets go of the reader: the read counts in the unit all the same.
+                if let Some(u) = st.scope.with(|d| d.unit.clone()) {
+                    u.flush_at_end(Arc::<ReadSlot>::downgrade(slot));
+                }
                 let sc = st.scope.clone();
                 *g = Some(ReadGroup {
                     st,
@@ -1662,6 +1682,7 @@ mod tests {
             obs: obs.clone(),
             path: "a/b".into(),
             slot: std::sync::OnceLock::new(),
+            unit: Unit::current(),
         };
         let cut = tokio::time::timeout(
             std::time::Duration::from_millis(20),
@@ -1736,6 +1757,7 @@ mod tests {
                 obs: obs.clone(),
                 path: "a/b".into(),
                 slot: std::sync::OnceLock::new(),
+                unit: Unit::current(),
             };
             let cut = tokio::time::timeout(
                 std::time::Duration::from_millis(5),
@@ -1880,6 +1902,7 @@ mod tests {
                 obs: obs.clone(),
                 path: "a/b".into(),
                 slot: std::sync::OnceLock::new(),
+                unit: Unit::current(),
             };
             let mut other = Box::pin(oio::Read::read(&reader, BytesRange::new(sibling, Some(10))));
             // Started (in flight) before the failure, as OpenDAL's concurrent chunks are.
@@ -1931,6 +1954,7 @@ mod tests {
             obs: obs.clone(),
             path: "a/b".into(),
             slot: std::sync::OnceLock::new(),
+            unit: Unit::current(),
         };
         let rest = BytesRange::new(100, None);
         let (a, b) = tokio::join!(
@@ -1968,6 +1992,7 @@ mod tests {
             obs: obs.clone(),
             path: "a/b".into(),
             slot: std::sync::OnceLock::new(),
+            unit: Unit::current(),
         };
         assert!(
             oio::Read::read(&reader, BytesRange::new(0, Some(10)))
@@ -2020,6 +2045,7 @@ mod tests {
             obs: obs.clone(),
             path: "a/b".into(),
             slot: std::sync::OnceLock::new(),
+            unit: Unit::current(),
         };
         let (_, mut stream) = oio::Read::open(&reader, BytesRange::new(0, None)).await.unwrap();
         let cut = tokio::time::timeout(
@@ -2176,6 +2202,7 @@ mod tests {
             obs: obs.clone(),
             path: "a/b".into(),
             slot: std::sync::OnceLock::new(),
+            unit: Unit::current(),
         };
         let first = oio::Read::read(&reader, BytesRange::new(0, None)).await;
         assert!(first.is_err());
@@ -2211,6 +2238,7 @@ mod tests {
             obs: obs.clone(),
             path: "a/b".into(),
             slot: std::sync::OnceLock::new(),
+            unit: Unit::current(),
         };
         let e = oio::Read::read(&reader, BytesRange::new(0, Some(10))).await.unwrap_err();
         notify.retrying(&e, std::time::Duration::from_millis(10));

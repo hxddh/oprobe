@@ -68,11 +68,23 @@ impl Env {
             .unwrap_or_else(|e| panic!("oprobe {args:?}: stdout is not JSON ({e}); {stderr}"))
     }
 
-    /// `oprobe run ARGS`, once: the run's report, which has finding `code`.
+    /// `oprobe run ARGS`: the run's report, which has finding `code`. Once, unless the report
+    /// itself says that the client stood still: that measured the machine, not the lab, and is
+    /// measured again, as `prove` does with such a trial. (A macOS runner that stopped for
+    /// 0.12 s of 3 s set the bandwidth lab's streams in step, and a cap that streams share shows
+    /// only when their number varies.)
     fn run_finding(&self, args: &[&str], code: &str) -> Value {
         let mut a = vec!["run"];
         a.extend_from_slice(args);
-        let r = self.json(&a)["runs"][0]["report"].clone();
+        let run = || self.json(&a)["runs"][0]["report"].clone();
+        let mut r = run();
+        for _ in 0..2 {
+            let stalled = r["self"]["client_stalled_ms"].as_f64().unwrap_or(0.0) > 0.0;
+            if !stalled || finding(&r, code).is_some() {
+                break;
+            }
+            r = run();
+        }
         // What decides a finding, when it is missing: the operations and their stages, the
         // bodies (rates per stream decide a bandwidth cap), the client's own load (9.11 R1: a
         // macOS run found no limit at all, and the message did not say why).

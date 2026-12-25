@@ -154,6 +154,7 @@ fn content(s: Store, m: Rc<ProfileModel>, open: Opened) -> View {
         .child(range_bar(&m, cx))
         .child(tiles(&m, cx))
         .child(findings(s, &m, cx))
+        .child(units(&m, cx))
         .child(time_went(&m, cx))
         .child(verbs_section(&m, cx))
         .child(requests(&m, cx))
@@ -1554,6 +1555,18 @@ fn time_went(m: &ProfileModel, cx: Ctx) -> View {
                 .into_element()
         })
     }))
+}
+
+/// The units of the application's work, and the order of the operations in one of them.
+fn units(m: &ProfileModel, cx: Ctx) -> Option<View> {
+    let first = m.units.first()?;
+    Some(
+        section(tr("units.title"))
+            .test_id("units")
+            .child(whole_run(cx))
+            .children(m.units.iter().map(insight::unit))
+            .child(crate::report::units::UnitOrder::of(first).map(|o| insight::order(&o))),
+    )
 }
 
 fn findings(s: Store, m: &ProfileModel, cx: Ctx) -> View {

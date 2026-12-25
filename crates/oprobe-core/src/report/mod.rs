@@ -8,6 +8,7 @@ pub(crate) mod range;
 
 pub mod style;
 pub(crate) mod terminal;
+pub mod units;
 pub mod view;
 
 use std::path::Path;
@@ -186,6 +187,7 @@ pub mod fixture {
             cleanup: Default::default(),
             replay: None,
             recorded_workload: None,
+            units: Vec::new(),
             warnings: vec![],
         };
         r.summary.ops = 1000;
@@ -265,6 +267,11 @@ pub mod fixture {
             r
         }];
         report.heatmap = Heatmap::from_ops(&ops, 10.0, 60);
-        Run { report, ops, reqs }
+        Run {
+            report,
+            ops,
+            reqs,
+            units: Vec::new(),
+        }
     }
 }

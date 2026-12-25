@@ -112,7 +112,18 @@ case "$os" in
       aarch64|arm64) target=aarch64-unknown-linux-musl ;;
       *) err "unsupported architecture: $arch" ;;
     esac ;;
-  Darwin) target=universal-apple-darwin ;;
+  Darwin)
+    # A shell under Rosetta says x86_64 on Apple silicon too.
+    if [ "$arch" = arm64 ] || [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ]; then
+      target=aarch64-apple-darwin
+    else
+      # Releases up to 14 ran on Intel Macs.
+      major="${OPROBE_VERSION:-}"; major="${major#v}"; major="${major%%.*}"
+      case "$major" in
+        [1-9]|1[0-4]) target=universal-apple-darwin ;;
+        *) err "there is no build for Intel Macs since 15.0.0: install the last one with --version 14.0.0, or build from source (https://github.com/$repo/blob/main/docs/install.md#from-source)" ;;
+      esac
+    fi ;;
   *) err "unsupported OS: $os (Windows: use install.ps1 or the MSI)" ;;
 esac
 

@@ -1065,6 +1065,7 @@ pub(crate) fn load_path(path: &Path) -> Result<Run> {
             report,
             ops: Vec::new(),
             reqs: Vec::new(),
+            units: Vec::new(),
         });
     }
     read_run_file(path)

@@ -306,6 +306,10 @@ fn production(c: &crate::analysis::change::ProductionChange) -> View {
         .test_id("compare-production")
         .child(strong(tr(key)).text_color(move || tone.color()))
         .child((!numbers.is_empty()).then(|| small(numbers.join(" · ")).selectable(true)))
+        .child(
+            (c.of == crate::analysis::change::Compared::Units)
+                .then(|| small(tr("compare.by_unit"))),
+        )
         .children(c.reasons.iter().map(|r| small(r.clone()).selectable(true)))
         .child(small(tr("compare.production_note")))
 }

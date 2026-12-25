@@ -278,6 +278,15 @@ static EN: &[(&str, &str)] = &[
     ),
     ("ev.requests_per_op_mean", "Requests per operation"),
     ("ev.parts_per_op_mean", "Parts per operation"),
+    ("ev.ops_per_unit_mean", "Operations per unit"),
+    ("ev.round_trips_per_unit_mean", "One after another per unit"),
+    (
+        "ev.waiting_reads_per_unit_mean",
+        "Reads that waited per unit",
+    ),
+    ("ev.unit_p50_ms", "Unit p50"),
+    ("ev.unit_storage_ratio", "Unit time with the storage"),
+    ("ev.units_count", "Units"),
     ("ev.inflight_per_op_mean", "In flight per operation"),
     (
         "ev.extra_requests_per_1k_ops_mean",
@@ -565,6 +574,10 @@ static EN: &[(&str, &str)] = &[
     (
         "meaning.repeated_reads",
         "A cache would save a large share of the read requests.",
+    ),
+    (
+        "meaning.serial_reads",
+        "Each unit of work sends reads only after another has ended. Those that do not need each other's result could run at once.",
     ),
     (
         "meaning.cold_connections",
@@ -865,6 +878,7 @@ static EN: &[(&str, &str)] = &[
     ("finding.slow_multipart", "Slow multipart writes"),
     ("finding.metadata_cost", "Metadata request cost"),
     ("finding.repeated_reads", "Re-reading the same bytes"),
+    ("finding.serial_reads", "Reads one after another"),
     ("finding.cold_connections", "Cold connections"),
     ("finding.client_bound", "Client-bound"),
     ("finding.errors", "Errors"),
@@ -1011,6 +1025,20 @@ static EN: &[(&str, &str)] = &[
     ("insight.stages", "Operations in each stage"),
     ("insight.lanes", "Connections: dialed, busy, idle"),
     ("insight.lanes_of", "The first {} of {} connections"),
+    ("units.title", "Units of work"),
+    ("units.count", "{} units"),
+    (
+        "units.each",
+        "Each: {} operations, {} requests, {} one after another, {} reads that waited for another read; {} of its time with the storage",
+    ),
+    ("units.order", "The order in one {} ({})"),
+    ("units.more", "and {} more"),
+    ("units.sent", "operation"),
+    ("units.waited", "read sent after another read ended"),
+    (
+        "units.waited_note",
+        "These may be able to run at once. The trace shows the order, not whether a read needed the one before it.",
+    ),
     (
         "insight.sampled",
         "Read from a sample of the operations, each weighted by those it stands for.",
@@ -1341,6 +1369,7 @@ static EN: &[(&str, &str)] = &[
     ("app.toolbar", "Toolbar"),
     ("compare.title", "Runs compared"),
     ("compare.improved", "Production got better"),
+    ("compare.by_unit", "per unit of work"),
     ("compare.unchanged", "Production did not change"),
     ("compare.worse", "Production got worse"),
     (
@@ -1349,7 +1378,7 @@ static EN: &[(&str, &str)] = &[
     ),
     (
         "compare.production_note",
-        "From the earlier trace to the later one, like operations compared. Observed, not proven: whatever else changed in between is in it.",
+        "From the earlier trace to the later one, like compared with like. Observed, not proven: whatever else changed in between is in it.",
     ),
     ("menu.undo_delete", "Undo Delete"),
     ("menu.enter_full_screen", "Enter Full Screen"),
@@ -1433,6 +1462,15 @@ static ZH: &[(&str, &str)] = &[
     ),
     ("ev.requests_per_op_mean", "每个操作的请求数"),
     ("ev.parts_per_op_mean", "每个操作的分片数"),
+    ("ev.ops_per_unit_mean", "每次业务的操作数"),
+    ("ev.round_trips_per_unit_mean", "每次业务中首尾相接的操作"),
+    (
+        "ev.waiting_reads_per_unit_mean",
+        "每次业务中等待前一个的读取",
+    ),
+    ("ev.unit_p50_ms", "单次业务 p50"),
+    ("ev.unit_storage_ratio", "单次业务中等存储的时间"),
+    ("ev.units_count", "业务次数"),
     ("ev.inflight_per_op_mean", "每个操作的在途请求"),
     (
         "ev.extra_requests_per_1k_ops_mean",
@@ -1699,6 +1737,10 @@ static ZH: &[(&str, &str)] = &[
         "用内存缓存重放读取能省下大部分读请求（只在真实对象或声明的倾斜上判断）。",
     ),
     (
+        "meaning.serial_reads",
+        "每次业务里，有些读取要等前一个读取结束才发出。彼此不依赖结果的读取可以同时发出。",
+    ),
+    (
         "meaning.cold_connections",
         "请求在建立新连接（DNS、TCP、TLS）：keep-alive 关闭、HTTP/1.1 每个在途请求一条连接，或服务端主动关闭连接（那时补救在服务端，不是层）。",
     ),
@@ -1960,6 +2002,7 @@ static ZH: &[(&str, &str)] = &[
     ("finding.slow_multipart", "分片写入缓慢"),
     ("finding.metadata_cost", "元数据请求开销"),
     ("finding.repeated_reads", "重复读取相同数据"),
+    ("finding.serial_reads", "读取一个接一个"),
     ("finding.cold_connections", "冷连接"),
     ("finding.client_bound", "受限于客户端"),
     ("finding.errors", "错误"),
@@ -2076,6 +2119,20 @@ static ZH: &[(&str, &str)] = &[
     ("insight.stages", "各阶段中的操作数"),
     ("insight.lanes", "连接：建连、忙、空闲"),
     ("insight.lanes_of", "前 {} 条连接，共 {} 条"),
+    ("units.title", "一次业务"),
+    ("units.count", "{} 次"),
+    (
+        "units.each",
+        "平均每次：{} 个操作，{} 个请求，{} 个首尾相接，{} 个读取等前一个读取结束才发出；{} 的时间在等存储",
+    ),
+    ("units.order", "一次 {} 内的先后顺序（{}）"),
+    ("units.more", "另有 {} 个"),
+    ("units.sent", "操作"),
+    ("units.waited", "等前一个读取结束才发出的读取"),
+    (
+        "units.waited_note",
+        "这些读取可能可以并发。录制只看得到先后，看不出后一个是否需要前一个的结果。",
+    ),
     (
         "insight.sampled",
         "由抽样的操作计算，每个按其代表的数量加权。",
@@ -2340,12 +2397,13 @@ static ZH: &[(&str, &str)] = &[
     ("app.toolbar", "工具栏"),
     ("compare.title", "对比的运行"),
     ("compare.improved", "生产变好了"),
+    ("compare.by_unit", "按一次业务计"),
     ("compare.unchanged", "生产没有变化"),
     ("compare.worse", "生产变差了"),
     ("compare.not_comparable", "两份录制不可比"),
     (
         "compare.production_note",
-        "从较早的录制到较晚的录制，同类操作相比。这是观测，不是证明：期间其他变化也包含在内。",
+        "从较早的录制到较晚的录制，同类相比。这是观测，不是证明：期间其他变化也包含在内。",
     ),
     ("menu.undo_delete", "撤销删除"),
     ("menu.enter_full_screen", "进入全屏幕"),

@@ -53,6 +53,23 @@ mod output;
 mod plan;
 mod save;
 mod size;
+/// What the trials' p99 is of, when the application labels its work, with the p50 beside it.
+fn unit_note(trials: &[ProveTrial]) -> Option<String> {
+    let p50 = |kind: TrialKind| {
+        let v: Vec<f64> = (trials.iter().filter(|t| t.kind == kind))
+            .filter_map(|t| t.unit_p50_ms)
+            .collect();
+        (!v.is_empty()).then(|| v.iter().sum::<f64>() / v.len() as f64)
+    };
+    let (a, b) = (p50(TrialKind::Baseline)?, p50(TrialKind::Candidate)?);
+    let ms = crate::util::fmt_ms;
+    Some(format!(
+        "p99 is that of a unit of work the application labels, not of an operation; a unit's p50 {} → {}",
+        ms(a),
+        ms(b)
+    ))
+}
+
 #[cfg(test)]
 mod tests;
 mod trials;
@@ -266,6 +283,12 @@ pub struct ProveTrial {
     /// The mean operation's time by stage (14.0; absent in earlier results).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stages: Vec<StageMs>,
+    /// A replay of an application that labels its work: its units, whose p99 `p99_ms` then is
+    /// (15.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub units_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit_p50_ms: Option<f64>,
 }
 
 /// The time one stage takes of a trial's mean operation.
@@ -572,6 +595,9 @@ async fn proof(
     if base.workload.replay.is_some() && req.objective == Some(ProveObjective::Goodput) {
         notes.push("a replay starts its operations when the recorded ones started, so no change can raise its goodput: judged on p99".to_owned());
     }
+    if base.workload.replay.as_ref().is_some_and(|r| r.undeclared) {
+        notes.push(crate::replay::UNDECLARED.to_owned());
+    }
     let (sizing, value) = size_step(
         &mut t,
         &change,
@@ -635,6 +661,7 @@ async fn proof(
         ));
     }
     notes.extend(t.stall_note());
+    notes.extend(unit_note(&t.out));
     // Step 4: decide.
     let decided = decide(
         ab,

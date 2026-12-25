@@ -8,6 +8,7 @@ use nsh_core::prelude::*;
 use crate::report::insight::{
     Efficiency, FEW_ROWS, Headroom, InflightCurve, LatencyBand, LayerEffects, SizeBucket,
 };
+use crate::report::units::{StepLane, UnitOrder};
 use crate::ui::chart::chart;
 use crate::ui::i18n::{stage, tr, trf};
 use crate::ui::kit::{self, caption, meter, small, stage_token, swatch, token};
@@ -204,6 +205,104 @@ pub fn sizes(v: &[SizeBucket]) -> Option<View> {
             .child(weak.then(|| small(trf("insight.few", &[&FEW_ROWS])))),
     )
 }
+
+/// One label's units: how long they take, and what they wait for.
+pub fn unit(u: &crate::trace::UnitStats) -> View {
+    let n = |v: f64| format!("{v:.1}");
+    view()
+        .gap_1()
+        .child(kit::prop(
+            u.label.clone(),
+            format!(
+                "{} · p50 {} · p99 {}",
+                trf("units.count", &[&fmt::count(u.units_count)]),
+                fmt::dur_ms(u.p50_ms),
+                fmt::dur_ms(u.p99_ms)
+            ),
+        ))
+        .child(small(trf(
+            "units.each",
+            &[
+                &n(u.ops_per_unit),
+                &n(u.requests_per_unit),
+                &n(u.round_trips_per_unit),
+                &n(u.waiting_reads_per_unit),
+                &fmt::ratio(u.storage_ratio),
+            ],
+        )))
+}
+
+/// The most operations the order chart shows.
+const ORDER_ROWS: usize = 24;
+
+/// The operations of one unit on its own time, in the order they started. Reads sent only
+/// after another ended stand out: they may be able to run at once, or not.
+pub fn order(o: &UnitOrder) -> View {
+    let of = o.duration_ms.max(1e-9);
+    let shown = o.lanes.len().min(ORDER_ROWS);
+    let more = o.left_out_count + (o.lanes.len() - shown) as u64;
+    let waited = o.lanes.iter().any(|l| l.waited);
+    let lane = |l: &StepLane| {
+        let from = (l.start_ms / of).clamp(0.0, 0.99);
+        let len = (l.duration_ms / of).clamp(0.01, 1.0 - from);
+        let tok = if l.waited { WAITED } else { SENT };
+        view()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .child(
+                small(format!("{} #{}", l.verb, l.object))
+                    .w(px(130.0))
+                    .number_of_lines(1),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .flex_1()
+                    .min_w(px(60.0))
+                    .child(view().w(relative(from as f32)))
+                    .child(
+                        view()
+                            .w(relative(len as f32))
+                            .h(px(kit::bar_h(8.0)))
+                            .rounded(px(2.0))
+                            .bg(token(tok)),
+                    ),
+            )
+            .child(small(fmt::dur_ms(l.duration_ms)).w(px(64.0)).tabular_nums())
+    };
+    let key = |tok: &'static str, k: &'static str| {
+        view()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .child(swatch(tok))
+            .child(small(tr(k)))
+    };
+    view()
+        .gap_1()
+        .pt_2()
+        .test_id("unit-order")
+        .child(caption(trf(
+            "units.order",
+            &[&o.label, &fmt::dur_ms(o.duration_ms)],
+        )))
+        .children(o.lanes[..shown].iter().map(lane))
+        .child((more > 0).then(|| small(trf("units.more", &[&fmt::count(more)]))))
+        .child(waited.then(|| {
+            view()
+                .flex_row()
+                .flex_wrap()
+                .gap_3()
+                .child(key(SENT, "units.sent"))
+                .child(key(WAITED, "units.waited"))
+        }))
+        .child(waited.then(|| small(tr("units.waited_note"))))
+}
+
+/// The colors of an operation sent when nothing kept it, and of a read that waited in line.
+const SENT: &str = "stage-server";
+const WAITED: &str = "stage-queue";
 
 /// The efficiency and the headroom, one line each.
 pub fn lines(e: &Efficiency, h: &Headroom) -> View {

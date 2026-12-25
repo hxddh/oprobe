@@ -1,6 +1,6 @@
 //! The finding-code catalog (design v6 §8): what every finding code means, why it happens,
 //! and its one remedy. It documents exactly the codes the findings engine can emit
-//! ([`crate::analysis::findings::CODES`]: the eleven remedy codes plus `errors` and
+//! ([`crate::analysis::findings::CODES`]: the twelve remedy codes plus `errors` and
 //! `invalid_run`); a test also scans the engine's source for code literals. Lookups accept `-`
 //! and `_` interchangeably.
 
@@ -136,6 +136,17 @@ const ENTRIES: &[Entry] = &[
         causes: &["hot objects (metadata, footers, small lookups) re-read by every task"],
     },
     Entry {
+        code: "serial_reads",
+        title: "A unit of work reads one thing after another",
+        severity: Severity::Warning,
+        meaning: "The application labels its units of work (`oprobe_trace::label`), and in each unit several reads were sent only after another had ended. The unit takes the sum of their round trips; those that do not need each other's result could run at once. The order is observed, the reason for it is not: a read that needs what the one before it returned has to wait. No layer changes it, the application's code does.",
+        causes: &[
+            "a loop that awaits each read before it sends the next",
+            "column chunks or partitions fetched one by one",
+            "reads that truly depend on one another (an index, then what it points to)",
+        ],
+    },
+    Entry {
         code: "cold_connections",
         title: "Connection setup takes a large share of request time",
         severity: Severity::Warning,
@@ -252,7 +263,7 @@ mod tests {
             );
         }
         // The design's table: the twelve remedy codes plus `errors` and `invalid_run`.
-        assert_eq!(engine.len(), 14);
+        assert_eq!(engine.len(), 15);
     }
 
     #[test]

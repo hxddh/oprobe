@@ -20,7 +20,7 @@ With `opendal-core` alone (no `opendal` facade), install an executor before buil
 
 ```toml
 [dependencies]
-oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v14.0.0" }
+oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v15.0.0" }
 ```
 
 `oprobe-trace` is not on crates.io yet: the git dependency above is the one that resolves today
@@ -60,7 +60,7 @@ let op = op.layer(cache_layer).layer(handle.cache_layer());
 oprobe-trace builds against one OpenDAL minor, 0.60 by default. For another, turn the default off:
 
 ```toml
-oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v14.0.0", default-features = false, features = ["opendal-0-59"] }
+oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v15.0.0", default-features = false, features = ["opendal-0-59"] }
 ```
 
 `opendal-0-58`, `opendal-0-59` and `opendal-0-60` are exclusive: with none or two of them the build
@@ -172,17 +172,25 @@ future) is recorded as `cancelled`. Keys are recorded hashed: see [The file](#th
 - **`Config::record_workload(max_ops)`** (off by default): the file also records the workload
   itself, so that [`oprobe run OPERATOR --replay FILE`](#recording-the-workload) can issue it
   again.
-- <a id="labels"></a>**`oprobe_trace::label(name, future)`**: every operation the future starts carries the label:
+- <a id="labels"></a>**`oprobe_trace::label(name, future)`**: each call is one **unit of work**, what somebody waits for:
 
   ```rust
-  let rows = oprobe_trace::label("compaction", compact(&op, &files)).await?;
+  let rows = oprobe_trace::label("scan", scan(&op, &file)).await?;
   ```
 
-  `oprobe show FILE --by label` then says which part of the application the storage time went to.
-  An inner label replaces the outer one; a task spawned inside starts without one, so label its
-  future too. A label is part of the file as you wrote it (at most 64 characters): name a kind
-  of work, not a customer or a key. A profile tells 64 labels apart and counts the rest as
-  `(other)`.
+  `oprobe show FILE` then says how long a unit takes (p50, p99), its operations and requests, how many
+  ran one after another, and how much of its time was with the storage. It draws the order of the operations
+  in one unit, and points out reads sent only after another read had ended
+  (`serial_reads`): they *may* be able to run at once; whether a read needed the one before it, only
+  you know. Two traces are [compared](concepts.md#before-and-after-a-deployment) by unit, and a
+  [replay](#recording-the-workload) keeps the order inside each. `--by label` splits the storage time.
+
+  Put it around the smallest thing somebody waits for (a scan, a request), not around a worker's
+  loop. An inner label names its operations, which count in the units around it too. A future you
+  spawn starts without a label: wrap it in `oprobe_trace::same_label(future)`. (OpenDAL's own
+  concurrent reads need nothing.) A label is part of the file as you wrote it (at most 64
+  characters): name a kind of work, not a customer or a key. A profile tells 64 labels apart; it
+  counts the operations of the rest as `(other)`, and does not measure their units.
 - **Client stalls**: the layer notices when the process itself stood still for 100 ms or more (a
   frozen container, a paused VM, a blocked runtime): `client.stalled_ms` in the snapshot, a
   warning in the profile, and the stall on the timeline. Latencies measured across one are the
@@ -258,6 +266,8 @@ let cfg = oprobe_trace::Config::default().exporter(std::sync::Arc::new(Slow));
 | `https(on)` | true | selects `HTTPS_PROXY` over `HTTP_PROXY` |
 | `tcp_info(on)` | true | read kernel TCP statistics at the end of each request (Linux, macOS) |
 | `keep_http_transport(on)` | false | wrap the operator's own HTTP transport instead of replacing it ([Where the layer goes](#where-the-layer-goes)); the client settings above then do not apply, `max_inflight` does |
+| `record_workload(n)` | 0 | also record what the application asked for ([Recording the workload](#recording-the-workload)) |
+| `declare(path, value)` | none | say how your operator is built ([Say how your operator is built](#say-how-your-operator-is-built)) |
 | `exporter(e)` | none | your `Exporter` |
 
 `handle.transport_error()` says why HTTP requests are not instrumented, if the transport could not
@@ -313,8 +323,8 @@ pairs (a month-long trace keeps under 2 000 intervals, the recent ones at full r
 `oprobe show FILE` marks the report `run.source = "trace"` and shows `production trace` instead
 of a workload. Its findings are `errors`, `throttling` (and `rate_limit`, `key_limit`),
 `hung_requests`, `tail_stragglers`, `cold_connections`, and, from the operations,
-`small_ranges`, `slow_multipart` (when the operations issued their requests one after another)
-and `repeated_reads`. The ones that need a load oprobe varied or its own client are not:
+`small_ranges`, `slow_multipart` (when the operations issued their requests one after another),
+`repeated_reads` and, when you [label](#labels) your work, `serial_reads`. The ones that need a load oprobe varied or its own client are not:
 `bandwidth_cap` and `client_bound`. `show FILE --detail` and the app draw the same charts as for a
 run. `oprobe prove` needs trials, which a trace alone cannot run: prove a run that repeats the
 traffic. With [`Config::record_workload`](#recording-the-workload) that is `oprobe run URL --replay
@@ -389,6 +399,32 @@ oprobe prove last                                        # its remedy, on that w
 The replay says whether it behaved as the recording did, and `prove` refuses one that did not
 ([CLI](cli.md#oprobe-run-operator)).
 
+**Units of work.** Each [labelled](#labels) unit starts when it was recorded, and inside it an
+operation starts when the one it followed has ended, after the recorded gap: a faster request makes
+the unit faster, as in your application. With 100 units or more that hold 80 % of the operations' time, the replay is compared with the recording, and a
+remedy proved, on how long a *unit* takes. Your own time between operations is replayed as it was. An application that starts a unit only when the
+last one is done is not slowed down like that in a replay: against a service that throttles, the replay
+can send more at once than production did. It then does not match, and nothing is proved on it.
+
+### Say how your operator is built
+
+OpenDAL does not tell a layer what the others are. Say it, in the paths of [`op.toml`](operator.md):
+
+```rust
+let cfg = oprobe_trace::Config::default()
+    .record_workload(200_000)
+    .declare("layers.retry.max_times", 5)
+    .declare("layers.retry.jitter", true)
+    .declare("layers.concurrent_limit.http", 32)
+    .declare("read.concurrent", 4);
+```
+
+`oprobe run URL --replay FILE` starts from these settings (`--set` changes them), so a remedy is a change of what
+production runs. Name every layer you use, with each setting that is not OpenDAL's default: a layer you do not name is off. An operator with no
+layer at all declares `("layers.retry", "off")`. Only `layers.*`, `read.*` and `write.*` values are written to
+the file. When OPERATOR is an `op.toml` or a name, that file says how the operator is built, not the trace. Without
+a declaration, oprobe warns that it starts from OpenDAL's defaults.
+
 ## The file
 
 `oprobe.trace/11` is one JSON document, readable without oprobe:
@@ -400,8 +436,8 @@ The replay says whether it behaved as the recording did, and `prove` refuses one
 ```
 
 `service` is the OpenDAL service the layer was applied to: its scheme, name (the bucket or
-container), root and client posture (`http_version`, `keep_alive`, `max_inflight_count`), with no
-credentials or options. A bare `snapshot.save` has neither `service` nor `rows`.
+container), root, client posture (`http_version`, `keep_alive`, `max_inflight_count`) and what you
+[declared](#say-how-your-operator-is-built), with no credentials or options. A bare `snapshot.save` has neither `service` nor `rows`.
 `rows.ops` are the operations (each carrying its exact sampling `weight` when thinned); each
 request row names its operation (`op_id`), its strongly typed storage `api`, the length of the
 byte range it asked for (`detail.range_bytes`) and, when it failed, its class
