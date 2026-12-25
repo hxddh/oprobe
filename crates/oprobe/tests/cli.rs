@@ -962,8 +962,13 @@ fn run_prove_profiles_then_proves_the_remedy() {
     // The exit code is the proof's: the loop ends on its verdict.
     assert_eq!(code(&o) == 3, p["verdict"] == "worse", "{p:#}");
 
-    // A clean run has nothing to prove: the run alone, and a warning that says so.
-    let o = env.run(&run_args(&["lab://clean"], &["--prove", "-o", "json"]));
+    // A clean run has nothing to prove: the run alone, and a warning that says so. Of 3 s: in
+    // the 300 ms of `SMALL`, opening each worker's one connection took 13 % of the request time
+    // on a Windows runner, a true `cold_connections` of so short a run.
+    let mut args = run_args(&["lab://clean"], &["--prove", "-o", "json"]);
+    let d = args.iter().position(|a| *a == "-d").unwrap();
+    args[d + 1] = "3s";
+    let o = env.run(&args);
     assert!(matches!(code(&o), 0 | 3), "{}", stderr(&o));
     let v = json(&o);
     validate("run", &v);
