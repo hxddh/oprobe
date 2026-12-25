@@ -23,8 +23,14 @@ esac
 
 # On a Mac of either processor (fake uname and sysctl): what the installer would download.
 mkdir -p "$work/mac"
-printf '#!/bin/sh\n[ "$1" = -m ] && echo x86_64 || echo Darwin\n' > "$work/mac/uname"
-printf '#!/bin/sh\necho "$FAKE_ARM64"\n' > "$work/mac/sysctl"
+cat > "$work/mac/uname" <<'SH'
+#!/bin/sh
+[ "$1" = -m ] && echo x86_64 || echo Darwin
+SH
+cat > "$work/mac/sysctl" <<'SH'
+#!/bin/sh
+echo "$FAKE_ARM64"
+SH
 chmod 755 "$work/mac/uname" "$work/mac/sysctl"
 mac_case() {
   want="$1"; shift
