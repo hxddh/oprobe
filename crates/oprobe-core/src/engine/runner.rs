@@ -923,7 +923,8 @@ impl Session {
                 let mut rng = SmallRng::seed_from_u64(seed);
                 let mut missed = 0u64;
                 let mut issued = 0u64;
-                // Issued operations the cancellation stopped: not operations of the window.
+                // Issued operations the cancellation stopped, and a unit's that started after the
+                // window or not at all: not operations of the window.
                 let stopped = Arc::new(AtomicU64::new(0));
                 let mut max_lag = Duration::ZERO;
                 let mut set = JoinSet::new();
@@ -1135,11 +1136,12 @@ impl Session {
                 }
                 join_workers(set).await?;
                 if measured {
-                    // What the cancellation stopped is in none of the window's numbers (it
-                    // neither completed nor failed, and it did not wait unserved either): the
-                    // arrivals of the window are its operations and its missed arrivals. 9.2
-                    // counted the stopped ones as issued, so an interrupted run reported more
-                    // arrivals, and a higher achieved rate, than its operations add up to.
+                    // What the cancellation stopped, or a unit did not do in the window, is in
+                    // none of the window's numbers (it neither completed nor failed, and it did
+                    // not wait unserved either): the arrivals of the window are its operations
+                    // and its missed arrivals. 9.2 counted the stopped ones as issued, so an
+                    // interrupted run reported more arrivals, and a higher achieved rate, than
+                    // its operations add up to.
                     let issued = issued - stopped.load(Ordering::Relaxed);
                     recorder.set_open_loop(OpenLoopStats {
                         target_rate: src.mean_rate(horizon, issued + missed),
@@ -1414,31 +1416,41 @@ struct UnitRun {
 }
 
 impl UnitRun {
-    /// Returns how many of its operations the cancellation kept from running or stopped.
+    /// Wait until `due`, the application's own time: `false` when the run was stopped, or the
+    /// unit's time was up, before.
+    async fn waited(&self, due: Instant) -> bool {
+        let at = self.cutoff.map_or(due, |at| at.min(due));
+        tokio::select! {
+            () = wait_until(at) => {}
+            () = self.cancel.cancelled() => {}
+        }
+        !self.cancel.is_cancelled() && self.cutoff.is_none_or(|at| Instant::now() < at)
+    }
+
+    /// Returns how many of its operations are not of the window: they started after it closed,
+    /// or the end of the run or of the unit's time kept them from running or stopped them.
     async fn run(self, start: Instant, seed: u64) -> u64 {
         use futures::stream::{FuturesUnordered, StreamExt};
         let planned = &self.plan.units[self.unit];
         let unit = crate::trace::Unit::start(planned.label.clone(), start, self.in_window);
         let past_end = || self.cutoff.is_some_and(|at| Instant::now() >= at);
-        let (ended, cut) = unit
+        let (whole, counted, cut) = unit
             .run(async {
                 let mut running = FuturesUnordered::new();
                 let mut ends = vec![start];
-                let mut ended = 0u64;
+                let (mut ended, mut counted) = (0u64, 0u64);
                 let mut steps = planned.steps.iter().enumerate().peekable();
                 loop {
                     while let Some((n, s)) = steps.next_if(|(_, s)| s.after < ends.len()) {
                         let due = ends[s.after] + s.gap;
                         let this = &self;
                         running.push(async move {
-                            wait_until(due).await;
-                            if this.cancel.is_cancelled()
-                                || this.cutoff.is_some_and(|at| Instant::now() >= at)
-                            {
-                                return Outcome::Stopped;
+                            if !this.waited(due).await {
+                                return (Outcome::Stopped, false);
                             }
                             let lease = this.slots.take();
-                            run_one(
+                            let measured = this.in_window && this.rec.window_open();
+                            let outcome = run_one(
                                 &this.ctx,
                                 &Job::Step(this.plan.clone(), s.op),
                                 &mut SmallRng::seed_from_u64(seed ^ (n as u64) << 32),
@@ -1446,36 +1458,32 @@ impl UnitRun {
                                 due,
                                 this.cutoff,
                                 true,
-                                this.in_window && this.rec.window_open(),
+                                measured,
                                 &this.rec,
                                 this.tree.as_ref(),
                             )
-                            .await
+                            .await;
+                            (outcome, measured)
                         });
                     }
                     match running.next().await {
-                        Some(o) => {
+                        Some((o, measured)) => {
                             ended += u64::from(o != Outcome::Stopped);
+                            counted += u64::from(measured && o != Outcome::Stopped);
                             ends.push(Instant::now());
                         }
                         None => break,
                     }
                 }
                 let last = ends[ends.len() - 1];
-                if ended == planned.steps.len() as u64 {
-                    wait_until(last + planned.tail).await;
-                }
-                (ended, past_end())
+                let whole =
+                    ended == planned.steps.len() as u64 && self.waited(last + planned.tail).await;
+                (whole, counted, past_end())
             })
             .await;
-        let stopped = planned.steps.len() as u64 - ended;
         // One cut at the grace's end is kept: its duration so far is a lower bound.
-        unit.end(stopped > 0 && !cut);
-        if self.cancel.is_cancelled() {
-            stopped
-        } else {
-            0
-        }
+        unit.end(!whole && !cut);
+        planned.steps.len() as u64 - counted
     }
 }
 
@@ -2157,6 +2165,86 @@ mod tests {
         let ol = snap.open_loop.expect("open-loop stats");
         assert_eq!(ol.intended_count, snap.summary.ops + ol.missed, "{ol:?}");
         assert_eq!(ol.achieved_rate, 0.0, "{ol:?}");
+    }
+
+    /// A session that replays one unit: a stat at each of `steps` (ms), the unit ending at
+    /// `end_ms`.
+    async fn replays_a_unit(steps: &[u64], end_ms: u64, cancel: Cancel) -> Session {
+        let op = |t_ms: u64| crate::trace::WorkloadOp {
+            t_us: t_ms * 1000,
+            verb: "stat".into(),
+            key: 0,
+            bytes: 0,
+            latency_us: 1000,
+            requests_count: 1,
+            error: None,
+            ranges: Vec::new(),
+            truncated: false,
+            unit: Some(0),
+        };
+        let log = crate::trace::WorkloadLog {
+            complete_us: end_ms * 1000,
+            unfinished_count: 0,
+            ops: steps.iter().map(|t| op(*t)).collect(),
+            units: vec![crate::trace::WorkloadUnit {
+                label: "job".into(),
+                t_us: 0,
+                latency_us: end_ms * 1000,
+            }],
+        };
+        let mut p = profile("memory://");
+        crate::replay::apply_log(&mut p, &log, Duration::from_millis(200));
+        Session::open(p, cancel, quiet()).await.unwrap()
+    }
+
+    /// 15.0: the application's own time in a unit (before a step, or after the last) held a
+    /// stopped run open for as long as it was recorded.
+    #[tokio::test]
+    async fn a_stop_is_heard_in_the_applications_own_time() {
+        for (steps, end_ms) in [(&[0, 60_000][..], 60_001), (&[0], 60_000)] {
+            let cancel = Cancel::new();
+            let s = replays_a_unit(steps, end_ms, cancel.clone()).await;
+            let knobs = Knobs::of(&s.profile);
+            let o = opts(200, s.profile.workload.rate);
+            let stop = async {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                cancel.cancel();
+            };
+            let run = tokio::time::timeout(Duration::from_secs(20), s.run(&knobs, &o, None));
+            let (snap, ()) = tokio::join!(run, stop);
+            let snap = snap.expect("the stop is heard").unwrap();
+            assert_eq!(snap.summary.ops, 1);
+            let ol = snap.open_loop.expect("open-loop stats");
+            assert_eq!(ol.intended_count, 1, "{ol:?}");
+            s.close().await;
+        }
+    }
+
+    /// The same where a trial ends: no later than the units' grace, 30 s at most.
+    #[tokio::test]
+    async fn a_trial_does_not_outwait_its_units_grace() {
+        // The step is due 60 s in, the grace ends after 30.
+        let s = replays_a_unit(&[0, 60_000], 60_001, Cancel::new()).await;
+        let mut o = opts(200, s.profile.workload.rate);
+        o.censor_at_end = true;
+        let knobs = Knobs::of(&s.profile);
+        let run = s.run(&knobs, &o, None);
+        let snap = tokio::time::timeout(Duration::from_secs(45), run).await;
+        let snap = snap.expect("the grace ends the unit").unwrap();
+        let ol = snap.open_loop.expect("open-loop stats");
+        assert_eq!(ol.intended_count, snap.summary.ops + ol.missed, "{ol:?}");
+    }
+
+    /// T11: a unit runs whole, and its steps that start after the window are in none of the
+    /// window's counts. 15.0 counted them as arrivals.
+    #[tokio::test]
+    async fn steps_after_the_window_are_not_its_arrivals() {
+        let s = replays_a_unit(&[0, 50, 500], 501, Cancel::new()).await;
+        let o = opts(200, s.profile.workload.rate);
+        let snap = s.run(&Knobs::of(&s.profile), &o, None).await.unwrap();
+        assert_eq!(snap.summary.ops, 2);
+        let ol = snap.open_loop.expect("open-loop stats");
+        assert_eq!(ol.intended_count, snap.summary.ops + ol.missed, "{ol:?}");
     }
 
     #[tokio::test]
