@@ -358,7 +358,12 @@ async fn the_loop_ends_with_whether_production_got_better() {
         "oprobe show {} AFTER.oprobe",
         oprobe_core::model::spec::shell_quote(f)
     );
-    assert_eq!(v["next"][0]["cli"], deploy, "{:#}", v["next"]);
+    let run = &v["runs"][0];
+    assert_eq!(
+        v["next"][0]["cli"], deploy,
+        "{:#}{:#}{:#}",
+        run["verified"], run["replay"], v["next"]
+    );
     let shown = case(&id);
     assert_eq!(shown["case"]["state"], "verified", "{:#}", shown["case"]);
     assert_eq!(shown["next"][0]["cli"], deploy, "{:#}", shown["next"]);
