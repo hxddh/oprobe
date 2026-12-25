@@ -399,9 +399,9 @@ oprobe prove last                                        # its remedy, on that w
 The replay says whether it behaved as the recording did, and `prove` refuses one that did not
 ([CLI](cli.md#oprobe-run-operator)).
 
-**Units of work.** With 100 [labelled](#labels) units or more, each unit starts when it was recorded, and inside it an
+**Units of work.** Each [labelled](#labels) unit starts when it was recorded, and inside it an
 operation starts when the one it followed has ended, after the recorded gap: a faster request makes
-the unit faster, as in your application. The replay is then compared with the recording, and a
+the unit faster, as in your application. With 100 units or more that hold 80 % of the operations' time, the replay is compared with the recording, and a
 remedy proved, on how long a *unit* takes. Your own time between operations is replayed as it was. An application that starts a unit only when the
 last one is done is not slowed down like that in a replay: against a service that throttles, the replay
 can send more at once than production did. It then does not match, and nothing is proved on it.

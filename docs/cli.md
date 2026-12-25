@@ -92,7 +92,7 @@ operator's warm-up is not part of the comparison when one of its layers forces a
 p99, over the same part of the log. It matches when each is within 10 % (a quantile: beyond what
 its number of operations can tell apart, with 1 ms of slack), at least 100 operations ran, and at most 1 % of the
 recorded ones were left out (lists, copies, renames, and operations on missing objects are not
-replayed). With 100 [labelled](embedding.md#labels) units of work or more, p50 and p99 are the units', and inside a unit each operation follows the one it followed
+replayed). With 100 [labelled](embedding.md#labels) units of work or more that hold 80 % of the operations' time, p50 and p99 are the units', and inside a unit each operation follows the one it followed
 when recorded. A URL starts from the layers and options the application [declared](embedding.md#say-how-your-operator-is-built), under `--set`. A replay that does not match says why, and `prove` refuses it (exit 2). Its objects, of more than 10 GiB in all, are
 only generated when `--max-bytes` allows them. Run it on a bucket for tests, in the region of the
 recorded one, from a machine as near: a replay writes objects and sends the recorded load again.

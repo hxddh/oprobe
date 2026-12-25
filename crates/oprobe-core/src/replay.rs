@@ -43,6 +43,9 @@ const TOLERANCE_MS: f64 = 1.0;
 const MAX_LEFT_OUT: f64 = 0.01;
 /// Fewer operations than this have no p99 to compare.
 const MIN_OPS: usize = 100;
+/// The least share of the operations' time in units of work, for the units to stand for the
+/// whole (as when two traces are compared).
+const MIN_IN_UNITS: f64 = 0.8;
 
 /// Bounds of a log's values (the file is untrusted input).
 const MAX_US: u64 = 366 * 86_400 * 1_000_000;
@@ -462,9 +465,14 @@ impl ReplayPlan {
         Duration::from_secs_f64((p99.p99 * 3.0 / 1000.0).clamp(1.0, 30.0))
     }
 
-    /// The rate of the units, when their durations are what the replay is judged by.
+    /// The rate of the units, when their durations are what the replay is judged by: there are
+    /// enough of them, and what runs outside them, which they would not show, is little.
     pub(crate) fn judged_unit_rate(&self) -> Option<f64> {
-        (self.units.len() >= MIN_OPS)
+        let spent = |in_unit: bool| -> f64 {
+            let ops = self.ops.iter().filter(|o| !in_unit || o.unit.is_some());
+            ops.map(|o| o.latency_us as f64).sum()
+        };
+        (self.units.len() >= MIN_OPS && spent(true) >= MIN_IN_UNITS * spent(false))
             .then(|| self.units.len() as f64 / self.window.as_secs_f64().max(1e-6))
     }
 
@@ -1175,5 +1183,36 @@ mod tests {
         let mut bad = l.clone();
         bad.ops[1].unit = Some(1);
         assert!(validate(&bad).is_err());
+    }
+
+    /// A few labelled units beside other traffic say nothing of that traffic.
+    #[test]
+    fn units_stand_for_the_replay_only_when_they_hold_most_of_the_time() {
+        let of = |other_ms: u64| {
+            let mut ops = Vec::new();
+            for i in 0..100u32 {
+                let t = u64::from(i) * 10;
+                ops.push(WorkloadOp {
+                    latency_us: 4_000,
+                    unit: Some(i),
+                    ..op(t, "read.full", 1, 100)
+                });
+                ops.push(WorkloadOp {
+                    latency_us: other_ms * 1000,
+                    ..op(t + 5, "read.full", 2, 100)
+                });
+            }
+            let mut l = log(ops, 1_000);
+            l.units = (0..100u64)
+                .map(|i| crate::trace::WorkloadUnit {
+                    label: "scan".into(),
+                    t_us: i * 10_000,
+                    latency_us: 4_000,
+                })
+                .collect();
+            ReplayPlan::new(&l, Duration::from_secs(1)).judged_unit_rate()
+        };
+        assert_eq!(of(1), Some(100.0));
+        assert_eq!(of(2), None);
     }
 }
