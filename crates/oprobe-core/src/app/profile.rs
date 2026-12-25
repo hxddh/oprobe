@@ -212,7 +212,9 @@ pub(crate) fn run_profile(ctx: &Ctx, a: &ProfileRequest) -> Result<(Profile, Ope
         let duration =
             (a.workload.duration.is_some() || given("duration")).then(|| p.workload.duration.get());
         let concurrency = a.workload.concurrency.is_some() || given("concurrency");
-        crate::replay::apply(&mut p, file, duration, concurrency)?;
+        let from_url = matches!(source, OperatorSource::Url(_));
+        let layers: Vec<(String, String)> = sets.operator.clone().into_iter().collect();
+        crate::replay::apply(&mut p, file, duration, concurrency, from_url, &layers)?;
     }
     // A warm-up nobody set takes at most half the window (N1): 9.3.3 warmed up its 2 s before
     // a `-d 1s` window, and such a run could not be proved.

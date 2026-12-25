@@ -25,6 +25,8 @@ pub struct TraceRows {
     pub sampling: SamplingStats,
     /// The recorded workload, when the layer records it.
     pub workload: Option<crate::workload::WorkloadLog>,
+    /// The units of work that ended ([`crate::label`]).
+    pub units: Vec<crate::unit::UnitRow>,
 }
 
 impl TraceRows {
@@ -159,6 +161,7 @@ impl TraceLog {
             info,
             sampling,
             workload: None,
+            units: Vec::new(),
         }
     }
 }

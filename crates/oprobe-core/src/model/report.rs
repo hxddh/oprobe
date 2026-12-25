@@ -174,6 +174,10 @@ pub struct Report {
     /// A trace: the workload it records, which `run --replay` replays.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recorded_workload: Option<RecordedWorkload>,
+    /// The units of the application's work, by label: each call of `oprobe_trace::label` in a
+    /// trace, and in a replay of one. Empty when the application labels nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub units: Vec<crate::trace::UnitStats>,
 }
 
 /// The workload a trace file records ([`oprobe_trace::Config::record_workload`]).
@@ -991,6 +995,12 @@ pub(crate) fn evidence_label(key: &str, v: f64) -> (String, String) {
         "fitted_inflight_count" => Some("Fitted limit (in flight)"),
         "requests_per_op_mean" => Some("Requests per operation"),
         "parts_per_op_mean" => Some("Parts per operation"),
+        "ops_per_unit_mean" => Some("Operations per unit"),
+        "round_trips_per_unit_mean" => Some("One after another per unit"),
+        "waiting_reads_per_unit_mean" => Some("Reads that waited per unit"),
+        "unit_p50_ms" => Some("Unit p50"),
+        "unit_storage_ratio" => Some("Unit time with the storage"),
+        "units_count" => Some("Units"),
         "inflight_per_op_mean" => Some("In flight per operation"),
         "server_errors_count" => Some("Server errors"),
         "failed_ops_count" => Some("Failed operations"),

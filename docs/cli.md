@@ -92,7 +92,8 @@ operator's warm-up is not part of the comparison when one of its layers forces a
 p99, over the same part of the log. It matches when each is within 10 % (a quantile: beyond what
 its number of operations can tell apart, with 1 ms of slack), at least 100 operations ran, and at most 1 % of the
 recorded ones were left out (lists, copies, renames, and operations on missing objects are not
-replayed). A replay that does not match says why, and `prove` refuses it (exit 2). Its objects, of more than 10 GiB in all, are
+replayed). With 100 [labelled](embedding.md#labels) units of work or more, p50 and p99 are the units', and inside a unit each operation follows the one it followed
+when recorded. A URL starts from the layers and options the application [declared](embedding.md#say-how-your-operator-is-built), under `--set`. A replay that does not match says why, and `prove` refuses it (exit 2). Its objects, of more than 10 GiB in all, are
 only generated when `--max-bytes` allows them. Run it on a bucket for tests, in the region of the
 recorded one, from a machine as near: a replay writes objects and sends the recorded load again.
 
@@ -267,7 +268,7 @@ part-way, it still prints and saves the partial result (`budget_exceeded: true`,
 `RUN` is a run id, an id prefix, `last`, `last~N` or a run's `.oprobe` file. `prove` refuses a production trace, and prints the `oprobe run` command to prove on instead:
 `--replay` of the trace when it [recorded its workload](embedding.md#recording-the-workload),
 else a similar workload on the service it recorded. A proof on a replay is judged on p99 whatever
-the objective asked for (a replay's operations start when the recorded ones did, so goodput cannot rise), and each A/B
+the objective asked for (a replay's operations, or units of work, start when the recorded ones did, so goodput cannot rise), that of the units when the trace has them, and each A/B
 pair replays the next part of the log. `FINDING` is a finding code (`throttling`, `tail_stragglers`, …); a finding whose
 remedy is not a layer (`key_limit`, `client_bound`, a bandwidth cap on reads) has nothing to prove,
 and `prove` refuses it with where to look instead. Without `--objective`, a finding is proved on
@@ -316,7 +317,7 @@ that runs the file on the run's workload, then `show RUN last`. A trace and its 
 of the trace's findings the run reproduced.
 **Two traces** answer whether production got better from the earlier to the later one
 (`comparison.change`): `improved`, `unchanged`, `worse` or `not_comparable`, with the change of
-p50 and p99 and their intervals ([how](concepts.md#before-and-after-a-deployment)). It is an
+p50 and p99 (of the units of work when both traces [label](embedding.md#labels) them) and their intervals ([how](concepts.md#before-and-after-a-deployment)). It is an
 observation, not a proof. When a proved run replayed the earlier trace, the answer is kept on
 that run's case. The order of the runs does not matter. `-o json` for one run prints the shown run (`schemas/show.json`: the report of `schemas/report.json`, where it is stored, and the `by` and `range` sections when asked for); `--list -o json` the run list
 (`schemas/run-list.json`; `-n` limits the runs and the proves alike), and `--rm -o json` the deleted ids, a prove's trial runs after it (`schemas/removed.json`). A prove id, unambiguous prove prefix, `last-prove`, or `.prove.json` file (`show --list`
@@ -327,7 +328,7 @@ A trace from `oprobe-trace` is recognised by its content, whatever its name. Its
 `run.source = "trace"` and shows `production trace` where a run shows its workload. Its
 operations are the application's OpenDAL calls (keys hashed), and the findings a trace supports
 are derived: errors, throttling, hung requests, stragglers, cold connections, small ranges, slow
-multipart and repeated reads (not bandwidth cap or client bound). `prove` refuses a trace
+multipart, repeated reads and, in [labelled](embedding.md#labels) work, reads that wait for one another (not bandwidth cap or client bound). `prove` refuses a trace
 (exit 2): it needs a run oprobe drove, such as `run --replay` of that trace.
 
 | Flag | Meaning |

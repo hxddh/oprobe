@@ -60,6 +60,8 @@ pub(super) fn trial_window(
 
 /// The operations a trial of a replay brings at least, at the log's mean rate.
 const TRIAL_REPLAY_OPS: f64 = 200.0;
+/// … and at least this many of the application's units of work, when it says what they are.
+const TRIAL_REPLAY_UNITS: f64 = 100.0;
 
 /// How long a whole proof takes: its sizing trials and its interleaved A/B pairs, each trial
 /// a short run (`prove --dry-run`, and the first lines of every prove).
@@ -1250,7 +1252,7 @@ pub(super) fn refuse_run(run: &Run, req: &ProveRequest) -> Result<()> {
         return Err(OprobeError::new(
             ErrorCode::UsageInvalidArgument,
             format!(
-                "`{}` is a production trace: there is no workload to replay",
+                "`{}` is a production trace, not a run: a proof repeats the workload with and without the change",
                 req.run
             ),
         )
@@ -1328,8 +1330,11 @@ pub(super) fn plan_change(
             .rate
             .unwrap_or(1.0)
             .max(crate::config::MIN_RATE);
+        let units = base.workload.replay.as_ref().and_then(|r| r.plan());
+        let units = units.and_then(|p| p.judged_unit_rate());
+        let units_s = units.map_or(0.0, |rate| TRIAL_REPLAY_UNITS / rate);
         (
-            Duration::from_secs_f64((TRIAL_REPLAY_OPS / rate).ceil()),
+            Duration::from_secs_f64((TRIAL_REPLAY_OPS / rate).max(units_s).ceil()),
             "the replayed workload brings too few operations in less",
         )
     });

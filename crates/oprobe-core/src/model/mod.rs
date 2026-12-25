@@ -36,6 +36,10 @@ pub struct Run {
     pub report: Report,
     pub ops: Vec<OpRow>,
     pub reqs: Vec<ReqRow>,
+    /// How long each unit of the application's work took (a trace opened from its file: a
+    /// stored run keeps only their statistics, `report.units`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub units: Vec<crate::trace::UnitRow>,
 }
 
 impl Run {

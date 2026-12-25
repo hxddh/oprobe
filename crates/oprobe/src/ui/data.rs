@@ -250,6 +250,8 @@ pub struct ProfileModel {
     pub stage_ms: Vec<(String, f64)>,
     /// What the rows say beyond the totals (core's `Insight`; `None` without them).
     pub insight: Option<crate::report::insight::Insight>,
+    /// The units of the application's work, those that take the most time first.
+    pub units: Vec<crate::trace::UnitStats>,
     pub setup: view::SetupView,
     pub trust: view::TrustView,
     /// The backend's requests by API, busiest first.
@@ -407,6 +409,7 @@ pub fn profile_rows(app: &App, id: &str) -> Result<ProfileModel> {
             report: p.run.report,
             ops: Vec::new(),
             reqs: Vec::new(),
+            units: Vec::new(),
         },
     };
     let m = of_rows(Arc::new(run), true);
@@ -422,6 +425,7 @@ pub fn profile_report(app: &App, id: &str) -> Result<ProfileModel> {
         report: app.show_report(RunRef::from(id))?,
         ops: Vec::new(),
         reqs: Vec::new(),
+        units: Vec::new(),
     };
     let mut m = of_rows(Arc::new(run), false);
     with_proves_and_case(app, id, &mut m);
@@ -605,6 +609,10 @@ fn of_rows(rows: Arc<Run>, loaded: bool) -> ProfileModel {
         cdf: view::LatencyCdf::of(r, full),
         verbs: view::verbs(r).into_iter().map(verb_row).collect(),
         concurrency,
+        units: crate::report::units::busiest(&r.units)
+            .into_iter()
+            .cloned()
+            .collect(),
         insight: full.and_then(|x| crate::report::insight::Insight::of(x, None)),
         setup: view::SetupView::of(r),
         trust: view::TrustView::of(r),

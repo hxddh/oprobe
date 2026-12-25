@@ -456,6 +456,11 @@ impl Trials<'_> {
             }
         }
         let r = &m.run.report;
+        // How long the application's units of work took, when it says what they are.
+        let units = r
+            .replay
+            .as_ref()
+            .and_then(|c| Some(&c.units.as_ref()?.replayed));
         let failed = crate::analysis::findings::non_throttle_failures(r);
         let ops = r.summary.ops;
         let requests = r.connections.requests;
@@ -484,7 +489,7 @@ impl Trials<'_> {
             value,
             run_id: m.run.id().to_owned(),
             goodput_ops_per_s: r.good_ops_per_s(),
-            p99_ms: r.summary.latency.p99,
+            p99_ms: units.map_or(r.summary.latency.p99, |u| u.p99_ms),
             ops_count: ops,
             censored_ops_count: r.summary.censored_ops,
             requests_count: requests,
@@ -498,7 +503,12 @@ impl Trials<'_> {
                 error_ratio,
                 requests as f64 / r.run.window_s.max(1e-3),
             ),
-            p99_spread_ratio: p99_spread_of(&r.latency_histogram),
+            p99_spread_ratio: units.map_or_else(
+                || p99_spread_of(&r.latency_histogram),
+                |u| u.p99_spread_ratio,
+            ),
+            units_count: units.map(|u| u.units_count),
+            unit_p50_ms: units.map(|u| u.p50_ms),
             backend_bytes: r.bytes.backend_down + r.bytes.backend_up,
             logical_bytes: r.bytes.logical_read + r.bytes.logical_write,
             stages: crate::report::charts::stage_ms_per_op(r, Some(&m.run))

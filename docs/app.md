@@ -243,6 +243,9 @@ Each finding carries the evidence it rests on:
 | `tail_stragglers`, `hung_requests` | the latency tail plot, with p50, p99 and p99.9 marked |
 | `errors` | failed operations per second |
 
+When the application [labels](embedding.md#labels) its work, **Units of work** comes right after the findings: how long a unit takes, what it waits for, and
+the order of the operations in one, with the reads that waited for another read marked.
+
 Below the findings, the charts that explain a run ([what each says](reading-the-profile.md#what-the-charts-say)):
 the operations in each stage over time and where each latency band's time goes; behind **What more
 load and larger requests buy**, throughput and TTFB against the requests in flight, and wait and

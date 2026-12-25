@@ -2530,6 +2530,17 @@
         },
         "replayed": {
           "$ref": "#/$defs/ReplayNumbers"
+        },
+        "units": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReplayedUnits"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The units of the application's work (each call of `oprobe_trace::label`), when enough\nwere recorded: their durations are then what the replay is judged by, and `prove` too."
         }
       },
       "required": [
@@ -2587,6 +2598,10 @@
           "description": "`crc32c` of the log replayed: another log under the same name is refused.",
           "type": "string"
         },
+        "undeclared": {
+          "description": "The operator is a URL and the application did not declare how its own is built: the\nreplay ran OpenDAL's defaults.",
+          "type": "boolean"
+        },
         "window": {
           "$ref": "#/$defs/HumanDuration",
           "description": "The part of the log replayed, from its start."
@@ -2596,6 +2611,22 @@
         "file",
         "fingerprint",
         "window"
+      ],
+      "type": "object"
+    },
+    "ReplayedUnits": {
+      "description": "The units of a [`ReplayCheck`].",
+      "properties": {
+        "recorded": {
+          "$ref": "#/$defs/UnitNumbers"
+        },
+        "replayed": {
+          "$ref": "#/$defs/UnitNumbers"
+        }
+      },
+      "required": [
+        "recorded",
+        "replayed"
       ],
       "type": "object"
     },
@@ -3914,6 +3945,189 @@
       ],
       "type": "object"
     },
+    "UnitExample": {
+      "description": "A unit as it ran, for one whose duration is near the label's median.",
+      "properties": {
+        "duration_ms": {
+          "format": "double",
+          "type": "number"
+        },
+        "steps": {
+          "description": "Its operations in the order they started (the first 64 to end).",
+          "items": {
+            "$ref": "#/$defs/UnitStep"
+          },
+          "type": "array"
+        },
+        "steps_left_out_count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "duration_ms",
+        "steps",
+        "steps_left_out_count"
+      ],
+      "type": "object"
+    },
+    "UnitNumbers": {
+      "description": "How long the units of one side took.",
+      "properties": {
+        "p50_ms": {
+          "format": "double",
+          "type": "number"
+        },
+        "p99_ms": {
+          "format": "double",
+          "type": "number"
+        },
+        "p99_spread_ratio": {
+          "description": "How far apart the latencies at the ends of the p99's 95 % rank interval are, as their\nlog-ratio's standard deviation.",
+          "format": "double",
+          "type": "number"
+        },
+        "units_count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "units_count",
+        "p50_ms",
+        "p99_ms",
+        "p99_spread_ratio"
+      ],
+      "type": "object"
+    },
+    "UnitStats": {
+      "description": "The units of one label: each call of [`label`] that ended in the window and used the\nstorage.",
+      "properties": {
+        "cancelled_count": {
+          "description": "Units dropped before their end; they are in no other number.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "example": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UnitExample"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "label": {
+          "type": "string"
+        },
+        "mean_ms": {
+          "format": "double",
+          "type": "number"
+        },
+        "ops_per_unit_mean": {
+          "description": "Means per unit.",
+          "format": "double",
+          "type": "number"
+        },
+        "p50_ms": {
+          "format": "double",
+          "type": "number"
+        },
+        "p99_ms": {
+          "format": "double",
+          "type": "number"
+        },
+        "requests_per_unit_mean": {
+          "format": "double",
+          "type": "number"
+        },
+        "round_trips_per_unit_mean": {
+          "description": "Operations that had to wait for one another: the longest chain in which each started\nafter the one before it ended.",
+          "format": "double",
+          "type": "number"
+        },
+        "storage_ratio": {
+          "description": "The share of the units' time with at least one operation running; the rest is the\napplication's own.",
+          "format": "double",
+          "type": "number"
+        },
+        "units_count": {
+          "description": "Units that ran to their end.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "units_per_s": {
+          "format": "double",
+          "type": "number"
+        },
+        "waiting_reads_per_unit_mean": {
+          "description": "Of those, reads sent only after another read had ended.",
+          "format": "double",
+          "type": "number"
+        },
+        "with_errors_count": {
+          "description": "Units with a failed operation.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "label",
+        "units_count",
+        "units_per_s",
+        "p50_ms",
+        "p99_ms",
+        "mean_ms",
+        "ops_per_unit_mean",
+        "requests_per_unit_mean",
+        "round_trips_per_unit_mean",
+        "waiting_reads_per_unit_mean",
+        "storage_ratio"
+      ],
+      "type": "object"
+    },
+    "UnitStep": {
+      "description": "One operation of a unit's example.",
+      "properties": {
+        "bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "duration_ms": {
+          "format": "double",
+          "type": "number"
+        },
+        "key": {
+          "description": "The object, numbered by first use in this unit.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "start_ms": {
+          "description": "Start, from the unit's.",
+          "format": "double",
+          "type": "number"
+        },
+        "verb": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "verb",
+        "key",
+        "start_ms",
+        "duration_ms",
+        "bytes"
+      ],
+      "type": "object"
+    },
     "VerbBreakdown": {
       "properties": {
         "breakdown": {
@@ -4320,7 +4534,7 @@
       "type": "object"
     }
   },
-  "$id": "https://raw.githubusercontent.com/hxddh/oprobe/v14.0.0/schemas/report.json",
+  "$id": "https://raw.githubusercontent.com/hxddh/oprobe/v15.0.0/schemas/report.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "The report (oprobe.report/11): the profile of one run, as `show -o json` and `run --detail -o json` carry it (the other schemas refer to it)",
   "properties": {
@@ -4514,6 +4728,13 @@
       "description": "Per interval: 1 s for the first ten minutes, then 10 s. Operation counts and quantiles\nby operation start; requests, throttled responses, retries and failures by when they\nhappened (see [`TimelinePoint`]).",
       "items": {
         "$ref": "#/$defs/TimelinePoint"
+      },
+      "type": "array"
+    },
+    "units": {
+      "description": "The units of the application's work, by label: each call of `oprobe_trace::label` in a\ntrace, and in a replay of one. Empty when the application labels nothing.",
+      "items": {
+        "$ref": "#/$defs/UnitStats"
       },
       "type": "array"
     },

@@ -4,6 +4,44 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## v15.0.0 — 2026-12-25
+
+From a request to a unit of work. An application that wraps what somebody waits for in
+`oprobe_trace::label` gets its profile, its before-and-after and its proofs by that unit. No command,
+page or flag is new, and an application without labels sees what it saw in 14.0. The design is
+`docs/design/v15.md`. Files of 14.x open unchanged. oprobe-trace is 1.4.0.
+
+### Not shown yet
+
+- No team outside this project has run it on its own workload, and no cloud service was measured.
+  The accuracy below is that of an example application on the lab.
+- `oprobe-trace` is not on crates.io.
+
+### Added
+
+- **Units of work.** Each call of `oprobe_trace::label` is one unit: its p50 and p99, operations,
+  requests, operations that ran one after another, and the share of its time with the storage
+  (`units` in the report, `show`, the app). `oprobe_trace::same_label` keeps the label on a task the
+  application spawns; ranges OpenDAL reads concurrently count in the unit by themselves.
+- **`serial_reads`**: reads of a unit that were sent only after another read had ended, with the
+  order of the operations in one unit drawn. They may be able to run at once; the trace shows the
+  order, not the reason, and says so.
+- **Before and after, by unit.** Two traces with enough labelled work are compared on how long a
+  unit takes. 14.0 called a scan that became 60 % faster by sending its reads at once "not
+  comparable".
+- **A replay that keeps the order.** Inside a unit, an operation starts when the one it followed has
+  ended, so a faster request makes the unit faster; the replay is checked, and a remedy proved, on the
+  units. On the example application, replayed units took within 4 % of the recorded time at p50, and a
+  proof predicted −72.9 % p99 where the changed application measured −70.2 %.
+- **`Config::declare`** says how the operator is built (`layers.*`, `read.*`, `write.*`), and a replay
+  on a URL starts from it. Without it, oprobe warns that it starts from OpenDAL's defaults.
+
+### Fixed
+
+- `repeated_reads` found in a trace is no longer lost in its replay.
+- `oprobe prove FILE.oprobe` said that a file was no run while asking for a run's file; it now says that a
+  production trace has to be replayed first.
+
 ## v14.0.0 — 2026-12-24
 
 From one remedy to the whole operator, and from numbers to what explains them. `oprobe prove RUN`

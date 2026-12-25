@@ -33,6 +33,7 @@ pub const TRACE_FINDINGS: &[&str] = &[
     "hung_requests",
     "tail_stragglers",
     "cold_connections",
+    "serial_reads",
     "invalid_run",
 ];
 
@@ -466,6 +467,7 @@ fn observed_view(run: &Run) -> Run {
         report: run.report.clone(),
         ops: run.ops.clone(),
         reqs: run.reqs.clone(),
+        units: Vec::new(),
     };
     view.report.workload.mix = counts
         .into_iter()
@@ -542,6 +544,11 @@ pub(crate) fn validate(s: &Snapshot, rows: &crate::trace::TraceRows) -> Result<(
         }
         if r.retry_after_ms().is_some_and(|v| v > MAX_ROW_US / 1000) {
             return Err(format!("rows.reqs[{i}].retry_after_ms is out of range"));
+        }
+    }
+    for (i, u) in rows.units.iter().enumerate() {
+        if u.t_us > MAX_ROW_US || u.latency_us > MAX_ROW_US {
+            return Err(format!("rows.units[{i}]: a time is out of range"));
         }
     }
     for (i, o) in rows.ops.iter().enumerate() {
@@ -625,15 +632,15 @@ pub(crate) fn trace_run(
     let url = operator_url(file.service.as_ref());
     let mut profile = crate::config::Profile::from_url(&url);
     profile.name = None;
+    let mut warnings = Vec::new();
     let snapshot = std::mem::take(&mut file.snapshot);
     if let Some(svc) = file.service.as_ref() {
-        // Absent when the operator's own transport carried the requests (the instrumented
-        // client was not in use) and in a file that does not say: the defaults stay.
-        if let Some(version) = svc.http_version {
-            profile.operator.http.version = version;
-        }
-        if let Some(keep_alive) = svc.keep_alive {
-            profile.operator.http.keep_alive = keep_alive;
+        match profile.operator.apply_declared(svc) {
+            Some(unused) if !unused.is_empty() => {
+                warnings.push(crate::replay::unused_declaration(&unused))
+            }
+            Some(_) => {}
+            None => warnings.push(crate::replay::UNDECLARED.to_owned()),
         }
         // Where the requests went, unless it is the service's own endpoint (9.10 F3: a trace of
         // an S3-compatible service reproduced against AWS).
@@ -644,12 +651,6 @@ pub(crate) fn trace_run(
             .unwrap_or_default()
         {
             profile.operator.options.insert(k.to_owned(), v);
-        }
-        if let Some(limit) = svc.max_inflight_count {
-            profile.operator.layers.concurrent_limit = Some(crate::operator::ConcurrentLimit {
-                http: Some(limit),
-                operations: None,
-            });
         }
     }
     if profile.operator.http.version == crate::net::HttpVersion::Auto
@@ -674,7 +675,6 @@ pub(crate) fn trace_run(
             (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
         }) as u16;
     let run_id = RunId::at(started_at, tag);
-    let mut warnings = Vec::new();
     if !has_rows {
         warnings.push(
             "the trace holds aggregates only (a snapshot saved without its requests): findings that read requests are not derived"
@@ -786,7 +786,7 @@ pub(crate) fn replay_command(file: &str) -> String {
 fn next_command(file: &str, run: Option<&str>, f: &Finding) -> String {
     match f.code.as_str() {
         "errors" if f.remedy.path.is_none() => format!("oprobe show {file} --by api"),
-        "invalid_run" => format!("oprobe show {file} --detail"),
+        "invalid_run" | "serial_reads" => format!("oprobe show {file} --detail"),
         // A file that does not name its service: the user names the operator to drive.
         _ => run.map_or_else(|| "oprobe run URL".to_owned(), str::to_owned),
     }

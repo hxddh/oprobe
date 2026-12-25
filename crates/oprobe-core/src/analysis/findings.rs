@@ -14,6 +14,7 @@
 //! | `small_ranges` | `read.gap` / `read.concurrent` |
 //! | `slow_multipart` | `write.concurrent` (with `write.chunk`) |
 //! | `repeated_reads` | `layers.cache` |
+//! | `serial_reads` | the application's own code: send the reads that need not wait at once (not a layer) |
 //! | `metadata_cost` | `list.limit`; a stat before each read is the application's (not a layer) |
 //! | `cold_connections` | `http.keep_alive` / `http.version` |
 //! | `client_bound` | none (reported) |
@@ -48,6 +49,7 @@ pub const CODES: &[&str] = &[
     "slow_multipart",
     "metadata_cost",
     "repeated_reads",
+    "serial_reads",
     "cold_connections",
     "client_bound",
     "errors",
@@ -237,6 +239,13 @@ pub(crate) fn remedy(code: &str, variant: Option<&str>) -> Remedy {
             "CacheLayer (in-memory foyer)",
             false,
             "serve re-read bytes from CacheLayer over an in-memory foyer cache",
+        ),
+        ("serial_reads", _) => r(
+            None,
+            &[],
+            "",
+            false,
+            "where a read does not need what the one before it returned, send them at once (`reader_with().concurrent()` and `fetch` for ranges of one object, joined futures for several); this is the application's code, not a layer. Compare a trace saved before the change with one saved after it",
         ),
         ("cold_connections", Some("keep_alive")) => r(
             Some("http.keep_alive"),
@@ -2084,14 +2093,67 @@ fn stat_before_read(c: &Ctx) -> Option<Finding> {
     })
 }
 
+/// Units of the application's work that read one thing after another (15.0). What oprobe sees
+/// is the order: whether a read needed the one before it, only the application knows.
+fn serial_reads(c: &Ctx) -> Option<Finding> {
+    let u = c.r.units.iter().find(|u| {
+        u.units_count >= MIN_SERIAL_UNITS
+            && u.waiting_reads_per_unit >= MIN_WAITING_READS
+            && u.storage_ratio >= 0.5
+    })?;
+    let label = &u.label;
+    Some(Finding {
+        code: "serial_reads".into(),
+        severity: Severity::Warning,
+        confidence: Confidence::Medium,
+        cause: format!(
+            "Each `{label}` sends reads one after another; those that do not need each other's result could run at once."
+        ),
+        evidence: Evidence {
+            text: format!(
+                "{} of the reads of a `{label}` were sent only after another read had ended ({} operations in {} sequential round trips on average); it takes {} (p50), {} of it with the storage. The trace shows the order, not whether a read needed the one before it",
+                number(u.waiting_reads_per_unit),
+                number(u.ops_per_unit),
+                number(u.round_trips_per_unit),
+                fmt_ms(u.p50_ms),
+                crate::util::percent(u.storage_ratio, 0),
+            ),
+            values: values(&[
+                ("waiting_reads_per_unit_mean", u.waiting_reads_per_unit),
+                ("round_trips_per_unit_mean", u.round_trips_per_unit),
+                ("ops_per_unit_mean", u.ops_per_unit),
+                ("unit_p50_ms", u.p50_ms),
+                ("unit_storage_ratio", u.storage_ratio),
+                ("units_count", u.units_count as f64),
+            ]),
+            ..Default::default()
+        },
+        remedy: remedy("serial_reads", None),
+    })
+}
+
+/// A mean count per unit: whole when it is.
+fn number(v: f64) -> String {
+    if (v - v.round()).abs() < 0.05 {
+        format!("{v:.0}")
+    } else {
+        format!("{v:.1}")
+    }
+}
+
+/// The fewest units, and reads of each that waited for another, for `serial_reads`.
+const MIN_SERIAL_UNITS: u64 = 20;
+const MIN_WAITING_READS: f64 = 2.0;
+
 fn repeated_reads(c: &Ctx) -> Option<Finding> {
     if c.spec().layers.cache.is_some() || !c.reads() {
         return None;
     }
     // A generated dataset read uniformly says nothing about real reuse (A15): only real
-    // objects, or a stated skew, count.
+    // objects, a stated skew, or what an application read (a replay) count.
     let ds = &c.r.workload.dataset;
-    if ds.existing_prefix.is_none() && c.r.workload.access == "uniform" {
+    let replay = c.r.spec.profile.workload.replay.is_some();
+    if ds.existing_prefix.is_none() && c.r.workload.access == "uniform" && !replay {
         return None;
     }
     let p = simulate::cache(c.run, 256 << 20)?;
@@ -2451,6 +2513,8 @@ fn basis(f: &Finding) -> Basis {
         "slow_multipart" => or0(v("part_ms_mean").or(v("put_ms_mean"))),
         // Ranges: the round trip each pays (macOS CI: a lag of 5.38 ms dropped first bytes of
         // ~20 ms); a large read: its body at one stream's rate.
+        // How many reads wait in line is a count.
+        "serial_reads" => Basis::Count,
         "small_ranges" => or0(v("mean_ttfb_ms").or_else(|| {
             v("mean_request_bytes")
                 .zip(v("stream_bytes_per_s").filter(|r| *r > 0.0))
@@ -2530,6 +2594,7 @@ pub(crate) fn derive(run: &Run) -> Vec<Finding> {
     out.extend(metadata_cost(&c));
     out.extend(cold_connections(&c));
     out.extend(repeated_reads(&c));
+    out.extend(serial_reads(&c));
     // A saturated client makes latency findings unreliable (T7): the findings that read the
     // server's timing are dropped unless the delay they report dwarfs what the client's own
     // scheduling lag can add ([`survives_saturated_client`]). An open loop that only fell
@@ -2852,6 +2917,7 @@ pub(crate) mod tests {
             cleanup: Default::default(),
             replay: None,
             recorded_workload: None,
+            units: Vec::new(),
             warnings: vec![],
         };
         serde_json::to_value(r).unwrap()

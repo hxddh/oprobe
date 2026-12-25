@@ -421,7 +421,12 @@ pub(crate) mod tests {
             jitter: true,
             ..Default::default()
         });
-        Run { report, ops, reqs }
+        Run {
+            report,
+            ops,
+            reqs,
+            units: Vec::new(),
+        }
     }
 
     #[test]

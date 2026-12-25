@@ -1949,6 +1949,7 @@ fn read_run_within(r: impl Read, limits: Limits) -> Result<Run> {
         report: *report,
         ops,
         reqs,
+        units: Vec::new(),
     })
 }
 

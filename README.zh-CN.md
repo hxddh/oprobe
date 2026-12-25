@@ -47,7 +47,7 @@ oprobe                           # 应用：运行记录、Profile、Operator、
         one had started its body
       next: oprobe prove 20261130-102347-bb72 tail_stragglers
   1001.7 ops/s · 56.4 MiB/s · p50 9.71ms · p99 261ms · errors 0.00%
-  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v14.0.0/docs/concepts.md#glossary
+  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v15.0.0/docs/concepts.md#glossary
 ```
 
 `prove last` 逐项尝试补救措施，交替运行当前 operator（A）与改动后的 operator（B），说明保留或放弃了什么、为什么，最后给出一份 diff（这次用时 20 秒；`--detail` 附上统计数据）：
@@ -109,6 +109,7 @@ version = "auto"                # auto | h1 | h2
 | `small_ranges` | 大量小范围读取 | `read.gap` / `read.concurrent` |
 | `slow_multipart` | 分段上传很慢，或一次 PUT 写入大对象 | `write.concurrent`；一次 PUT 时用 `write.chunk` 加 `write.concurrent` |
 | `repeated_reads` | 同样的字节被反复读取 | `layers.cache`（`CacheLayer`） |
+| `serial_reads` | 一次业务里的读取一个接一个地发出 | 彼此不依赖时，改应用代码让它们并发（不是 layer） |
 | `metadata_cost` | 小分页的 list、每次读取前的 stat | `list.limit`；省掉 stat 是应用自己的事（不是 layer） |
 | `cold_connections` | 握手落在关键路径上、HTTP 版本 | `http.keep_alive` / `http.version`（服务端主动断开连接：不是 layer） |
 | `client_bound` | 瓶颈在你的进程 | 存储侧无补救，如实报告 |
@@ -127,7 +128,7 @@ version = "auto"                # auto | h1 | h2
 
 ```toml
 [dependencies]
-oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v14.0.0" }   # 尚未发布到 crates.io
+oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v15.0.0" }   # 尚未发布到 crates.io
 ```
 
 ```rust
@@ -137,6 +138,8 @@ handle.save("prod.oprobe")?;          // 之后：oprobe show prod.oprobe
 ```
 
 打开 `Config::record_workload(MAX_OPS)` 后，文件还会记录应用发出了哪些操作，整个流程就能跑在你自己的负载上：`oprobe run s3://test-bucket/x --replay prod.oprobe` 用生成的对象把这些操作重放一遍，并说明表现是否与生产一致；`oprobe prove last` 再在这份负载上证明补救措施。上线之后再录一份，`oprobe show prod.oprobe after.oprobe` 会告诉你生产是变好、没变、变差，还是两份录制不可比。
+
+把用户等待的那件事包进 `oprobe_trace::label("scan", future)`，profile、前后对比和证明就都以这样一次业务为准，而不是单个请求：一次扫描花多久、在等什么、哪些读取是一个接一个发出的。[更多 →](docs/embedding.md#labels)
 
 `oprobe-trace` 是一个 OpenDAL layer 加上一个带观测的 `HttpFetch`（就是 OpenDAL 自己的 reqwest 客户端）。内存有上界，开销有基准测试（预算 ≤ 每个操作 2 µs），`Exporter` 钩子能看到每个请求（`otel` 特性提供 OpenTelemetry 指标）。[嵌入 →](docs/embedding.md)
 
@@ -165,7 +168,7 @@ oprobe prove last --with layers.retry.max_times=5 --max-duration 5m -o json > pr
 | macOS / Linux | `curl -fsSL https://github.com/hxddh/oprobe/releases/latest/download/install.sh \| sh`（`-s -- --cli` 只装命令行，不含应用） |
 | Windows | `irm https://github.com/hxddh/oprobe/releases/latest/download/install.ps1 \| iex` 或 `.msi` |
 | Debian / Ubuntu、Fedora / RHEL | 发布页上的 `.deb` / `.rpm` |
-| Rust（从源码） | `cargo install --locked --git https://github.com/hxddh/oprobe --tag v14.0.0 oprobe`（`--no-default-features --features cli` 只装命令行；Linux 上 `--features gui` 启用原生窗口） |
+| Rust（从源码） | `cargo install --locked --git https://github.com/hxddh/oprobe --tag v15.0.0 oprobe`（`--no-default-features --features cli` 只装命令行；Linux 上 `--features gui` 启用原生窗口） |
 
 macOS 和 Windows 安装包**没有代码签名**：首次打开需要确认一次（[方法](docs/install.md#first-open-of-unsigned-packages)）。每个文件在 `SHA256SUMS` 中都有 SHA-256，并带有 SLSA 构建来源证明；安装脚本会校验 SHA-256，并在 GitHub CLI 已登录时校验来源证明（[校验方法](docs/install.md#verifying-a-download)）。
 

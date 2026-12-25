@@ -596,15 +596,22 @@ pub fn build_run(i: ReportInput<'_>) -> Run {
         warnings,
         replay: None,
         recorded_workload: None,
+        units: snapshot.units.clone(),
     };
     let mut run = Run {
         report,
         ops: trace.ops,
         reqs: trace.reqs,
+        units: trace.units,
     };
     // Findings read the finished report and the trace rows (stream B3: analysis::findings).
     run.report.findings = crate::analysis::findings::derive(&run);
-    run.report.replay = crate::replay::check(profile, &run.report);
+    if (profile.workload.replay.as_ref()).is_some_and(|r| r.undeclared) {
+        run.report
+            .warnings
+            .push(crate::replay::UNDECLARED.to_owned());
+    }
+    run.report.replay = crate::replay::check(profile, &run.report, &run.units);
     if let Some(c) = run.report.replay.as_ref().filter(|c| !c.matched) {
         // Nothing found on another workload than the recorded one is proved for it.
         run.report.warnings.push(format!("the replay {}", c.line()));
@@ -755,6 +762,7 @@ mod tests {
             report: report(),
             ops: vec![],
             reqs: vec![],
+            units: vec![],
         };
         let stalled = |missed: u64| crate::trace::OpenLoopStats {
             target_rate: 1000.0,

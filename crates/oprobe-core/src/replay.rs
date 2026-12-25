@@ -18,6 +18,17 @@ use crate::errors::{ErrorCode, OprobeError};
 use crate::trace::{RangeAsked, WorkloadLog, WorkloadOp};
 use crate::util::{ByteSize, HumanDuration};
 
+/// Said of a trace whose application did not declare its operator.
+pub(crate) const UNDECLARED: &str = "the application did not say how its operator is built: remedies are shown against OpenDAL's defaults, not against its own layers and options (say so with oprobe-trace's `Config::declare`)";
+
+/// Said of the paths of a declaration that oprobe cannot use.
+pub(crate) fn unused_declaration(paths: &[String]) -> String {
+    format!(
+        "the application declares settings oprobe cannot use, which are left out: {}",
+        paths.join(", ")
+    )
+}
+
 /// The longest part of a log replayed when no `-d` asks for more.
 const DEFAULT_WINDOW: Duration = Duration::from_secs(60);
 /// The most in-flight operations a replay allows by default.
@@ -47,6 +58,10 @@ pub struct ReplaySpec {
     pub fingerprint: String,
     /// The part of the log replayed, from its start.
     pub window: HumanDuration,
+    /// The operator is a URL and the application did not declare how its own is built: the
+    /// replay ran OpenDAL's defaults.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub undeclared: bool,
     /// Where in it the measured window starts (a prove's pairs each replay their own part).
     #[serde(default, skip_serializing_if = "HumanDuration::is_zero")]
     pub at: HumanDuration,
@@ -81,6 +96,10 @@ impl std::fmt::Debug for Loaded {
 pub(crate) struct ReplayPlan {
     /// In order of their times.
     pub ops: Vec<PlannedOp>,
+    /// The units of the application's work, in order of their start.
+    pub units: Vec<PlannedUnit>,
+    /// What starts when the log says: the units, and the operations in none.
+    arrivals: Vec<(Duration, Arrival)>,
     /// The size of each dataset object.
     pub sizes: Arc<[u64]>,
     /// The length of the replayed part.
@@ -91,11 +110,77 @@ pub(crate) struct ReplayPlan {
     pub peak_in_flight: usize,
 }
 
+/// What a replay starts at a recorded time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Arrival {
+    /// `ops[i]`.
+    Op(usize),
+    /// `units[i]`.
+    Unit(usize),
+}
+
+/// One unit of the application's work ([`crate::trace::WorkloadUnit`]).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PlannedUnit {
+    pub at: Duration,
+    pub label: Arc<str>,
+    latency_us: u64,
+    /// In order of their start (so `after` never falls).
+    pub steps: Vec<PlannedStep>,
+    /// From its last operation's end to its own.
+    pub tail: Duration,
+}
+
+/// One operation of a unit: it starts `gap` after the `after`th of the unit's operations to
+/// end has ended (0: after the unit's start). Counting ends, not naming one, replays a step
+/// after a step, a join of several, and a pool that starts one whenever another ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PlannedStep {
+    pub op: usize,
+    pub after: usize,
+    pub gap: Duration,
+}
+
+impl PlannedUnit {
+    /// The unit that ran from `at_us` for `latency_us` and did `ops` (`(index, start, end)`,
+    /// µs).
+    fn new(at_us: u64, latency_us: u64, label: Arc<str>, mut ops: Vec<(usize, u64, u64)>) -> Self {
+        ops.sort_by_key(|o| (o.1, o.0));
+        let mut ends: Vec<u64> = ops.iter().map(|o| o.2).collect();
+        ends.sort_unstable();
+        let steps = ops
+            .iter()
+            .map(|&(op, start, _)| {
+                // An operation cannot have waited for one of no length that starts with it.
+                let after = ends
+                    .partition_point(|e| *e <= start)
+                    .min(ops.partition_point(|o| o.1 < start));
+                let since = if after == 0 { at_us } else { ends[after - 1] };
+                PlannedStep {
+                    op,
+                    after,
+                    gap: Duration::from_micros(start.saturating_sub(since)),
+                }
+            })
+            .collect();
+        let last = ends.last().copied().unwrap_or(at_us);
+        Self {
+            at: Duration::from_micros(at_us),
+            label,
+            latency_us,
+            steps,
+            tail: Duration::from_micros((at_us + latency_us).saturating_sub(last)),
+        }
+    }
+}
+
 /// One operation to replay.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PlannedOp {
     pub at: Duration,
     pub kind: PlannedKind,
+    /// The unit it is part of.
+    unit: Option<usize>,
     latency_us: u64,
     requests: u64,
 }
@@ -151,8 +236,8 @@ pub(crate) fn fingerprint(log: &WorkloadLog) -> String {
     format!("crc32c:{:08x}", crate::util::crc32c(&bytes))
 }
 
-/// The recorded workload of trace file `path`.
-fn read_log(path: &std::path::Path) -> Result<WorkloadLog> {
+/// The recorded workload of trace file `path`, and the service it names.
+fn read_log(path: &std::path::Path) -> Result<(WorkloadLog, Option<crate::trace::ServiceRecord>)> {
     let shown = path.display();
     let bytes = std::fs::read(path).map_err(|e| {
         bad(
@@ -172,6 +257,7 @@ fn read_log(path: &std::path::Path) -> Result<WorkloadLog> {
             "save the profile again with oprobe-trace's `Handle::save`",
         )
     })?;
+    let service = file.service;
     let log = file.workload.ok_or_else(|| {
         bad(
             format!("trace file `{shown}` records no workload to replay"),
@@ -184,7 +270,7 @@ fn read_log(path: &std::path::Path) -> Result<WorkloadLog> {
             "save the profile again with oprobe-trace's `Handle::save`",
         )
     })?;
-    Ok(log)
+    Ok((log, service))
 }
 
 /// Every value of `log` in range (times in order, sizes an object can have).
@@ -203,6 +289,14 @@ pub(crate) fn validate(log: &WorkloadLog) -> std::result::Result<(), String> {
         }
         if o.requests_count > MAX_US {
             return Err(format!("workload.ops[{i}].requests_count is out of range"));
+        }
+        if o.unit.is_some_and(|u| u as usize >= log.units.len()) {
+            return Err(format!("workload.ops[{i}].unit names no unit"));
+        }
+    }
+    for (i, u) in log.units.iter().enumerate() {
+        if u.t_us > MAX_US || u.latency_us > MAX_US {
+            return Err(format!("workload.units[{i}]: a time is out of range"));
         }
     }
     Ok(())
@@ -234,7 +328,16 @@ impl ReplayPlan {
     /// The part of `log` that starts in its first `window`.
     fn new(log: &WorkloadLog, window: Duration) -> Self {
         let end_us = window.as_micros() as u64;
-        let used: Vec<&WorkloadOp> = log.ops.iter().filter(|o| o.t_us < end_us).collect();
+        // A unit that starts in the window is replayed whole.
+        let used: Vec<&WorkloadOp> = log
+            .ops
+            .iter()
+            .filter(|o| match o.unit {
+                Some(u) => log.units[u as usize].t_us < end_us,
+                None => o.t_us < end_us,
+            })
+            .collect();
+        let mut of_unit: BTreeMap<usize, Vec<(usize, u64, u64)>> = BTreeMap::new();
         // The least size each object can have: what was read of it, or written to it.
         let mut known: HashMap<u32, u64> = HashMap::new();
         for o in &used {
@@ -287,37 +390,82 @@ impl ReplayPlan {
                 _ => None,
             };
             match kind {
-                Some(kind) => ops.push(PlannedOp {
-                    at,
-                    kind,
-                    latency_us: o.latency_us,
-                    requests: o.requests_count,
-                }),
+                Some(kind) => {
+                    let unit = o.unit.map(|u| u as usize);
+                    if let Some(u) = unit {
+                        let step = (ops.len(), o.t_us, o.t_us.saturating_add(o.latency_us));
+                        of_unit.entry(u).or_default().push(step);
+                    }
+                    ops.push(PlannedOp {
+                        at,
+                        kind,
+                        unit,
+                        latency_us: o.latency_us,
+                        requests: o.requests_count,
+                    });
+                }
                 None => left_out.push((at, o.verb.clone())),
             }
         }
-        let mut edges: Vec<(u64, i32)> = used
+        let mut labels: HashMap<&str, Arc<str>> = HashMap::new();
+        // Units keep the numbers of those that did something the replay can do.
+        let mut number: HashMap<usize, usize> = HashMap::new();
+        let mut units: Vec<PlannedUnit> = Vec::with_capacity(of_unit.len());
+        for (u, steps) in of_unit {
+            let w = &log.units[u];
+            let label = labels
+                .entry(&w.label)
+                .or_insert_with(|| w.label.as_str().into())
+                .clone();
+            number.insert(u, units.len());
+            units.push(PlannedUnit::new(w.t_us, w.latency_us, label, steps));
+        }
+        for o in &mut ops {
+            o.unit = o.unit.and_then(|u| number.get(&u).copied());
+        }
+        let mut arrivals: Vec<(Duration, Arrival)> = ops
             .iter()
-            .flat_map(|o| [(o.t_us, 1), (o.t_us + o.latency_us.max(1), -1)])
+            .enumerate()
+            .filter(|(_, o)| o.unit.is_none())
+            .map(|(i, o)| (o.at, Arrival::Op(i)))
+            .chain(
+                units
+                    .iter()
+                    .enumerate()
+                    .map(|(i, u)| (u.at, Arrival::Unit(i))),
+            )
             .collect();
-        // An operation that ends when another starts is not in flight with it.
-        edges.sort_unstable();
-        let mut in_flight = 0i32;
-        let peak = edges
-            .iter()
-            .map(|(_, d)| {
-                in_flight += d;
-                in_flight
-            })
-            .max()
-            .unwrap_or(0);
+        arrivals.sort_by_key(|(at, _)| *at);
+        let of_ops = peak(used.iter().map(|o| (o.t_us, o.latency_us)));
+        let of_arrivals = peak(arrivals.iter().map(|(at, a)| {
+            let us = match a {
+                Arrival::Op(i) => ops[*i].latency_us,
+                Arrival::Unit(i) => units[*i].latency_us,
+            };
+            (at.as_micros() as u64, us)
+        }));
         Self {
             ops,
+            units,
+            arrivals,
             sizes: sizes.into(),
             window,
             left_out,
-            peak_in_flight: peak.max(0) as usize,
+            peak_in_flight: of_ops.max(of_arrivals),
         }
+    }
+
+    /// How long past the window's end a trial waits for the units that run on.
+    pub(crate) fn unit_grace(&self) -> Duration {
+        let mut us: Vec<u64> = self.units.iter().map(|u| u.latency_us).collect();
+        let p99 = crate::analysis::stats::exact_quantiles(&mut us).unwrap_or_default();
+        Duration::from_secs_f64((p99.p99 * 3.0 / 1000.0).clamp(1.0, 30.0))
+    }
+
+    /// The rate of the units, when their durations are what the replay is judged by.
+    pub(crate) fn judged_unit_rate(&self) -> Option<f64> {
+        (self.units.len() >= MIN_OPS)
+            .then(|| self.units.len() as f64 / self.window.as_secs_f64().max(1e-6))
     }
 
     /// The mean rate of the operations replayed.
@@ -385,6 +533,21 @@ impl ReplayPlan {
     }
 }
 
+/// The most of `spans` (start and length, µs) that ran at once.
+fn peak(spans: impl Iterator<Item = (u64, u64)>) -> usize {
+    let mut edges: Vec<(u64, i32)> = spans
+        .flat_map(|(at, us)| [(at, 1), (at + us.max(1), -1)])
+        .collect();
+    // One that ends when another starts is not in flight with it.
+    edges.sort_unstable();
+    let mut in_flight = 0i32;
+    let running = edges.iter().map(|(_, d)| {
+        in_flight += d;
+        in_flight
+    });
+    running.max().unwrap_or(0).max(0) as usize
+}
+
 /// The arrivals of a replay from one point of its log on, around its end if need be (a
 /// warm-up replays what comes before the measured window: the log's end, when the window is
 /// at its start).
@@ -403,28 +566,34 @@ impl Arrivals {
         let from = (at.as_nanos() % window + window - back) % window;
         let from = Duration::from_nanos(from as u64);
         Self {
-            next: plan.ops.partition_point(|o| o.at < from),
+            next: plan.arrivals.partition_point(|(at, _)| *at < from),
             plan,
             from,
             lap: 0,
         }
     }
 
-    /// The next operation and when it is due, before `horizon`.
-    pub(crate) fn next(&mut self, horizon: Duration) -> Option<(Duration, usize)> {
-        if self.plan.ops.is_empty() {
+    /// The operations of unit `u`.
+    pub(crate) fn unit_ops(&self, u: usize) -> u64 {
+        self.plan.units[u].steps.len() as u64
+    }
+
+    /// The next arrival and when it is due, before `horizon`.
+    pub(crate) fn next(&mut self, horizon: Duration) -> Option<(Duration, Arrival)> {
+        if self.plan.arrivals.is_empty() {
             return None;
         }
-        if self.next >= self.plan.ops.len() {
+        if self.next >= self.plan.arrivals.len() {
             self.next = 0;
             self.lap += 1;
         }
-        let due = self.plan.ops[self.next].at + self.plan.window * self.lap - self.from;
+        let (at, arrival) = self.plan.arrivals[self.next];
+        let due = at + self.plan.window * self.lap - self.from;
         if due >= horizon {
             return None;
         }
         self.next += 1;
-        Some((due, self.next - 1))
+        Some((due, arrival))
     }
 }
 
@@ -436,15 +605,31 @@ impl ReplaySpec {
 
 /// Make `p` replay the workload recorded in `file`: its first `duration` (the whole log up to
 /// 60 s when none is asked for), with the concurrency the recording reached unless
-/// `concurrency` was given.
+/// `concurrency` was given. With `from_url`, `p`'s operator is a URL's: it takes the layers
+/// and options the application declared, beneath `sets`.
 pub(crate) fn apply(
     p: &mut Profile,
     file: &str,
     duration: Option<Duration>,
     concurrency_given: bool,
+    from_url: bool,
+    sets: &[(String, String)],
 ) -> Result<()> {
     let path = std::path::absolute(file).unwrap_or_else(|_| file.into());
-    let log = read_log(&path)?;
+    let (log, service) = read_log(&path)?;
+    let mut undeclared = false;
+    if let Some(s) = service.filter(|_| from_url) {
+        let mut operator = p.operator.clone();
+        let declared = operator.apply_declared(&s);
+        undeclared = declared.is_none()
+            && !sets.iter().any(|(k, _)| {
+                ["layers.", "read.", "write."]
+                    .iter()
+                    .any(|t| k.starts_with(t))
+            });
+        operator.apply_edits(sets)?;
+        p.operator = operator;
+    }
     let complete = Duration::from_micros(log.complete_us);
     let window = match duration {
         Some(d) if d > complete => {
@@ -480,6 +665,7 @@ pub(crate) fn apply(
         file: path.display().to_string(),
         fingerprint: fingerprint(&log),
         window: HumanDuration(window),
+        undeclared,
         at: HumanDuration(Duration::ZERO),
         plan: Loaded(None),
     });
@@ -498,7 +684,7 @@ pub(crate) fn load(p: &mut Profile) -> Result<()> {
     let Some(r) = p.workload.replay.as_ref().filter(|r| r.plan().is_none()) else {
         return Ok(());
     };
-    let log = read_log(std::path::Path::new(&r.file))?;
+    let (log, _) = read_log(std::path::Path::new(&r.file))?;
     if fingerprint(&log) != r.fingerprint {
         return Err(bad(
             format!("the replay file `{}` changed since the run", r.file),
@@ -541,6 +727,10 @@ pub struct ReplayCheck {
     pub reasons: Vec<String>,
     pub recorded: ReplayNumbers,
     pub replayed: ReplayNumbers,
+    /// The units of the application's work (each call of `oprobe_trace::label`), when enough
+    /// were recorded: their durations are then what the replay is judged by, and `prove` too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub units: Option<ReplayedUnits>,
     /// Recorded operations that were not replayed (lists, copies, reads of missing objects).
     pub left_out_count: u64,
 }
@@ -552,6 +742,41 @@ pub struct ReplayNumbers {
     pub requests_count: u64,
     pub p50_ms: f64,
     pub p99_ms: f64,
+}
+
+/// The units of a [`ReplayCheck`].
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ReplayedUnits {
+    pub recorded: UnitNumbers,
+    pub replayed: UnitNumbers,
+}
+
+/// How long the units of one side took.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct UnitNumbers {
+    pub units_count: u64,
+    pub p50_ms: f64,
+    pub p99_ms: f64,
+    /// How far apart the latencies at the ends of the p99's 95 % rank interval are, as their
+    /// log-ratio's standard deviation.
+    pub p99_spread_ratio: f64,
+}
+
+impl UnitNumbers {
+    /// Of `us`, which it sorts.
+    fn of(us: &mut [u64]) -> Self {
+        let q = crate::analysis::stats::exact_quantiles(us).unwrap_or_default();
+        let ms = |rank: u64| us[(rank.max(1) as usize - 1).min(us.len() - 1)] as f64 / 1000.0;
+        Self {
+            units_count: us.len() as u64,
+            p50_ms: q.p50,
+            p99_ms: q.p99,
+            p99_spread_ratio: crate::analysis::verdict::p99_rank_band(us.len() as u64)
+                .map_or(0.0, |(lo, hi)| {
+                    crate::analysis::verdict::p99_spread(ms(lo), ms(hi))
+                }),
+        }
+    }
 }
 
 /// The ranks that hold quantile `q` of `n` samples 95 times in 100.
@@ -569,12 +794,25 @@ fn close(a: f64, band_a: (f64, f64), b: f64, band_b: (f64, f64)) -> bool {
 }
 
 /// Compare the report `r` of a replay with the part of the log it replayed.
-pub(crate) fn check(p: &Profile, r: &crate::model::Report) -> Option<ReplayCheck> {
+pub(crate) fn check(
+    p: &Profile,
+    r: &crate::model::Report,
+    units: &[crate::trace::UnitRow],
+) -> Option<ReplayCheck> {
     let spec = p.workload.replay.as_ref()?;
     let plan = spec.plan()?;
     let from = spec.at.get();
     let part = from..from + p.workload.duration.get();
-    let ops: Vec<&PlannedOp> = plan.ops.iter().filter(|o| part.contains(&o.at)).collect();
+    // An operation is of the part its unit starts in.
+    let ops: Vec<&PlannedOp> = plan
+        .ops
+        .iter()
+        .filter(|o| part.contains(&o.at))
+        .filter(|o| o.unit.is_none_or(|u| part.contains(&plan.units[u].at)))
+        .collect();
+    let in_part = plan.units.iter().filter(|u| part.contains(&u.at));
+    let mut recorded_units: Vec<u64> = in_part.map(|u| u.latency_us).collect();
+    let mut replayed_units: Vec<u64> = units.iter().map(|u| u.latency_us).collect();
     let mut left_out: BTreeMap<&str, u64> = BTreeMap::new();
     for (_, verb) in plan.left_out.iter().filter(|(at, _)| part.contains(at)) {
         *left_out.entry(verb).or_default() += 1;
@@ -608,6 +846,13 @@ pub(crate) fn check(p: &Profile, r: &crate::model::Report) -> Option<ReplayCheck
             what.join(", ")
         ));
     }
+    if plan.judged_unit_rate().is_some() && !recorded_units.is_empty() && !replayed_units.is_empty()
+    {
+        c.units = Some(ReplayedUnits {
+            recorded: UnitNumbers::of(&mut recorded_units),
+            replayed: UnitNumbers::of(&mut replayed_units),
+        });
+    }
     let apart = |a: u64, b: u64| (a as f64 - b as f64).abs() > a as f64 * TOLERANCE;
     if (s.ops as usize) < MIN_OPS || us.len() < MIN_OPS {
         c.reasons.push(format!(
@@ -626,6 +871,27 @@ pub(crate) fn check(p: &Profile, r: &crate::model::Report) -> Option<ReplayCheck
                 "{} requests, {} when recorded: the operator's layers or options differ from the application's",
                 c.replayed.requests_count, c.recorded.requests_count
             ));
+        }
+        if let Some(u) = &c.units {
+            let (a, b) = (&recorded_units, &replayed_units);
+            for (name, q, recorded, replayed) in [
+                ("p50", 0.5, u.recorded.p50_ms, u.replayed.p50_ms),
+                ("p99", 0.99, u.recorded.p99_ms, u.replayed.p99_ms),
+            ] {
+                let band = |us: &[u64]| {
+                    let (lo, hi) = rank_band(us.len(), q);
+                    (us[lo] as f64 / 1000.0, us[hi] as f64 / 1000.0)
+                };
+                if !close(recorded, band(a), replayed, band(b)) {
+                    c.reasons.push(format!(
+                        "a unit's {name} {}, {} when recorded",
+                        crate::util::fmt_ms(replayed),
+                        crate::util::fmt_ms(recorded)
+                    ));
+                }
+            }
+            c.matched = c.reasons.is_empty();
+            return Some(c);
         }
         for (name, q, recorded, replayed) in [
             ("p50", 0.5, c.recorded.p50_ms, c.replayed.p50_ms),
@@ -665,7 +931,16 @@ pub(crate) fn check(p: &Profile, r: &crate::model::Report) -> Option<ReplayCheck
 impl ReplayCheck {
     /// The one line a profile shows.
     pub(crate) fn line(&self) -> String {
-        if self.matched {
+        if let (true, Some(u)) = (self.matched, &self.units) {
+            format!(
+                "matches the recording: {} units of work, p50 {} ({} recorded), p99 {} ({} recorded)",
+                u.replayed.units_count,
+                crate::util::fmt_ms(u.replayed.p50_ms),
+                crate::util::fmt_ms(u.recorded.p50_ms),
+                crate::util::fmt_ms(u.replayed.p99_ms),
+                crate::util::fmt_ms(u.recorded.p99_ms),
+            )
+        } else if self.matched {
             format!(
                 "matches the recording: {} operations, p50 {} ({} recorded), p99 {} ({} recorded)",
                 self.replayed.ops_count,
@@ -695,6 +970,7 @@ mod tests {
             error: None,
             ranges: Vec::new(),
             truncated: false,
+            unit: None,
         }
     }
 
@@ -703,6 +979,7 @@ mod tests {
             complete_us: complete_ms * 1000,
             unfinished_count: 0,
             ops,
+            units: Vec::new(),
         }
     }
 
@@ -804,7 +1081,10 @@ mod tests {
         let all = |at, before, horizon| {
             let mut a = Arrivals::new(plan.clone(), ms(at), ms(before));
             std::iter::from_fn(|| a.next(ms(horizon)))
-                .map(|(d, i)| (d.as_millis() as u64, i))
+                .map(|(d, a)| match a {
+                    Arrival::Op(i) => (d.as_millis() as u64, i),
+                    Arrival::Unit(_) => unreachable!("the log has none"),
+                })
                 .collect::<Vec<_>>()
         };
         assert_eq!(all(0, 0, 30), [(0, 0), (10, 1), (20, 2)]);
@@ -845,5 +1125,55 @@ mod tests {
         ] {
             assert!(validate(&bad).is_err(), "{bad:?}");
         }
+    }
+
+    /// 15.0: a step waits for as many ends as when it was recorded; what the replay cannot do
+    /// (a list) is the application's own time.
+    #[test]
+    fn a_unit_is_replayed_by_its_order_not_by_its_clock() {
+        let in_unit = |t, len_ms: u64, verb: &str| WorkloadOp {
+            latency_us: len_ms * 1000,
+            unit: Some(0),
+            ..op(t, verb, 1, 100)
+        };
+        let mut l = log(
+            vec![
+                op(1, "stat", 0, 0),
+                in_unit(10, 5, "stat"),
+                in_unit(15, 10, "list"),
+                in_unit(26, 10, "read.full"),
+                in_unit(26, 20, "read.full"),
+                // A pool: it started when the first of the two ended.
+                in_unit(36, 4, "read.full"),
+                // A join: after both, and the third.
+                in_unit(48, 1, "write"),
+                op(60, "stat", 0, 0),
+            ],
+            100,
+        );
+        l.units = vec![crate::trace::WorkloadUnit {
+            label: "scan".into(),
+            t_us: 9_000,
+            latency_us: 43_000,
+        }];
+        // The unit starts in the window, its last operations do not: it is whole.
+        let p = ReplayPlan::new(&l, Duration::from_millis(30));
+        let u = &p.units[0];
+        let steps: Vec<(usize, u64)> = u
+            .steps
+            .iter()
+            .map(|s| (s.after, s.gap.as_millis() as u64))
+            .collect();
+        assert_eq!(steps, [(0, 1), (1, 11), (1, 11), (2, 0), (4, 2)]);
+        assert_eq!((u.at.as_millis(), u.tail.as_millis()), (9, 3));
+        assert_eq!(p.left_out.len(), 1);
+        let ms = Duration::from_millis;
+        assert_eq!(
+            p.arrivals,
+            [(ms(1), Arrival::Op(0)), (ms(9), Arrival::Unit(0))]
+        );
+        let mut bad = l.clone();
+        bad.ops[1].unit = Some(1);
+        assert!(validate(&bad).is_err());
     }
 }

@@ -646,6 +646,10 @@ fn render_with(
         }
     }
 
+    if !r.units.is_empty() {
+        out.push_str(&units_section(&r.units, detail));
+    }
+
     section(
         &mut out,
         "WHERE THE TIME GOES  (share of operation wall time)",
@@ -1011,6 +1015,85 @@ fn spaced<T>(v: &[T], n: usize) -> Vec<&T> {
 /// What the profile says beyond its totals ([`super::insight::Insight`]), for `--detail`: the
 /// stages of each latency band and interval, what more in flight and larger requests buy, the
 /// waste and the headroom. (What each layer did is beside the operator.)
+/// The units of the application's work, and with `detail` the order of the operations in one of
+/// the label that takes the most time.
+pub(crate) fn units_section(units: &[crate::trace::UnitStats], detail: bool) -> String {
+    use super::units::{UnitOrder, busiest};
+    let mut out = String::new();
+    section(
+        &mut out,
+        "UNITS OF WORK  (each call of a label; counts are means per unit)",
+    );
+    let units = busiest(units);
+    let n = |v: f64| format!("{v:.1}");
+    let rows: Vec<Vec<String>> = units
+        .iter()
+        .map(|u| {
+            vec![
+                u.label.clone(),
+                u.units_count.to_string(),
+                fmt_ms(u.p50_ms),
+                fmt_ms(u.p99_ms),
+                n(u.ops_per_unit),
+                n(u.requests_per_unit),
+                n(u.round_trips_per_unit),
+                n(u.waiting_reads_per_unit),
+                percent(u.storage_ratio, 0),
+            ]
+        })
+        .collect();
+    let head = [
+        "unit", "count", "p50", "p99", "ops", "requests", "in a row", "waited", "storage",
+    ];
+    out.push_str(&table(&head, &rows, 2));
+    let _ = writeln!(
+        out,
+        "  {}",
+        dim("in a row: operations one after another; waited: reads sent only after another")
+    );
+    let _ = writeln!(
+        out,
+        "  {}",
+        dim("read ended; storage: share of the unit with an operation running")
+    );
+    let order = units
+        .first()
+        .and_then(|u| UnitOrder::of(u))
+        .filter(|_| detail);
+    if let Some(o) = order {
+        section(
+            &mut out,
+            &format!(
+                "THE ORDER IN ONE `{}`  ({}; ▒ a read sent after another ended)",
+                o.label,
+                fmt_ms(o.duration_ms)
+            ),
+        );
+        const BAR: usize = 40;
+        let at = |ms: f64| (ms / o.duration_ms.max(1e-9) * BAR as f64).clamp(0.0, BAR as f64);
+        let shown = o.lanes.len().min(24);
+        for l in &o.lanes[..shown] {
+            let from = (at(l.start_ms) as usize).min(BAR - 1);
+            let to = (at(l.start_ms + l.duration_ms).round() as usize).clamp(from + 1, BAR);
+            let bar = if l.waited { "▒" } else { "█" }.repeat(to - from);
+            let _ = writeln!(
+                out,
+                "  {:<16}{}{}{}  {}",
+                format!("{} #{}", l.verb, l.object),
+                " ".repeat(from),
+                bar,
+                " ".repeat(BAR - to),
+                fmt_ms(l.duration_ms)
+            );
+        }
+        let more = o.left_out_count + (o.lanes.len() - shown) as u64;
+        if more > 0 {
+            let _ = writeln!(out, "  {}", dim(&format!("and {more} more")));
+        }
+    }
+    out
+}
+
 pub(crate) fn insight_section(i: &super::insight::Insight) -> String {
     use super::insight::{FEW_ROWS, STAGES};
     let mut out = String::new();

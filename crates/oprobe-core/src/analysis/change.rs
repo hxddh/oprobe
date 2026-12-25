@@ -9,6 +9,9 @@
 //! - an interval from how much each trace varied within itself, resampling blocks of time (an
 //!   operation is no independent sample of its neighbours);
 //! - a change of at least [`MIN_CHANGE`];
+//! - the units of the application's work, when both traces hold enough ([`crate::trace::label`]):
+//!   what somebody waits for, whatever operations a change made of it (15.0: reads sent at once
+//!   instead of one after another made every operation slower and the scan 60 % faster);
 //! - and none of the reasons that would explain the difference without the change: another
 //!   service, a client that stood still, other traffic, a different load.
 
@@ -69,6 +72,16 @@ impl ChangeVerdict {
     }
 }
 
+/// What two traces are compared by.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Compared {
+    #[default]
+    Operations,
+    /// Each call of `oprobe_trace::label`.
+    Units,
+}
+
 /// Two production traces of one application compared, the earlier one as `before`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ProductionChange {
@@ -79,7 +92,10 @@ pub struct ProductionChange {
     /// Why the traces are not comparable, or what else to know about the verdict.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reasons: Vec<String>,
-    /// The change of the operations' p50 at one common mix, with a 95 % interval: -0.1 is 10 %
+    /// What `p50` and `p99` are of: operations, or the units of work the application labels.
+    #[serde(default)]
+    pub of: Compared,
+    /// The change of the p50 at one common mix (of kinds of operations, or of labels), with a 95 % interval: -0.1 is 10 %
     /// lower. Absent when the traces were not measured against each other.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub p50: Option<Interval>,
@@ -106,7 +122,11 @@ impl ProductionChange {
             .into_iter()
             .flatten()
             .collect();
-        let mut o = format!("production: {}", self.verdict.label());
+        let what = match self.of {
+            Compared::Operations => "production",
+            Compared::Units => "production, by unit of work",
+        };
+        let mut o = format!("{what}: {}", self.verdict.label());
         if !numbers.is_empty() {
             o += &format!(" ({})", numbers.join(", "));
         }
@@ -126,6 +146,60 @@ struct Op {
     weight: f64,
     block: usize,
     class: usize,
+}
+
+/// One duration to compare: its kind, when it ended or started, how long it took and how many
+/// it stands for.
+struct Timed<'a> {
+    class: Class<'a>,
+    t_us: i64,
+    latency_us: u64,
+    weight: f64,
+}
+
+/// What `r` is compared by.
+fn timed(r: &Run, of: Compared) -> Vec<Timed<'_>> {
+    match of {
+        Compared::Operations => r
+            .ops
+            .iter()
+            .filter(|o| o.ok() && o.t_us() >= 0)
+            .map(|o| Timed {
+                class: class(o),
+                t_us: o.t_us(),
+                latency_us: o.latency_us(),
+                weight: o.weight(),
+            })
+            .collect(),
+        Compared::Units => r
+            .units
+            .iter()
+            .map(|u| Timed {
+                class: (&u.label, 0),
+                t_us: u.t_us as i64,
+                latency_us: u.latency_us,
+                weight: 1.0,
+            })
+            .collect(),
+    }
+}
+
+/// Units, when both traces hold enough of them and the storage spends most of its time in them:
+/// what is outside a unit would go unseen.
+fn compared_by(a: &Run, b: &Run) -> Compared {
+    let enough = |r: &Run| {
+        let of_units = r.units.len() >= MIN_OPS;
+        let spent = |in_unit: bool| -> f64 {
+            let ops = r.ops.iter().filter(|o| !in_unit || o.label().is_some());
+            ops.map(|o| o.weight() * o.latency_us() as f64).sum()
+        };
+        of_units && spent(true) >= MIN_COVERAGE * spent(false)
+    };
+    if enough(a) && enough(b) {
+        Compared::Units
+    } else {
+        Compared::Operations
+    }
 }
 
 /// A kind of operation: what it does and the power of four its size is in.
@@ -158,13 +232,14 @@ pub(crate) fn between(first: &Run, second: &Run) -> ProductionChange {
         after: file(b),
         verdict: ChangeVerdict::NotComparable,
         reasons: blockers(a, b),
+        of: compared_by(a, b),
         p50: None,
         p99: None,
     };
     if !out.reasons.is_empty() {
         return out;
     }
-    let measured = match compare(a, b) {
+    let measured = match compare(a, b, out.of) {
         Ok(m) => m,
         Err(why) => {
             out.reasons.push(why);
@@ -174,8 +249,9 @@ pub(crate) fn between(first: &Run, second: &Run) -> ProductionChange {
     (out.p50, out.p99) = (Some(measured.0), Some(measured.1));
     let (verdict, reasons) = judge(
         (measured.0, measured.1),
-        load_ratio(a, b),
+        load_ratio(a, b, out.of),
         errors_rose(a, b),
+        out.of,
     );
     (out.verdict, out.reasons) = (verdict, reasons);
     out.reasons.extend(measured.2);
@@ -229,9 +305,15 @@ fn endpoint(r: &Run) -> Option<String> {
     Some(host.trim_end_matches('/').to_ascii_lowercase())
 }
 
-/// Operations per second, after over before.
-fn load_ratio(a: &Run, b: &Run) -> f64 {
-    let rate = |r: &Run| r.report.summary.ops as f64 / r.report.run.window_s.max(1e-9);
+/// Operations (or units of work) per second, after over before.
+fn load_ratio(a: &Run, b: &Run, of: Compared) -> f64 {
+    let rate = |r: &Run| {
+        let n = match of {
+            Compared::Operations => r.report.summary.ops,
+            Compared::Units => r.report.units.iter().map(|u| u.units_count).sum(),
+        };
+        n as f64 / r.report.run.window_s.max(1e-9)
+    };
     rate(b) / rate(a).max(1e-9)
 }
 
@@ -253,6 +335,7 @@ fn judge(
     (p50, p99): (Interval, Interval),
     load: f64,
     errors: Option<(f64, f64)>,
+    of: Compared,
 ) -> (ChangeVerdict, Vec<String>) {
     use ChangeVerdict::*;
     if let Some((a, b)) = errors {
@@ -297,7 +380,11 @@ fn judge(
         return (
             NotComparable,
             vec![format!(
-                "the load differs ({load:.1}× the operations per second), which can explain what changed: compare traces of similar hours"
+                "the load differs ({load:.1}× the {} per second), which can explain what changed: compare traces of similar hours",
+                match of {
+                    Compared::Operations => "operations",
+                    Compared::Units => "units of work",
+                }
             )],
         );
     }
@@ -305,18 +392,20 @@ fn judge(
 }
 
 /// The change of p50 and p99 at the traces' common mix, and what was left out of it.
-fn compare(a: &Run, b: &Run) -> Result<(Interval, Interval, Option<String>), String> {
+fn compare(a: &Run, b: &Run, of: Compared) -> Result<(Interval, Interval, Option<String>), String> {
+    let windows = [a.report.run.window_s, b.report.run.window_s];
+    let runs = [timed(a, of), timed(b, of)];
     let mut classes: std::collections::BTreeMap<Class<'_>, [(usize, f64, f64); 2]> =
         Default::default();
     let (mut totals, mut time) = ([0.0f64; 2], [0.0f64; 2]);
-    for (i, r) in [a, b].into_iter().enumerate() {
-        for o in r.ops.iter().filter(|o| o.ok() && o.t_us() >= 0) {
-            let c = &mut classes.entry(class(o)).or_default()[i];
+    for (i, r) in runs.iter().enumerate() {
+        for o in r {
+            let c = &mut classes.entry(o.class).or_default()[i];
             c.0 += 1;
-            let spent = o.weight() * o.latency_us() as f64;
-            c.1 += o.weight();
+            let spent = o.weight * o.latency_us as f64;
+            c.1 += o.weight;
             c.2 += spent;
-            totals[i] += o.weight();
+            totals[i] += o.weight;
             time[i] += spent;
         }
     }
@@ -336,8 +425,14 @@ fn compare(a: &Run, b: &Run) -> Result<(Interval, Interval, Option<String>), Str
     }
     let least = covered[0].min(covered[1]);
     if mix.is_empty() || least < MIN_COVERAGE {
+        let kinds = match of {
+            Compared::Operations => {
+                "the operation time is of a kind (read, write, stat…, and size)"
+            }
+            Compared::Units => "the units' time is of a label",
+        };
         return Err(format!(
-            "the traffic differs: only {:.0} % of the operation time is of a kind (read, write, stat…, and size) both traces hold enough of",
+            "the traffic differs: only {:.0} % of {kinds} both traces hold enough of",
             least * 100.0
         ));
     }
@@ -350,30 +445,32 @@ fn compare(a: &Run, b: &Run) -> Result<(Interval, Interval, Option<String>), Str
         .collect();
     let left_out = (least < 0.99).then(|| {
         format!(
-            "compared on {:.0} % of the operation time: some {} are in one trace alone",
+            "compared on {:.0} % of the {} time: some {} are in one trace alone",
             least * 100.0,
+            match of {
+                Compared::Operations => "operation",
+                Compared::Units => "units'",
+            },
             left_out.join(" and ")
         )
     });
-    let side = |r: &Run| {
-        let len = (r.report.run.window_s.max(1e-3) * 1e6 / BLOCKS as f64).max(1.0);
-        let mut v: Vec<Op> = r
-            .ops
+    let side = |i: usize| {
+        let len = (windows[i].max(1e-3) * 1e6 / BLOCKS as f64).max(1.0);
+        let mut v: Vec<Op> = runs[i]
             .iter()
-            .filter(|o| o.ok() && o.t_us() >= 0)
             .filter_map(|o| {
                 Some(Op {
-                    latency_us: o.latency_us().max(1),
-                    weight: o.weight(),
-                    block: ((o.t_us() as f64 / len) as usize).min(BLOCKS - 1),
-                    class: *index.get(&class(o))?,
+                    latency_us: o.latency_us.max(1),
+                    weight: o.weight,
+                    block: ((o.t_us as f64 / len) as usize).min(BLOCKS - 1),
+                    class: *index.get(&o.class)?,
                 })
             })
             .collect();
         v.sort_unstable_by_key(|o| o.latency_us);
         v
     };
-    let (a, b) = (side(a), side(b));
+    let (a, b) = (side(0), side(1));
     let filled = |v: &[Op]| {
         let mut seen = [false; BLOCKS];
         v.iter().for_each(|o| seen[o.block] = true);
@@ -711,6 +808,57 @@ mod tests {
         assert_eq!(
             between(&before, &after(fast)).verdict,
             ChangeVerdict::Improved
+        );
+    }
+
+    /// 15.0: the scan sends its reads at once: each operation is slower, and there are fewer
+    /// of the kind that waited, but what somebody waits for is faster.
+    #[test]
+    fn labelled_work_is_compared_by_its_units() {
+        let units = |mut r: Run, ms: f64| {
+            let mut rng = Rng::new(7);
+            let n = r.ops.len() / 8;
+            for o in &mut r.ops {
+                o.label = Some("scan".into());
+            }
+            r.units = (0..n)
+                .map(|i| crate::trace::UnitRow {
+                    label: "scan".into(),
+                    t_us: (i as f64 / n as f64 * 600e6) as u64,
+                    latency_us: (ms * (0.1 * normal(&mut rng)).exp() * 1000.0) as u64,
+                })
+                .collect();
+            r.report.units = vec![crate::trace::UnitStats {
+                label: "scan".into(),
+                units_count: n as u64,
+                ..Default::default()
+            }];
+            r
+        };
+        let slower_ops = Window {
+            factor: 1.4,
+            ..WINDOW
+        };
+        let c = between(&units(WINDOW.run(), 80.0), &units(after(slower_ops), 32.0));
+        assert_eq!(
+            (c.of, c.verdict),
+            (Compared::Units, ChangeVerdict::Improved)
+        );
+        let p50 = c.p50.unwrap().estimate;
+        assert!((-0.65..-0.55).contains(&p50), "{}", c.line());
+        assert!(
+            c.line()
+                .starts_with("production, by unit of work: improved")
+        );
+        // Most of the storage time is outside the labels: they do not speak for the service.
+        let mut few = units(after(slower_ops), 32.0);
+        for o in few.ops.iter_mut().step_by(2) {
+            o.label = None;
+        }
+        let c = between(&units(WINDOW.run(), 80.0), &few);
+        assert_eq!(
+            (c.of, c.verdict),
+            (Compared::Operations, ChangeVerdict::Worse)
         );
     }
 

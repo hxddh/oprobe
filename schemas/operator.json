@@ -403,7 +403,7 @@
       "type": "object"
     }
   },
-  "$id": "https://raw.githubusercontent.com/hxddh/oprobe/v14.0.0/schemas/operator.json",
+  "$id": "https://raw.githubusercontent.com/hxddh/oprobe/v15.0.0/schemas/operator.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "description": "An operator spec (oprobe.operator/6, op.toml): service, layers, read/write and HTTP options",

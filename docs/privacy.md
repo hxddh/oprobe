@@ -89,7 +89,8 @@ text of a failed request or operation loses the credentials it carries
 ([what is removed](#what-is-removed-from-a-text): the signature and token of a presigned or SAS
 URL included, with or without a URL around them) when it is recorded, so neither an
 `Exporter`, a `Snapshot` nor a file ever holds them. Labels (`oprobe_trace::label`) are kept as
-the application wrote them. Review a file before you attach it to an
+the application wrote them, and so are the `layers.*`, `read.*` and `write.*` settings it declares
+(`Config::declare`); of any other path the value is not written. Review a file before you attach it to an
 issue.
 
 ## Test data in your bucket

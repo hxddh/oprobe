@@ -447,6 +447,22 @@
       ],
       "type": "object"
     },
+    "Compared": {
+      "description": "What two traces are compared by.",
+      "oneOf": [
+        {
+          "enum": [
+            "operations"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "units",
+          "description": "Each call of `oprobe_trace::label`.",
+          "type": "string"
+        }
+      ]
+    },
     "ConcurrentLimit": {
       "additionalProperties": false,
       "description": "`ConcurrentLimitLayer`.",
@@ -902,6 +918,11 @@
           "description": "The trace files.",
           "type": "string"
         },
+        "of": {
+          "$ref": "#/$defs/Compared",
+          "default": "operations",
+          "description": "What `p50` and `p99` are of: operations, or the units of work the application labels."
+        },
         "p50": {
           "anyOf": [
             {
@@ -911,7 +932,7 @@
               "type": "null"
             }
           ],
-          "description": "The change of the operations' p50 at one common mix, with a 95 % interval: -0.1 is 10 %\nlower. Absent when the traces were not measured against each other."
+          "description": "The change of the p50 at one common mix (of kinds of operations, or of labels), with a 95 % interval: -0.1 is 10 %\nlower. Absent when the traces were not measured against each other."
         },
         "p99": {
           "anyOf": [
@@ -938,7 +959,8 @@
       "required": [
         "before",
         "after",
-        "verdict"
+        "verdict",
+        "of"
       ],
       "type": "object"
     },
@@ -1328,6 +1350,22 @@
         "throttled_request_ratio": {
           "format": "double",
           "type": "number"
+        },
+        "unit_p50_ms": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "units_count": {
+          "description": "A replay of an application that labels its work: its units, whose p99 `p99_ms` then is\n(15.0).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "value": {
           "description": "The sized value of a sizing trial (or the candidate's), as `--set` writes it.",
@@ -1921,7 +1959,7 @@
       "type": "object"
     }
   },
-  "$id": "https://raw.githubusercontent.com/hxddh/oprobe/v14.0.0/schemas/run.json",
+  "$id": "https://raw.githubusercontent.com/hxddh/oprobe/v15.0.0/schemas/run.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "The result of `oprobe run -o json` (and `demo`): one run per operator, each with its brief (and its report with `--detail`), and the comparison when there are several; `oprobe show A B -o json` prints the same document",
   "properties": {
