@@ -425,6 +425,11 @@ async fn build_shaped_body(
                 }
                 let end = (pos + chunk_size).min(buf.len());
                 let slice = buf.slice(pos..end);
+                if aggregate.is_some() && pos > 0 {
+                    // The streams take turns: after a stall the budget holds credit, and the
+                    // stream that woke first sent its whole body on it, one after another.
+                    tokio::task::yield_now().await;
+                }
                 let now = tokio::time::Instant::now();
                 let floor = now.checked_sub(Duration::from_millis(50)).unwrap_or(now);
                 let mut due = next.map_or(now, |t| t.max(floor));

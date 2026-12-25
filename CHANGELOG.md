@@ -44,6 +44,9 @@ page or flag is new, and an application without labels sees what it saw in 14.0.
 
 ### Fixed
 
+- **`lab://bandwidth` shares its cap after a short stall.** The stream that woke first sent its whole
+  body on the credit the stall had left, so the bodies followed each other and a run could miss
+  `bandwidth_cap`. The streams now take turns.
 - `repeated_reads` found in a trace is no longer lost in its replay.
 - `oprobe prove FILE.oprobe` said that a file was no run while asking for a run's file; it now says that a
   production trace has to be replayed first.
