@@ -347,7 +347,9 @@ fn a_lab_run_streams_into_the_sidebar_and_opens_in_profile() {
 #[test]
 fn operator_toggles_a_layer_and_proves_it_against_the_lab() {
     let cx = Ctx::new();
-    let id = cx.seed("lab://stragglers");
+    // A request cut is sent again after the default retry's wait, about a second: trials no
+    // longer than that, of two workers, could finish no operation at all, which judges no pair.
+    let id = seed_at(&cx, "lab://stragglers", 16);
     cx.launch(Some(id.clone()));
     let mut app = cx.start();
     choose(&mut app, "English");
