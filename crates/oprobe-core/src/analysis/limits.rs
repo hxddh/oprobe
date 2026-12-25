@@ -671,6 +671,23 @@ fn concentration_ll(hot: u64, k: u64, share: f64) -> f64 {
     term(h, q, share) + term(k - h, 1.0 - q, 1.0 - share)
 }
 
+/// How much the throttling of prefix `prefix` concentrates on one of its keys
+/// ([`concentration_ll`] within the prefix, less what choosing the key gives it).
+fn key_within_prefix_ll(obs: &[Obs], prefix: u32, keys: usize) -> f64 {
+    let mut per: Vec<(u64, u64)> = vec![(0, 0); keys];
+    for o in obs.iter().filter(|o| o.prefix == prefix) {
+        let e = &mut per[o.key as usize];
+        e.0 += 1;
+        e.1 += u64::from(o.thr);
+    }
+    let (n, k) = per.iter().fold((0, 0), |s, e| (s.0 + e.0, s.1 + e.1));
+    let used = per.iter().filter(|e| e.0 > 0).count();
+    per.iter().max_by_key(|e| e.1).map_or(0.0, |(nreq, nthr)| {
+        let ll = concentration_ll(*nthr, k, *nreq as f64 / n.max(1) as f64);
+        (ll - (used.max(1) as f64).ln()).max(0.0)
+    })
+}
+
 /// The rate of the token bucket the likelihood fit chose at `fitted` requests/s: what the
 /// service served while its bucket was empty ([`stretch_rate`]), else the fit's own rate
 /// capped at what refilled between throttled responses, however little ([`stretch_rate_over`]: an
@@ -1208,11 +1225,8 @@ fn throttle_family(
             e.0 += 1;
             e.1 += u64::from(o.thr);
         }
-        let hot = per
-            .iter()
-            .enumerate()
-            .max_by_key(|(_, (_, t))| *t)
-            .map(|(i, (a, t))| (names[i].clone(), *a, *t));
+        let hottest = (0..per.len()).max_by_key(|i| per[*i].1);
+        let hot = hottest.map(|i| (names[i].clone(), per[i].0, per[i].1));
         let what = if by_prefix { "prefix" } else { "key" };
         let mut evidence = vec![format!(
             "one token bucket of ≈{r:.1} requests/s per {what} (burst {b:.0}) predicts {:.0}% of the throttled responses",
@@ -1239,6 +1253,14 @@ fn throttle_family(
             // choice: `ln` of the keys chosen from is what chance alone gives it.
             (ll - (names.len() as f64).ln()).max(0.0)
         });
+        // A limit per prefix throttles the prefix's keys alike. Where one key has more of its
+        // hottest prefix's throttled responses than of its requests, that much speaks against
+        // it (a limit per key summed the rates of a prefix's hot keys, about one
+        // `lab://hotkey` run in 36).
+        let within = match hottest {
+            Some(h) if by_prefix => key_within_prefix_ll(obs, h as u32, keys.len()),
+            _ => 0.0,
+        };
         let fit = Fit {
             kind: HypothesisKind::KeyLimit,
             params: HypothesisParams {
@@ -1248,7 +1270,7 @@ fn throttle_family(
                 key: hot.map(|h| h.0),
                 ..Default::default()
             },
-            ll: s.ll() + concentration,
+            ll: s.ll() + concentration - within,
             k: 6.0,
             explains: s.recall(),
             evidence,
@@ -3056,6 +3078,84 @@ pub(crate) mod tests {
         let s = selected(&hs);
         assert_eq!(s.kind, HypothesisKind::KeyLimit, "{hs:#?}");
         assert_eq!(s.params.key.as_deref(), Some("k0"));
+    }
+
+    /// 16 closed-loop workers for 2 s, zipf(1.2) over 64 keys in 8 prefixes, as `lab://hotkey`:
+    /// a bucket of `rate`/s (burst 4) per key, or per prefix. A throttled request is sent again
+    /// after about a second. Returns the selected limit's name (a key's or a prefix's).
+    fn hot_run(seed: u64, by_prefix: bool, rate: f64) -> Option<String> {
+        use rand::{RngExt, SeedableRng};
+        let mut rng = rand::rngs::SmallRng::seed_from_u64(seed);
+        let cum: Vec<f64> = (1..=64)
+            .scan(0.0, |sum, i| {
+                *sum += f64::from(i).powf(-1.2);
+                Some(*sum)
+            })
+            .collect();
+        let draw = |rng: &mut rand::rngs::SmallRng| {
+            let x = rng.random::<f64>() * cum[63];
+            cum.iter().position(|c| *c >= x).unwrap()
+        };
+        let mut buckets = [(4.0f64, 0.0f64); 64];
+        let mut due: Vec<(f64, usize)> =
+            (0..16).map(|w| (w as f64 * 0.01, draw(&mut rng))).collect();
+        let (mut reqs, mut ops) = (Vec::new(), Vec::new());
+        loop {
+            let w = (0..16)
+                .min_by(|a, b| due[*a].0.total_cmp(&due[*b].0))
+                .unwrap();
+            let (t, key) = due[w];
+            if t >= 2000.0 {
+                break;
+            }
+            let (tok, last) = &mut buckets[if by_prefix { key % 8 } else { key }];
+            *tok = (*tok + (t - *last) / 1000.0 * rate).min(4.0);
+            *last = t;
+            let thr = *tok < 1.0;
+            let id = reqs.len() as u64 + 1;
+            let lat = if thr { 0.3 } else { 5.0 + rng.random::<f64>() };
+            reqs.push(req(t, lat, if thr { 503 } else { 200 }, id));
+            ops.push(op(id, &format!("part={}/k{key}", key % 8), t));
+            due[w] = if thr {
+                (t + 1000.0 * (1.0 + rng.random::<f64>()), key)
+            } else {
+                *tok -= 1.0;
+                (t + lat + 0.2, draw(&mut rng))
+            };
+        }
+        let hs = fit(&reqs, &ops, (i64::MIN, i64::MAX), &FitInputs::default());
+        let s = selected(&hs);
+        (s.kind == HypothesisKind::KeyLimit).then(|| s.params.key.clone().unwrap())
+    }
+
+    /// A limit per key is not read as one of the key's prefix, nor the reverse.
+    #[test]
+    fn a_hot_key_is_told_from_its_prefix() {
+        let count = |by_prefix: bool| {
+            let runs: Vec<String> = (0..200)
+                .filter_map(|seed| hot_run(seed, by_prefix, 40.0))
+                .collect();
+            let keys = runs.iter().filter(|n| n.contains('/')).count();
+            (keys, runs.len() - keys)
+        };
+        assert_eq!(count(false), (200, 0));
+        assert_eq!(count(true), (0, 200));
+        // Within a prefix: one of its keys throttled beyond its share, or all of them alike.
+        let within = |thr: &dyn Fn(usize) -> bool| {
+            let rows = |i: usize| {
+                let key = if i.is_multiple_of(2) { 0 } else { 1 + i % 4 };
+                let status = if thr(i) { 503 } else { 200 };
+                let t = i as f64;
+                let (r, o) = (i as u64 + 1, format!("part=0/k{key}"));
+                (req(t, 5.0, status, r), op(r, &o, t))
+            };
+            let (reqs, ops): (Vec<_>, Vec<_>) = (0..200).map(rows).unzip();
+            let (reqs, ops): (Vec<_>, Vec<_>) = (reqs.iter().collect(), ops.iter().collect());
+            let (obs, keys, _) = observations(&reqs, &ops, &[], Burst::for_lag(None));
+            key_within_prefix_ll(&obs, 0, keys.len())
+        };
+        assert!(within(&|i| i.is_multiple_of(4)) > 10.0);
+        assert_eq!(within(&|i| (i / 4).is_multiple_of(4)), 0.0);
     }
 
     #[test]
