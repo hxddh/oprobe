@@ -440,7 +440,7 @@ impl ByTable {
             // upload timing, the CDN cache and the region.
             if self.stages.iter().any(|s| s.has_signals()) {
                 let opt = |s: &Option<crate::analysis::slice::StageQ>| {
-                    s.as_ref().map_or("-".to_owned(), &q)
+                    s.as_ref().map_or("-".to_owned(), q)
                 };
                 let counts = |m: &std::collections::BTreeMap<String, u64>| {
                     if m.is_empty() {

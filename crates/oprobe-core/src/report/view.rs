@@ -963,7 +963,7 @@ impl TimelineView {
                     .zip(&self.len_s[r.clone()])
                     .filter_map(|(c, l)| c.map(|c| (c * l, *l)))
                     .fold((0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1));
-                v.cpu_ratio.push((t > 0.0).then(|| busy / t));
+                v.cpu_ratio.push((t > 0.0).then_some(busy / t));
             }
             i = j;
         }
@@ -3296,7 +3296,7 @@ impl RetryView {
     /// `Retry-After` the service asked for, it says whether the backoff, not the limit, is
     /// what the retries cost (`layers.retry.{min_delay,max_delay,factor}`, 9.10).
     pub fn mean_wait_ms(&self) -> Option<f64> {
-        (self.retries_count > 0).then(|| self.backoff_ms / self.retries_count as f64)
+        (self.retries_count > 0).then_some(self.backoff_ms / self.retries_count as f64)
     }
 
     /// The retries waited well past what the service asked for: on average more than 1.5 ×

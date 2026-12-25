@@ -1212,7 +1212,7 @@ impl Env {
 }
 
 /// 14.0: a lab with several faults ends in one operator that is proven as a whole, and is no
-/// worse than the main cause's remedy alone. `lab://demo` has stragglers (its main cause) and,
+/// worse than the main cause's remedy alone: each remedy kept is proven against the ones before. `lab://demo` has stragglers (its main cause) and,
 /// once they are cut, the 1 s backoff of the cut requests; the parquet scans run into the
 /// limit of 24 in flight, whose cap is what makes the rest worth measuring.
 #[test]
@@ -1232,7 +1232,13 @@ fn whole_operator(args: &[&str], main: &str) {
     let env = Env::new();
     let run = env.json(args);
     let p = env.whole(&run);
-    improved(&p);
+    // The cap of a limit can cost a few percent of goodput for a p99 seven times lower: the
+    // proof then says `trade_off` (design v14).
+    if p["verdict"] == "trade_off" && main == "throttling" {
+        trade_off_on_goodput(&p);
+    } else {
+        improved(&p);
+    }
     let kept = kept(&p);
     assert_eq!(kept[0]["finding"], main, "{:#}", p["steps"]);
     // Each step is explained: why it was kept or dropped, and where its time went.
@@ -1240,26 +1246,33 @@ fn whole_operator(args: &[&str], main: &str) {
         assert!(!s["why"].as_str().unwrap().is_empty(), "{s:#}");
     }
     assert!(!p["stages"].as_array().unwrap().is_empty(), "{p:#}");
-    // The final operator beside the first remedy alone, in the medians of their trials.
-    let of = |trials: &Value, metric: &str| {
-        let mut v: Vec<f64> = trials
+    // No remedy makes the operator worse than the ones before it. Each proof alternates its two
+    // arms, so the arms of one proof compare; trials of two proofs, minutes apart, also hold
+    // what the machine did in between (macOS CI: p99 161 ms, then 202 ms).
+    let of = |proof: &Value, arm: &str, metric: &str| {
+        let mut v: Vec<f64> = proof["trials"]
             .as_array()
             .unwrap()
             .iter()
-            .filter(|t| t["kind"] == "candidate")
+            .filter(|t| t["kind"] == arm)
             .map(|t| t[metric].as_f64().unwrap())
             .collect();
         v.sort_by(f64::total_cmp);
         v[v.len() / 2]
     };
-    let (last, first) = (&p["trials"], &kept[0]["trials"]);
-    let (g1, g0) = (
-        of(last, "goodput_ops_per_s"),
-        of(first, "goodput_ops_per_s"),
-    );
-    let (l1, l0) = (of(last, "p99_ms"), of(first, "p99_ms"));
-    assert!(g1 >= 0.85 * g0, "{args:?}: goodput {g0} then {g1}");
-    assert!(l1 <= 1.25 * l0, "{args:?}: p99 {l0} ms then {l1} ms");
+    for proof in kept.iter().copied().chain([&p]) {
+        let pair = |metric| {
+            (
+                of(proof, "baseline", metric),
+                of(proof, "candidate", metric),
+            )
+        };
+        let (g0, g1) = pair("goodput_ops_per_s");
+        let (l0, l1) = pair("p99_ms");
+        let what = format!("{args:?}: {}\n{:#}", proof["finding"], p["steps"]);
+        assert!(g1 >= 0.85 * g0, "goodput {g0} then {g1}: {what}");
+        assert!(l1 <= 1.25 * l0, "p99 {l0} ms then {l1} ms: {what}");
+    }
     // One diff holds every change that was kept.
     let toml = p["diff"]["toml"].as_str().unwrap();
     for s in &kept {

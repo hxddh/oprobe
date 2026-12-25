@@ -764,7 +764,7 @@ fn stretch_rate_over(obs: &[Obs], min_span_s: f64, min_served: u64) -> Option<f6
     }
     let span_s = span_us as f64 / 1e6;
     let pooled = (span_s > 0.0 && span_s >= min_span_s && served >= min_served.max(1))
-        .then(|| served as f64 / span_s)?;
+        .then_some(served as f64 / span_s)?;
     let mut bounds: Vec<f64> = runs.iter().flat_map(|r| stretch_bounds(r)).collect();
     if bounds.is_empty() {
         return Some(pooled);
