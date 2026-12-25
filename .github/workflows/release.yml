@@ -4,11 +4,10 @@ name: Release
 #   oprobe-<ver>-<target>.tar.gz / .zip      portable archives: the app build (binary, README,
 #                                            CHANGELOG, LICENSE)
 #   oprobe-cli-<ver>-<target>.tar.gz / .zip  the CLI-only build (`--no-default-features --features cli`)
-#   oprobe-<ver>-universal-apple-darwin.tar.gz + oprobe-cli-<ver>-universal-apple-darwin.tar.gz
-#   oprobe-<ver>-macos-universal.pkg
+#   oprobe-<ver>-macos-arm64.pkg             (macOS is Apple silicon only)
 #   oprobe_<ver>-1_<arch>.deb, oprobe-<ver>-1.<arch>.rpm
 #   oprobe-<ver>-x64.msi, oprobe-<ver>-arm64.msi    (Start menu shortcut opens the window)
-#   oprobe-<ver>-macos-universal.dmg                 (oprobe.app; same binary as the .pkg)
+#   oprobe-<ver>-macos-arm64.dmg    (oprobe.app; same binary as the .pkg)
 #   oprobe-desktop-<ver>-x86_64-unknown-linux-gnu.tar.gz  (Linux build with windows; needs GTK 4)
 # The app build everywhere: macOS and Windows builds include native windows (`--features gui`);
 # Linux packages have the app in the terminal only, so servers need no GTK (design v6 D4).
@@ -168,7 +167,6 @@ jobs:
           - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, musl: true }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, musl: true }
           - { os: macos-latest, target: aarch64-apple-darwin, features: gui }
-          - { os: macos-latest, target: x86_64-apple-darwin, features: gui }
           - { os: windows-latest, target: x86_64-pc-windows-msvc, msi: x64, features: gui }
           - { os: windows-latest, target: aarch64-pc-windows-msvc, msi: arm64, features: gui }
     env:
@@ -213,7 +211,6 @@ jobs:
             tar -C stage -czf "out/$name.tar.gz" "$name"
           done
           cp "target/${{ matrix.target }}/release/oprobe" "bin/oprobe-${{ matrix.target }}"
-          cp "target/cli/${{ matrix.target }}/release/oprobe" "bin/oprobe-cli-${{ matrix.target }}"
 
       - name: Archives (Windows)
         if: runner.os == 'Windows'
@@ -318,8 +315,8 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "$name show: exit $LASTEXITCODE" }
           }
 
-  macos-universal:
-    name: macOS universal (tar.gz + pkg + dmg)
+  macos-packages:
+    name: macOS packages (pkg + dmg)
     needs: [plan, meta, build]
     runs-on: macos-latest
     env:
@@ -332,40 +329,31 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { pattern: "bin-*", merge-multiple: true, path: bin }
-      - name: lipo + archives + pkg
+      - name: pkg
         run: |
-          mkdir -p out cli
-          lipo -create bin/oprobe-aarch64-apple-darwin bin/oprobe-x86_64-apple-darwin -output oprobe
-          lipo -create bin/oprobe-cli-aarch64-apple-darwin bin/oprobe-cli-x86_64-apple-darwin -output cli/oprobe
-          chmod +x oprobe cli/oprobe
-          lipo -info oprobe && ./oprobe --version && cli/oprobe --version
-          for flavor in app cli; do
-            if [ "$flavor" = cli ]; then name="oprobe-cli-${VERSION}-universal-apple-darwin"; src=cli/oprobe
-            else name="oprobe-${VERSION}-universal-apple-darwin"; src=oprobe; fi
-            mkdir -p "stage/$name"
-            cp "$src" "stage/$name/oprobe"
-            cp README.md CHANGELOG.md LICENSE "stage/$name/"
-            tar -C stage -czf "out/$name.tar.gz" "$name"
-          done
+          mkdir -p out
+          mv bin/oprobe-aarch64-apple-darwin oprobe
+          chmod +x oprobe
+          ./oprobe --version
           root=pkgroot/usr/local
           mkdir -p "$root/bin"
           cp oprobe "$root/bin/"
           pkgbuild --root pkgroot --identifier io.github.hxddh.oprobe --version "$VERSION" \
-            --install-location / "out/oprobe-${VERSION}-macos-universal.pkg"
+            --install-location / "out/oprobe-${VERSION}-macos-arm64.pkg"
       - name: oprobe.app + disk image (unsigned preview; see docs/install.md)
         run: |
           mkdir -p dmg
           scripts/macos-app.sh oprobe "$VERSION" dmg
           ln -s /Applications dmg/Applications
           # hdiutil's own size estimate for -srcfolder can come out too small ("No space left on
-          # device" while copying the universal binary): size the image explicitly with headroom.
+          # device" while copying the binary): size the image explicitly with headroom.
           size_mb=$(( $(du -sm dmg | cut -f1) * 2 + 32 ))
           hdiutil create -volname "oprobe $VERSION" -srcfolder dmg -fs HFS+ -size "${size_mb}m" \
-            -ov -format UDZO "out/oprobe-${VERSION}-macos-universal.dmg"
-          hdiutil verify "out/oprobe-${VERSION}-macos-universal.dmg"
+            -ov -format UDZO "out/oprobe-${VERSION}-macos-arm64.dmg"
+          hdiutil verify "out/oprobe-${VERSION}-macos-arm64.dmg"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: dist-universal-apple-darwin
+          name: dist-macos-packages
           path: out/*
 
   linux-desktop:
@@ -406,7 +394,7 @@ jobs:
 
   publish:
     name: Publish GitHub release
-    needs: [plan, meta, ci-gate, build, smoke-windows-arm, macos-universal, linux-desktop]
+    needs: [plan, meta, ci-gate, build, smoke-windows-arm, macos-packages, linux-desktop]
     runs-on: ubuntu-latest
     permissions:
       contents: write

@@ -17,9 +17,26 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 case "$(uname -s)-$(uname -m)" in
   Linux-x86_64|Linux-amd64) target=x86_64-unknown-linux-musl ;;
   Linux-aarch64|Linux-arm64) target=aarch64-unknown-linux-musl ;;
-  Darwin-*) target=universal-apple-darwin ;;
+  Darwin-*) target=aarch64-apple-darwin ;;
   *) fail "unsupported platform $(uname -s) $(uname -m)" ;;
 esac
+
+# On a Mac of either processor (fake uname and sysctl): what the installer would download.
+mkdir -p "$work/mac"
+printf '#!/bin/sh\n[ "$1" = -m ] && echo x86_64 || echo Darwin\n' > "$work/mac/uname"
+printf '#!/bin/sh\necho "$FAKE_ARM64"\n' > "$work/mac/sysctl"
+chmod 755 "$work/mac/uname" "$work/mac/sysctl"
+mac_case() {
+  want="$1"; shift
+  if env HOME="$work/home-mac" PATH="$work/mac:$PATH" OPROBE_RELEASE_BASE="http://127.0.0.1:9/nowhere" \
+    "$@" sh "$installer" </dev/null > "$work/out-mac" 2>&1; then fail "installed from nowhere"; fi
+  grep -q -- "$want" "$work/out-mac" || { cat "$work/out-mac"; fail "mac: no '$want'"; }
+}
+mac_case "no build for Intel Macs since 15.0.0" FAKE_ARM64=0
+mac_case "no build for Intel Macs since 15.0.0" FAKE_ARM64=0 OPROBE_VERSION=15.0.0
+mac_case "Downloading oprobe-14.0.0-universal-apple-darwin" FAKE_ARM64=0 OPROBE_VERSION=v14.0.0
+mac_case "Downloading oprobe-15.0.0-aarch64-apple-darwin" FAKE_ARM64=1 OPROBE_VERSION=15.0.0
+echo "ok: Intel Macs are told, Apple silicon under Rosetta gets its own build"
 
 # A fake release: <root>/releases/download/v<ver>/{archives,SHA256SUMS}, latest.json, an API
 # answer. Each version has the app archive and the CLI-only archive (`oprobe-cli-…`).

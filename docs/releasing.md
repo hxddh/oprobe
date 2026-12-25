@@ -99,7 +99,7 @@ gh variable set MINISIGN_PUBKEY --body "$(tail -n1 minisign.pub)"
 For each target: the app archive `oprobe-<ver>-<target>` and the CLI-only archive
 `oprobe-cli-<ver>-<target>` (`--no-default-features --features cli`: the cloud services without
 the app), `.tar.gz` on Linux and macOS, `.zip` on Windows. Plus the `.deb` and `.rpm` (Linux gnu
-targets), the macOS universal archives, `.pkg` and `.dmg` (with `oprobe.app`, smoke-launched
+targets), the macOS `.pkg` and `.dmg` (Apple silicon only; with `oprobe.app`, smoke-launched
 through LaunchServices in CI), the `.msi` (WiX 5), the Linux desktop tarball, `latest.json` (written by
 `scripts/release-manifests.sh`), `install.sh`, `install.ps1`, `SHA256SUMS` (covering everything)
 and `SHA256SUMS.minisig` (when signed).

@@ -36,6 +36,12 @@ page or flag is new, and an application without labels sees what it saw in 14.0.
 - **`Config::declare`** says how the operator is built (`layers.*`, `read.*`, `write.*`), and a replay
   on a URL starts from it. Without it, oprobe warns that it starts from OpenDAL's defaults.
 
+### Removed
+
+- **Packages for Intel Macs.** The macOS archives, `.pkg` and `.dmg` are for Apple silicon only
+  (`macos-arm64`, `aarch64-apple-darwin`; there is no `universal` file any more). On an Intel Mac
+  `install.sh` says so; 14.0.0 can still be installed there, and later versions built from source.
+
 ### Fixed
 
 - `repeated_reads` found in a trace is no longer lost in its replay.

@@ -65,16 +65,18 @@ with the newer tag.
 | `oprobe_<ver>-1_amd64.deb` / `_arm64.deb` | Debian, Ubuntu |
 | `oprobe-<ver>-1.x86_64.rpm` / `.aarch64.rpm` | Fedora, RHEL, SUSE |
 | `oprobe-desktop-<ver>-x86_64-unknown-linux-gnu.tar.gz` | Linux with the window (GTK 4.14+; `install.sh`, `.desktop` entry, icon) |
-| `oprobe-<ver>-universal-apple-darwin.tar.gz` | macOS (Apple Silicon and Intel) |
-| `oprobe-<ver>-aarch64-apple-darwin.tar.gz` / `x86_64-apple-darwin` | macOS, one architecture |
-| `oprobe-<ver>-macos-universal.pkg` | macOS installer: `/usr/local/bin/oprobe` |
-| `oprobe-<ver>-macos-universal.dmg` | macOS app: `oprobe.app` (the same binary as the `.pkg`) |
+| `oprobe-<ver>-aarch64-apple-darwin.tar.gz` | macOS, Apple silicon |
+| `oprobe-<ver>-macos-arm64.pkg` | macOS installer: `/usr/local/bin/oprobe` |
+| `oprobe-<ver>-macos-arm64.dmg` | macOS app: `oprobe.app` (the same binary as the `.pkg`) |
 | `oprobe-<ver>-x64.msi` / `-arm64.msi` | Windows installer: `PATH`, Start menu entry, removable in *Apps* |
 | `oprobe-<ver>-x86_64-pc-windows-msvc.zip` / `aarch64-…` | Windows portable |
-| `oprobe-cli-<ver>-<target>.tar.gz` / `.zip` | the CLI-only build for each target above (`universal-apple-darwin` on macOS) |
+| `oprobe-cli-<ver>-<target>.tar.gz` / `.zip` | the CLI-only build for each target above |
 | `latest.json` | machine-readable index: version, every asset's URL, size and SHA-256 |
 | `install.sh` / `install.ps1` | the install scripts |
 | `SHA256SUMS` | checksums of every asset |
+
+**Intel Macs.** 14.0.0 is the last release with a build for them (`install.sh --version 14.0.0`). Later
+versions can be built [from source](#from-source); they are not tested there.
 
 Archives contain `oprobe` (`oprobe.exe`), `README.md`, `LICENSE` and `CHANGELOG.md`.
 

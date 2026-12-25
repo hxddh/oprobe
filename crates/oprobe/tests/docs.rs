@@ -330,7 +330,7 @@ fn the_release_is_tagged_only_after_it_was_built() {
             .join("\n")
     };
     let tags = |text: &str| text.contains("git tag") || text.contains("git push");
-    for early in ["plan", "meta", "build", "macos-universal", "linux-desktop"] {
+    for early in ["plan", "meta", "build", "macos-packages", "linux-desktop"] {
         assert!(
             !tags(&job(early)),
             "the `{early}` job creates or pushes a tag"
@@ -339,7 +339,7 @@ fn the_release_is_tagged_only_after_it_was_built() {
     let publish = job("publish");
     assert!(tags(&publish), "the `publish` job tags the release");
     let needs = publish.lines().find(|l| l.contains("needs:")).unwrap();
-    for build in ["meta", "build", "macos-universal", "linux-desktop"] {
+    for build in ["meta", "build", "macos-packages", "linux-desktop"] {
         assert!(
             needs.contains(build),
             "publish does not need `{build}`: {needs}"
@@ -380,7 +380,7 @@ fn the_release_is_tagged_only_after_it_was_built() {
         "meta",
         "ci-gate",
         "build",
-        "macos-universal",
+        "macos-packages",
         "linux-desktop",
     ] {
         assert!(
@@ -388,7 +388,7 @@ fn the_release_is_tagged_only_after_it_was_built() {
             "the `{job_name}` job may write"
         );
     }
-    for job_name in ["meta", "build", "macos-universal", "linux-desktop"] {
+    for job_name in ["meta", "build", "macos-packages", "linux-desktop"] {
         assert!(
             job(job_name).contains("persist-credentials: false"),
             "the `{job_name}` job keeps the checkout's token"
