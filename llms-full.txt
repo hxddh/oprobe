@@ -2441,7 +2441,8 @@ key, how long it took, its time to first byte, its bytes, its attempts and its s
 
 - Click a column's title to sort by it, and again to turn the order round.
 - Choose operations or requests, and all, the failed, the throttled, the retried or those that
-  opened a new connection; type a part of a key to keep the keys that hold it.
+  opened a new connection (those of the warm-up too, with a start below zero); type a part of a
+  key to keep the keys that hold it.
 - Press a row to see its operation request by request, under the table.
 - The count above says how many rows there are and, when the run kept only a share of them, that
   share: the slowest row of a sample need not be the slowest of the run.

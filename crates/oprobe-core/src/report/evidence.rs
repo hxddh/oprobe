@@ -29,7 +29,8 @@ pub enum Only {
     Throttled,
     /// An operation sent again; a request that is a later attempt.
     Retried,
-    /// Requests that opened a connection (operations: none).
+    /// Requests that opened a connection, the warm-up's too, as `cold_connections` counts them
+    /// (operations: none).
     Dialed,
 }
 
@@ -103,10 +104,17 @@ impl Query {
                 .map(|o| o.verb().to_string())
         };
         let q = match code {
-            "errors" => Self {
-                only: Only::Failed,
-                ..Self::default()
-            },
+            // Retries may have recovered every operation: then only requests failed.
+            "errors" => {
+                if run.ops.iter().all(OpRow::ok) {
+                    requests(Only::Failed, Sort::Time)
+                } else {
+                    Self {
+                        only: Only::Failed,
+                        ..Self::default()
+                    }
+                }
+            }
             // Also raised for a service that queues without refusing: then what waited longest
             // for its first byte shows it.
             "throttling" | "rate_limit" | "key_limit" => {
@@ -232,11 +240,11 @@ impl Query {
     }
 
     /// Started in the range. Without one, a request of the warm-up (before the window) is not
-    /// listed, as no number of the report counts it.
+    /// listed, as no number of the report counts it, but for the connections opened then.
     fn started(&self, t_us: i64) -> bool {
         match self.range_s {
             Some((a, b)) => t_us >= (a * 1e6) as i64 && t_us < (b * 1e6) as i64,
-            None => self.of == Of::Operations || t_us >= 0,
+            None => self.of == Of::Operations || t_us >= 0 || self.only == Only::Dialed,
         }
     }
 
@@ -507,6 +515,25 @@ mod tests {
                 .lines(&run, 0, 99)
                 .iter()
                 .all(|l| l.status == Some(503))
+        );
+        // Every operation succeeded after retries: the requests that failed show it.
+        let mut recovered = run.clone();
+        recovered.ops.iter_mut().for_each(|o| o.ok = true);
+        recovered.reqs[7].status = 500;
+        let q = Query::of_finding(&recovered, "errors", &[]).unwrap();
+        assert_eq!((q.of, q.only), (Of::Requests, Only::Failed));
+        let lines = q.find(&recovered).lines(&recovered, 0, 99);
+        assert!(lines.iter().any(|l| l.status == Some(500)));
+        // Connections opened during the warm-up are the finding's too; its other requests are
+        // no number's.
+        let mut dialed = run.clone();
+        let q = &mut dialed.reqs[0];
+        (q.t_us, q.reused, q.tcp_us) = (-500_000, false, 900);
+        let q = Query::of_finding(&dialed, "cold_connections", &[]).unwrap();
+        assert_eq!(q.find(&dialed).len(), 1);
+        assert_eq!(
+            requests(Only::All).find(&dialed).len(),
+            dialed.reqs.len() - 1
         );
         // Nothing was refused: the service queues, and the longest waits show it.
         let mut queued = run.clone();

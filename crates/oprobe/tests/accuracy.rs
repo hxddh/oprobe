@@ -24,6 +24,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use oprobe::report::evidence::Query;
 use serde_json::Value;
 
 /// One lab or one target at a time, also under `cargo test`: two measure each other.
@@ -97,7 +98,20 @@ fn run(dir: &Path, args: &[&str], client: Client) -> Value {
         "oprobe run {args:?} gave no report: {}",
         std::fs::read_to_string(&err).unwrap_or_default()
     );
+    rows_show_every_finding(dir, &r);
     r
+}
+
+/// "Show all in a table" on a finding is never an empty table.
+fn rows_show_every_finding(dir: &Path, report: &Value) {
+    let id = report["run"]["id"].as_str().unwrap();
+    let file = dir.join(format!("data/runs/{id}.oprobe"));
+    let run = oprobe::store::read_run_file(&file).unwrap();
+    for f in &run.report.findings {
+        if let Some(q) = Query::of_finding(&run, &f.code, &f.op_ids) {
+            assert!(!q.find(&run).is_empty(), "no rows for {}: {q:?}", f.code);
+        }
+    }
 }
 
 /// Stops the process and lets it go on until it ends: pauses of 60, 400 and 150 ms, between
