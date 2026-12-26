@@ -3,6 +3,8 @@
 
 pub mod compare;
 pub mod dialogs;
+pub mod evidence;
+pub mod find;
 pub mod insight;
 pub mod operator;
 pub mod profile;

@@ -3,6 +3,7 @@
 
 pub(crate) mod brief;
 pub mod charts;
+pub mod evidence;
 pub mod insight;
 pub(crate) mod range;
 

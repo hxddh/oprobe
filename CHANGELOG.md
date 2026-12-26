@@ -4,6 +4,36 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## v16.0.0 — 2026-12-26
+
+Every number leads to its rows. The app shows all the operations and requests a run kept, and every
+finding, API, heatmap cell and time range opens them on its own rows. No command, page, flag, finding or
+file format is new; files of 15.x open unchanged, and oprobe-trace stays 1.4.0. The design is
+`docs/design/v16.md`.
+
+### Not shown yet
+
+- No team outside this project has run it on its own workload, and no cloud service was measured.
+- `oprobe-trace` is not on crates.io.
+
+### Added
+
+- **The evidence table.** Every operation and request of a run, however many: sort by any column, keep
+  the failed, throttled, retried or newly connected ones, find a key, and press a row to see it
+  request by request. It follows the time range selected on a chart, and says what share of the
+  rows was kept.
+- **Show all in a table** on a finding lists the rows it was made from. An API and a heatmap cell open the same table on
+  theirs, in place of the ten slowest.
+- **Find** (⌘K, Ctrl+K): a finding of the run shown, a command or a run, by typing a part of it.
+- **Terms in place.** The key numbers, the stages and the findings' titles say what they mean where they
+  stand, in the app's language and to screen readers.
+- **Accuracy on a paused client.** A test stops the process on purpose under every lab cause
+  ([accuracy](docs/accuracy.md)): none of 25 high-confidence findings was wrong.
+
+### Changed
+
+- The app is built on nsh 0.11, whose file dialogs it now uses.
+
 ## v15.0.1 — 2026-12-26
 
 Fixes only. Files of 15.0.0 open unchanged; oprobe-trace stays 1.4.0.

@@ -17,9 +17,11 @@ use std::rc::Rc;
 use nsh_base::{button, theme};
 use nsh_core::prelude::*;
 
+use super::evidence;
 use super::insight;
 use super::shell::{Pane, fill, idle, page, veiled};
-use crate::report::view::{OpLine, ReqLine, ThroughputChart};
+use crate::report::evidence::{Of, Query};
+use crate::report::view::ThroughputChart;
 use crate::ui::chart::{TimeLink, chart, linked_chart};
 use crate::ui::data::{self, FindingRow, ProfileModel, RangeModel, VerbRow, Waterfall};
 use crate::ui::fmt;
@@ -161,6 +163,9 @@ fn content(s: Store, m: Rc<ProfileModel>, open: Opened) -> View {
         .child((!m.retry.quiet() || m.capacity.is_some()).then(|| retries(&m, cx)));
     if !m.slowest.is_empty() {
         v = v.child(slowest_section(&m, cx));
+    }
+    if m.has_rows() {
+        v = v.child(rows_section(&m, cx));
     }
     let m2 = m.clone();
     let m3 = m.clone();
@@ -509,7 +514,11 @@ fn tiles(m: &ProfileModel, cx: Ctx) -> View {
 
 fn numbers_view(n: &Numbers) -> View {
     let t = |label: &'static str, v: String, tone: Tone| {
-        tile(tr(label), move || v.clone().into(), move || tone)
+        tile(
+            kit::term(caption(tr(label)).number_of_lines(1), label),
+            move || v.clone().into(),
+            move || tone,
+        )
     };
     // A lower bound reads "≥ 1.20 s".
     let at_least = n.at_least;
@@ -674,7 +683,6 @@ fn requests(m: &Rc<ProfileModel>, cx: Ctx) -> Option<View> {
     }
     let m = m.clone();
     let picked = signal(None::<String>);
-    let opened = signal(None::<u64>);
     let writes = m
         .write_path
         .as_ref()
@@ -759,7 +767,6 @@ fn requests(m: &Rc<ProfileModel>, cx: Ctx) -> Option<View> {
                                 cur.and_then(|name| names_sel.iter().position(|n| n == &name))
                             },
                             move |i| {
-                                opened.set(None);
                                 let clicked = names_press.get(i).cloned();
                                 picked.update(|p| *p = if *p == clicked { None } else { clicked });
                             },
@@ -776,8 +783,15 @@ fn requests(m: &Rc<ProfileModel>, cx: Ctx) -> Option<View> {
                             let names = names.clone();
                             untracked(move || {
                                 p.filter(|api| names.contains(api)).map(|api| {
-                                    let reqs = m.api_requests(&api, range);
-                                    api_drill(&m, &api, reqs, opened, picked)
+                                    let q = Query {
+                                        of: Of::Requests,
+                                        kind: Some(api.clone()),
+                                        range_s: range,
+                                        ..Query::default()
+                                    };
+                                    let title = fill("drill.api", &[&api]);
+                                    let close = move || picked.set(None);
+                                    evidence::panel(&m, title, q, "api-drill", close)
                                 })
                             })
                         }))
@@ -804,132 +818,6 @@ fn api_bars(apis: &[crate::report::view::ApiRow]) -> Vec<Vec<Option<kit::CellBar
             row
         })
         .collect()
-}
-
-/// An API's slowest requests; clicking one shows its operation's waterfall.
-fn api_drill(
-    m: &Rc<ProfileModel>,
-    api: &str,
-    reqs: Vec<ReqLine>,
-    opened: Signal<Option<u64>>,
-    picked: Signal<Option<String>>,
-) -> View {
-    let cols = [
-        Col {
-            heading: "col.key",
-            width: 0.0,
-            numeric: false,
-        },
-        Col {
-            heading: "col.status",
-            width: 56.0,
-            numeric: true,
-        },
-        Col {
-            heading: "col.attempts",
-            width: 64.0,
-            numeric: true,
-        },
-        Col {
-            heading: "col.at",
-            width: 64.0,
-            numeric: true,
-        },
-        Col {
-            heading: "col.ttfb_only",
-            width: 72.0,
-            numeric: true,
-        },
-        Col {
-            heading: "col.total",
-            width: 72.0,
-            numeric: true,
-        },
-        Col {
-            heading: "col.code",
-            width: 120.0,
-            numeric: false,
-        },
-    ];
-    let rows = reqs
-        .iter()
-        .map(|q| {
-            vec![
-                q.key.clone(),
-                if q.status == 0 {
-                    "—".into()
-                } else {
-                    q.status.to_string()
-                },
-                q.attempt.to_string(),
-                fmt::clock_s(q.t_us as f64 / 1e6),
-                fmt::dur_us(q.ttfb_us as f64),
-                fmt::dur_us(q.total_us as f64),
-                q.provider_code.clone().unwrap_or_default(),
-            ]
-        })
-        .collect();
-    let ids: Vec<u64> = reqs.iter().map(|q| q.op_id).collect();
-    let ids_empty = ids.is_empty();
-    drill_panel(
-        fill("drill.api", &[&api]),
-        "api-drill",
-        move || picked.set(None),
-        if reqs.is_empty() {
-            small(tr("drill.none")).into_element()
-        } else {
-            let ids2 = ids.clone();
-            kit::pressable_table(
-                &cols,
-                rows,
-                "api-req",
-                move || {
-                    let o = opened.get();
-                    ids2.iter().position(|id| Some(*id) == o)
-                },
-                move |i| opened.set(ids.get(i).copied()),
-            )
-            .into_element()
-        },
-        !ids_empty,
-        opened,
-        m.clone(),
-    )
-}
-
-/// A drill-down: its title and Close, its list, and the waterfall of the operation opened.
-fn drill_panel(
-    title: String,
-    id: &'static str,
-    close: impl Fn() + 'static,
-    list: AnyElement,
-    any: bool,
-    opened: Signal<Option<u64>>,
-    m: Rc<ProfileModel>,
-) -> View {
-    kit::panel()
-        .p_3()
-        .gap_2()
-        .mt_1()
-        .test_id(id)
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .child(strong(title).flex_1().min_w(px(0.0)))
-                .child(btn(tr("drill.close"), || Kind::Plain, close)),
-        )
-        .child(any.then(|| small(tr("drill.pick"))))
-        .child(list)
-        .child(dynamic(move || {
-            let o = opened.get();
-            let m = m.clone();
-            untracked(move || {
-                o.and_then(|id| m.waterfall(id))
-                    .map(|w| waterfalls(&[w], "drill-waterfall"))
-            })
-        }))
 }
 
 /// "Whole run" beside a section's heading while a range is selected: what it shows is not
@@ -1448,9 +1336,12 @@ fn stage_rows(stages: &[crate::ui::data::StageBar]) -> Vec<View> {
                 .gap_2()
                 .child(swatch(stage_token(&st.key)))
                 .child(
-                    body(stage_name(&st.key))
+                    view()
                         .w(px(if kit::in_terminal() { 136.0 } else { 150.0 }))
-                        .number_of_lines(1),
+                        .child(kit::term(
+                            body(stage_name(&st.key)).number_of_lines(1),
+                            &format!("stage.{}", st.key),
+                        )),
                 )
                 .child(meter(st.ratio / max, stage_token(&st.key)))
                 .child(small(fmt::ratio(st.ratio)).w(px(64.0)).tabular_nums())
@@ -1569,13 +1460,52 @@ fn units(m: &ProfileModel, cx: Ctx) -> Option<View> {
     )
 }
 
-fn findings(s: Store, m: &ProfileModel, cx: Ctx) -> View {
+fn findings(s: Store, m: &Rc<ProfileModel>, cx: Ctx) -> View {
     // The findings are the whole run's, under a range too (9.11 B4).
     let sec = section(fill("profile.findings", &[&m.findings.len()])).child(whole_run(cx));
     if m.findings.is_empty() {
         return sec.child(small(tr("profile.no_findings")));
     }
     sec.children(m.findings.iter().map(|f| finding(s, m, f.clone())))
+}
+
+/// "Show all in a table": the rows a finding was made from, on demand.
+fn finding_rows(m: &Rc<ProfileModel>, f: &FindingRow) -> Option<View> {
+    let run = &m.rows.0;
+    let q = m
+        .has_rows()
+        .then(|| Query::of_finding(run, &f.code, &f.op_ids))
+        .flatten()?;
+    let open = signal(false);
+    let m = m.clone();
+    let title = fill("evidence.of_finding", &[&finding_title(&f.code)]);
+    Some(
+        view()
+            .child(
+                btn(
+                    move || {
+                        SharedString::from(if open.get() {
+                            tr("evidence.hide")
+                        } else {
+                            tr("evidence.show")
+                        })
+                    },
+                    || Kind::Plain,
+                    move || open.update(|o| *o = !*o),
+                )
+                .test_id(&format!("rows-{}", f.code))
+                .self_start(),
+            )
+            .child(dynamic(move || {
+                let o = open.get();
+                let (m, q, title) = (m.clone(), q.clone(), title.clone());
+                untracked(move || {
+                    o.then(|| {
+                        evidence::panel(&m, title, q, "finding-rows", move || open.set(false))
+                    })
+                })
+            })),
+    )
 }
 
 /// Each verb: its numbers and its own stage split.
@@ -1779,7 +1709,7 @@ fn evidence(m: &ProfileModel, f: &FindingRow) -> Option<View> {
     )
 }
 
-fn finding(s: Store, m: &ProfileModel, f: FindingRow) -> View {
+fn finding(s: Store, m: &Rc<ProfileModel>, f: FindingRow) -> View {
     let remedy = f.remedy.clone();
     let code = f.code.clone();
     let paths = remedy
@@ -1794,7 +1724,17 @@ fn finding(s: Store, m: &ProfileModel, f: FindingRow) -> View {
         .collect::<Vec<_>>()
         .join(", ");
     let sev = f.severity;
+    // Find brings the page here.
+    let here = element_ref();
+    let wanted = f.code.clone();
+    effect(move || {
+        if s.goto_finding.with(|c| c.as_deref() == Some(&*wanted)) {
+            s.goto_finding.set(None);
+            here.reveal(Default::default());
+        }
+    });
     view()
+        .element_ref(&here)
         .gap_1()
         .py_2()
         .border_t_1()
@@ -1809,7 +1749,10 @@ fn finding(s: Store, m: &ProfileModel, f: FindingRow) -> View {
                     tr_dyn(&format!("severity.{}", sev.label())).unwrap_or(sev.label()),
                     move || Tone::of_severity(sev),
                 ))
-                .child(strong(finding_title(&f.code)).flex_1().min_w(px(0.0)))
+                .child(view().flex_1().min_w(px(0.0)).child(kit::term(
+                    strong(finding_title(&f.code)),
+                    &format!("finding.{}", f.code),
+                )))
                 .child(mono(f.code.clone()).text_color(move || theme().muted_foreground)),
         )
         // In Chinese, what the finding means first: core's cause (with its numbers) is English.
@@ -1828,6 +1771,7 @@ fn finding(s: Store, m: &ProfileModel, f: FindingRow) -> View {
         )
         .child(evidence(m, &f))
         .child(examples(m, &f))
+        .child(finding_rows(m, &f))
         .child(if remedy.is_empty() {
             view()
                 .flex_row()
@@ -1952,6 +1896,18 @@ fn slowest_section(m: &ProfileModel, cx: Ctx) -> View {
                 .into_element()
         })
     }))
+}
+
+/// Every operation and request kept, to sort and search (of the range when one is selected).
+fn rows_section(m: &Rc<ProfileModel>, cx: Ctx) -> View {
+    let range = move || cx.link.range.get();
+    section(tr("evidence.title")).child(evidence::table(
+        m.clone(),
+        Query::default(),
+        range,
+        true,
+        "evidence",
+    ))
 }
 
 /// The timeline: a verb filter, then goodput, latency, throughput, requests, the problems per
@@ -2256,13 +2212,9 @@ fn heat_section(m: &Rc<ProfileModel>, cx: Ctx) -> Option<View> {
     let m = m.clone();
     let mh = m.clone();
     let cell = signal(None::<Cell>);
-    let opened = signal(None::<u64>);
-    let on_cell: Option<Rc<dyn Fn(Cell)>> = m.has_rows().then(|| {
-        Rc::new(move |c: Cell| {
-            opened.set(None);
-            cell.set(Some(c));
-        }) as Rc<dyn Fn(Cell)>
-    });
+    let on_cell: Option<Rc<dyn Fn(Cell)>> = m
+        .has_rows()
+        .then(|| Rc::new(move |c: Cell| cell.set(Some(c))) as Rc<dyn Fn(Cell)>);
     Some(
         section("")
             .child(dynamic(move || {
@@ -2297,104 +2249,31 @@ fn heat_section(m: &Rc<ProfileModel>, cx: Ctx) -> Option<View> {
                         .and_then(|i| m.timeline_verbs.get(i))
                         .cloned();
                     c.map(|c| {
-                        let ops = m.cell_ops(c.t0_s, c.t1_s, c.lo_ms, c.hi_ms, verb.as_deref());
-                        cell_drill(&m, c, ops, opened, cell)
+                        let hi = if c.hi_ms.is_finite() {
+                            fmt::dur_ms(c.hi_ms)
+                        } else {
+                            "∞".into()
+                        };
+                        let title = fill(
+                            "drill.cell",
+                            &[&fmt::clock_s(c.t0_s), &fmt::dur_ms(c.lo_ms), &hi],
+                        );
+                        let q = Query {
+                            kind: verb,
+                            range_s: Some((c.t0_s, c.t1_s)),
+                            took_ms: Some((c.lo_ms, c.hi_ms)),
+                            ..Query::default()
+                        };
+                        evidence::panel(&m, title, q, "cell-drill", move || cell.set(None))
                     })
                 })
             })),
     )
 }
 
-/// The slowest operations of a heatmap cell; clicking one shows its waterfall.
-fn cell_drill(
-    m: &Rc<ProfileModel>,
-    c: Cell,
-    ops: Vec<OpLine>,
-    opened: Signal<Option<u64>>,
-    cell: Signal<Option<Cell>>,
-) -> View {
-    let cols = [
-        Col {
-            heading: "col.key",
-            width: 0.0,
-            numeric: false,
-        },
-        Col {
-            heading: "col.verb",
-            width: 110.0,
-            numeric: false,
-        },
-        Col {
-            heading: "col.latency",
-            width: 80.0,
-            numeric: true,
-        },
-        Col {
-            heading: "col.status",
-            width: 56.0,
-            numeric: true,
-        },
-        Col {
-            heading: "col.attempts",
-            width: 64.0,
-            numeric: true,
-        },
-    ];
-    let rows = ops
-        .iter()
-        .map(|o| {
-            vec![
-                o.key.clone(),
-                o.verb.clone(),
-                fmt::dur_us(o.latency_us as f64),
-                if o.status == 0 {
-                    "—".into()
-                } else {
-                    o.status.to_string()
-                },
-                o.attempts.to_string(),
-            ]
-        })
-        .collect();
-    let hi = if c.hi_ms.is_finite() {
-        fmt::dur_ms(c.hi_ms)
-    } else {
-        "∞".into()
-    };
-    let ids: Vec<u64> = ops.iter().map(|o| o.op_id).collect();
-    let ids_empty = ids.is_empty();
-    drill_panel(
-        fill(
-            "drill.cell",
-            &[&fmt::clock_s(c.t0_s), &fmt::dur_ms(c.lo_ms), &hi],
-        ),
-        "cell-drill",
-        move || cell.set(None),
-        if ops.is_empty() {
-            small(tr("drill.none")).into_element()
-        } else {
-            let ids2 = ids.clone();
-            kit::pressable_table(
-                &cols,
-                rows,
-                "cell-op",
-                move || {
-                    let o = opened.get();
-                    ids2.iter().position(|id| Some(*id) == o)
-                },
-                move |i| opened.set(ids.get(i).copied()),
-            )
-            .into_element()
-        },
-        !ids_empty,
-        opened,
-        m.clone(),
-    )
-}
-
 /// Waterfalls on one time axis with a hover readout of each request: its stages, the wait
 /// before it, and what the response and connection said.
-fn waterfalls(ws: &[Waterfall], id: &'static str) -> View {
+pub(super) fn waterfalls(ws: &[Waterfall], id: &'static str) -> View {
     let hover = signal(None::<String>);
     let span = ws.iter().map(|w| w.latency_us).max().unwrap_or(1).max(1) as f64;
     view()

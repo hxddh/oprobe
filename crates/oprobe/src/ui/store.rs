@@ -52,6 +52,8 @@ pub enum Select {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Dialog {
     NewRun,
+    /// Find a finding, a command or a run (mod+K).
+    Find,
     /// Settings: a window of its own on macOS (not modal), a preferences dialog elsewhere.
     Settings,
     /// About oprobe (macOS shows the system's About panel instead).
@@ -185,6 +187,8 @@ pub struct Store {
     /// The row a context menu acts on while it is open (highlighted).
     pub context_row: Signal<Option<String>>,
     pub dialog: Signal<Option<Dialog>>,
+    /// The finding the Profile is to scroll to (chosen in Find).
+    pub goto_finding: Signal<Option<String>>,
     /// The Settings window of macOS is open.
     pub settings_open: Signal<bool>,
     /// A system alert (Delete, Quit) is on screen: the menus' actions wait.
@@ -366,6 +370,7 @@ impl Store {
             anchor: signal(None),
             context_row: signal(None),
             dialog: signal(None),
+            goto_finding: signal(None),
             settings_open: signal(false),
             alert: signal(false),
             quitting: signal(None),
@@ -1654,10 +1659,9 @@ impl Store {
 
     /// Ask for run, prove or operator files with the system's open dialog and open them.
     pub fn pick_run_file(&self) {
-        use nsh_core::file_dialog::{FileFilter, OpenDialog};
+        use nsh_core::file_dialog::FileFilter;
         let s = *self;
-        let dialog = OpenDialog::files()
-            .multiple(true)
+        let dialog = file_dialog()
             .filter(FileFilter::new(
                 i18n::tr("open.filter"),
                 ["oprobe", "json", "toml"],
@@ -1665,9 +1669,9 @@ impl Store {
             .button_label(i18n::tr("open.button"));
         self.root.run(|| {
             spawn(async move {
-                match pick_paths(dialog).await {
-                    Ok(Some(paths)) => s.open_files(&paths),
-                    Ok(None) => {}
+                match dialog.open_files().await {
+                    Ok(paths) if paths.is_empty() => {}
+                    Ok(paths) => s.open_files(&paths),
                     Err(e) => s.say(e, Tone::Crit),
                 }
             })
@@ -1676,15 +1680,13 @@ impl Store {
 
     /// Ask for an operator file (`op.toml`) for the New Run form.
     pub fn pick_operator_file(&self) {
-        use nsh_core::file_dialog::{FileFilter, OpenDialog};
+        use nsh_core::file_dialog::FileFilter;
         let s = *self;
         let dialog =
-            OpenDialog::files().filter(FileFilter::new(i18n::tr("runs.operator_file"), ["toml"]));
+            file_dialog().filter(FileFilter::new(i18n::tr("runs.operator_file"), ["toml"]));
         self.root.run(|| {
             spawn(async move {
-                if let Ok(Some(paths)) = pick_paths(dialog).await
-                    && let Some(p) = paths.first()
-                {
+                if let Ok(Some(p)) = dialog.open_file().await {
                     s.form
                         .operator
                         .set(quote_operator_arg(&p.to_string_lossy()));
@@ -2137,7 +2139,7 @@ impl Store {
 
     /// Save the current run's operator with `edits` to a newly chosen `op.toml` file.
     pub fn save_operator_as(&self, origin_run_id: &str, edits: Vec<String>) {
-        use nsh_core::file_dialog::{FileFilter, SaveDialog};
+        use nsh_core::file_dialog::FileFilter;
         let Some(cur) = self.current.get_untracked() else {
             return;
         };
@@ -2145,12 +2147,12 @@ impl Store {
             return;
         }
         let s = *self;
-        let dialog = SaveDialog::new()
+        let dialog = file_dialog()
             .file_name("op.toml")
             .filter(FileFilter::new(i18n::tr("runs.operator_file"), ["toml"]));
         self.root.run(|| {
             spawn(async move {
-                match pick_save_path(dialog).await {
+                match dialog.save_file().await {
                     Ok(Some(path)) => {
                         let dest = path.to_string_lossy().into_owned();
                         // Resolve unredacted operator from `[operators.NAME]` in config.toml when

@@ -347,24 +347,6 @@ impl ProfileModel {
             .as_ref()
             .map(waterfall_of)
     }
-
-    /// The slowest operations behind a heatmap cell: started in `[t0, t1)` with a latency in
-    /// `[lo_ms, hi_ms)`, of `verb` when the heatmap is filtered to one.
-    pub fn cell_ops(
-        &self,
-        t0: f64,
-        t1: f64,
-        lo_ms: f64,
-        hi_ms: f64,
-        verb: Option<&str>,
-    ) -> Vec<view::OpLine> {
-        view::ops_in(&self.rows.0, t0, t1, lo_ms, hi_ms, verb, 8)
-    }
-
-    /// The slowest requests of `api`, in the window or in `range`.
-    pub fn api_requests(&self, api: &str, range: Option<(f64, f64)>) -> Vec<view::ReqLine> {
-        view::slowest_requests(&self.rows.0, api, range, 8)
-    }
 }
 
 /// A time range of a run as the Profile shows it.

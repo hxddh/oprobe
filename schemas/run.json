@@ -1959,7 +1959,7 @@
       "type": "object"
     }
   },
-  "$id": "https://raw.githubusercontent.com/hxddh/oprobe/v15.0.1/schemas/run.json",
+  "$id": "https://raw.githubusercontent.com/hxddh/oprobe/v16.0.0/schemas/run.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "The result of `oprobe run -o json` (and `demo`): one run per operator, each with its brief (and its report with `--detail`), and the comparison when there are several; `oprobe show A B -o json` prints the same document",
   "properties": {

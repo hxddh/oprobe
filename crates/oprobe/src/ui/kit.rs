@@ -3,7 +3,7 @@
 //! taller ones, one cell on a terminal. Sections are spaced, not boxed; headings are sentence
 //! case. The views compose only these.
 
-use nsh_base::{button, input, switch, theme, toggle, toggle_group};
+use nsh_base::{button, hover_card, input, switch, theme, toggle, toggle_group};
 use nsh_core::element::os;
 use nsh_core::platform::Os;
 use nsh_core::prelude::*;
@@ -518,9 +518,49 @@ pub fn swatch(tok: &'static str) -> View {
     }
 }
 
+/// A label with what it means in place: resting the pointer on it opens a card with the
+/// glossary's line, `term.{key}` (`finding.{code}`: what the finding means), which screen readers
+/// get as its hint. The label alone when there is none.
+pub fn term(label: Text, key: &str) -> AnyElement {
+    let meaning = match key.strip_prefix("finding.") {
+        Some(code) => crate::ui::i18n::tr_dyn(&format!("meaning.{code}")),
+        None => crate::ui::i18n::tr_dyn(&format!("term.{key}")),
+    };
+    let Some(meaning) = meaning else {
+        return label.into_element();
+    };
+    hover_card()
+        .offset(px(if in_terminal() { 0.0 } else { 4.0 }))
+        .align(nsh_core::overlay::Align::Start)
+        .popup_class("bg-popover border border-border rounded-md shadow-lg p-2")
+        .trigger(
+            view()
+                .test_id(&format!("term-{key}"))
+                .self_start()
+                .min_w(px(0.0))
+                .hint(meaning)
+                .child(if in_terminal() {
+                    label
+                } else {
+                    label
+                        .underline()
+                        .text_decoration_dotted()
+                        .text_decoration_color(move || theme().muted_foreground)
+                        .underline_offset(px(3.0))
+                }),
+        )
+        .child(
+            view()
+                .test_id("term-card")
+                .max_w(px(320.0))
+                .child(small(meaning)),
+        )
+        .into_element()
+}
+
 /// A key number: fixed height, never wraps, so values arriving never move the layout.
 pub fn tile(
-    label: impl IntoReactive<SharedString>,
+    label: impl IntoElement,
     value: impl Fn() -> SharedString + 'static,
     tone: impl Fn() -> Tone + Copy + 'static,
 ) -> View {
@@ -532,7 +572,7 @@ pub fn tile(
         .justify_center()
         .gap(px(2.0))
         .px(px(12.0))
-        .child(caption(label).number_of_lines(1))
+        .child(label)
         .child(
             text(value)
                 .text_size(px(metrics().body + 6.0))
@@ -819,17 +859,6 @@ pub fn disclosure(
 
 /// A [`table_bars`] whose rows can be pressed: each row is a button (`{id}-{i}`, labelled with its
 /// cells) that calls `on_row` with its index, and the row `selected` says is highlighted.
-pub fn pressable_table(
-    cols: &[Col],
-    rows: Vec<Vec<String>>,
-    id: &'static str,
-    selected: impl Fn() -> Option<usize> + Clone + 'static,
-    on_row: impl Fn(usize) + Clone + 'static,
-) -> impl IntoElement {
-    pressable_table_bars(cols, rows, Vec::new(), id, selected, on_row)
-}
-
-/// A [`pressable_table`] with inline bars, as in [`table_bars`].
 pub fn pressable_table_bars(
     cols: &[Col],
     rows: Vec<Vec<String>>,

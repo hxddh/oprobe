@@ -1,4 +1,4 @@
-//! The app's dialogs (design app-native "Windows and dialogs"): New Run, Settings, About, on
+//! The app's dialogs (design app-native "Windows and dialogs"): New Run, Find, Settings, About, on
 //! a terminal the confirmation before deleting runs (a window asks with the system's alert),
 //! and the wait for stopped jobs before the app quits. Each is modal over the window, closed
 //! by Escape (the wait before quitting ends by itself); Return anywhere in New Run presses
@@ -25,6 +25,7 @@ pub fn dialogs(s: Store) -> impl IntoElement {
             d.map(|d| {
                 let (label, content) = match &d {
                     Dialog::NewRun => (tr("menu.new_run"), new_run(s)),
+                    Dialog::Find => (tr("find.title"), super::find::find(s)),
                     Dialog::Settings => (tr("settings.title"), preferences(s)),
                     Dialog::About => (tr("menu.about"), about(s)),
                     Dialog::Delete(ids) => (tr("delete.title"), delete(s, ids.clone())),
@@ -202,7 +203,7 @@ fn form_row(label: &'static str, control: impl IntoElement) -> View {
 }
 
 /// A pop-up button's face: its value and a chevron, bordered like a field.
-fn popup_face(id: &'static str, value: impl Fn() -> SharedString + 'static) -> View {
+pub(super) fn popup_face(id: &'static str, value: impl Fn() -> SharedString + 'static) -> View {
     view()
         .test_id(id)
         .flex_row()
@@ -234,8 +235,8 @@ fn preset_name(id: &str) -> &'static str {
     tr_dyn(&format!("preset.{id}")).unwrap_or("")
 }
 
-const POPUP_CLASS: &str = "bg-popover border border-border rounded-md shadow-lg p-1";
-const ITEM_CLASS: &str = "px-2 py-1 rounded-sm focus:bg-accent selected:font-semibold";
+pub(super) const POPUP_CLASS: &str = "bg-popover border border-border rounded-md shadow-lg p-1";
+pub(super) const ITEM_CLASS: &str = "px-2 py-1 rounded-sm focus:bg-accent selected:font-semibold";
 
 fn new_run(s: Store) -> View {
     let f = s.form;

@@ -57,6 +57,33 @@ these cases). Of 165 runs with a known cause, 163 named it, 2 were unsure and no
 | lab://parquet -c 48 | `throttling` | 4 | 1 | 0 | 0 | 0 |
 | lab://listing | `metadata_cost` | 5 | 0 | 0 | 5 | 0 |
 
+### The lab, on a client that is paused
+
+The process is stopped for 60, 400 and 150 ms in turn, about a third of the time, as a laptop's sleep,
+a debugger or a throttled container does. Debug build, three runs of 2 s for each case, not in the totals
+above. None of 25 high-confidence findings was wrong; of 45 runs with a known cause, 35 named it, 7
+were unsure and 3 missed it. What it costs is certainty: a limit that itself changes over
+time (`lab://timevarying`) is not told from the pauses.
+
+| Case | Cause | Right | Unsure | Missed | Sure findings | Of them wrong |
+|---|---|---|---|---|---|---|
+| lab://clean -c 2 | none | – | – | – | 0 | 0 |
+| lab://throttle | `throttling` | 1 | 2 | 0 | 0 | 0 |
+| lab://ratelimit | `rate_limit` | 3 | 0 | 0 | 3 | 0 |
+| lab://timevarying | `rate_limit` | 0 | 0 | 3 | 0 | 0 |
+| lab://hotkey | `key_limit` | 3 | 0 | 0 | 1 | 0 |
+| lab://bandwidth | `bandwidth_cap` | 3 | 0 | 0 | 0 | 0 |
+| lab://stragglers | `tail_stragglers` | 0 | 3 | 0 | 0 | 0 |
+| lab://hang | `hung_requests` | 3 | 0 | 0 | 3 | 0 |
+| lab://flaky | `errors` | 3 | 0 | 0 | 3 | 0 |
+| lab://noisy | `errors` | 3 | 0 | 0 | 3 | 0 |
+| lab://uplink | `slow_multipart` | 3 | 0 | 0 | 0 | 0 |
+| lab://dial | `cold_connections` | 3 | 0 | 0 | 3 | 0 |
+| lab://churn | `cold_connections` | 3 | 0 | 0 | 3 | 0 |
+| lab://parquet | `small_ranges` | 3 | 0 | 0 | 3 | 0 |
+| lab://parquet -c 48 | `throttling` | 1 | 2 | 0 | 0 | 0 |
+| lab://listing | `metadata_cost` | 3 | 0 | 0 | 3 | 0 |
+
 ### MinIO, causes the client makes
 
 | Case | Cause | Right | Unsure | Missed | Sure findings | Of them wrong |
@@ -89,5 +116,5 @@ OPROBE_ACCURACY_TARGET='s3://test-bucket/accuracy?region=eu-west-1' OPROBE_ACCUR
 ```
 
 The target is any [OPERATOR](operator.md): a URL, or an `op.toml` with `${ENV}` credentials. The
-lab's tables: `lab_causes` and `lab_causes_on_a_busy_client` in place of `real_service_causes`,
+lab's tables: `lab_causes`, `lab_causes_on_a_busy_client` and `lab_causes_on_a_paused_client` in place of `real_service_causes`,
 without the target. Numbers from a real service are welcome in an issue.

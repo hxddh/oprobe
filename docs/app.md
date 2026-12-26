@@ -149,7 +149,8 @@ The window works like other professional tools on your platform (design:
   partial, open-loop arrivals started late, or too few operations were measured.
 - **Findings**, each with its remedy and the evidence it rests on (below). Its named values are
   labelled in the app's language and formatted like the tiles (`9.87 ms`, `2.60 %`). **Show N
-  examples** expands the waterfalls of the operations that show the problem.
+  examples** expands the waterfalls of the operations that show the problem, and **Show all in a table**
+  lists every row it was made from in the [evidence table](#the-evidence-table).
 - **Where the time went**: the stage split of every operation, and of each verb with its
   operations per second, MiB/s, requests per operation and, when any, its throttled share.
 - **Requests by API**: for each S3 API, the request count, the status codes, TTFB p50 / p99,
@@ -157,8 +158,7 @@ The window works like other professional tools on your platform (design:
   scaled to the slowest API, bytes down / up and connection reuse. For a run that wrote in
   parts, a **Writes** line gives the multipart part size OpenDAL used (with the requested chunk
   and the service's limits when it was clamped) and the parts uploaded with their mean size.
-  Click an API to list its slowest requests, and one of those to see its operation's
-  waterfall.
+  Click an API to list its requests in the [evidence table](#the-evidence-table), slowest first.
 - **Retries and failures**: retries, time spent waiting between attempts, 429 / 503 responses,
   the longest `Retry-After`, other errors and failure classes.
 - **The slowest operations** as a request waterfall. Each request is on a shared time axis,
@@ -171,6 +171,7 @@ The window works like other professional tools on your platform (design:
   region and the request ID ([request signals](reading-the-profile.md#request-signals)). An operation whose
   async call stack was captured has **Async call stack while in flight** under it, closed until
   clicked.
+- **All operations and requests**: the [evidence table](#the-evidence-table) of the whole run.
 - **Timeline**, with a verb filter above it (All verbs, or one verb):
   - goodput (successful operations) with the attempted rate, failures included, as a faint line
     behind it, and the intervals with throttled responses or failed operations shaded;
@@ -197,8 +198,8 @@ The window works like other professional tools on your platform (design:
   away, else from the run's latency histogram, which counts every operation. With a verb chosen
   (and no range), it is that verb's.
 - **Heatmap**: operations by start time and latency, in fine rows (1-1.5-2-3-5-7 per decade, the
-  slowest row closed at the next step) when every row was kept, with a colour key from the fewest to the most operations in a cell. Click a cell to list its slowest
-  operations (verb, key, latency, status, attempts), and one of those to see its waterfall.
+  slowest row closed at the next step) when every row was kept, with a colour key from the fewest to the most operations in a cell. Click a cell to list its
+  operations in the [evidence table](#the-evidence-table).
 - **Connections** (behind a disclosure on a run with no finding and no failed dial): the
   connections dialed, each count with its window (`28 during warm-up · 1
   in the window`), failed dials, reuse, the protocols used, TLS, the proxy, peak requests in
@@ -223,11 +224,31 @@ The window works like other professional tools on your platform (design:
 
 **A time range.** The timeline charts and the heatmap share one time cursor: hovering one shows
 the time on all. Drag across any of them to select a range, shaded on every time chart. The key
-numbers, the requests by API, the verbs, the distribution, the slowest operations, where the
+numbers, the requests by API, the verbs, the distribution, the slowest operations, the evidence table, where the
 time went with its slowest 1 %, and the hottest keys under Details then show that range, recomputed from the trace rows (an operation counts in the range it started in, a
 request in the range it was sent in); when the run kept only a share of its rows, the range says
 so and weights each row by the operations it stands for. Escape, a double-click on a chart or
 **Clear** drops the range. `oprobe show RUN --since 3s --until 8s` prints the same range.
+
+### The evidence table
+
+Every operation and request the run kept, however many: when it started, the verb or the S3 API, the
+key, how long it took, its time to first byte, its bytes, its attempts and its status.
+
+- Click a column's title to sort by it, and again to turn the order round.
+- Choose operations or requests, and all, the failed, the throttled, the retried or those that
+  opened a new connection; type a part of a key to keep the keys that hold it.
+- Press a row to see its operation request by request, under the table.
+- The count above says how many rows there are and, when the run kept only a share of them, that
+  share: the slowest row of a sample need not be the slowest of the run.
+
+A finding, an API, a heatmap cell and a selected time range each open it on their own rows.
+
+### Terms in place
+
+Rest the pointer on a key number's name, a stage or a finding's title (dotted underline) to read what
+it means; in a terminal, give it the focus. Screen readers read it as the hint. They are the
+[glossary](concepts.md#glossary)'s lines, in the app's language.
 
 Every chart has the Image role and a label that summarises it for screen readers.
 
@@ -330,6 +351,7 @@ measured). The CLI, the JSON output and the run files are English only.
 | Keys | Does |
 |---|---|
 | mod+N | New Run… |
+| mod+K | Find: a finding of this run, a command or a run; Return goes there |
 | mod+O | Open Run File… |
 | mod+R | Run the selected run again |
 | mod+. | Stop the running job |
