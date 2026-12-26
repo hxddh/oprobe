@@ -6,7 +6,7 @@ All notable changes to this project are documented here. The format follows
 
 ## v15.0.1 — 2026-12-26
 
-Three fixes. Files of 15.0.0 open unchanged; oprobe-trace stays 1.4.0.
+Fixes only. Files of 15.0.0 open unchanged; oprobe-trace stays 1.4.0.
 
 ### Fixed
 
@@ -19,6 +19,12 @@ Three fixes. Files of 15.0.0 open unchanged; oprobe-trace stays 1.4.0.
   prefix with the rates of its hot keys summed (80/s for a limit of 40/s, in 1 of 146 runs of
   `lab://hotkey`). Throttling that concentrates on one key of a prefix now counts against a limit per
   prefix.
+- **`tail_stragglers` counts only requests that wait for the first byte, and doubts what the client
+  made.** Requests stuck in their body (`hung_requests`) were counted with them, and requests that a
+  pause of the client itself had delayed were a high-confidence finding. A wait that the client's
+  recorded pauses could make is now low confidence.
+- **`lab://bandwidth` answers after 5 to 50 ms, not always 5 ms.** A short pause of the client set its
+  streams in step, where they stayed, and a run could miss `bandwidth_cap`.
 
 ## v15.0.0 — 2026-12-25
 

@@ -1315,7 +1315,7 @@ the finding in the last column (a test runs each one). The app offers the first 
 | `demo` | 8 ms latency, 2.5 % stragglers (+250 ms), 503 SlowDown above 40 concurrent requests | small-files, 64 × 64 KiB, 16 workers, 8 s | `tail_stragglers` |
 | `throttle` | 5 ms latency, 503 SlowDown above 8 concurrent requests | small-files, 64 workers | `throttling` |
 | `stragglers` | 5 ms latency, 3 % of requests wait 400 ms | the profile's | `tail_stragglers` |
-| `bandwidth` | 5 ms latency, all response bodies share 16 MiB/s | reads of 32 × 512 KiB, 8 workers | `bandwidth_cap` |
+| `bandwidth` | 5 to 50 ms latency, all response bodies share 16 MiB/s | reads of 32 × 512 KiB, 8 workers | `bandwidth_cap` |
 | `flaky` | 5 ms latency, 4 % 500 InternalError, 2 % connection resets | the profile's | `errors` |
 | `ratelimit` | 12 ms latency, 503 SlowDown above 100 requests/s (token bucket, burst 30) | reads of 64 × 16 KiB, 16 workers | `rate_limit` |
 | `lossy` | 20 ms latency, responses capped at 4 MiB/s per stream | whole reads of 8 × 4 MiB, 4 workers, 2 s | `small_ranges` |

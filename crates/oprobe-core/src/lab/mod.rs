@@ -163,6 +163,8 @@ pub struct LabConfig {
     /// With TLS: offer only `h2` in ALPN (clients that cannot speak HTTP/2 fail the handshake).
     pub h2_only: bool,
     pub base_ttfb_delay: Duration,
+    /// Each request waits up to this long more, at random: a service's latency varies.
+    pub ttfb_spread: Duration,
     pub multipart_merge_delay: Duration,
     pub straggler_every_n: usize,
     pub straggler_delay: Duration,
@@ -418,7 +420,7 @@ impl Scenario {
                  default workload: zipf(1.2) reads of 64 × 16 KiB, 16 workers"
             }
             Scenario::Bandwidth => {
-                "5 ms latency, all response bodies share 16 MiB/s; \
+                "5 to 50 ms latency, all response bodies share 16 MiB/s; \
                  default workload: reads of 32 × 512 KiB, 8 workers"
             }
             Scenario::Queueing => {
@@ -525,8 +527,11 @@ impl Scenario {
                 }),
                 ..base
             },
+            // With one latency, streams that a pause of the client set in step stayed in step,
+            // and a cap that streams share shows only when their number varies.
             Scenario::Bandwidth => LabConfig {
                 base_ttfb_delay: ms(5),
+                ttfb_spread: ms(45),
                 aggregate_bandwidth_kib_s: Some(16 * 1024),
                 ..base
             },

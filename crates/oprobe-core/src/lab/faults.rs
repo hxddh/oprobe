@@ -328,7 +328,13 @@ pub(crate) const REQUEST_FAULTS: &[RequestFault] = &[
     // The service's latency (cleanup too).
     RequestFault {
         spares_cleanup: false,
-        apply: |f, _, _| (!f.base_ttfb_delay.is_zero()).then_some(Effect::Wait(f.base_ttfb_delay)),
+        apply: |f, state, _| {
+            let mut wait = f.base_ttfb_delay;
+            if !f.ttfb_spread.is_zero() {
+                wait += f.ttfb_spread.mul_f64(state.uniform());
+            }
+            (!wait.is_zero()).then_some(Effect::Wait(wait))
+        },
     },
     // An M/M/c queue: wait for a server, then the service time (the server is free again at
     // its deadline, before the body streams).
@@ -390,6 +396,34 @@ fn limits(f: &super::LabConfig, state: &LimitState, a: &Arrival<'_>) -> Option<E
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The bandwidth lab's latency varies: with one latency, streams set in step stay in step,
+    /// and their number, which shows a shared cap, never varies.
+    #[test]
+    fn the_bandwidth_lab_does_not_keep_its_streams_in_step() {
+        let f = super::super::Scenario::Bandwidth.config();
+        let state = LimitState::default();
+        let waits: Vec<Duration> = (0..200)
+            .filter_map(|_| {
+                let a = Arrival {
+                    seq: 1,
+                    inflight: 1,
+                    path: "/b/k",
+                    unmeasured: false,
+                };
+                REQUEST_FAULTS
+                    .iter()
+                    .find_map(|r| match (r.apply)(&f, &state, &a) {
+                        Some(Effect::Wait(d)) => Some(d),
+                        _ => None,
+                    })
+            })
+            .collect();
+        let ms = Duration::from_millis;
+        assert_eq!(waits.len(), 200);
+        assert!(waits.iter().all(|w| (ms(5)..ms(50)).contains(w)));
+        assert!(waits.iter().any(|w| *w < ms(15)) && waits.iter().any(|w| *w > ms(40)));
+    }
 
     /// The limits doc: every limit is asked of every request, a token taken even when another
     /// limit throttles it. A per-key token was not taken when the global bucket throttled.

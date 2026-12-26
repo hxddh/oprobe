@@ -1301,6 +1301,9 @@ fn waits_for_first_byte(q: &ReqRow) -> bool {
     Stage::dominant(q) == Stage::Ttfb && !(q.connection_unobserved() && q.bytes_up() > 0)
 }
 
+/// The recorder counts the client's stalls from this length on (`oprobe_trace`'s `MIN_STALL`).
+const UNCOUNTED_STALL_MS: f64 = 100.0;
+
 fn tail_stragglers(c: &Ctx) -> Option<Finding> {
     let run = c.run;
     // The window's requests: the warm-up's are not the run's (11.2).
@@ -1357,8 +1360,14 @@ fn tail_stragglers(c: &Ctx) -> Option<Finding> {
                 .reqs()
                 .filter(|q| q.api() == api && !q.is_error() && q.total_us() > deadline)
                 .collect();
-            let ttfb_bound = over.iter().filter(|q| waits_for_first_byte(q)).count();
-            if over.len() < 3 || ttfb_bound * 2 < over.len() {
+            // Only those that wait for the first byte are stragglers: one stuck in its body is
+            // `hung_requests`' (macOS CI: 13 of them made 26 of 13, at a typical wait).
+            let slow = over.len();
+            let over: Vec<&ReqRow> = over
+                .into_iter()
+                .filter(|q| waits_for_first_byte(q))
+                .collect();
+            if over.len() < 3 || over.len() * 2 < slow {
                 continue;
             }
             let p = &replay.prediction;
@@ -1440,14 +1449,19 @@ fn tail_stragglers(c: &Ctx) -> Option<Finding> {
     let excess: f64 = affected
         .iter()
         .flat_map(|a| a.2.iter())
-        .filter(|q| waits_for_first_byte(q))
         .map(|q| (q.total_us() as f64 - typ_all_us).max(0.0))
         .sum();
     let total: f64 = c.reqs().map(|q| q.total_us() as f64).sum::<f64>().max(1.0);
     Some(Finding {
         code: "tail_stragglers".into(),
         severity: Severity::Warning,
-        confidence: if stragglers >= 20 {
+        // A client that stood still delayed what was in flight by as much: a wait that its
+        // stalls could make is a lead (and a stall too short to be counted, on top).
+        confidence: if c.r.self_stats.stalled(c.r.run.window_s)
+            && wait - typ <= c.r.self_stats.client_stalled_ms + UNCOUNTED_STALL_MS
+        {
+            Confidence::Low
+        } else if stragglers >= 20 {
             Confidence::High
         } else {
             Confidence::Medium
@@ -2929,6 +2943,46 @@ pub(crate) mod tests {
         run.report.run.window_s = 5.0;
         run.report.connections.requests = 1000;
         run
+    }
+
+    /// Requests stuck in their body are `hung_requests`': they neither count as stragglers nor
+    /// give them their number (macOS CI: 13 hung and 13 delayed were "26 stragglers", sure).
+    #[test]
+    fn requests_stuck_in_their_body_are_not_stragglers() {
+        let mut run = base();
+        let slow: Vec<usize> = (0..run.reqs.len()).filter(|i| i % 40 == 7).collect();
+        let waiting = slow.len().div_ceil(2);
+        for i in &slow[waiting..] {
+            let q = &mut run.reqs[*i];
+            let total = q.total_us();
+            q.ttfb_us = 9_000;
+            q.body_us = (total - 9_000) as _;
+        }
+        let f = derive(&run);
+        let t = f.iter().find(|x| x.code == "tail_stragglers").unwrap();
+        assert_eq!(t.confidence, Confidence::Medium, "{t:#?}");
+        assert!(
+            t.evidence.text.starts_with(&format!("{waiting} GetObject")),
+            "{t:#?}"
+        );
+    }
+
+    /// A wait that the client's own stalls could make is a lead; one far beyond them stands.
+    #[test]
+    fn stragglers_a_client_stall_could_make_are_a_lead() {
+        let sure = |stalled_ms: f64| {
+            let mut run = base();
+            run.report.self_stats.client_stalled_ms = stalled_ms;
+            derive(&run)
+                .into_iter()
+                .find(|x| x.code == "tail_stragglers")
+                .unwrap()
+                .confidence
+        };
+        assert_eq!(sure(0.0), Confidence::High);
+        // The stragglers wait some 830 ms longer than their peers.
+        assert_eq!(sure(200.0), Confidence::High);
+        assert_eq!(sure(900.0), Confidence::Low);
     }
 
     #[test]
