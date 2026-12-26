@@ -38,15 +38,8 @@ file format is new; files of 15.x open unchanged, and oprobe-trace stays 1.4.0. 
 
 - **A limit on requests in flight is no longer told as a rate that changed** when the client itself starves
   for CPU. It counted too few requests in flight for a while, and the limit's own refusals read as
-  below it (2 of 442 runs on overloaded CPUs, medium confidence, with a rate limit as the remedy). 220 runs of a
-  limit that does change read as before.
-
-## v15.0.1 — 2026-12-26
-
-Fixes only. Files of 15.0.0 open unchanged; oprobe-trace stays 1.4.0.
-
-### Fixed
-
+  below it, and the remedy was a rate limit (2 of 442 runs on overloaded Linux CPUs, and both runs of
+  15's tests on macOS CI). 220 runs of a limit that does change read as before.
 - **A stop is heard in the application's own time.** The replay of a unit of work waited out every
   recorded pause before a read and after the last one, so a stopped run stayed open for as long as the
   recording said, and a proof's trial could outlast the 30 s that its units have at most to end.
