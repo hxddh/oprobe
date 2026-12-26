@@ -108,7 +108,7 @@ fn rows_show_every_finding(dir: &Path, report: &Value) {
     let file = dir.join(format!("data/runs/{id}.oprobe"));
     let run = oprobe::store::read_run_file(&file).unwrap();
     for f in &run.report.findings {
-        if let Some(q) = Query::of_finding(&run, &f.code, &f.op_ids) {
+        if let Some(q) = Query::of_finding(&run, &f.code, &f.evidence.op_ids) {
             assert!(!q.find(&run).is_empty(), "no rows for {}: {q:?}", f.code);
         }
     }
