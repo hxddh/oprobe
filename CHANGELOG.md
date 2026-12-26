@@ -40,6 +40,9 @@ file format is new; files of 15.x open unchanged, and oprobe-trace stays 1.4.0. 
   for CPU. It counted too few requests in flight for a while, and the limit's own refusals read as
   below it, and the remedy was a rate limit (2 of 442 runs on overloaded Linux CPUs, and both runs of
   15's tests on macOS CI). 220 runs of a limit that does change read as before.
+- **A run that repeats a proven gain is less often called short of the proof.** One run was given less
+  room than the proof's own interval: a p99 66.5 % lower was short of a proof of 66.7 to 77.5 %, and
+  its case `not_holding`. The room now holds both what is unsure of the proof and what one run varies by.
 - **A stop is heard in the application's own time.** The replay of a unit of work waited out every
   recorded pause before a read and after the last one, so a stopped run stayed open for as long as the
   recording said, and a proof's trial could outlast the 30 s that its units have at most to end.
