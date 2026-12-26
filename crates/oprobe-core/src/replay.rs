@@ -704,6 +704,20 @@ pub(crate) fn load(p: &mut Profile) -> Result<()> {
     Ok(())
 }
 
+/// Make `p` replay `log`, which is in no file.
+#[cfg(test)]
+pub(crate) fn apply_log(p: &mut Profile, log: &WorkloadLog, window: Duration) {
+    p.workload.replay = Some(ReplaySpec {
+        file: String::new(),
+        fingerprint: fingerprint(log),
+        window: HumanDuration(window),
+        undeclared: false,
+        at: HumanDuration(Duration::ZERO),
+        plan: Loaded(None),
+    });
+    install(p, ReplayPlan::new(log, window));
+}
+
 fn install(p: &mut Profile, plan: ReplayPlan) {
     let w = &mut p.workload;
     let mut sizes = plan.sizes.to_vec();

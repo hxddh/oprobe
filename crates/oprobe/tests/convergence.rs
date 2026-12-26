@@ -351,7 +351,9 @@ fn the_default_throttle_lab_proves_its_next_command() {
 #[test]
 fn a_hot_key_is_a_key_limit() {
     let env = Env::new();
-    let r = env.run_finding(&["lab://hotkey", "-d", "2s"], "key_limit");
+    // 4 s: 2 s hold about 100 requests, and a rate read from so few was 17/s once in 146 runs
+    // (34 to 47 in 40 runs of 4 s).
+    let r = env.run_finding(&["lab://hotkey", "-d", "4s"], "key_limit");
     let f = finding(&r, "key_limit").unwrap();
     assert!(f["remedy"]["path"].is_null(), "{f:#}");
     let text = f["remedy"]["text"].as_str().unwrap();

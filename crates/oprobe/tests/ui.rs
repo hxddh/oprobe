@@ -2040,7 +2040,12 @@ fn a_run_opened_again_is_not_read_again() {
         app.press(&format!("id:run-{id}")).unwrap();
         wait_long(app, "id:profile");
         app.idle(Duration::from_millis(300)).unwrap();
-        assert!(!has(app, "id:rows-pending"), "{id} has its rows");
+        // However long the first read takes (over 300 ms on a slow runner).
+        let until = std::time::Instant::now() + LONG;
+        while has(app, "id:rows-pending") {
+            assert!(std::time::Instant::now() < until, "{id} has its rows");
+            app.idle(Duration::from_millis(100)).unwrap();
+        }
         assert!(!has(app, "id:notice"), "{id} opens");
     };
     wait_long(&mut app, &format!("id:run-{a}"));

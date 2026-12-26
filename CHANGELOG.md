@@ -4,6 +4,22 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## v15.0.1 — 2026-12-26
+
+Three fixes. Files of 15.0.0 open unchanged; oprobe-trace stays 1.4.0.
+
+### Fixed
+
+- **A stop is heard in the application's own time.** The replay of a unit of work waited out every
+  recorded pause before a read and after the last one, so a stopped run stayed open for as long as the
+  recording said, and a proof's trial could outlast the 30 s that its units have at most to end.
+- **A replay's arrivals add up.** The reads of a unit that start after the window closed are in none of
+  its totals, but the intended operations counted them.
+- **A hot key's limit is not read as its prefix's.** A limit per key could be reported on the key's
+  prefix with the rates of its hot keys summed (80/s for a limit of 40/s, in 1 of 146 runs of
+  `lab://hotkey`). Throttling that concentrates on one key of a prefix now counts against a limit per
+  prefix.
+
 ## v15.0.0 — 2026-12-25
 
 From a request to a unit of work. An application that wraps what somebody waits for in
