@@ -9,7 +9,9 @@
 //! The gate is on the last one: at most 5 % of the high-confidence findings may be wrong. A
 //! miss is a cost; a sure and wrong answer is what makes a profiler useless.
 //!
-//! - `lab_causes`: the lab's faults, on a quiet client and on one whose CPUs are all busy.
+//! - `lab_causes`: the lab's faults, on a quiet client, on one whose CPUs are all busy, and (Unix)
+//!   on one that stops now and then: what a laptop, a VM or a shared runner does to a process, and
+//!   what made 13.0 to 15.0 sure of stragglers that were its own pause.
 //! - `real_service_causes`: causes the client makes (no keep-alive, small list pages, ranges not
 //!   coalesced), on the operator `OPROBE_ACCURACY_TARGET` names (a URL, or an `op.toml` with
 //!   `${ENV}` credentials). Without the variable it has no service to measure and returns with
@@ -22,6 +24,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use oprobe::report::evidence::Query;
 use serde_json::Value;
 
 /// One lab or one target at a time, also under `cargo test`: two measure each other.
@@ -49,6 +52,17 @@ fn lab(
     }
 }
 
+/// The machine the workload runs on.
+#[derive(Clone, Copy, PartialEq)]
+enum Client {
+    Quiet,
+    /// Every CPU is taken ([`Busy`]): the client is a bound as well.
+    Busy,
+    /// The process stops for up to 0.4 s, again and again.
+    #[cfg(unix)]
+    Paused,
+}
+
 #[derive(Default)]
 struct Tally {
     right: u32,
@@ -58,27 +72,72 @@ struct Tally {
     wrong: Vec<String>,
 }
 
-fn run(dir: &Path, args: &[&str]) -> Value {
-    let o = Command::new(env!("CARGO_BIN_EXE_oprobe"))
+fn run(dir: &Path, args: &[&str], client: Client) -> Value {
+    let (out, err) = (dir.join("stdout"), dir.join("stderr"));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_oprobe"))
         .env("OPROBE_DATA_DIR", dir.join("data"))
         .env("OPROBE_CONFIG", dir.join("config.toml"))
         .env_remove("OPROBE_OUTPUT")
         .args(["--color", "never", "-q", "run"])
         .args(args)
         .args(["--detail", "-o", "json"])
-        .output()
+        .stdout(std::fs::File::create(&out).unwrap())
+        .stderr(std::fs::File::create(&err).unwrap())
+        .spawn()
         .unwrap();
-    let v: Value = serde_json::from_slice(&o.stdout).unwrap_or_default();
+    match client {
+        #[cfg(unix)]
+        Client::Paused => pause(&mut child),
+        _ => {}
+    }
+    child.wait().unwrap();
+    let v: Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap_or_default();
     let r = v["runs"][0]["report"].clone();
     assert!(
         r["findings"].is_array(),
         "oprobe run {args:?} gave no report: {}",
-        String::from_utf8_lossy(&o.stderr)
+        std::fs::read_to_string(&err).unwrap_or_default()
     );
+    rows_show_every_finding(dir, &r);
     r
 }
 
-fn judge(case: &Case, report: &Value, busy: bool, t: &mut Tally) {
+/// "Show all in a table" on a finding is never an empty table.
+fn rows_show_every_finding(dir: &Path, report: &Value) {
+    let id = report["run"]["id"].as_str().unwrap();
+    let file = dir.join(format!("data/runs/{id}.oprobe"));
+    let run = oprobe::store::read_run_file(&file).unwrap();
+    for f in &run.report.findings {
+        if let Some(q) = Query::of_finding(&run, &f.code, &f.evidence.op_ids) {
+            assert!(!q.find(&run).is_empty(), "no rows for {}: {q:?}", f.code);
+        }
+    }
+}
+
+/// Stops the process and lets it go on until it ends: pauses of 60, 400 and 150 ms, between
+/// them long enough to measure something. Its warm-up is left alone.
+#[cfg(unix)]
+fn pause(child: &mut std::process::Child) {
+    use std::time::Duration;
+    let id = child.id().to_string();
+    let signal = |s: &str| {
+        let done = Command::new("kill").args([s, &id]).status().unwrap();
+        assert!(done.success(), "kill {s}");
+    };
+    std::thread::sleep(Duration::from_millis(900));
+    for (stopped, running) in [(60, 350), (400, 500), (150, 300)].iter().cycle() {
+        // Until it is waited for, an ended child keeps its id: no other process is stopped.
+        if child.try_wait().unwrap().is_some() {
+            return;
+        }
+        signal("-STOP");
+        std::thread::sleep(Duration::from_millis(*stopped));
+        signal("-CONT");
+        std::thread::sleep(Duration::from_millis(*running));
+    }
+}
+
+fn judge(case: &Case, report: &Value, client: Client, t: &mut Tally) {
     let findings = report["findings"].as_array().unwrap();
     let confidence = |code: &str| {
         findings
@@ -95,10 +154,10 @@ fn judge(case: &Case, report: &Value, busy: bool, t: &mut Tally) {
     for f in findings.iter().filter(|f| f["confidence"] == "high") {
         t.sure += 1;
         let code = f["code"].as_str().unwrap();
-        // A client whose CPUs the test keeps busy is client bound.
+        // A client whose CPUs the test keeps busy, or that it stops, is client bound.
         let known = Some(code) == case.cause
             || case.also.contains(&code)
-            || (busy && code == "client_bound");
+            || (client != Client::Quiet && code == "client_bound");
         if !known {
             t.wrong
                 .push(format!("{}: {code}: {}", case.name, f["cause"]));
@@ -107,7 +166,7 @@ fn judge(case: &Case, report: &Value, busy: bool, t: &mut Tally) {
 }
 
 /// Runs every case, prints the table (`--nocapture`) and holds the gate.
-fn measure(title: &str, cases: &[Case], shared: &[&str], busy: bool) {
+fn measure(title: &str, cases: &[Case], shared: &[&str], client: Client) {
     let rounds: u32 = std::env::var("OPROBE_ACCURACY_ROUNDS")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -122,7 +181,7 @@ fn measure(title: &str, cases: &[Case], shared: &[&str], busy: bool) {
         let mut args = case.args.clone();
         args.extend_from_slice(shared);
         for _ in 0..rounds {
-            judge(case, &run(dir.path(), &args), busy, &mut t);
+            judge(case, &run(dir.path(), &args, client), client, &mut t);
         }
         let of = |n: u32| match case.cause {
             Some(_) => n.to_string(),
@@ -221,7 +280,12 @@ fn lab_cases() -> Vec<Case> {
 #[test]
 fn lab_causes() {
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-    measure("Lab, quiet client", &lab_cases(), &["-d", "2s"], false);
+    measure(
+        "Lab, quiet client",
+        &lab_cases(),
+        &["-d", "2s"],
+        Client::Quiet,
+    );
 }
 
 /// The same faults seen by a client that gets a fraction of its CPUs and reads every response
@@ -231,7 +295,26 @@ fn lab_causes() {
 fn lab_causes_on_a_busy_client() {
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let _busy = Busy::new();
-    measure("Lab, busy client", &lab_cases(), &["-d", "2s"], true);
+    measure(
+        "Lab, busy client",
+        &lab_cases(),
+        &["-d", "2s"],
+        Client::Busy,
+    );
+}
+
+/// The same faults seen by a client that stops for up to 0.4 s at a time (a laptop's sleep, a VM
+/// moved, a runner without a CPU to give): requests in flight then look slow, and are not.
+#[cfg(unix)]
+#[test]
+fn lab_causes_on_a_paused_client() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    measure(
+        "Lab, paused client",
+        &lab_cases(),
+        &["-d", "2s"],
+        Client::Paused,
+    );
 }
 
 #[test]
@@ -296,12 +379,12 @@ fn real_service_causes() {
         "{} (client-made causes)",
         target.split("://").next().unwrap()
     );
-    measure(&title, &cases, &["-d", "10s"], false);
+    measure(&title, &cases, &["-d", "10s"], Client::Quiet);
 }
 
 /// `oprobe run ARGS` in `dir`, then the run's `insight` as `show` gives it, with the report.
 fn insight(dir: &Path, args: &[&str]) -> (Value, Value) {
-    let r = run(dir, args);
+    let r = run(dir, args, Client::Quiet);
     let o = Command::new(env!("CARGO_BIN_EXE_oprobe"))
         .env("OPROBE_DATA_DIR", dir.join("data"))
         .env("OPROBE_CONFIG", dir.join("config.toml"))
@@ -392,7 +475,7 @@ fn insight_shows_what_the_lab_injected() {
     assert!((10.0..=40.0).contains(&rate), "{s:#}");
 
     // A cap of 4 under 64 workers: the operations wait for its permits, all of it is in use,
-    // and four connections carry the requests.
+    // and a few connections carry the requests.
     let (i, _) = insight(
         dir,
         &[
@@ -408,7 +491,11 @@ fn insight_shows_what_the_lab_injected() {
     assert_eq!(c["limit_count"], 4);
     assert!(c["waited_request_ratio"].as_f64().unwrap() > 0.9, "{c:#}");
     assert!(c["used_ratio"].as_f64().unwrap() > 0.7, "{c:#}");
-    assert_eq!(i["connections"]["connections_count"], 4);
+    // Four at a time, not four in all: a request gives its permit back a moment before the pool
+    // has its connection again, and one that starts in between dials (18 runs beside a busy
+    // test suite had 4 to 6). Without the cap the 64 workers have one each.
+    let used = i["connections"]["connections_count"].as_u64().unwrap();
+    assert!((4..=12).contains(&used), "{:#}", i["connections"]);
     // A cap that is always full holds one or two levels: a curve needs three, and is left out
     // without them. None goes past the cap.
     let curve = i["inflight"]["points"].as_array();

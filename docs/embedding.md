@@ -20,7 +20,7 @@ With `opendal-core` alone (no `opendal` facade), install an executor before buil
 
 ```toml
 [dependencies]
-oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v15.0.1" }
+oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v16.0.0" }
 ```
 
 `oprobe-trace` is not on crates.io yet: the git dependency above is the one that resolves today
@@ -60,7 +60,7 @@ let op = op.layer(cache_layer).layer(handle.cache_layer());
 oprobe-trace builds against one OpenDAL minor, 0.60 by default. For another, turn the default off:
 
 ```toml
-oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v15.0.1", default-features = false, features = ["opendal-0-59"] }
+oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v16.0.0", default-features = false, features = ["opendal-0-59"] }
 ```
 
 `opendal-0-58`, `opendal-0-59` and `opendal-0-60` are exclusive: with none or two of them the build

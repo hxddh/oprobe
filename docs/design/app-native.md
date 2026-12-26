@@ -85,7 +85,7 @@ The shortcuts use the platform's modifier (`mod`: ⌘ on macOS, Ctrl elsewhere).
 - **Windows and Linux**: the window draws no menu bar under a hidden title bar; the menus'
   shortcuts work all the same. The toolbar's **primary menu** (⋯ on Windows, ☰ on GNOME) is
   flat, in sections, and opens under its button (`popup_menu_at` with the button's frame): New
-  Run…, Open Run File… | Show/Hide Sidebar, Full Screen | Preferences (Settings on Windows),
+  Run…, Find…, Open Run File… | Show/Hide Sidebar, Full Screen | Preferences (Settings on Windows),
   Documentation, About oprobe | Quit (Exit on Windows).
 - Shortcuts a text field also uses (Delete, ⌘⌫, mod+shift+C) are `When::NotEditing`, and the
   app's menu actions are disabled while a dialog or an alert is open.
@@ -108,6 +108,8 @@ The shortcuts use the platform's modifier (`mod`: ⌘ on macOS, Ctrl elsewhere).
   Return anywhere presses the default button and Escape cancels. A real target plans first
   (`App::plan`): the dialog shows what the run writes, reads and deletes, under which prefix, its
   ETA and its budgets, and only then offers Run.
+- **Find** (mod+K, also in the menus) is `nsh_base::command` in a dialog: the findings of the run shown,
+  the menus' commands that can act now, and the runs. It closes before it acts.
 - **Settings** (mod+,): the language (System, English, 简体中文), where runs are stored and the
   config file. On macOS it is a window of its own (`window().id("settings")`, owned by `main`, not modal, no
   Done: every change applies at once); on Windows and GNOME a preferences dialog with a close

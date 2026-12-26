@@ -31,7 +31,7 @@ use crate::analysis::capacity::Confidence;
 use crate::analysis::diagnosis::Severity;
 use crate::model::{Finding, Report, Run, VerdictLevel};
 
-pub use super::range::{OpLine, RangeView, ReqLine, ops_in, slowest_requests};
+pub use super::range::RangeView;
 
 /// The verdict line.
 #[derive(Clone, Debug, PartialEq)]

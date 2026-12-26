@@ -26,7 +26,7 @@ The app's Profile view shows the same sections with charts ([app](app.md)).
         peers, after a short retry backoff (TailCutLayer + RetryLayer::with_min_delay)
       next: oprobe prove 20261123-135409-4b57 tail_stragglers
   1733.6 ops/s · 97.6 MiB/s · p50 9.65ms · p99 261ms · errors 0.00%
-  full profile: oprobe show 20261123-135409-4b57 --detail · terms: https://github.com/hxddh/oprobe/blob/v15.0.1/docs/concepts.md#glossary
+  full profile: oprobe show 20261123-135409-4b57 --detail · terms: https://github.com/hxddh/oprobe/blob/v16.0.0/docs/concepts.md#glossary
 ```
 
 (`oprobe demo`; your numbers differ from run to run.)
@@ -125,7 +125,8 @@ status; `--detail` shows every signal.
 `--since 3s --until 8s` shows one time range of the window (a burst, the seconds a rate limit
 bit): its numbers, where the time went, the verbs, the requests by API and its slowest
 operations, recomputed from the trace rows. When the rows were sampled it says so, and each row
-counts for the operations it stands for. In the app, drag across the timeline or the heatmap.
+counts for the operations it stands for. In the app, drag across the timeline or the heatmap; the
+[evidence table](app.md#the-evidence-table) then lists every row of the range.
 
 ### Where the time goes
 

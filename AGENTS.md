@@ -50,7 +50,7 @@ The workspace has three crates. Front ends call only `oprobe_core::app::App`.
 | `crates/oprobe-core/src/engine/` | Sessions, datasets, the runner and its schedule, the six workload presets, cleanup. |
 | `crates/oprobe-core/src/analysis/` | Findings, each with a `remedy` (`findings.rs`); limit fitting (`limits.rs`); statistics and intervals (`stats.rs`); two production traces compared (`change.rs`); the finding catalog (`catalog.rs`). |
 | `crates/oprobe-core/src/model/` | Run ids, the report (`oprobe.report/11`), the run spec, the report builder. |
-| `crates/oprobe-core/src/report/` | `view.rs` (the one presentation model used by the CLI and the app), `insight.rs` (the numbers of the explaining charts), `units.rs` (the order inside a unit of work) and the terminal renderer. |
+| `crates/oprobe-core/src/report/` | `view.rs` (the one presentation model used by the CLI and the app), `insight.rs` (the numbers of the explaining charts), `evidence.rs` (the rows behind a number: one `Query` for a finding, an API, a cell or a range), `units.rs` (the order inside a unit of work) and the terminal renderer. |
 | `crates/oprobe-core/src/store/` | The config file, the run store (`runfile.rs`: `oprobe.run/11`), prove results (`oprobe.prove/11`) and their child trials. |
 | `crates/oprobe-core/src/{guard,errors,events,output}.rs` | Safety rails; error classification (`ErrorCode`, exit codes); the event bus; output formats (`text`, `json`). |
 | `crates/oprobe-core/src/lab/` | The in-process S3-compatible fault-injection server. |

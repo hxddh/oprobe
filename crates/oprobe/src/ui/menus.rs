@@ -53,6 +53,7 @@ const QUIT: &str = "mod+q";
 const ALL: &[&str] = &[
     "mod+,",
     "mod+n",
+    "mod+k",
     "mod+o",
     "mod+shift+c",
     "mod+r",
@@ -123,6 +124,13 @@ fn settings_item(s: Store, modal: bool) -> MenuItem {
         .shortcut("mod+,")
         .disabled(modal)
         .on_select(move || s.open_settings())
+}
+
+fn find_item(s: Store, modal: bool) -> MenuItem {
+    MenuItem::new(tr("menu.find"))
+        .shortcut("mod+k")
+        .disabled(modal)
+        .on_select(move || s.dialog.set(Some(Dialog::Find)))
 }
 
 fn about_item(s: Store, modal: bool) -> MenuItem {
@@ -238,6 +246,103 @@ impl Shown {
     }
 }
 
+/// The commands Find lists: those of the menus that act at once on what is shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    NewRun,
+    OpenFile,
+    RunAgain,
+    Stop,
+    Prove,
+    Profile,
+    Operator,
+    Settings,
+    Docs,
+    Glossary,
+}
+
+impl Action {
+    pub const ALL: [Action; 10] = [
+        Action::NewRun,
+        Action::OpenFile,
+        Action::RunAgain,
+        Action::Stop,
+        Action::Prove,
+        Action::Profile,
+        Action::Operator,
+        Action::Settings,
+        Action::Docs,
+        Action::Glossary,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Action::NewRun => "menu.new_run",
+            Action::OpenFile => "menu.open_file",
+            Action::RunAgain => "menu.run_again",
+            Action::Stop => "menu.stop",
+            Action::Prove => "menu.prove",
+            Action::Profile => "nav.profile",
+            Action::Operator => "nav.operator",
+            Action::Settings => settings_key(),
+            Action::Docs => "menu.docs",
+            Action::Glossary => "menu.glossary",
+        }
+    }
+
+    pub fn shortcut(self) -> Option<&'static str> {
+        Some(match self {
+            Action::NewRun => "mod+n",
+            Action::OpenFile => "mod+o",
+            Action::RunAgain => "mod+r",
+            Action::Stop => "mod+.",
+            Action::Prove => "mod+shift+p",
+            Action::Profile => "mod+1",
+            Action::Operator => "mod+2",
+            Action::Settings => "mod+,",
+            Action::Docs | Action::Glossary => return None,
+        })
+    }
+
+    /// As its menu item, but for the dialog Find is.
+    pub fn enabled(self, s: Store) -> bool {
+        let one = s.selection.with(|v| v.len()) == 1;
+        match self {
+            Action::RunAgain => !s.running() && one,
+            Action::Stop => s.running() || s.proving(),
+            Action::Prove => !s.proving() && one,
+            Action::OpenFile => !crate::ui::kit::in_terminal(),
+            _ => true,
+        }
+    }
+}
+
+/// Do what the menu item of `a` does.
+pub fn act(s: Store, a: Action) {
+    match a {
+        Action::NewRun => s.dialog.set(Some(Dialog::NewRun)),
+        Action::OpenFile => s.pick_run_file(),
+        Action::RunAgain => s.run_again(),
+        Action::Stop => {
+            s.stop_run();
+            s.stop_prove();
+        }
+        Action::Prove => {
+            s.page.set(Page::Operator);
+            s.start_prove();
+        }
+        Action::Profile => s.page.set(Page::Profile),
+        Action::Operator => s.page.set(Page::Operator),
+        Action::Settings => s.open_settings(),
+        Action::Docs => {
+            let _ = open_url(docs());
+        }
+        Action::Glossary => {
+            let _ = open_url(crate::util::glossary_url());
+        }
+    }
+}
+
 /// The menus of the menu bar for what `shown` says of the app's state.
 fn application(s: Store, shown: Shown) -> Vec<MenuItem> {
     let Shown {
@@ -320,6 +425,7 @@ fn application(s: Store, shown: Shown) -> Vec<MenuItem> {
             role(MenuRole::Paste, "menu.paste"),
             role(MenuRole::SelectAll, "menu.select_all"),
             MenuItem::separator(),
+            find_item(s, modal),
             MenuItem::new(tr("menu.copy_id"))
                 .shortcut("mod+shift+c")
                 .shortcut_when(When::NotEditing)
@@ -460,6 +566,7 @@ pub fn primary(s: Store) -> Vec<MenuItem> {
         MenuItem::new(tr("menu.new_run"))
             .disabled(modal)
             .on_select(move || s.dialog.set(Some(Dialog::NewRun))),
+        find_item(s, modal),
     ];
     if !term {
         items.push(

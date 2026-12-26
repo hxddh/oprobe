@@ -1,7 +1,6 @@
 //! A time range of a run, recomputed from its trace rows (design v6.3 B5, B6): the key
 //! numbers, the requests by API, the verbs, the latency distribution and the slowest
-//! operations of `[t0, t1)`, and the drill-down queries behind an aggregate (a heatmap cell,
-//! an API). `oprobe show --since/--until` and the app's brushed range read the same
+//! operations of `[t0, t1)`. `oprobe show --since/--until` and the app's brushed range read the same
 //! [`RangeView`].
 //!
 //! **What counts.** An operation counts in the range it started in (as the timeline's
@@ -486,118 +485,9 @@ fn verbs(ops: &[Weighed], span: f64) -> Vec<VerbView> {
     v
 }
 
-/// One operation as a drill-down lists it.
-#[derive(Clone, Debug, PartialEq)]
-pub struct OpLine {
-    pub op_id: u64,
-    pub verb: String,
-    pub key: String,
-    /// Start, µs from the window start.
-    pub t_us: i64,
-    pub latency_us: u64,
-    pub ok: bool,
-    /// The status of its last request (0: no response, or no request rows).
-    pub status: u16,
-    /// 1 + retries.
-    pub attempts: u32,
-    pub throttled: bool,
-}
-
-impl OpLine {
-    fn of(run: &Run, o: &OpRow) -> Self {
-        Self {
-            op_id: o.op_id(),
-            verb: o.verb().to_string(),
-            key: o.key().to_owned(),
-            t_us: o.t_us(),
-            latency_us: o.latency_us(),
-            ok: o.ok(),
-            status: run.requests_of(o.op_id()).last().map_or(0, |q| q.status()),
-            attempts: o.attempts(),
-            throttled: o.throttled(),
-        }
-    }
-}
-
-/// The slowest operations (at most `n`) that started in `[since_s, until_s)` with a latency
-/// in `[lo_ms, hi_ms)` — the operations behind a heatmap cell, slowest first. (Rows only:
-/// when the run was sampled, these are the kept ones.)
-#[allow(clippy::too_many_arguments)]
-pub fn ops_in(
-    run: &Run,
-    since_s: f64,
-    until_s: f64,
-    lo_ms: f64,
-    hi_ms: f64,
-    verb: Option<&str>,
-    n: usize,
-) -> Vec<OpLine> {
-    let (t0, t1) = ((since_s * 1e6) as i64, (until_s * 1e6) as i64);
-    let (l0, l1) = (lo_ms * 1000.0, hi_ms * 1000.0);
-    let v: Vec<&OpRow> = run
-        .ops
-        .iter()
-        // The verb the heatmap is filtered to (9.10 B3: a cell listed every verb's).
-        .filter(|o| verb.is_none_or(|v| o.verb() == v))
-        .filter(|o| o.t_us() >= t0 && o.t_us() < t1)
-        .filter(|o| (o.latency_us() as f64) >= l0 && (o.latency_us() as f64) < l1)
-        .collect();
-    first_n(v, n, |o| std::cmp::Reverse(o.latency_us()))
-        .into_iter()
-        .map(|o| OpLine::of(run, o))
-        .collect()
-}
-
-/// One request as a drill-down lists it.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ReqLine {
-    pub op_id: u64,
-    /// The operation's key (empty when its row was not kept).
-    pub key: String,
-    pub api: String,
-    pub status: u16,
-    pub attempt: u32,
-    /// Sent, µs from the window start.
-    pub t_us: i64,
-    pub ttfb_us: u64,
-    pub total_us: u64,
-    /// The provider's error code (`SlowDown`), when the response had one.
-    pub provider_code: Option<String>,
-}
-
-/// The slowest requests (at most `n`) of `api` (`GetObject`), in the window or in
-/// `[since_s, until_s)` when given — the requests behind a requests-by-API row.
-pub fn slowest_requests(run: &Run, api: &str, range: Option<(f64, f64)>, n: usize) -> Vec<ReqLine> {
-    let inside = |t: i64| match range {
-        Some((a, b)) => t >= (a * 1e6) as i64 && t < (b * 1e6) as i64,
-        None => t >= 0,
-    };
-    let v: Vec<&ReqRow> = run
-        .reqs
-        .iter()
-        .filter(|q| (q.api().label() == api || q.api_name() == api) && inside(q.t_us()))
-        .collect();
-    first_n(v, n, |q| std::cmp::Reverse(q.total_us()))
-        .into_iter()
-        .map(|q| ReqLine {
-            op_id: q.op_id(),
-            key: run
-                .op(q.op_id())
-                .map(|o| o.key().to_owned())
-                .unwrap_or_default(),
-            api: q.api().label().to_owned(),
-            status: q.status(),
-            attempt: q.attempt(),
-            t_us: q.t_us(),
-            ttfb_us: q.ttfb_us(),
-            total_us: q.total_us(),
-            provider_code: q.detail().and_then(|d| d.error_code.clone()),
-        })
-        .collect()
-}
-
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use super::super::evidence::{Of, Query};
     use super::*;
     use crate::report::fixture;
     use std::borrow::Cow;
@@ -682,7 +572,7 @@ mod tests {
     /// Ten operations a second for 10 s: op `i` starts at `i × 100 ms` and takes
     /// `(i % 10 + 1) ms`, the ones in second 6 take 100 ms more and the second request of
     /// every fifth was throttled first.
-    fn run() -> Run {
+    pub(crate) fn run() -> Run {
         let mut run = fixture::run();
         run.ops.clear();
         run.reqs.clear();
@@ -944,17 +834,36 @@ mod tests {
     #[test]
     fn drill_downs_list_the_operations_behind_a_cell_and_an_api() {
         let run = run();
-        let cell = ops_in(&run, 6.0, 7.0, 100.0, 200.0, None, 3);
-        assert_eq!(cell.len(), 3);
-        assert_eq!(cell[0].op_id, 70);
-        assert_eq!(cell[0].latency_us, 110_000);
-        assert_eq!(cell[0].status, 200);
-        assert!(ops_in(&run, 0.0, 1.0, 100.0, 200.0, None, 3).is_empty());
-        let slow = slowest_requests(&run, "GetObject", Some((6.0, 7.0)), 2);
-        assert_eq!(slow.len(), 2);
-        assert!(slow[0].total_us >= slow[1].total_us);
+        let q = Query {
+            range_s: Some((6.0, 7.0)),
+            took_ms: Some((100.0, 200.0)),
+            ..Query::default()
+        };
+        let cell = q.find(&run);
+        assert_eq!((cell.len(), cell.sampled), (10, false));
+        assert_eq!(cell.op_id(&run, 0), Some(70));
+        let l = &cell.lines(&run, 0, 3)[0];
+        assert_eq!((l.took_us, l.kind.as_str()), (110_000, "stat"));
+        let verb = Query {
+            kind: Some("read".into()),
+            ..q.clone()
+        };
+        assert_eq!(verb.find(&run).len(), 5, "the cell of a filtered heatmap");
+        let early = Query {
+            range_s: Some((0.0, 1.0)),
+            ..q
+        };
+        assert!(early.find(&run).is_empty());
+        let api = |kind: &str| Query {
+            of: Of::Requests,
+            kind: Some(kind.into()),
+            range_s: Some((6.0, 7.0)),
+            ..Query::default()
+        };
+        let slow = api("GetObject").find(&run).lines(&run, 0, 2);
+        assert!(slow[0].took_us >= slow[1].took_us);
         assert_eq!(slow[0].key, "k69");
-        assert!(slowest_requests(&run, "PutObject", None, 2).is_empty());
+        assert!(api("PutObject").find(&run).is_empty());
         // A finding's examples, request by request, with the retry's wait.
         let ex = super::super::view::examples(&run, &[61, 999], 5);
         assert_eq!(ex.len(), 1);
@@ -1098,16 +1007,25 @@ mod tests {
         assert_eq!(SORTS.with(|n| n.get()), 1);
         assert_eq!(cdf.pts.last().unwrap().1, 1.0);
         // The drill-downs select too: the slowest first, the earlier of equals first.
-        let cell: Vec<u64> = ops_in(&run, 0.0, 100.0, 0.0, 1e9, None, 8)
-            .iter()
-            .map(|o| o.op_id)
-            .collect();
-        assert_eq!(cell, [220, 1057, 1082, 1104, 1658, 2365, 2388, 2879]);
-        let listed: Vec<u64> = slowest_requests(&run, "GetObject", None, 8)
-            .iter()
-            .map(|q| q.op_id)
-            .collect();
-        assert_eq!(listed, [7510, 7789, 6688, 9307, 5977, 12589, 13762, 7003]);
+        let first = |of| {
+            let q = Query {
+                of,
+                kind: (of == Of::Requests).then(|| "GetObject".to_owned()),
+                ..Query::default()
+            };
+            let f = q.find(&run);
+            (0..8)
+                .map(|i| f.op_id(&run, i).unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            first(Of::Operations),
+            [220, 1057, 1082, 1104, 1658, 2365, 2388, 2879]
+        );
+        assert_eq!(
+            first(Of::Requests),
+            [7510, 7789, 6688, 9307, 5977, 12589, 13762, 7003]
+        );
         // Few rows, and none.
         assert_eq!(first_n(Vec::<u64>::new(), 5, |x| *x), Vec::<u64>::new());
         assert_eq!(first_n(vec![3, 1, 2], 5, |x| *x), [1, 2, 3]);

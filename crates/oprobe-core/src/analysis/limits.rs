@@ -981,11 +981,24 @@ fn same_load(a: f64, b: f64) -> bool {
     a > 0.0 && b > 0.0 && a.max(b) <= 2.0 * a.min(b)
 }
 
+/// How far ahead (BIC) an in-flight step may be of a change point that refutes it. A drop early
+/// in the window left the step 7 ahead (11.1), and in 13 more runs of `lab://timevarying` 17 to
+/// 121 behind; on a starved client's run of a cap it was 19 ahead. Beyond 10 is what BIC calls
+/// very strong evidence.
+const STEP_AHEAD_BIC: f64 = 10.0;
+
 /// The change point of a time-varying fit that explains the throttling better than the step at
 /// `c` (higher likelihood), when the step does not hold on both sides of it: one side throttled
 /// more than [`clean_below`] allows at or below `c`. A cap throttles only what exceeds it, before
 /// and after; a rate that dropped throttles low-concurrency arrivals after the drop. Returns
 /// `(change point s, throttled share at or below c before, after)`.
+///
+/// A client that starves for CPU counts too few requests in flight for a while, and a cap's own
+/// throttling then reads as below it, on that side of any change point (macOS CI and 2 of 442
+/// runs of `lab://parquet` on overloaded CPUs, told as a rate that changed). Two things tell it
+/// from a rate: a bucket is emptied where its rate is the lower, so the side that is not clean
+/// has to be that one; and the change has to be worth its parameters, or nearly
+/// ([`STEP_AHEAD_BIC`]).
 fn drifts_across_change(
     obs: &[Obs],
     fits: &[Fit],
@@ -999,7 +1012,18 @@ fn drifts_across_change(
     let t0 = obs.first().map_or(0, |o| o.t);
     let cut = t0 + (cp * 1e6) as i64;
     let (a, b): (Vec<Obs>, Vec<Obs>) = obs.iter().partition(|o| o.t < cut);
-    if clean_below(&a, c) && clean_below(&b, c) {
+    let slower = match tv.params.segment_requests_per_s[..] {
+        [before, after] if before < after => &a,
+        _ => &b,
+    };
+    if clean_below(slower, c) {
+        return None;
+    }
+    let n = obs.len() as f64;
+    let step = fits
+        .iter()
+        .find(|f| f.kind == HypothesisKind::InflightLimit)?;
+    if tv.bic(n) - step.bic(n) > STEP_AHEAD_BIC {
         return None;
     }
     let share = |seg: &[Obs]| {
@@ -2835,6 +2859,64 @@ pub(crate) mod tests {
             let c = s.params.ceiling_inflight_count.unwrap();
             assert!((22..=32).contains(&c), "slow ×{slow}: {c}");
         }
+    }
+
+    /// A starved client counts too few requests in flight for a while, and a cap's throttling
+    /// reads as below it on that side of a change point (two overloaded runs of `lab://parquet`,
+    /// told as a rate that changed). That is a rate only where the rate is the lower, and when
+    /// the change is worth its parameters.
+    #[test]
+    fn a_starved_clients_levels_do_not_refute_a_cap() {
+        // 100 arrivals/s; at or below 25 in flight, `early` of a hundred throttled in the first
+        // second and `late` after it.
+        let obs = |early: i64, late: i64| -> Vec<Obs> {
+            (0..400)
+                .map(|i| {
+                    let thr = i % 100 < if i < 200 { early } else { late };
+                    Obs {
+                        t: i * 5_000,
+                        level: 20,
+                        thr,
+                        ok: !thr,
+                        ttfb_us: 0,
+                        key: 0,
+                        prefix: 0,
+                        api: 0,
+                        body: (0, 0),
+                        bytes_down: 0,
+                        upload: (0, 0),
+                        bytes_up: 0,
+                        svc_us: 0,
+                    }
+                })
+                .collect()
+        };
+        let fit = |kind, ll, k, rates: Vec<f64>| Fit {
+            kind,
+            params: HypothesisParams {
+                change_points_s: vec![1.0],
+                segment_requests_per_s: rates,
+                ..Default::default()
+            },
+            ll,
+            k,
+            explains: 0.0,
+            evidence: Vec::new(),
+        };
+        let drifts = |obs: &[Obs], cap: f64, tv: f64, rates: [f64; 2]| {
+            let fits = [
+                fit(HypothesisKind::InflightLimit, cap, 3.0, Vec::new()),
+                fit(HypothesisKind::TimeVarying, tv, 8.0, rates.to_vec()),
+            ];
+            drifts_across_change(obs, &fits, 25, cap).is_some()
+        };
+        // A drop: what comes after it is throttled at any level.
+        assert!(drifts(&obs(0, 6), -113.0, -75.0, [600.0, 150.0]));
+        // Throttled below the ceiling where the rate is the higher: no rate does that.
+        assert!(!drifts(&obs(6, 0), -59.0, -45.0, [331.0, 211.0]));
+        // Where it is the lower, but the step is far the better account of the run.
+        assert!(!drifts(&obs(5, 0), -110.0, -102.0, [192.0, 535.0]));
+        assert!(drifts(&obs(5, 0), -140.0, -102.0, [192.0, 535.0]));
     }
 
     /// 9.6: a cap throttles nothing at or below its ceiling on either side of a change point;

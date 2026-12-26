@@ -1110,12 +1110,20 @@ fn findings_apis_and_the_verb_filter_drill_down() {
     app.press(&format!("id:examples-{code}")).unwrap();
     wait_long(&mut app, "id:examples");
     wait_long(&mut app, "text:Hide examples");
-    // An API lists its slowest requests; one of them opens its operation's waterfall.
+    // Every row it was made from, in the evidence table: the refused requests alone.
+    app.press(&format!("id:rows-{code}")).unwrap();
+    wait_long(&mut app, "id:finding-rows-table >> role:cell");
+    only_refused(&app, "id:finding-rows-table");
+    app.press(&format!("id:rows-{code}")).unwrap();
+    app.wait_for_gone("id:finding-rows", LONG).unwrap();
+    // An API lists its requests; one of them opens its operation's waterfall.
     app.press("id:api-row-0").unwrap();
     wait_long(&mut app, "id:api-drill");
-    wait_long(&mut app, "text:/^Slowest .* requests$/");
-    app.press("id:api-req-0").unwrap();
-    wait_long(&mut app, "id:drill-waterfall");
+    wait_long(&mut app, "text:/^\\w+ requests$/");
+    wait_long(&mut app, "id:api-drill-table >> role:cell");
+    app.press("id:api-drill-table >> role:cell >> nth=0")
+        .unwrap();
+    wait_long(&mut app, "id:evidence-waterfall");
     // The timeline follows the verb filter; what it does not split by verb says so.
     wait_long(&mut app, "id:verb-filter");
     app.press("id:verb-filter >> text:stat").unwrap();
@@ -1140,7 +1148,158 @@ fn findings_apis_and_the_verb_filter_drill_down() {
     app.drag("id:heatmap", right(1.0), DragOptions::default())
         .unwrap();
     wait_long(&mut app, "id:cell-drill");
-    wait_long(&mut app, "text:/^Slowest operations at /");
+    wait_long(&mut app, "text:/^Operations at /");
+    rows_listed(&mut app, "cell-drill", None);
+}
+
+/// Every request row the table `sel` shows was refused.
+fn only_refused(app: &Headless, sel: &str) {
+    let rows = app
+        .screen()
+        .match_texts(&format!("{sel} >> role:row"))
+        .unwrap();
+    // The first row is the titles'.
+    let refused = rows.iter().filter(|r| r.contains("503 ")).count();
+    assert!(refused > 0 && refused + 1 == rows.len(), "{rows:?}");
+}
+
+/// How many rows the evidence table `id` says it lists (once it lists other than `not`).
+fn rows_listed(app: &mut Headless, id: &str, not: Option<u64>) -> u64 {
+    let until = std::time::Instant::now() + LONG;
+    loop {
+        let said = app
+            .screen()
+            .match_texts(&format!("id:{id}-count"))
+            .unwrap()
+            .concat();
+        let n: String = said
+            .split(" rows")
+            .next()
+            .unwrap()
+            .chars()
+            .filter(|c| c.is_ascii_digit())
+            .collect();
+        if let Ok(n) = n.parse()
+            && Some(n) != not
+        {
+            return n;
+        }
+        assert!(std::time::Instant::now() < until, "{id} says {said:?}");
+        app.idle(Duration::from_millis(50)).unwrap();
+    }
+}
+
+/// 16.0: every operation and request of the run, however many: only the rows in view are made,
+/// and they sort, narrow, follow the range selected and open request by request.
+#[test]
+fn the_evidence_table_lists_sorts_and_narrows_every_row() {
+    let cx = Ctx::new();
+    let id = seed_retried(&cx);
+    let run = *App::new(cx.paths())
+        .show(oprobe::app::RunRef::from(id.as_str()))
+        .unwrap()
+        .full
+        .unwrap();
+    cx.launch(Some(id));
+    let mut app = cx.start();
+    choose(&mut app, "English");
+    wait_long(&mut app, "id:evidence-open");
+    assert!(!has(&app, "id:evidence-table"));
+    app.press("id:evidence-open").unwrap();
+    wait_long(&mut app, "id:evidence-table >> role:cell");
+    let all = rows_listed(&mut app, "evidence", None);
+    assert_eq!(all, run.ops.len() as u64);
+    assert!(all > 200, "{all} operations: too few to scroll");
+    let rows = app.screen().count("id:evidence-table >> role:row").unwrap();
+    assert!((4..120).contains(&rows), "{rows} rows made of {all}");
+    // Refused, then the requests they were.
+    app.press("id:evidence >> text:Throttled").unwrap();
+    let refused = rows_listed(&mut app, "evidence", Some(all));
+    assert_eq!(
+        refused,
+        run.ops.iter().filter(|o| o.throttled).count() as u64
+    );
+    app.press("id:evidence >> text:Requests").unwrap();
+    let requests = rows_listed(&mut app, "evidence", Some(refused));
+    assert_eq!(
+        requests,
+        run.reqs.iter().filter(|q| q.is_throttle()).count() as u64
+    );
+    only_refused(&app, "id:evidence-table");
+    app.press("id:evidence >> text:All").unwrap();
+    let sent = rows_listed(&mut app, "evidence", Some(requests));
+    // A key no operation has.
+    app.type_text("id:evidence-key", "no such key").unwrap();
+    assert_eq!(rows_listed(&mut app, "evidence", Some(sent)), 0);
+    wait_long(&mut app, "text:No row matches.");
+    for _ in 0.."no such key".len() {
+        app.press_key("backspace").unwrap();
+    }
+    assert_eq!(rows_listed(&mut app, "evidence", Some(0)), sent);
+    // A range selected on a chart narrows them too.
+    app.drag("id:chart-goodput", right(160.0), DragOptions::default())
+        .unwrap();
+    assert!(rows_listed(&mut app, "evidence", Some(sent)) < sent);
+    app.press("id:evidence-table >> role:cell >> nth=0")
+        .unwrap();
+    wait_long(&mut app, "id:evidence >> id:evidence-waterfall");
+}
+
+/// 16.0: mod+K finds a finding, a command or a run, and goes there.
+#[test]
+fn find_goes_to_a_finding_a_command_and_a_run() {
+    let cx = Ctx::new();
+    let other = cx.seed("memory://");
+    next_second(&other);
+    let id = seed_retried(&cx);
+    let mut app = cx.start();
+    choose(&mut app, "English");
+    let code = ["throttling", "rate_limit"][wait_any(
+        &mut app,
+        &["id:finding-throttling", "id:finding-rate_limit"],
+    )];
+    let find = |app: &mut Headless, what: &str| {
+        app.press_key("mod+k").unwrap();
+        wait_long(app, "id:find");
+        app.idle(Duration::from_millis(100)).unwrap();
+        app.type_text("id:find", what).unwrap();
+        app.idle(Duration::from_millis(100)).unwrap();
+        app.press_key("enter").unwrap();
+        app.wait_for_gone("id:find", LONG).unwrap();
+    };
+    // From Operator, a finding brings back the Profile.
+    find(&mut app, "operator");
+    app.wait_for_gone("id:profile", LONG).unwrap();
+    find(&mut app, code);
+    wait_long(&mut app, &format!("id:finding-{code}"));
+    find(&mut app, &other);
+    app.wait_for_gone(&format!("id:finding-{code}"), LONG)
+        .unwrap();
+    find(&mut app, &id);
+    wait_long(&mut app, &format!("id:finding-{code}"));
+    // Escape closes it; nothing found says so.
+    app.press_key("mod+k").unwrap();
+    wait_long(&mut app, "id:find");
+    app.type_text("id:find", "zzzz").unwrap();
+    wait_long(&mut app, "text:Nothing matches.");
+    app.press_key("escape").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("id:find", LONG).unwrap();
+}
+
+/// 16.0: a term says what it means where it stands, in the app's language.
+#[test]
+fn a_term_says_what_it_means_where_it_stands() {
+    let cx = Ctx::new();
+    cx.seed("memory://");
+    let mut app = cx.start();
+    choose(&mut app, "English");
+    wait_long(&mut app, "id:term-metric.goodput");
+    assert!(!has(&app, "id:term-card"));
+    app.hover("id:term-metric.goodput").unwrap();
+    wait_long(&mut app, "text:/^Successful operations per second/");
+    app.hover("id:sidebar").unwrap();
+    app.wait_for_gone("id:term-card", LONG).unwrap();
 }
 
 #[test]

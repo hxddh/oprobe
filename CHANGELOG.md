@@ -4,12 +4,42 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## v15.0.1 — 2026-12-26
+## v16.0.0 — 2026-12-26
 
-Fixes only. Files of 15.0.0 open unchanged; oprobe-trace stays 1.4.0.
+Every number leads to its rows. The app shows all the operations and requests a run kept, and every
+finding, API, heatmap cell and time range opens them on its own rows. No command, page, flag, finding or
+file format is new; files of 15.x open unchanged, and oprobe-trace stays 1.4.0. The design is
+`docs/design/v16.md`.
+
+### Not shown yet
+
+- No team outside this project has run it on its own workload, and no cloud service was measured.
+- `oprobe-trace` is not on crates.io.
+
+### Added
+
+- **The evidence table.** Every operation and request of a run, however many: sort by any column, keep
+  the failed, throttled, retried or newly connected ones, find a key, and press a row to see it
+  request by request. It follows the time range selected on a chart, and says what share of the
+  rows was kept.
+- **Show all in a table** on a finding lists the rows it was made from. An API and a heatmap cell open the same table on
+  theirs, in place of the ten slowest.
+- **Find** (⌘K, Ctrl+K): a finding of the run shown, a command or a run, by typing a part of it.
+- **Terms in place.** The key numbers, the stages and the findings' titles say what they mean where they
+  stand, in the app's language and to screen readers.
+- **Accuracy on a paused client.** A test stops the process on purpose under every lab cause
+  ([accuracy](docs/accuracy.md)): none of 25 high-confidence findings was wrong.
+
+### Changed
+
+- The app is built on nsh 0.11, whose file dialogs it now uses.
 
 ### Fixed
 
+- **A limit on requests in flight is no longer told as a rate that changed** when the client itself starves
+  for CPU. It counted too few requests in flight for a while, and the limit's own refusals read as
+  below it, and the remedy was a rate limit (2 of 442 runs on overloaded Linux CPUs, and both runs of
+  15's tests on macOS CI). 220 runs of a limit that does change read as before.
 - **A stop is heard in the application's own time.** The replay of a unit of work waited out every
   recorded pause before a read and after the last one, so a stopped run stayed open for as long as the
   recording said, and a proof's trial could outlast the 30 s that its units have at most to end.
