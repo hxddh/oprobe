@@ -79,6 +79,7 @@ struct Ctx {
 #[derive(Clone, Copy)]
 struct Opened {
     run: Signal<String>,
+    rows: Signal<bool>,
     conns: Signal<bool>,
     load: Signal<bool>,
     details: Signal<bool>,
@@ -89,6 +90,7 @@ impl Opened {
     fn new() -> Self {
         Opened {
             run: signal(String::new()),
+            rows: signal(false),
             conns: signal(false),
             load: signal(false),
             details: signal(false),
@@ -100,6 +102,7 @@ impl Opened {
         if self.run.with(|r| r != run) {
             batch(|| {
                 self.run.set(run.to_owned());
+                self.rows.set(false);
                 self.conns.set(false);
                 self.load.set(false);
                 self.details.set(false);
@@ -165,7 +168,7 @@ fn content(s: Store, m: Rc<ProfileModel>, open: Opened) -> View {
         v = v.child(slowest_section(&m, cx));
     }
     if m.has_rows() {
-        v = v.child(rows_section(&m, cx));
+        v = v.child(rows_section(&m, cx, open.rows));
     }
     let m2 = m.clone();
     let m3 = m.clone();
@@ -1899,15 +1902,20 @@ fn slowest_section(m: &ProfileModel, cx: Ctx) -> View {
 }
 
 /// Every operation and request kept, to sort and search (of the range when one is selected).
-fn rows_section(m: &Rc<ProfileModel>, cx: Ctx) -> View {
-    let range = move || cx.link.range.get();
-    section(tr("evidence.title")).child(evidence::table(
-        m.clone(),
-        Query::default(),
-        range,
-        true,
-        "evidence",
-    ))
+///
+/// Behind a disclosure: the table alone is a quarter of what opening a run makes, and most
+/// readers come to the rows from a finding, an API or a chart.
+fn rows_section(m: &Rc<ProfileModel>, cx: Ctx, open: Signal<bool>) -> View {
+    let title = format!(
+        "{} · {}",
+        tr("evidence.title"),
+        fmt::count(m.rows.0.ops.len() as u64)
+    );
+    let m = m.clone();
+    kit::disclosure(title, "evidence-open", open, move || {
+        let range = move || cx.link.range.get();
+        evidence::table(m.clone(), Query::default(), range, true, "evidence")
+    })
 }
 
 /// The timeline: a verb filter, then goodput, latency, throughput, requests, the problems per

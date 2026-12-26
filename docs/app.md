@@ -171,7 +171,7 @@ The window works like other professional tools on your platform (design:
   region and the request ID ([request signals](reading-the-profile.md#request-signals)). An operation whose
   async call stack was captured has **Async call stack while in flight** under it, closed until
   clicked.
-- **All operations and requests**: the [evidence table](#the-evidence-table) of the whole run.
+- **Operations and requests** (open on demand): the [evidence table](#the-evidence-table) of the whole run.
 - **Timeline**, with a verb filter above it (All verbs, or one verb):
   - goodput (successful operations) with the attempted rate, failures included, as a faint line
     behind it, and the intervals with throttled responses or failed operations shaded;

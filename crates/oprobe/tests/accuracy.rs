@@ -461,7 +461,7 @@ fn insight_shows_what_the_lab_injected() {
     assert!((10.0..=40.0).contains(&rate), "{s:#}");
 
     // A cap of 4 under 64 workers: the operations wait for its permits, all of it is in use,
-    // and four connections carry the requests.
+    // and a few connections carry the requests.
     let (i, _) = insight(
         dir,
         &[
@@ -477,7 +477,11 @@ fn insight_shows_what_the_lab_injected() {
     assert_eq!(c["limit_count"], 4);
     assert!(c["waited_request_ratio"].as_f64().unwrap() > 0.9, "{c:#}");
     assert!(c["used_ratio"].as_f64().unwrap() > 0.7, "{c:#}");
-    assert_eq!(i["connections"]["connections_count"], 4);
+    // Four at a time, not four in all: a request gives its permit back a moment before the pool
+    // has its connection again, and one that starts in between dials (18 runs beside a busy
+    // test suite had 4 to 6). Without the cap the 64 workers have one each.
+    let used = i["connections"]["connections_count"].as_u64().unwrap();
+    assert!((4..=12).contains(&used), "{:#}", i["connections"]);
     // A cap that is always full holds one or two levels: a curve needs three, and is left out
     // without them. None goes past the cap.
     let curve = i["inflight"]["points"].as_array();

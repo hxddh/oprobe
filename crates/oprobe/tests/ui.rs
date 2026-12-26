@@ -1203,6 +1203,9 @@ fn the_evidence_table_lists_sorts_and_narrows_every_row() {
     cx.launch(Some(id));
     let mut app = cx.start();
     choose(&mut app, "English");
+    wait_long(&mut app, "id:evidence-open");
+    assert!(!has(&app, "id:evidence-table"));
+    app.press("id:evidence-open").unwrap();
     wait_long(&mut app, "id:evidence-table >> role:cell");
     let all = rows_listed(&mut app, "evidence", None);
     assert_eq!(all, run.ops.len() as u64);
