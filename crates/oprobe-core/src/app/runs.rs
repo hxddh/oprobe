@@ -1139,8 +1139,10 @@ fn judge_against(
         .iter()
         .map(|x| (x.candidate / x.baseline).ln())
         .collect();
-    let one_run = one_run_varies(&ratios, p.noise_floor_ratio);
-    let off = ((1.0 + observed).ln() - (1.0 + d.estimate).max(1e-9).ln()).abs();
+    let log = |ratio: f64| (1.0 + ratio).max(1e-9).ln();
+    let proven = (log(if up { lo } else { hi }) - log(d.estimate)).abs();
+    let one_run = one_run_varies(&ratios, p.noise_floor_ratio, proven);
+    let off = (log(observed) - log(d.estimate)).abs();
     if off <= one_run {
         let why = format!(
             "it is short of the proof by {:.1} points, within what one run varies by here",
@@ -1156,15 +1158,19 @@ fn judge_against(
 ///
 /// The spread is at least the proof's noise `floor`, as it is in the proof's own interval: a
 /// few pairs that happen to agree do not say that a p99 is known better than its rank allows.
-fn one_run_varies(v: &[f64], floor: f64) -> f64 {
+/// And the estimate is known no better than the proof says: its interval reaches `proven` from
+/// it. (That interval, of a sequential test, is wider than the pairs' spread alone makes it:
+/// without it one run had less room than the mean of all the pairs, and a p99 66.5 % lower was
+/// "short" of a proof of 66.7 to 77.5 %.)
+fn one_run_varies(v: &[f64], floor: f64, proven: f64) -> f64 {
     let n = v.len() as f64;
     if v.len() < 2 {
         return 0.0;
     }
     let mean = v.iter().sum::<f64>() / n;
     let var = v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0);
-    let var = var.max(floor * floor);
-    crate::analysis::verdict::t975(n - 1.0) * (var * (1.0 + 1.0 / n)).sqrt()
+    let run = crate::analysis::verdict::t975(n - 1.0) * var.sqrt().max(floor);
+    run.hypot(proven.max(run / n.sqrt()))
 }
 
 /// The check of `b` against the newest stored prove (improved or a trade-off) whose proven
@@ -1540,14 +1546,20 @@ mod tests {
     fn one_run_varies_by_at_least_the_proofs_noise_floor() {
         let agree = [-2.330, -2.334, -2.332, -2.331, -2.333, -2.332];
         // t(5) · 0.07 · √(1 + 1/6)
-        let room = one_run_varies(&agree, 0.07);
+        let room = one_run_varies(&agree, 0.07, 0.0);
         assert!((room - 0.1944).abs() < 1e-3, "{room}");
         // Pairs that spread by more than the floor say it themselves.
         let apart = [-2.0, -2.6, -2.2, -2.5, -2.1, -2.4];
-        let wide = one_run_varies(&apart, 0.07);
+        let wide = one_run_varies(&apart, 0.07, 0.0);
         assert!(wide > room, "{wide}");
-        assert_eq!(wide, one_run_varies(&apart, 0.0));
-        assert_eq!(one_run_varies(&[-2.3], 0.07), 0.0);
+        assert_eq!(wide, one_run_varies(&apart, 0.0, 0.0));
+        assert_eq!(one_run_varies(&[-2.3], 0.07, 0.2), 0.0);
+        // The nightly of 16.0: a proof of -72.6 % [-77.5, -66.7], and a run 66.5 % lower. One
+        // run varies by more than the proof's own interval, not less.
+        let (proven, off) = (0.1967, 0.2012);
+        assert!(off > room);
+        let room = one_run_varies(&agree, 0.07, proven);
+        assert!(off < room && room < 0.28, "{room}");
     }
 
     /// 11.1 U1: a run of a proven `tail_cut` is measured after the 2 s warm-up the layer
