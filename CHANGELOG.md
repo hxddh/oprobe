@@ -34,6 +34,13 @@ file format is new; files of 15.x open unchanged, and oprobe-trace stays 1.4.0. 
 
 - The app is built on nsh 0.11, whose file dialogs it now uses.
 
+### Fixed
+
+- **A limit on requests in flight is no longer told as a rate that changed** when the client itself starves
+  for CPU. It counted too few requests in flight for a while, and the limit's own refusals read as
+  below it (2 of 442 runs on overloaded CPUs, medium confidence, with a rate limit as the remedy). 220 runs of a
+  limit that does change read as before.
+
 ## v15.0.1 — 2026-12-26
 
 Fixes only. Files of 15.0.0 open unchanged; oprobe-trace stays 1.4.0.
