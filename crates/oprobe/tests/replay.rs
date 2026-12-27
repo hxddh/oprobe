@@ -239,8 +239,9 @@ async fn a_recorded_workload_replays_and_proves() {
 }
 
 /// A production application for 6 s: one of 16 objects of 1 MiB read whole every 20 ms, in
-/// `parts` streams at once, on a service that sends each stream 4 MiB/s. One stream takes 250 ms
-/// and four 63 ms, on any machine that can sleep.
+/// `parts` streams at once, on a service that sends each stream 1 MiB/s. One stream takes 1 s and
+/// four 250 ms. The p99 is that of the three slowest reads: at 250 ms a read, a CI machine that
+/// was late by 50 ms made it 21 % higher, and two equal traces were (rightly) too unsure to tell.
 async fn production(file: &Path, lab: &LabHandle, parts: usize) {
     let opts = [
         ("bucket", "app-bucket"),
@@ -298,7 +299,7 @@ async fn production(file: &Path, lab: &LabHandle, parts: usize) {
 async fn the_loop_ends_with_whether_production_got_better() {
     let dir = tempfile::tempdir().unwrap();
     let slow_streams = LabConfig {
-        stream_bandwidth_kib_s: Some(4 * 1024),
+        stream_bandwidth_kib_s: Some(1024),
         ..Default::default()
     };
     let lab = LabServer::spawn("127.0.0.1:0", slow_streams).await.unwrap();
