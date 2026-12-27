@@ -219,7 +219,7 @@ When the proof stops early because more pairs would not help, a note names the s
 its planned pairs could have shown at the noise it measured. An `inconclusive` proof that ran
 all its pairs ends in a takeaway: the trial length that would decide it if the change is as
 large as its estimate (`--trial`, within the run's own window), which `next` runs; or, when no
-such trial fits, that the effect is below the noise here. On `--objective p99`, when the
+such trial fits, that this workload has too little data to decide it. On `--objective p99`, when the
 latencies around a trial's p99 differ by more than 2×, a note says `p99 sits on a cliff: lengthen
 the trial`: pass a longer `--trial`, so that each trial has enough operations to place its p99.
 

@@ -434,6 +434,10 @@ impl ProveOutput {
         if !self.diff.toml.is_empty() {
             o += &format!("{}\n{}", dim("op.toml:"), self.diff.toml);
         }
+        if !self.diff.options.is_empty() {
+            let title = "or as options of Operator::from_uri (OpenDAL 0.60):";
+            o += &format!("{}\n{}", dim(title), self.diff.options);
+        }
         if let Some(dest) = &self.saved_to {
             o += &format!("{} {dest}\n", green("saved"));
             // The loop's last step: the saved file on the run's workload, then the two compared

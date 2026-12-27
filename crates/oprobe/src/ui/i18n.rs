@@ -196,6 +196,11 @@ static ZH_MAC: &[(&str, &str)] = &[
     ("menu.copy", "拷贝"),
     ("operator.copy_rust", "拷贝 Rust"),
     ("operator.copy_toml", "拷贝 TOML"),
+    ("operator.copy_options", "拷贝 OpenDAL 选项"),
+    (
+        "operator.copy_options_hint",
+        "改动后的各层，写成 Operator::from_uri 接受的选项（OpenDAL 0.60）",
+    ),
     ("app.copied", "已拷贝"),
     ("app.copy_failed", "未能拷贝：剪贴板拒绝了写入。"),
     (
@@ -739,6 +744,11 @@ static EN: &[(&str, &str)] = &[
     ("operator.diff", "The change as Rust and as op.toml"),
     ("operator.copy_rust", "Copy Rust"),
     ("operator.copy_toml", "Copy TOML"),
+    ("operator.copy_options", "Copy OpenDAL options"),
+    (
+        "operator.copy_options_hint",
+        "The layers after the change, as options of Operator::from_uri (OpenDAL 0.60)",
+    ),
     ("operator.save_toml", "Save to op.toml"),
     ("operator.saved_toml", "Saved to {}."),
     ("operator.run_saved", "Run With Saved Operator"),
@@ -1983,6 +1993,7 @@ static ZH: &[(&str, &str)] = &[
     ("operator.diff", "改动的 Rust 与 op.toml 形式"),
     ("operator.copy_rust", "复制 Rust"),
     ("operator.copy_toml", "复制 TOML"),
+    ("operator.copy_options", "复制 OpenDAL 选项"),
     ("operator.save_toml", "写入 op.toml"),
     ("operator.saved_toml", "已写入 {}。"),
     ("operator.run_saved", "用保存的 Operator 运行"),

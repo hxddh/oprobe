@@ -59,6 +59,8 @@ pub struct Proved {
     pub change: Vec<String>,
     pub rust: String,
     pub toml: String,
+    /// The layers as OpenDAL's string configuration; empty when the change is not in them.
+    pub options: String,
     /// The sizing sweep (core's [`crate::report::view::SizingView`]) and the path it sized.
     pub sizing: Vec<crate::report::view::SizingView>,
     pub sized_path: Option<String>,
@@ -131,6 +133,7 @@ impl Proved {
             change: p.change,
             rust: p.diff.rust,
             toml: p.diff.toml,
+            options: p.diff.options,
             sizing: v.sizing,
             sized_path: v.sized_path,
             notes: v.notes,

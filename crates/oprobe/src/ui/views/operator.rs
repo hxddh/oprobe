@@ -717,7 +717,19 @@ fn prove_state(s: Store, st: crate::ui::jobs::State, obj: ProveObjective, has_fi
                 .child(code(p.rust.clone()))
                 .child((!p.toml.is_empty()).then(|| code(p.toml.clone())))
                 .child({
+                    let options = p.options.clone();
                     let mut actions = copy_row(s, p.rust.clone(), p.toml.clone())
+                        .child((!options.is_empty()).then(|| {
+                            btn(
+                                tr("operator.copy_options"),
+                                || Kind::Plain,
+                                move || s.copy(options.clone()),
+                            )
+                            .accessibility_hint(Some(SharedString::from(tr(
+                                "operator.copy_options_hint",
+                            ))))
+                            .test_id("copy-options")
+                        }))
                         .flex_wrap()
                         .items_center();
                     if has_file && !p.change.is_empty() {

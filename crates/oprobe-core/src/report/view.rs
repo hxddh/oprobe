@@ -2089,6 +2089,8 @@ pub struct ProveView {
     pub change: Vec<String>,
     pub rust: String,
     pub toml: String,
+    /// The layers as OpenDAL's string configuration; empty when the change is not in them.
+    pub options: String,
     pub environment: String,
     pub notes: Vec<String>,
 }
@@ -2139,6 +2141,7 @@ impl ProveView {
             change: p.change.clone(),
             rust: p.diff.rust.clone(),
             toml: p.diff.toml.clone(),
+            options: p.diff.options.clone(),
             environment: p.environment.clone(),
             notes: p.notes.clone(),
         }

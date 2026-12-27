@@ -1075,6 +1075,34 @@ async fn ranges_opendal_reads_on_its_own_tasks_count_in_the_unit() {
     assert_eq!((u.units_count, u.ops_per_unit), (50, 5.0), "{u:?}");
 }
 
+/// 17.0: an operator built from OpenDAL's string configuration carries the layer in that
+/// configuration, and the same text declares how it is built.
+#[cfg(feature = "opendal-0-60")]
+#[tokio::test]
+async fn a_string_configuration_places_the_layer_and_declares_the_operator() {
+    use opendal_core::OperatorRegistry;
+    let registry = OperatorRegistry::get();
+    opendal_layer_retry::register_retry_layer(registry);
+    let uri = "memory://?layers=oprobe_trace,retry&layer.retry.max_times=5&token=do-not-write";
+    let (trace, handle) = oprobe_trace::layer(oprobe_trace::Config::default().declare_uri(uri));
+    registry.register_layer("oprobe_trace", move |_| Ok(trace.clone()));
+    let op = Operator::from_uri(uri).unwrap();
+    op.write("a", vec![0u8; 64]).await.unwrap();
+    op.stat("a").await.unwrap();
+
+    let path = temp_file("string-config");
+    handle.save(&path).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("do-not-write"));
+    let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(doc["rows"]["ops"].as_array().unwrap().len(), 2);
+    let declared = doc["service"]["declared"].to_string();
+    assert!(
+        declared.contains(r#"["layers.retry.max_times","5"]"#),
+        "{declared}"
+    );
+}
+
 /// 15.0: each call of `label` is a unit of work, measured whole: what it did, how much of it
 /// waited in line, and its operations in the recorded workload.
 #[tokio::test]

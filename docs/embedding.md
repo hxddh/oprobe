@@ -267,6 +267,7 @@ let cfg = oprobe_trace::Config::default().exporter(std::sync::Arc::new(Slow));
 | `tcp_info(on)` | true | read kernel TCP statistics at the end of each request (Linux, macOS) |
 | `keep_http_transport(on)` | false | wrap the operator's own HTTP transport instead of replacing it ([Where the layer goes](#where-the-layer-goes)); the client settings above then do not apply, `max_inflight` does |
 | `record_workload(n)` | 0 | also record what the application asked for ([Recording the workload](#recording-the-workload)) |
+| `declare_uri(uri)` | none | the same, from what `Operator::from_uri` gets (OpenDAL 0.60) |
 | `declare(path, value)` | none | say how your operator is built ([Say how your operator is built](#say-how-your-operator-is-built)) |
 | `exporter(e)` | none | your `Exporter` |
 
@@ -424,6 +425,23 @@ production runs. Name every layer you use, with each setting that is not OpenDAL
 layer at all declares `("layers.retry", "off")`. Only `layers.*`, `read.*` and `write.*` values are written to
 the file. When OPERATOR is an `op.toml` or a name, that file says how the operator is built, not the trace. Without
 a declaration, oprobe warns that it starts from OpenDAL's defaults.
+
+**An operator built from OpenDAL 0.60's string configuration** (`Operator::from_uri`, `via_iter`) says it in one
+call. Pass the same text, and register the layer so that the configuration can place it:
+
+```rust
+let uri = "s3://my-bucket?layers=oprobe_trace,timeout,retry&layer.retry.max_times=5";
+let (trace, handle) = oprobe_trace::layer(oprobe_trace::Config::default().declare_uri(uri));
+OperatorRegistry::get().register_layer("oprobe_trace", move |_| Ok(trace.clone()));
+let op = Operator::from_uri(uri)?;      // via_iter("s3", options): declare_uri(("s3://", options))
+```
+
+`layers` lists them inner to outer, so `oprobe_trace` comes first ([why](#where-the-layer-goes)). Only `layers`
+and `layer.*` are read, never the service's own options; an option left out is OpenDAL's default. How the
+application reads and writes (`read.*`, `write.*`) is still `declare`'s to say. A layer oprobe does not have, such
+as `hedge`, is named when the file is replayed: the replay runs without it. The registry's `retry` has no
+notifier, so each attempt is an operation of its own ([what that changes](#where-the-layer-goes)). `prove` prints a proven change
+of layers in the same form.
 
 ## The file
 
