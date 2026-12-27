@@ -3,6 +3,9 @@
 # was skipped. CI's own release builds are not waited for: the release builds every target
 # itself. A release published while CI failed on its commit once (10.1.0, design v11 §2).
 #
+# The nightly on the same commit is not that run: it repeats every lab test five times, takes
+# hours and reports to its own issue. 16.0.0 waited for one that began seconds after the merge.
+#
 #   GH_TOKEN=… GITHUB_REPOSITORY=owner/repo ci-gate.sh <sha> [timeout-minutes]
 set -euo pipefail
 sha="$1"
@@ -12,8 +15,8 @@ repo="${GITHUB_REPOSITORY:?}"
 skip='(release build |app bundle )'
 
 while :; do
-  run=$(gh api "repos/$repo/actions/workflows/ci.yml/runs?head_sha=$sha&per_page=1" \
-    -q '.workflow_runs[0] | select(. != null) | "\(.id) \(.status) \(.html_url)"')
+  run=$(gh api "repos/$repo/actions/workflows/ci.yml/runs?head_sha=$sha&per_page=100" \
+    -q '[.workflow_runs[] | select(.event != "schedule")][0] | select(. != null) | "\(.id) \(.status) \(.html_url)"')
   if [ -z "$run" ]; then
     if [ "$SECONDS" -ge "$deadline" ]; then
       echo "::error title=CI never ran::no CI run on $sha; run CI on it (workflow_dispatch) first"

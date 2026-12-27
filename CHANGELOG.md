@@ -4,6 +4,14 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Fixed
+
+- The knee of "what more requests in flight buy" skipped the levels a run held for under 0.2 s: a
+  service that served its most at about five in flight could read ten. A level held that briefly is
+  now read with its neighbours.
+
 ## v16.0.0 — 2026-12-26
 
 Every number leads to its rows. The app shows all the operations and requests a run kept, and every

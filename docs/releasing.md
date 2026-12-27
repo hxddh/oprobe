@@ -24,7 +24,7 @@
    `cargo bench -p oprobe-trace --bench overhead -- --quick`.
 5. Merge. The workflow builds every platform (the app build and the CLI-only build of each
    target) at once, while its `ci-gate` job waits for CI's run on the merged commit and stops
-   unless every CI job passed (`.github/scripts/ci-gate.sh`; CI's own release builds are not
+   unless every CI job passed (`.github/scripts/ci-gate.sh`; the nightly and CI's own release builds are not
    waited for). Only `publish` needs the gate: it writes `latest.json`, attests every asset,
    tags the commit and publishes the GitHub release once the builds and CI both passed; then
    `oprobe-trace` goes to crates.io when `CARGO_REGISTRY_TOKEN` is set (without it the
