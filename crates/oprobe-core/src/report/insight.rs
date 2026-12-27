@@ -494,7 +494,7 @@ fn stage_timeline(
         .collect()
 }
 
-/// A level counts for the knee when the run held it this long.
+/// A level says something alone when the run held it this long.
 const KNEE_HELD_S: f64 = 0.2;
 
 fn inflight(run: &Run) -> Option<InflightCurve> {
@@ -525,21 +525,39 @@ fn inflight(run: &Run) -> Option<InflightCurve> {
 
 /// The level past which nothing more is served. The best of many noisy levels is above what
 /// the service gives (an M/M/4 queue's 16 levels read 358 to 441 per second past four), so the
-/// best is taken of each level's median with its neighbours.
+/// best is taken of each level's median with its neighbours. A level held too briefly to say
+/// anything alone is read with those beside it: left out, the knee skipped it (macOS CI held 5
+/// to 9 for 0.14 to 0.19 s each, and read 10).
 fn knee(points: &[InflightPoint]) -> Option<u64> {
-    let held: Vec<&InflightPoint> = points.iter().filter(|p| p.held_s >= KNEE_HELD_S).collect();
-    let best = held
+    let held_s = |p: &[InflightPoint]| p.iter().map(|p| p.held_s).sum::<f64>();
+    // The most in flight the run held; the few moments above it say nothing.
+    let n = (1..=points.len())
+        .rev()
+        .find(|&n| held_s(&points[n - 1..]) >= KNEE_HELD_S)?;
+    let points = &points[..n];
+    let rates: Vec<f64> = (0..n)
+        .map(|i| {
+            let near = (0..n)
+                .map(|k| &points[i.saturating_sub(k)..(i + k + 1).min(n)])
+                .find(|w| held_s(w) >= KNEE_HELD_S)
+                .unwrap_or(points);
+            near.iter().map(|p| p.served_per_s * p.held_s).sum::<f64>() / held_s(near)
+        })
+        .collect();
+    let best = rates
         .windows(3)
         .map(|w| {
-            let mut v = [w[0].served_per_s, w[1].served_per_s, w[2].served_per_s];
+            let mut v = [w[0], w[1], w[2]];
             v.sort_by(f64::total_cmp);
             v[1]
         })
         .fold(0.0, f64::max);
-    let top = held.last()?.inflight_count;
-    held.iter()
-        .find(|p| best > 0.0 && p.served_per_s >= 0.9 * best)
-        .map(|p| p.inflight_count)
+    let top = points[n - 1].inflight_count;
+    points
+        .iter()
+        .zip(&rates)
+        .find(|(_, r)| best > 0.0 && **r >= 0.9 * best)
+        .map(|(p, _)| p.inflight_count)
         // Close to the most held, nothing says it stops there.
         .filter(|k| k * 5 <= top * 4)
 }
@@ -993,5 +1011,62 @@ impl Headroom {
             v.push(format!("{} of theirs is {s}", pct(x)));
         }
         v.join(" · ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn points(rows: &[(u64, f64, f64)]) -> Vec<InflightPoint> {
+        rows.iter()
+            .map(|&(inflight_count, held_s, served_per_s)| InflightPoint {
+                inflight_count,
+                served_per_s,
+                held_s,
+                ttfb_p50_ms: None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_knee_reads_briefly_held_levels_together() {
+        // Four servers behind a queue, as macOS CI measured them: 5 to 9 held under 0.2 s each.
+        let queueing = points(&[
+            (1, 0.440, 85.5),
+            (2, 0.077, 195.6),
+            (3, 0.145, 237.5),
+            (4, 0.233, 289.1),
+            (5, 0.193, 388.6),
+            (6, 0.191, 401.0),
+            (7, 0.175, 465.0),
+            (8, 0.143, 354.7),
+            (9, 0.149, 371.3),
+            (10, 0.264, 382.4),
+            (11, 0.169, 384.6),
+            (12, 0.126, 403.8),
+            (13, 0.129, 388.9),
+            (14, 0.155, 391.7),
+            (15, 0.227, 394.9),
+            (16, 0.675, 407.4),
+        ]);
+        let k = knee(&queueing).unwrap();
+        assert!((5..=6).contains(&k), "{k}");
+
+        // Levels held long enough each stand alone.
+        let long: Vec<_> = [100.0, 200.0, 300.0, 400.0, 400.0, 400.0, 400.0, 400.0]
+            .iter()
+            .zip(1..)
+            .map(|(&r, l)| (l, 1.0, r))
+            .collect();
+        assert_eq!(knee(&points(&long)), Some(4));
+
+        // A rate that still rises at the most in flight has no knee.
+        let rising: Vec<_> = (1..=8).map(|l| (l, 0.15, 100.0 * l as f64)).collect();
+        assert_eq!(knee(&points(&rising)), None);
+        // Nor do a few moments above it make one.
+        let mut moments: Vec<_> = (1..=8).map(|l| (l, 1.0, 100.0 * l as f64)).collect();
+        moments.extend((9..=20).map(|l| (l, 0.01, 800.0)));
+        assert_eq!(knee(&points(&moments)), None);
     }
 }
