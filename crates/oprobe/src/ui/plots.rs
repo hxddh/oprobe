@@ -966,15 +966,10 @@ fn noise_band(floor: f64) -> (f64, f64) {
 /// its trials counted (the noise floor is never below that resolution) and the order they ran
 /// in; with `max_pairs`, the pairs the prove planned at most, the interval is the verdict's own
 /// (sequential, order-adjusted).
-pub fn prove(ab: &[AbPair], p99: bool, max_pairs: usize) -> Option<Plot> {
+pub fn prove(ab: &[AbPair], obj: ProveObjective, max_pairs: usize) -> Option<Plot> {
     if ab.is_empty() {
         return None;
     }
-    let obj = if p99 {
-        ProveObjective::P99
-    } else {
-        ProveObjective::Goodput
-    };
     let conv: Vec<Converged> = convergence(obj, ab, max_pairs);
     let n = ab.len() as f64;
     let d: Vec<(f64, f64)> = ab
@@ -1071,7 +1066,7 @@ pub fn prove(ab: &[AbPair], p99: bool, max_pairs: usize) -> Option<Plot> {
 /// its value. The readout names each trial's value.
 ///
 /// `other` draws the metric that is not the objective, at the same values.
-pub fn sizing(trials: &[crate::report::view::SizingView], p99: bool, other: bool) -> Option<Plot> {
+pub fn sizing(trials: &[crate::report::view::SizingView], time: bool, other: bool) -> Option<Plot> {
     let trials: &[crate::report::view::SizingView] = &trials
         .iter()
         .cloned()
@@ -1082,7 +1077,6 @@ pub fn sizing(trials: &[crate::report::view::SizingView], p99: bool, other: bool
             t
         })
         .collect::<Vec<_>>();
-    let p99 = p99 != other;
     if trials.is_empty() {
         return None;
     }
@@ -1131,7 +1125,7 @@ pub fn sizing(trials: &[crate::report::view::SizingView], p99: bool, other: bool
     let max_x = xs.iter().copied().fold(0.0, f64::max);
     let feasible = pts(true);
     // A single point draws no line: a dot then.
-    let name = match (other, p99) {
+    let name = match (other, time) {
         (false, _) => tr("plot.sizing_feasible"),
         (true, true) => tr("metric.p99"),
         (true, false) => tr("metric.goodput"),
@@ -1158,7 +1152,7 @@ pub fn sizing(trials: &[crate::report::view::SizingView], p99: bool, other: bool
         y: Scale::zero_based(top),
         step_w: 1.0,
         x_fmt: Unit::Count,
-        y_fmt: if p99 { Unit::Ms } else { Unit::Rate },
+        y_fmt: if time { Unit::Ms } else { Unit::Rate },
         lines,
         bands: Vec::new(),
         rules: Vec::new(),
@@ -2003,7 +1997,7 @@ mod tests {
         let ab: Vec<AbPair> = (0..6)
             .map(|i| pair(i, 100.0 + i as f64, 120.0 + (i % 3) as f64, 10_000))
             .collect();
-        let p = prove(&ab, false, 6).unwrap();
+        let p = prove(&ab, ProveObjective::Goodput, 6).unwrap();
         let est = &p.lines[0].pts;
         let dots = &p.lines[1].pts;
         assert_eq!((est.len(), dots.len()), (6, 6));
@@ -2015,13 +2009,13 @@ mod tests {
         assert_eq!(p.rules[0].y, Some(0.0));
         assert!(p.y.min <= 0.0 && p.y.max >= 0.2);
         // p99: lower is better; each dot is still candidate / baseline − 1.
-        let q = prove(&[pair(0, 50.0, 40.0, 10_000)], true, 6).unwrap();
+        let q = prove(&[pair(0, 50.0, 40.0, 10_000)], ProveObjective::P99, 6).unwrap();
         assert!((q.lines[1].pts[0].1 + 0.2).abs() < 1e-9);
-        assert!(prove(&[], false, 6).is_none());
+        assert!(prove(&[], ProveObjective::Goodput, 6).is_none());
         // The band is the verdict's interval: the one of the prove's plan.
         let planned = crate::app::prove::convergence(ProveObjective::Goodput, &ab, 6);
         assert_eq!(band[5].1, planned[5].interval.low);
-        let longer = prove(&ab, false, 12).unwrap();
+        let longer = prove(&ab, ProveObjective::Goodput, 12).unwrap();
         let wide = &longer.bands[1].pts;
         assert!(wide[5].2 - wide[5].1 > w(5), "a longer plan, a wider look");
         // Few operations per trial: the noise floor is their resolution, as in the verdict.
@@ -2036,7 +2030,7 @@ mod tests {
         .enumerate()
         .map(|(i, (a, b))| pair(i, *a, *b, 35))
         .collect();
-        let f = prove(&few, false, 6).unwrap();
+        let f = prove(&few, ProveObjective::Goodput, 6).unwrap();
         let last = f.bands[1].pts.last().unwrap();
         assert!(last.1 < 0.0 && last.2 > 0.0, "{last:?}");
     }

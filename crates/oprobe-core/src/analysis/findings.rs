@@ -1211,6 +1211,11 @@ fn bandwidth_cap(c: &Ctx) -> Option<(Finding, Direction)> {
         .map(|q| if upload { upload_us(q) } else { q.body_us() } as f64)
         .sum();
     let total: f64 = c.reqs().map(|q| q.total_us() as f64).sum::<f64>().max(1.0);
+    // A cap the requests barely wait on limits nothing: a memory copy's speed fits one too
+    // (a replay beside its server: 3 % of the time was the body, "capped" at 3.6 GiB/s).
+    if moving / total < 0.1 {
+        return None;
+    }
     // What one transfer under the cap takes: the time a saturated client's scheduling lag
     // would have to explain for the cap to be its own doing ([`basis`]).
     let transfers: Vec<f64> = c
@@ -1304,6 +1309,9 @@ fn waits_for_first_byte(q: &ReqRow) -> bool {
 /// The recorder counts the client's stalls from this length on (`oprobe_trace`'s `MIN_STALL`).
 const UNCOUNTED_STALL_MS: f64 = 100.0;
 
+/// The percentile that still finds the typical request when up to a quarter are stragglers.
+const FREQUENT_STRAGGLERS_PERCENTILE: u8 = 75;
+
 fn tail_stragglers(c: &Ctx) -> Option<Finding> {
     let run = c.run;
     // The window's requests: the warm-up's are not the run's (11.2).
@@ -1389,6 +1397,13 @@ fn tail_stragglers(c: &Ctx) -> Option<Finding> {
         affected = affected_with(&setup);
         too_loose = !affected.is_empty();
     }
+    // More stragglers than the percentile leaves out are the percentile (17.0: the more there
+    // were, the less was found).
+    if affected.is_empty() {
+        setup.params.percentile = FREQUENT_STRAGGLERS_PERCENTILE;
+        affected = affected_with(&setup);
+        too_loose = configured && !affected.is_empty();
+    }
     if affected.is_empty() {
         return None;
     }
@@ -1438,6 +1453,20 @@ fn tail_stragglers(c: &Ctx) -> Option<Finding> {
         .collect::<Vec<_>>()
         .join("; ");
     text += &format!("; operation p50 {} · p99 {}", fmt_ms(p50), fmt_ms(p99));
+    // What few slow requests do to work that sends many (17.0).
+    let held = (c.r.units.iter())
+        .filter(|u| u.held_up_ratio > 0.0)
+        .max_by(|a, b| a.held_up_ms_mean.total_cmp(&b.held_up_ms_mean));
+    if let Some(u) = held {
+        text += &format!(
+            "; one slow operation held up {} of the `{}`s ({} operations each), for {} of their mean {}",
+            crate::util::percent(u.held_up_ratio, 0),
+            u.label,
+            number(u.ops_per_unit),
+            fmt_ms(u.held_up_ms_mean),
+            fmt_ms(u.mean_ms)
+        );
+    }
     // What the stragglers cost: the wait beyond a typical request of every request that waits
     // for its first byte past its API's deadline, as a share of all request time.
     let mut ttfb_all: Vec<(u64, f64)> = c
@@ -1493,6 +1522,10 @@ fn tail_stragglers(c: &Ctx) -> Option<Finding> {
                 ("replayed_p99_ms", affected[0].3.prediction.predicted),
                 ("affected_apis_count", per_api.len() as f64),
                 (COST_KEY, excess / total),
+                (
+                    "unit_held_up_ratio",
+                    held.map_or(f64::NAN, |u| u.held_up_ratio),
+                ),
             ]),
             op_ids: slowest_ops(
                 run,

@@ -1,7 +1,7 @@
 //! The units of the application's work, as the CLI and the app show them (15.0): how long each
 //! takes, what it waits for, and the order of the operations in one of them.
 
-use crate::trace::UnitStats;
+use crate::trace::{HELD_UP_FACTOR, HELD_UP_SHARE, UnitStats};
 
 /// One operation of a unit, as a lane of its order chart.
 #[derive(Clone, Debug, PartialEq)]
@@ -16,6 +16,31 @@ pub struct StepLane {
     /// A read sent only after another read had ended. It *may* have needed it: the trace shows
     /// the order, not the reason.
     pub waited: bool,
+    /// It held the unit up: far slower than a typical operation, and a good part of the unit.
+    pub slow: bool,
+}
+
+/// Where a label's mean unit spends its time.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UnitParts {
+    /// With the storage, one slow operation aside.
+    pub storage_ms: f64,
+    /// What one slow operation took beyond a typical one.
+    pub held_up_ms: f64,
+    /// With no operation running: the application's own.
+    pub own_ms: f64,
+}
+
+impl UnitParts {
+    pub fn of(u: &UnitStats) -> Self {
+        let storage = u.mean_ms * u.storage_ratio;
+        let held_up_ms = u.held_up_ms_mean.min(storage);
+        Self {
+            storage_ms: storage - held_up_ms,
+            held_up_ms,
+            own_ms: (u.mean_ms - storage).max(0.0),
+        }
+    }
 }
 
 /// The order of the operations in one unit, near its label's median.
@@ -40,6 +65,9 @@ impl UnitOrder {
                 duration_ms: s.duration_ms,
                 bytes: s.bytes,
                 waited: false,
+                slow: s.duration_ms >= HELD_UP_FACTOR * u.op_p50_ms
+                    && s.duration_ms >= HELD_UP_SHARE * e.duration_ms
+                    && u.op_p50_ms > 0.0,
             })
             .collect();
         mark_waited(&mut lanes);
@@ -89,6 +117,7 @@ mod tests {
             duration_ms,
             bytes: 0,
             waited: false,
+            slow: false,
         }
     }
 

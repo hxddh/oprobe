@@ -68,7 +68,7 @@ each with its remedy as an `op.toml` path, and the next command:
         one had started its body
       next: oprobe prove 20261130-102347-bb72 tail_stragglers
   1001.7 ops/s · 56.4 MiB/s · p50 9.71ms · p99 261ms · errors 0.00%
-  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v16.0.0/docs/concepts.md#glossary
+  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v17.0.0/docs/concepts.md#glossary
 ```
 
 `prove last` tries each remedy: trials of the current operator (A) and of the changed one (B),
@@ -76,15 +76,16 @@ interleaved. It ends with one sentence, what it kept or dropped and why, and one
 20 s; `--detail` adds the statistics):
 
 ```text
-Set `layers.tail_cut = on`, `layers.retry.min_delay = 20ms`: goodput 962 ops/s → 1262 ops/s, p99 -68.4 %, moderate confidence.
-  ✓ kept      tail_stragglers: layers.tail_cut=on layers.retry.min_delay=20ms
-             goodput 962 → 1262 ops/s, p99 -68.4 %; server −3.68ms, retry +0.47ms per operation
-+ TailCutLayer::builder().safety_factor(1.5).min_samples(32).min_deadline(Duration::from_millis(50)).max_deadline(Duration::from_secs(10)).build()
+Set `layers.tail_cut = on`, `layers.tail_cut.percentile = 90`, `layers.retry.min_delay = 20ms`: goodput 990 ops/s → 1357 ops/s, p99 -68.5 %, high confidence.
+  ✓ kept      tail_stragglers: layers.tail_cut=on layers.tail_cut.percentile=90 layers.retry.min_delay=20ms
+             goodput 990 → 1357 ops/s, p99 -68.5 %; server −5.15ms, retry +0.51ms per operation
+proven in step 1: 1 change tried, 1 kept
++ TailCutLayer::builder().percentile(90).safety_factor(1.5).min_samples(32).min_deadline(Duration::from_millis(50)).max_deadline(Duration::from_secs(10)).build()
 ~ RetryLayer::new().with_min_delay(Duration::from_millis(20))
 op.toml:
 [layers]
 retry = { min_delay = "20ms" }
-tail_cut = true
+tail_cut = { percentile = 90 }
 ```
 
 Then point it at your own storage:
@@ -155,7 +156,7 @@ Add one layer to your own operator and save a profile the workbench opens like a
 
 ```toml
 [dependencies]
-oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v16.0.0" }   # not on crates.io yet
+oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v17.0.0" }   # not on crates.io yet
 ```
 
 ```rust
@@ -214,7 +215,7 @@ oprobe prove last --with layers.retry.max_times=5 --max-duration 5m -o json > pr
 | macOS / Linux | `curl -fsSL https://github.com/hxddh/oprobe/releases/latest/download/install.sh \| sh` (`-s -- --cli` for the CLI without the app) |
 | Windows | `irm https://github.com/hxddh/oprobe/releases/latest/download/install.ps1 \| iex` or the `.msi` |
 | Debian / Ubuntu, Fedora / RHEL | `.deb` / `.rpm` from the release page |
-| Rust (from source) | `cargo install --locked --git https://github.com/hxddh/oprobe --tag v16.0.0 oprobe` (`--no-default-features --features cli` for the CLI only, `--features gui` for native windows on Linux) |
+| Rust (from source) | `cargo install --locked --git https://github.com/hxddh/oprobe --tag v17.0.0 oprobe` (`--no-default-features --features cli` for the CLI only, `--features gui` for native windows on Linux) |
 
 The macOS and Windows packages are **not code-signed**: the first open needs one confirmation
 ([how](docs/install.md#first-open-of-unsigned-packages)). Every asset has a SHA-256 in `SHA256SUMS`
@@ -268,7 +269,7 @@ with 16 workers for 8 seconds:
         one had started its body
       next: oprobe prove 20261130-102347-bb72 tail_stragglers
   1001.7 ops/s · 56.4 MiB/s · p50 9.71ms · p99 261ms · errors 0.00%
-  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v16.0.0/docs/concepts.md#glossary
+  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v17.0.0/docs/concepts.md#glossary
 ```
 
 The brief that `run` prints has three parts:
@@ -306,7 +307,7 @@ number of trials and the ETA of the whole proof, and prints each trial as it end
 ```text
 prove the whole operator · run 20261205-030601-72eb · prove 20261205-030611-2e6c
 tail_stragglers · 6–24 trials (3–12 pairs of A and B) · ETA 22s – 54s
-step 1 tail_stragglers: layers.tail_cut=on layers.retry.min_delay=20ms
+step 1 tail_stragglers: layers.tail_cut=on layers.tail_cut.percentile=90 layers.retry.min_delay=20ms
 · B #1 : 1369.9 ops/s · p99 ≥ 82.0ms · 0.00 % throttled
 · A #1 : 1044.9 ops/s · p99 ≥ 261ms · 0.00 % throttled
 · A #2 : 1041.0 ops/s · p99 ≥ 261ms · 0.00 % throttled
@@ -322,18 +323,20 @@ leads, and only a proven change (`improved`, `trade_off`) ends with the diff; `-
 interval, the pairs, the noise and the notes between them:
 
 ```text
-Set `layers.tail_cut = on`, `layers.retry.min_delay = 20ms`: goodput 1007 ops/s → 1296 ops/s, p99 -68.4 %, moderate confidence.
-  ✓ kept      tail_stragglers: layers.tail_cut=on layers.retry.min_delay=20ms
-             goodput 1007 → 1296 ops/s, p99 -68.4 %; server −3.68ms, retry +0.47ms per operation
-+ TailCutLayer::builder().safety_factor(1.5).min_samples(32).min_deadline(Duration::from_millis(50)).max_deadline(Duration::from_secs(10)).build()
+Set `layers.tail_cut = on`, `layers.tail_cut.percentile = 90`, `layers.retry.min_delay = 20ms`: goodput 990 ops/s → 1357 ops/s, p99 -68.5 %, high confidence.
+  ✓ kept      tail_stragglers: layers.tail_cut=on layers.tail_cut.percentile=90 layers.retry.min_delay=20ms
+             goodput 990 → 1357 ops/s, p99 -68.5 %; server −5.15ms, retry +0.51ms per operation
+proven in step 1: 1 change tried, 1 kept
++ TailCutLayer::builder().percentile(90).safety_factor(1.5).min_samples(32).min_deadline(Duration::from_millis(50)).max_deadline(Duration::from_secs(10)).build()
 ~ RetryLayer::new().with_min_delay(Duration::from_millis(20))
 op.toml:
 [layers]
 retry = { min_delay = "20ms" }
-tail_cut = true
+tail_cut = { percentile = 90 }
 ```
 
-The diff is Rust you can paste into your operator, and the same change as `op.toml`. TailCutLayer
+The diff is Rust you can paste into your operator, and the same change as `op.toml`; `--detail` also gives it as
+OpenDAL 0.60's own options (`layers=timeout,tail_cut,retry`, …), for an operator built with `Operator::from_uri`. TailCutLayer
 sets no deadline before its first samples, so the first candidate trial warms it up for 2 s and
 the later ones reuse it. To prove a change of your own: `oprobe prove last --with layers.retry.jitter=on`.
 
@@ -1035,8 +1038,9 @@ operator's warm-up is not part of the comparison when one of its layers forces a
 **A replay is compared with its recording** (`replay` in the report): operations, requests, p50 and
 p99, over the same part of the log. It matches when each is within 10 % (a quantile: beyond what
 its number of operations can tell apart, with 1 ms of slack), at least 100 operations ran, and at most 1 % of the
-recorded ones were left out (lists, copies, renames, and operations on missing objects are not
-replayed). With 100 [labelled](embedding.md#labels) units of work or more that hold 80 % of the operations' time, p50 and p99 are the units', and inside a unit each operation follows the one it followed
+recorded ones were left out (renames, and reads of more than 1 024 ranges, are not replayed; a listing
+sends as many pages as it did, of the replay's own objects; an object that was not there is asked for,
+and is not there). With 30 [labelled](embedding.md#labels) units of work or more that hold 80 % of the operations' time, p50, p99 and the mean are the units' (a p99 only as far as that many show one), and inside a unit each operation follows the one it followed
 when recorded. A URL starts from the layers and options the application [declared](embedding.md#say-how-your-operator-is-built), under `--set`. A replay that does not match says why, and `prove` refuses it (exit 2). Its objects, of more than 10 GiB in all, are
 only generated when `--max-bytes` allows them. Run it on a bucket for tests, in the region of the
 recorded one, from a machine as near: a replay writes objects and sends the recorded load again.
@@ -1162,7 +1166,7 @@ When the proof stops early because more pairs would not help, a note names the s
 its planned pairs could have shown at the noise it measured. An `inconclusive` proof that ran
 all its pairs ends in a takeaway: the trial length that would decide it if the change is as
 large as its estimate (`--trial`, within the run's own window), which `next` runs; or, when no
-such trial fits, that the effect is below the noise here. On `--objective p99`, when the
+such trial fits, that this workload has too little data to decide it. On `--objective p99`, when the
 latencies around a trial's p99 differ by more than 2×, a note says `p99 sits on a cliff: lengthen
 the trial`: pass a longer `--trial`, so that each trial has enough operations to place its p99.
 
@@ -1211,9 +1215,11 @@ part-way, it still prints and saves the partial result (`budget_exceeded: true`,
 
 `RUN` is a run id, an id prefix, `last`, `last~N` or a run's `.oprobe` file. `prove` refuses a production trace, and prints the `oprobe run` command to prove on instead:
 `--replay` of the trace when it [recorded its workload](embedding.md#recording-the-workload),
-else a similar workload on the service it recorded. A proof on a replay is judged on p99 whatever
-the objective asked for (a replay's operations, or units of work, start when the recorded ones did, so goodput cannot rise), that of the units when the trace has them, and each A/B
-pair replays the next part of the log. `FINDING` is a finding code (`throttling`, `tail_stragglers`, …); a finding whose
+else a similar workload on the service it recorded. A replay's operations, or units of work, start when the
+recorded ones did, so goodput cannot rise: a proof on one is judged on the time a unit of work takes on average
+(`unit_mean`) when the trace has 30 of them or more, and on p99 when it has not or `--objective p99` asks for it. Its trials
+are as long as it takes to tell that average (up to 200 units each), each A/B pair replays the next part of the log, and
+when the recording is too short to decide, the takeaway says how long a one would. `FINDING` is a finding code (`throttling`, `tail_stragglers`, …); a finding whose
 remedy is not a layer (`key_limit`, `client_bound`, a bandwidth cap on reads) has nothing to prove,
 and `prove` refuses it with where to look instead. Without `--objective`, a finding is proved on
 its own objective, the one its `next` command names: `p99` for `throttling` and `rate_limit` (a
@@ -1231,7 +1237,7 @@ the service at its limit). The objective's change prints with its 95 % interval
 | `--pairs N` | A/B pairs at most, 3 to 12 (default 12); a value outside that range is a usage error (exit 2) |
 | `--max-duration DURATION` | wall-time budget of the whole proof, e.g. `5m` |
 | `--save FILE\|OPERATOR` | when the verdict is `improved`, write the proven change to an `op.toml` file or to `[operators.OPERATOR]` in the config file. A new file gets the operator with its `${ENV}` references and without secret values; the run's own `op.toml` (or another of the same service) is patched in place; the config file's path saves to the run's `[operators.NAME]`. Any other existing file is refused before a trial runs. The proof is saved first: a save that fails is a note |
-| `--detail` | after the lead sentence, the statistics: the verdict's interval, the pairs and the noise, the sizing, the secondary metrics, every note. "high confidence" in the lead means the whole interval is at least half the estimate; "moderate" that it is beyond chance only |
+| `--detail` | after the lead sentence, the statistics: the verdict's interval, the pairs and the noise, the sizing, the secondary metrics, every note, and a change of layers as options of `Operator::from_uri` (`diff.options` in the JSON). "high confidence" in the lead means the whole interval is at least half the estimate; "moderate" that it is beyond chance only |
 | `--dry-run` | print the number of trials and the ETA of the whole proof, and exit (`-o json`: `schemas/prove-plan.json`) |
 | `--read-only` | refuse every write and delete (exit 5) |
 | `--max-requests N`, `--max-bytes SIZE` | send at most this many HTTP requests or body bytes, over every trial (exit 4) |
@@ -1401,7 +1407,7 @@ The app's Profile view shows the same sections with charts ([app](app.md)).
         peers, after a short retry backoff (TailCutLayer + RetryLayer::with_min_delay)
       next: oprobe prove 20261123-135409-4b57 tail_stragglers
   1733.6 ops/s · 97.6 MiB/s · p50 9.65ms · p99 261ms · errors 0.00%
-  full profile: oprobe show 20261123-135409-4b57 --detail · terms: https://github.com/hxddh/oprobe/blob/v16.0.0/docs/concepts.md#glossary
+  full profile: oprobe show 20261123-135409-4b57 --detail · terms: https://github.com/hxddh/oprobe/blob/v17.0.0/docs/concepts.md#glossary
 ```
 
 (`oprobe demo`; your numbers differ from run to run.)
@@ -1764,7 +1770,7 @@ With `opendal-core` alone (no `opendal` facade), install an executor before buil
 
 ```toml
 [dependencies]
-oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v16.0.0" }
+oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v17.0.0" }
 ```
 
 `oprobe-trace` is not on crates.io yet: the git dependency above is the one that resolves today
@@ -1804,7 +1810,7 @@ let op = op.layer(cache_layer).layer(handle.cache_layer());
 oprobe-trace builds against one OpenDAL minor, 0.60 by default. For another, turn the default off:
 
 ```toml
-oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v16.0.0", default-features = false, features = ["opendal-0-59"] }
+oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v17.0.0", default-features = false, features = ["opendal-0-59"] }
 ```
 
 `opendal-0-58`, `opendal-0-59` and `opendal-0-60` are exclusive: with none or two of them the build
@@ -1924,7 +1930,8 @@ future) is recorded as `cancelled`. Keys are recorded hashed: see [The file](#th
 
   `oprobe show FILE` then says how long a unit takes (p50, p99), its operations and requests, how many
   ran one after another, and how much of its time was with the storage. It draws the order of the operations
-  in one unit, and points out reads sent only after another read had ended
+  in one unit, says how many units **one slow operation held up** and for how long (an operation is slow at 3 times
+  its label's typical one or more, and holds a unit up when it is a third of the unit's time or more), and points out reads sent only after another read had ended
   (`serial_reads`): they *may* be able to run at once; whether a read needed the one before it, only
   you know. Two traces are [compared](concepts.md#before-and-after-a-deployment) by unit, and a
   [replay](#recording-the-workload) keeps the order inside each. `--by label` splits the storage time.
@@ -1932,7 +1939,7 @@ future) is recorded as `cancelled`. Keys are recorded hashed: see [The file](#th
   Put it around the smallest thing somebody waits for (a scan, a request), not around a worker's
   loop. An inner label names its operations, which count in the units around it too. A future you
   spawn starts without a label: wrap it in `oprobe_trace::same_label(future)`. (OpenDAL's own
-  concurrent reads need nothing.) A label is part of the file as you wrote it (at most 64
+  concurrent reads need nothing; for an engine that spawns, see [DataFusion](#datafusion-and-other-engines).) A label is part of the file as you wrote it (at most 64
   characters): name a kind of work, not a customer or a key. A profile tells 64 labels apart; it
   counts the operations of the rest as `(other)`, and does not measure their units.
 - **Client stalls**: the layer notices when the process itself stood still for 100 ms or more (a
@@ -2011,6 +2018,7 @@ let cfg = oprobe_trace::Config::default().exporter(std::sync::Arc::new(Slow));
 | `tcp_info(on)` | true | read kernel TCP statistics at the end of each request (Linux, macOS) |
 | `keep_http_transport(on)` | false | wrap the operator's own HTTP transport instead of replacing it ([Where the layer goes](#where-the-layer-goes)); the client settings above then do not apply, `max_inflight` does |
 | `record_workload(n)` | 0 | also record what the application asked for ([Recording the workload](#recording-the-workload)) |
+| `declare_uri(uri)` | none | the same, from what `Operator::from_uri` gets (OpenDAL 0.60) |
 | `declare(path, value)` | none | say how your operator is built ([Say how your operator is built](#say-how-your-operator-is-built)) |
 | `exporter(e)` | none | your `Exporter` |
 
@@ -2145,7 +2153,7 @@ The replay says whether it behaved as the recording did, and `prove` refuses one
 
 **Units of work.** Each [labelled](#labels) unit starts when it was recorded, and inside it an
 operation starts when the one it followed has ended, after the recorded gap: a faster request makes
-the unit faster, as in your application. With 100 units or more that hold 80 % of the operations' time, the replay is compared with the recording, and a
+the unit faster, as in your application. With 30 units or more that hold 80 % of the operations' time, the replay is compared with the recording, and a
 remedy proved, on how long a *unit* takes. Your own time between operations is replayed as it was. An application that starts a unit only when the
 last one is done is not slowed down like that in a replay: against a service that throttles, the replay
 can send more at once than production did. It then does not match, and nothing is proved on it.
@@ -2168,6 +2176,51 @@ production runs. Name every layer you use, with each setting that is not OpenDAL
 layer at all declares `("layers.retry", "off")`. Only `layers.*`, `read.*` and `write.*` values are written to
 the file. When OPERATOR is an `op.toml` or a name, that file says how the operator is built, not the trace. Without
 a declaration, oprobe warns that it starts from OpenDAL's defaults.
+
+**An operator built from OpenDAL 0.60's string configuration** (`Operator::from_uri`, `via_iter`) says it in one
+call. Pass the same text, and register the layer so that the configuration can place it:
+
+```rust
+let uri = "s3://my-bucket?layers=oprobe_trace,timeout,retry&layer.retry.max_times=5";
+let (trace, handle) = oprobe_trace::layer(oprobe_trace::Config::default().declare_uri(uri));
+OperatorRegistry::get().register_layer("oprobe_trace", move |_| Ok(trace.clone()));
+let op = Operator::from_uri(uri)?;      // via_iter("s3", options): declare_uri(("s3://", options))
+```
+
+`layers` lists them inner to outer, so `oprobe_trace` comes first ([why](#where-the-layer-goes)). Only `layers`
+and `layer.*` are read, never the service's own options; an option left out is OpenDAL's default. How the
+application reads and writes (`read.*`, `write.*`) is still `declare`'s to say. A layer oprobe does not have, such
+as `hedge`, is named when the file is replayed: the replay runs without it. The registry's `retry` has no
+notifier, so each attempt is an operation of its own ([what that changes](#where-the-layer-goes)). `prove` prints a proven change
+of layers in the same form.
+
+## DataFusion and other engines
+
+**DataFusion** spawns its scans. One hook of its own makes them count in the query that started them:
+
+```rust
+struct Follow;
+impl datafusion::common::runtime::JoinSetTracer for Follow {
+    fn trace_future(&self, f: BoxFuture<'static, Box<dyn Any + Send>>) -> BoxFuture<'static, Box<dyn Any + Send>> {
+        Box::pin(oprobe_trace::same_label(f))
+    }
+    fn trace_block(&self, f: Box<dyn FnOnce() -> Box<dyn Any + Send> + Send>) -> Box<dyn FnOnce() -> Box<dyn Any + Send> + Send> {
+        f
+    }
+}
+datafusion::common::runtime::set_join_set_tracer(&Follow)?;
+
+ctx.register_object_store(&url, Arc::new(object_store_opendal::OpendalStore::new(op)));
+let rows = oprobe_trace::label("daily report", async { ctx.sql(sql).await?.collect().await }).await?;
+```
+
+`tests/datafusion` in the repository does exactly this, and CI holds the whole loop to it: queries are recorded,
+the recording is replayed, a change is proved on the replay, and the same change in DataFusion has to gain what was
+proved, within 15 % of a query's time (it was within 3 % when this was written).
+
+**iceberg-rust** (0.11) builds its operators inside `iceberg-storage-opendal`, with a timeout and a retry layer, and takes no
+layer from outside: it cannot be traced as it is. What works without a change to it is a `StorageFactory` of your own
+for its `FileIO`, over an operator you build.
 
 ## The file
 
@@ -2597,7 +2650,7 @@ JSON.
 | macOS, Linux (CLI only) | `curl -fsSL https://github.com/hxddh/oprobe/releases/latest/download/install.sh \| sh -s -- --cli` |
 | Windows | `irm https://github.com/hxddh/oprobe/releases/latest/download/install.ps1 \| iex`, or the `.msi` |
 | Debian, Ubuntu, Fedora, RHEL | the `.deb` / `.rpm` from the release page |
-| Rust ≥ 1.97 (from source) | `cargo install --locked --git https://github.com/hxddh/oprobe --tag v16.0.0 oprobe` |
+| Rust ≥ 1.97 (from source) | `cargo install --locked --git https://github.com/hxddh/oprobe --tag v17.0.0 oprobe` |
 
 Then try it with no account: `oprobe demo` ([getting started](getting-started.md)).
 
@@ -2688,9 +2741,9 @@ sudo dnf install ./oprobe-<ver>-1.x86_64.rpm
 ## From source
 
 ```bash
-cargo install --locked --git https://github.com/hxddh/oprobe --tag v16.0.0 oprobe                                         # the app in the terminal
-cargo install --locked --git https://github.com/hxddh/oprobe --tag v16.0.0 oprobe --features gui                          # plus native windows (Linux: libgtk-4-dev)
-cargo install --locked --git https://github.com/hxddh/oprobe --tag v16.0.0 oprobe --no-default-features --features cli    # the CLI only
+cargo install --locked --git https://github.com/hxddh/oprobe --tag v17.0.0 oprobe                                         # the app in the terminal
+cargo install --locked --git https://github.com/hxddh/oprobe --tag v17.0.0 oprobe --features gui                          # plus native windows (Linux: libgtk-4-dev)
+cargo install --locked --git https://github.com/hxddh/oprobe --tag v17.0.0 oprobe --no-default-features --features cli    # the CLI only
 ```
 
 oprobe is not on crates.io. To embed oprobe's instrumentation in your own program use

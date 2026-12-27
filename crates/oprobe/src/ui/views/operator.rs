@@ -542,26 +542,28 @@ fn prove(
         }))
         .child(dynamic(move || {
             let st = s.prove_state.get();
-            let live_p99 = s.objective.get() == ProveObjective::P99;
+            let live = s.objective.get();
             untracked(|| {
                 st.map(|st| {
-                    let live_p99 = st
-                        .step
-                        .as_ref()
-                        .map_or(live_p99, |x| x.2 == ProveObjective::P99);
-                    let p99 = match &st.outcome {
-                        Some(Outcome::Proved(p)) => p.objective == ProveObjective::P99,
-                        _ => live_p99,
+                    // A replay's trials say when they are judged on units of work, whatever
+                    // was chosen.
+                    let units = st.trials.iter().any(|t| t.unit_mean_ms.is_some());
+                    let obj = match (&st.outcome, &st.step) {
+                        (Some(Outcome::Proved(p)), _) => p.objective,
+                        (_, Some(step)) => step.2,
+                        _ if units && live != ProveObjective::P99 => ProveObjective::UnitMean,
+                        _ => live,
                     };
-                    prove_state(s, st, p99, has_file)
+                    prove_state(s, st, obj, has_file)
                 })
             })
         }))
 }
 
-fn prove_state(s: Store, st: crate::ui::jobs::State, p99: bool, has_file: bool) -> View {
+fn prove_state(s: Store, st: crate::ui::jobs::State, obj: ProveObjective, has_file: bool) -> View {
+    let time = !obj.higher_is_better();
     let unit = |v: f64| {
-        if p99 {
+        if time {
             fmt::dur_ms(v)
         } else {
             format!("{}/s", fmt::compact(v))
@@ -588,17 +590,7 @@ fn prove_state(s: Store, st: crate::ui::jobs::State, p99: bool, has_file: bool) 
     // The interval is the one of the prove's plan (its sequential boundary).
     let (ab, max_pairs) = match &st.outcome {
         Some(Outcome::Proved(p)) if !p.ab.is_empty() => (p.ab.clone(), p.max_pairs),
-        _ => (
-            crate::app::prove::ab_pairs(
-                if p99 {
-                    ProveObjective::P99
-                } else {
-                    ProveObjective::Goodput
-                },
-                &st.trials,
-            ),
-            st.prove_pairs,
-        ),
+        _ => (crate::app::prove::ab_pairs(obj, &st.trials), st.prove_pairs),
     };
     let ps: Vec<(f64, f64, f64)> = ab
         .iter()
@@ -607,7 +599,7 @@ fn prove_state(s: Store, st: crate::ui::jobs::State, p99: bool, has_file: bool) 
             (a, b, if a > 0.0 { b / a - 1.0 } else { 0.0 })
         })
         .collect();
-    if let Some(plot) = plots::prove(&ab, p99, max_pairs) {
+    if let Some(plot) = plots::prove(&ab, obj, max_pairs) {
         v = v.child(view().test_id("prove-chart").child(chart(
             tr("plot.convergence"),
             150.0,
@@ -615,7 +607,7 @@ fn prove_state(s: Store, st: crate::ui::jobs::State, p99: bool, has_file: bool) 
         )));
     }
     v = v.children(ps.iter().enumerate().map(|(i, (a, b, d))| {
-        let good = if p99 { *d < 0.0 } else { *d > 0.0 };
+        let good = if time { *d < 0.0 } else { *d > 0.0 };
         view()
             .flex_row()
             .gap_3()
@@ -655,7 +647,7 @@ fn prove_state(s: Store, st: crate::ui::jobs::State, p99: bool, has_file: bool) 
                         .child(badge(tr(key), move || tone))
                         .child(strong(format!(
                             "{} {} [{}, {}]",
-                            if p99 { "p99" } else { tr("metric.goodput") },
+                            tr(proved::objective_key(obj)),
                             fmt::delta(e),
                             fmt::delta(lo),
                             fmt::delta(hi)
@@ -725,7 +717,19 @@ fn prove_state(s: Store, st: crate::ui::jobs::State, p99: bool, has_file: bool) 
                 .child(code(p.rust.clone()))
                 .child((!p.toml.is_empty()).then(|| code(p.toml.clone())))
                 .child({
+                    let options = p.options.clone();
                     let mut actions = copy_row(s, p.rust.clone(), p.toml.clone())
+                        .child((!options.is_empty()).then(|| {
+                            btn(
+                                tr("operator.copy_options"),
+                                || Kind::Plain,
+                                move || s.copy(options.clone()),
+                            )
+                            .accessibility_hint(Some(SharedString::from(tr(
+                                "operator.copy_options_hint",
+                            ))))
+                            .test_id("copy-options")
+                        }))
                         .flex_wrap()
                         .items_center();
                     if has_file && !p.change.is_empty() {

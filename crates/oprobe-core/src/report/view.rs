@@ -2056,6 +2056,7 @@ impl SizingView {
                 let (objective, other) = match objective {
                     ProveObjective::Goodput => (t.goodput_ops_per_s, t.p99_ms),
                     ProveObjective::P99 => (t.p99_ms, t.goodput_ops_per_s),
+                    ProveObjective::UnitMean => (objective.value(t), t.p99_ms),
                 };
                 Self {
                     value: t.value.clone().unwrap_or_default(),
@@ -2088,6 +2089,8 @@ pub struct ProveView {
     pub change: Vec<String>,
     pub rust: String,
     pub toml: String,
+    /// The layers as OpenDAL's string configuration; empty when the change is not in them.
+    pub options: String,
     pub environment: String,
     pub notes: Vec<String>,
 }
@@ -2095,10 +2098,7 @@ pub struct ProveView {
 impl ProveView {
     pub fn of(p: &crate::app::prove::ProveOutput) -> Self {
         use crate::app::prove::{ProveObjective, TrialKind};
-        let obj = |t: &crate::app::prove::ProveTrial| match p.objective {
-            ProveObjective::Goodput => t.goodput_ops_per_s,
-            ProveObjective::P99 => t.p99_ms,
-        };
+        let obj = |t: &crate::app::prove::ProveTrial| p.objective.value(t);
         let sizing = SizingView::of(&p.trials, p.sizing.as_ref(), p.objective);
         let mut pairs = Vec::new();
         for i in 0..p.pairs_count {
@@ -2131,7 +2131,7 @@ impl ProveView {
             objective_label: p.objective.label().to_owned(),
             objective_unit: match p.objective {
                 ProveObjective::Goodput => "ops/s".into(),
-                ProveObjective::P99 => "ms".into(),
+                ProveObjective::P99 | ProveObjective::UnitMean => "ms".into(),
             },
             delta: p.objective_delta,
             noise_floor_ratio: p.noise_floor_ratio,
@@ -2141,6 +2141,7 @@ impl ProveView {
             change: p.change.clone(),
             rust: p.diff.rust.clone(),
             toml: p.diff.toml.clone(),
+            options: p.diff.options.clone(),
             environment: p.environment.clone(),
             notes: p.notes.clone(),
         }

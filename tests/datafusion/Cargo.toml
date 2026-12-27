@@ -1,0 +1,27 @@
+# Outside the workspace: DataFusion would add minutes to every build of it. CI's `engine` job runs
+# this one (`OPROBE_BIN=… cargo test --manifest-path tests/datafusion/Cargo.toml`).
+[workspace]
+
+[package]
+name = "oprobe-datafusion-test"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[[test]]
+name = "closed_loop"
+
+[dev-dependencies]
+datafusion = { version = "56", default-features = false, features = ["parquet", "sql"] }
+futures = "0.3"
+object_store_opendal = "0.61"
+opendal = { version = "0.60", default-features = false, features = ["services-s3", "http-transport-reqwest-rustls", "executors-tokio", "layers-retry", "layers-tail-cut", "layers-timeout"] }
+oprobe-trace = { path = "../../crates/oprobe-trace" }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }
+url = "2"
+
+[profile.dev]
+debug = 0
+opt-level = 1

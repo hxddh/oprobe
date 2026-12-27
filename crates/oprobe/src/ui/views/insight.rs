@@ -8,7 +8,7 @@ use nsh_core::prelude::*;
 use crate::report::insight::{
     Efficiency, FEW_ROWS, Headroom, InflightCurve, LatencyBand, LayerEffects, SizeBucket,
 };
-use crate::report::units::{StepLane, UnitOrder};
+use crate::report::units::{StepLane, UnitOrder, UnitParts};
 use crate::ui::chart::chart;
 use crate::ui::i18n::{stage, tr, trf};
 use crate::ui::kit::{self, caption, meter, small, stage_token, swatch, token};
@@ -230,6 +230,70 @@ pub fn unit(u: &crate::trace::UnitStats) -> View {
                 &fmt::ratio(u.storage_ratio),
             ],
         )))
+        .child((u.held_up_ratio >= 0.05).then(|| {
+            small(trf(
+                "units.held_up",
+                &[
+                    &fmt::ratio(u.held_up_ratio),
+                    &u.held_up_by.as_deref().unwrap_or("—"),
+                    &fmt::dur_ms(u.held_up_ms_mean),
+                    &fmt::dur_ms(u.mean_ms),
+                    &fmt::dur_ms(u.op_p50_ms),
+                ],
+            ))
+        }))
+}
+
+/// What each label's mean unit is made of, on one scale of time: the storage, what one slow
+/// operation added, and the application's own.
+pub fn unit_parts(units: &[&crate::trace::UnitStats]) -> Option<View> {
+    let max = units.iter().map(|u| u.mean_ms).fold(0.0, f64::max);
+    if max <= 0.0 {
+        return None;
+    }
+    let row = |u: &&crate::trace::UnitStats| {
+        let p = UnitParts::of(u);
+        view()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .child(small(u.label.clone()).w(px(130.0)).number_of_lines(1))
+            .child(bar(
+                &vec![
+                    ("server", p.storage_ms),
+                    (SLOW_STAGE, p.held_up_ms),
+                    ("client", p.own_ms),
+                ],
+                max,
+            ))
+            .child(small(fmt::dur_ms(u.mean_ms)).w(px(64.0)).tabular_nums())
+    };
+    Some(
+        view()
+            .gap_1()
+            .pt_2()
+            .test_id("unit-parts")
+            .child(caption(tr("units.parts")))
+            .children(units.iter().map(row))
+            .child(
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap_3()
+                    .child(key(SENT, "units.storage"))
+                    .child(key(SLOW, "units.slow"))
+                    .child(key("stage-client", "units.own")),
+            ),
+    )
+}
+
+fn key(tok: &'static str, k: &'static str) -> View {
+    view()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .child(swatch(tok))
+        .child(small(tr(k)))
 }
 
 /// The most operations the order chart shows.
@@ -242,10 +306,17 @@ pub fn order(o: &UnitOrder) -> View {
     let shown = o.lanes.len().min(ORDER_ROWS);
     let more = o.left_out_count + (o.lanes.len() - shown) as u64;
     let waited = o.lanes.iter().any(|l| l.waited);
+    let slow = o.lanes.iter().any(|l| l.slow);
     let lane = |l: &StepLane| {
         let from = (l.start_ms / of).clamp(0.0, 0.99);
         let len = (l.duration_ms / of).clamp(0.01, 1.0 - from);
-        let tok = if l.waited { WAITED } else { SENT };
+        let tok = if l.slow {
+            SLOW
+        } else if l.waited {
+            WAITED
+        } else {
+            SENT
+        };
         view()
             .flex_row()
             .items_center()
@@ -271,14 +342,6 @@ pub fn order(o: &UnitOrder) -> View {
             )
             .child(small(fmt::dur_ms(l.duration_ms)).w(px(64.0)).tabular_nums())
     };
-    let key = |tok: &'static str, k: &'static str| {
-        view()
-            .flex_row()
-            .items_center()
-            .gap_1()
-            .child(swatch(tok))
-            .child(small(tr(k)))
-    };
     view()
         .gap_1()
         .pt_2()
@@ -289,13 +352,14 @@ pub fn order(o: &UnitOrder) -> View {
         )))
         .children(o.lanes[..shown].iter().map(lane))
         .child((more > 0).then(|| small(trf("units.more", &[&fmt::count(more)]))))
-        .child(waited.then(|| {
+        .child((waited || slow).then(|| {
             view()
                 .flex_row()
                 .flex_wrap()
                 .gap_3()
                 .child(key(SENT, "units.sent"))
-                .child(key(WAITED, "units.waited"))
+                .child(waited.then(|| key(WAITED, "units.waited")))
+                .child(slow.then(|| key(SLOW, "units.slow")))
         }))
         .child(waited.then(|| small(tr("units.waited_note"))))
 }
@@ -303,6 +367,9 @@ pub fn order(o: &UnitOrder) -> View {
 /// The colors of an operation sent when nothing kept it, and of a read that waited in line.
 const SENT: &str = "stage-server";
 const WAITED: &str = "stage-queue";
+/// An operation that held its unit up, and the stage drawn in the same color.
+const SLOW: &str = "stage-retry";
+const SLOW_STAGE: &str = "retry";
 
 /// The efficiency and the headroom, one line each.
 pub fn lines(e: &Efficiency, h: &Headroom) -> View {

@@ -4,10 +4,49 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## Unreleased
+## v17.0.0 — 2026-12-27
+
+The loop on a real engine. DataFusion's queries are recorded, replayed, explained and proved on, and the
+proven change gains in DataFusion what was proved: 70 % less time a query on the replay, 71 % in the engine. No
+command or page is new, and files of 16.x open unchanged. The design is `docs/design/v17.md`. oprobe-trace is 1.5.0.
+
+### Not shown yet
+
+- The engine ran against the local lab, not a cloud service, and no team outside this project has run oprobe on its
+  own workload.
+- iceberg-rust cannot be traced as it is: it builds its operators itself and takes no layer
+  ([how to go around it](docs/embedding.md#datafusion-and-other-engines)).
+- `oprobe-trace` is not on crates.io.
+
+### Added
+
+- **What held a unit of work up.** Of each label: how many of its units waited for one slow operation, for how long, which
+  operation it was, and what a typical one takes. The profile, the app's new chart (storage, held up, your own time) and
+  the evidence of `tail_stragglers` say it. It is why requests with a p50 of 7 ms make queries of 450 ms.
+- **`Config::declare_uri`** (OpenDAL 0.60) reads how an operator is built from the configuration that builds it, in place
+  of one `declare` per setting. A proven change of layers comes in that form too (`--detail`, `diff.options`, and a
+  button in the app).
+- **DataFusion in CI** (`tests/datafusion`): it fails when the gain in the engine is more than 15 % of a query's
+  time away from the proven one.
+
+### Changed
+
+- **A replay does what the application did**: listings, copies, created directories and reads of missing objects are replayed. Any
+  of them, a listing above all, made a replay not match before. Renames are still left out, and said to be.
+- **A proof on units of work is judged on how long one takes on average** (`unit_mean`), from 30 units on (100 before), with trials as
+  long as that takes. `--objective p99` still asks for the p99.
+- **"Keep the current operator" is no longer said of a proof that had too little data.** It says *undecided*, and how long
+  a run or a recording would decide it.
+- **`tail_stragglers` proposes a percentile that fits the share of stragglers.** At OpenDAL's p95, with 3 to 5 % slow, the
+  deadline itself could land among the slow ones, and the layer then cut nothing.
 
 ### Fixed
 
+- **A faithful replay was refused for one slow unit.** The p99 of 75 queries is the slowest of them, and one that met two
+  stragglers made the replay "not match". A p99 is now compared as far as its number of units can show one, and the mean
+  as well.
+- `bandwidth_cap` was reported, with high confidence, where the bodies were 3 % of the time: it now needs a tenth.
+- `prove read.gap` could choose a gap that merges nothing, when one slow trial misled the search (macOS CI).
 - The knee of "what more requests in flight buy" skipped the levels a run held for under 0.2 s: a
   service that served its most at about five in flight could read ten. A level held that briefly is
   now read with its neighbours.

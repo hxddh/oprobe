@@ -20,7 +20,7 @@ With `opendal-core` alone (no `opendal` facade), install an executor before buil
 
 ```toml
 [dependencies]
-oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v16.0.0" }
+oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v17.0.0" }
 ```
 
 `oprobe-trace` is not on crates.io yet: the git dependency above is the one that resolves today
@@ -60,7 +60,7 @@ let op = op.layer(cache_layer).layer(handle.cache_layer());
 oprobe-trace builds against one OpenDAL minor, 0.60 by default. For another, turn the default off:
 
 ```toml
-oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v16.0.0", default-features = false, features = ["opendal-0-59"] }
+oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v17.0.0", default-features = false, features = ["opendal-0-59"] }
 ```
 
 `opendal-0-58`, `opendal-0-59` and `opendal-0-60` are exclusive: with none or two of them the build
@@ -180,7 +180,8 @@ future) is recorded as `cancelled`. Keys are recorded hashed: see [The file](#th
 
   `oprobe show FILE` then says how long a unit takes (p50, p99), its operations and requests, how many
   ran one after another, and how much of its time was with the storage. It draws the order of the operations
-  in one unit, and points out reads sent only after another read had ended
+  in one unit, says how many units **one slow operation held up** and for how long (an operation is slow at 3 times
+  its label's typical one or more, and holds a unit up when it is a third of the unit's time or more), and points out reads sent only after another read had ended
   (`serial_reads`): they *may* be able to run at once; whether a read needed the one before it, only
   you know. Two traces are [compared](concepts.md#before-and-after-a-deployment) by unit, and a
   [replay](#recording-the-workload) keeps the order inside each. `--by label` splits the storage time.
@@ -188,7 +189,7 @@ future) is recorded as `cancelled`. Keys are recorded hashed: see [The file](#th
   Put it around the smallest thing somebody waits for (a scan, a request), not around a worker's
   loop. An inner label names its operations, which count in the units around it too. A future you
   spawn starts without a label: wrap it in `oprobe_trace::same_label(future)`. (OpenDAL's own
-  concurrent reads need nothing.) A label is part of the file as you wrote it (at most 64
+  concurrent reads need nothing; for an engine that spawns, see [DataFusion](#datafusion-and-other-engines).) A label is part of the file as you wrote it (at most 64
   characters): name a kind of work, not a customer or a key. A profile tells 64 labels apart; it
   counts the operations of the rest as `(other)`, and does not measure their units.
 - **Client stalls**: the layer notices when the process itself stood still for 100 ms or more (a
@@ -267,6 +268,7 @@ let cfg = oprobe_trace::Config::default().exporter(std::sync::Arc::new(Slow));
 | `tcp_info(on)` | true | read kernel TCP statistics at the end of each request (Linux, macOS) |
 | `keep_http_transport(on)` | false | wrap the operator's own HTTP transport instead of replacing it ([Where the layer goes](#where-the-layer-goes)); the client settings above then do not apply, `max_inflight` does |
 | `record_workload(n)` | 0 | also record what the application asked for ([Recording the workload](#recording-the-workload)) |
+| `declare_uri(uri)` | none | the same, from what `Operator::from_uri` gets (OpenDAL 0.60) |
 | `declare(path, value)` | none | say how your operator is built ([Say how your operator is built](#say-how-your-operator-is-built)) |
 | `exporter(e)` | none | your `Exporter` |
 
@@ -401,7 +403,7 @@ The replay says whether it behaved as the recording did, and `prove` refuses one
 
 **Units of work.** Each [labelled](#labels) unit starts when it was recorded, and inside it an
 operation starts when the one it followed has ended, after the recorded gap: a faster request makes
-the unit faster, as in your application. With 100 units or more that hold 80 % of the operations' time, the replay is compared with the recording, and a
+the unit faster, as in your application. With 30 units or more that hold 80 % of the operations' time, the replay is compared with the recording, and a
 remedy proved, on how long a *unit* takes. Your own time between operations is replayed as it was. An application that starts a unit only when the
 last one is done is not slowed down like that in a replay: against a service that throttles, the replay
 can send more at once than production did. It then does not match, and nothing is proved on it.
@@ -424,6 +426,51 @@ production runs. Name every layer you use, with each setting that is not OpenDAL
 layer at all declares `("layers.retry", "off")`. Only `layers.*`, `read.*` and `write.*` values are written to
 the file. When OPERATOR is an `op.toml` or a name, that file says how the operator is built, not the trace. Without
 a declaration, oprobe warns that it starts from OpenDAL's defaults.
+
+**An operator built from OpenDAL 0.60's string configuration** (`Operator::from_uri`, `via_iter`) says it in one
+call. Pass the same text, and register the layer so that the configuration can place it:
+
+```rust
+let uri = "s3://my-bucket?layers=oprobe_trace,timeout,retry&layer.retry.max_times=5";
+let (trace, handle) = oprobe_trace::layer(oprobe_trace::Config::default().declare_uri(uri));
+OperatorRegistry::get().register_layer("oprobe_trace", move |_| Ok(trace.clone()));
+let op = Operator::from_uri(uri)?;      // via_iter("s3", options): declare_uri(("s3://", options))
+```
+
+`layers` lists them inner to outer, so `oprobe_trace` comes first ([why](#where-the-layer-goes)). Only `layers`
+and `layer.*` are read, never the service's own options; an option left out is OpenDAL's default. How the
+application reads and writes (`read.*`, `write.*`) is still `declare`'s to say. A layer oprobe does not have, such
+as `hedge`, is named when the file is replayed: the replay runs without it. The registry's `retry` has no
+notifier, so each attempt is an operation of its own ([what that changes](#where-the-layer-goes)). `prove` prints a proven change
+of layers in the same form.
+
+## DataFusion and other engines
+
+**DataFusion** spawns its scans. One hook of its own makes them count in the query that started them:
+
+```rust
+struct Follow;
+impl datafusion::common::runtime::JoinSetTracer for Follow {
+    fn trace_future(&self, f: BoxFuture<'static, Box<dyn Any + Send>>) -> BoxFuture<'static, Box<dyn Any + Send>> {
+        Box::pin(oprobe_trace::same_label(f))
+    }
+    fn trace_block(&self, f: Box<dyn FnOnce() -> Box<dyn Any + Send> + Send>) -> Box<dyn FnOnce() -> Box<dyn Any + Send> + Send> {
+        f
+    }
+}
+datafusion::common::runtime::set_join_set_tracer(&Follow)?;
+
+ctx.register_object_store(&url, Arc::new(object_store_opendal::OpendalStore::new(op)));
+let rows = oprobe_trace::label("daily report", async { ctx.sql(sql).await?.collect().await }).await?;
+```
+
+`tests/datafusion` in the repository does exactly this, and CI holds the whole loop to it: queries are recorded,
+the recording is replayed, a change is proved on the replay, and the same change in DataFusion has to gain what was
+proved, within 15 % of a query's time (it was within 3 % when this was written).
+
+**iceberg-rust** (0.11) builds its operators inside `iceberg-storage-opendal`, with a timeout and a retry layer, and takes no
+layer from outside: it cannot be traced as it is. What works without a change to it is a `StorageFactory` of your own
+for its `FileIO`, over an operator you build.
 
 ## The file
 

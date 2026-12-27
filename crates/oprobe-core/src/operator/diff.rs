@@ -8,8 +8,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::build::{
-    Arg, CACHE_CHUNK_BYTES, CACHE_SHARDS, OpendalDefault, cache_chunk_bytes, cache_max_entry_bytes,
-    layer_params,
+    Arg, CACHE_CHUNK_BYTES, CACHE_SHARDS, OpendalDefault, Param, cache_chunk_bytes,
+    cache_max_entry_bytes, layer_params,
 };
 use super::*;
 use crate::model::spec::REDACTED;
@@ -49,6 +49,10 @@ pub struct OperatorDiff {
     pub rust: String,
     /// The changed parts of `b` as `op.toml` lines.
     pub toml: String,
+    /// The layers of `b` as OpenDAL 0.60's string configuration (`layers=timeout,retry`, then
+    /// `layer.<name>.<field>=value`, one a line), when the change is one of layers.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub options: String,
     /// The whole of `b` as Rust that compiles as written ([`to_rust`]: `build_operator()`,
     /// `reader()`, `writer()`), secrets left to the credential chain. The `rust` lines above
     /// show a change and do not paste.
@@ -167,6 +171,11 @@ pub fn diff(a: &OperatorSpec, b: &OperatorSpec) -> OperatorDiff {
     OperatorDiff {
         rust: rust_diff(a, b, &changes),
         toml: toml_diff(b, &changes),
+        options: if changes.iter().any(|c| c.path.starts_with("layers.")) {
+            uri_options(b)
+        } else {
+            String::new()
+        },
         operator_rust: to_rust(&b.redacted()),
         changes,
     }
@@ -266,6 +275,45 @@ pub(crate) fn layer_rust(s: &OperatorSpec, name: &str) -> Option<String> {
         "cache" => cache_rust(params.first()?.value),
         _ => return None,
     })
+}
+
+/// The layers of `s` as the options `Operator::from_uri` and `via_iter` take since OpenDAL
+/// 0.60, one `key=value` a line: `layers` (inner to outer), then every setting that is not
+/// OpenDAL's default. Empty when they cannot say it: OpenDAL registers no `cache` layer.
+fn uri_options(s: &OperatorSpec) -> String {
+    if s.layers.cache.is_some() {
+        return String::new();
+    }
+    let on: Vec<(&str, Vec<Param>)> = LAYER_ORDER
+        .iter()
+        .filter_map(|name| Some((*name, layer_params(s, name)?)))
+        .collect();
+    let names: Vec<&str> = on.iter().map(|(name, _)| *name).collect();
+    let mut out = format!("layers={}\n", names.join(","));
+    for (name, params) in on {
+        for p in params
+            .iter()
+            .filter(|p| p.opendal_default == OpendalDefault::Ctor || p.spelled())
+        {
+            let key = match p.method {
+                "with_http_concurrent_limit" => "http_permits",
+                m => m.strip_prefix("with_").unwrap_or(m),
+            };
+            let value = match p.value {
+                Arg::Count(n) => n.to_string(),
+                Arg::F32(f) => f.to_string(),
+                Arg::F64(f) => f.to_string(),
+                Arg::Switch(b) => b.to_string(),
+                Arg::Bytes(b) => b.to_string(),
+                Arg::Time(d) if d.subsec_nanos().is_multiple_of(1_000_000) => {
+                    format!("{}ms", d.as_millis())
+                }
+                Arg::Time(d) => format!("{}ns", d.as_nanos()),
+            };
+            let _ = writeln!(out, "layer.{name}.{key}={value}");
+        }
+    }
+    out
 }
 
 /// The cache layer as [`super::build::cache_layer`] builds it: `CacheLayer` over the foyer
@@ -1440,6 +1488,58 @@ mod tests {
                 && full.contains("use opendal_http_transport_reqwest::ReqwestTransport;"),
             "{full}"
         );
+    }
+
+    /// The three words for one operator agree: the options oprobe writes are ones OpenDAL
+    /// loads, and read back as an application's configuration they are the same layers.
+    #[test]
+    fn uri_options_load_in_opendal_and_read_back_as_the_same_layers() {
+        opendal::install_default();
+        let base = OperatorSpec::from_url("s3://b");
+        for edits in [
+            vec![("layers.retry", "off"), ("layers.timeout", "off")],
+            vec![
+                ("layers.retry.max_times", "7"),
+                ("layers.retry.jitter", "false"),
+            ],
+            vec![
+                ("layers.tail_cut.percentile", "90"),
+                ("layers.tail_cut.safety_factor", "1.5"),
+                ("layers.tail_cut.min_deadline", "20ms"),
+                ("layers.concurrent_limit.http", "32"),
+                ("layers.throttle.bandwidth", "4MiB"),
+                ("layers.throttle.burst", "8MiB"),
+                ("layers.aimd.max_rate", "100"),
+                ("layers.timeout.io", "2500ms"),
+            ],
+        ] {
+            let mut spec = base.clone();
+            let edits: Vec<_> = (edits.iter())
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            spec.apply_edits(&edits).unwrap();
+            let text = uri_options(&spec);
+            let options: Vec<(String, String)> = (text.lines())
+                .map(|l| l.split_once('=').unwrap())
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect();
+            opendal::Operator::via_iter("memory", options.clone())
+                .unwrap_or_else(|e| panic!("{text}{e}"));
+            let uri = opendal::OperatorUri::new("memory://", options).unwrap();
+            let service = crate::trace::ServiceRecord {
+                declared: oprobe_trace::declared::from_uri(&uri),
+                ..Default::default()
+            };
+            let mut back = base.clone();
+            assert_eq!(back.apply_declared(&service), Some(vec![]), "{text}");
+            for name in LAYER_ORDER {
+                let params = |s| format!("{:?}", layer_params(s, name));
+                assert_eq!(params(&back), params(&spec), "{name}: {text}");
+            }
+        }
+        let cached =
+            OperatorSpec::parse("url = \"memory://\"\n[layers.cache]\nmemory = \"64MiB\"\n");
+        assert_eq!(uri_options(&cached.unwrap()), "");
     }
 
     #[test]

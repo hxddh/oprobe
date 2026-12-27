@@ -795,7 +795,7 @@ async fn a_unit_of_work_is_explained_compared_and_replayed() {
         r["findings"]
     );
 
-    // A proof is judged on the units: the trial holds enough of them.
+    // A proof is judged on the time a unit takes.
     let id = v["runs"][0]["run_id"].as_str().unwrap();
     let args = [
         "prove",
@@ -811,8 +811,11 @@ async fn a_unit_of_work_is_explained_compared_and_replayed() {
     let p = json(&o);
     let trials = p["trials"].as_array().unwrap();
     assert!(!trials.is_empty(), "{}{p}", stderr(&o));
+    assert_eq!(p["objective"], "unit_mean", "{p}");
     for t in trials {
-        assert!(t["units_count"].as_u64().unwrap() >= 90, "{t}");
+        // Enough of them to tell how long one takes on average.
+        assert!(t["units_count"].as_u64().unwrap() >= 30, "{t}");
+        assert!(t["unit_mean_error_ratio"].as_f64().unwrap() <= 0.1, "{t}");
         assert!(t["p99_ms"].as_f64() >= t["unit_p50_ms"].as_f64(), "{t}");
     }
     assert!(

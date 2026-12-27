@@ -157,6 +157,7 @@ impl ProveOutput {
     pub(super) fn metric_label(m: &str) -> &str {
         match m {
             "p99_ms" => "p99",
+            "unit_mean_ms" => "time per unit of work",
             "goodput_ops_per_s" => "goodput",
             "throttled_request_ratio" => "throttled",
             "error_ratio" => "errors",
@@ -171,6 +172,9 @@ impl ProveOutput {
 /// is. It says nothing about this result, so `prove` keeps it out of its summary; the JSON and
 /// `show PROVE` carry it (9.5 U1: the longest line of every proof).
 pub(super) const METHOD_NOTE: &str = "the A/B order of the pairs is";
+
+/// How the note on what an inconclusive proof means starts.
+const TAKEAWAY: &str = "takeaway: ";
 
 pub(super) fn pct(x: f64) -> String {
     format!("{:+.1}", x * 100.0)
@@ -218,6 +222,7 @@ impl ProveOutput {
                     crate::util::fmt_ms(v)
                 )
             }
+            ProveObjective::UnitMean => crate::util::fmt_ms(v),
             ProveObjective::Goodput => format!("{v:.0} ops/s"),
         };
         let moved = match self.arm_means() {
@@ -227,7 +232,7 @@ impl ProveOutput {
         // The other performance metric: unchanged while its interval holds 0.
         let (other, other_label) = match self.objective {
             ProveObjective::P99 => ("goodput_ops_per_s", "goodput"),
-            ProveObjective::Goodput => ("p99_ms", "p99"),
+            ProveObjective::Goodput | ProveObjective::UnitMean => ("p99_ms", "p99"),
         };
         let other = self.secondary.iter().find(|m| m.metric == other).map(|m| {
             let c = &m.change;
@@ -258,9 +263,18 @@ impl ProveOutput {
             ProveVerdict::Worse => {
                 format!("Keep the current operator: {change} makes {obj} worse ({moved}).")
             }
+            // A gain a gate took back: what it cost is in the notes.
+            ProveVerdict::Inconclusive if d.low > 0.0 || d.high < 0.0 => format!(
+                "Not proven: with {change}, {moved}, but more of its requests were throttled or failed; keep the current operator."
+            ),
+            ProveVerdict::Inconclusive if d.low.abs().max(d.high.abs()) <= 0.05 => format!(
+                "No difference: with {change}, {moved}, within 5 % either way; keep the current operator."
+            ),
+            // Too little data is no word against the change (17.0).
             ProveVerdict::Inconclusive => format!(
-                "Not proven: with {change}, {moved} is within the noise of {} pairs; keep the current operator.",
-                self.pairs_count
+                "Undecided: with {change}, {moved}, but {} pair{} cannot tell that from noise.",
+                self.pairs_count,
+                if self.pairs_count == 1 { "" } else { "s" }
             ),
         }
     }
@@ -285,8 +299,13 @@ impl ProveOutput {
                 for n in self.notes.iter().filter(|n| !n.starts_with(METHOD_NOTE)) {
                     o += &dim(&format!("note: {n}\n"));
                 }
+            } else if self.verdict == ProveVerdict::Inconclusive {
+                // What would decide it.
+                for n in self.notes.iter().filter(|n| n.starts_with(TAKEAWAY)) {
+                    o += &dim(&format!("{n}\n"));
+                }
             }
-            return o + &self.change_text(measured);
+            return o + &self.change_text(measured, detail);
         }
         let verdict = match self.verdict {
             ProveVerdict::Improved => green("improved"),
@@ -360,7 +379,7 @@ impl ProveOutput {
         for n in &self.notes {
             o += &dim(&format!("note: {n}\n"));
         }
-        o + &self.change_text(measured)
+        o + &self.change_text(measured, detail)
     }
 
     /// What the steps of a proof of the whole operator add up to.
@@ -386,7 +405,7 @@ impl ProveOutput {
     }
 
     /// The change: not tested, not proven, or the proven diff (and where it was saved).
-    pub(super) fn change_text(&self, measured: bool) -> String {
+    pub(super) fn change_text(&self, measured: bool, detail: bool) -> String {
         let mut o = String::new();
         if !measured {
             // Nothing was compared: a diff here would read as a finished proof.
@@ -414,6 +433,10 @@ impl ProveOutput {
         }
         if !self.diff.toml.is_empty() {
             o += &format!("{}\n{}", dim("op.toml:"), self.diff.toml);
+        }
+        if detail && !self.diff.options.is_empty() {
+            let title = "or as options of Operator::from_uri (OpenDAL 0.60):";
+            o += &format!("{}\n{}", dim(title), self.diff.options);
         }
         if let Some(dest) = &self.saved_to {
             o += &format!("{} {dest}\n", green("saved"));
@@ -455,7 +478,10 @@ impl ProveOutput {
                 }
             }
         }
-        if self.objective != ProveObjective::of_finding(self.finding.as_deref().unwrap_or("")) {
+        // A replay's units are judged without being asked for.
+        if self.objective != ProveObjective::UnitMean
+            && self.objective != ProveObjective::of_finding(self.finding.as_deref().unwrap_or(""))
+        {
             c += &format!(" --objective {}", self.objective.label());
         }
         Some(c + " --save op.toml")

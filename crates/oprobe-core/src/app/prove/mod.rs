@@ -54,7 +54,7 @@ mod plan;
 mod save;
 mod size;
 /// What the trials' p99 is of, when the application labels its work, with the p50 beside it.
-fn unit_note(trials: &[ProveTrial]) -> Option<String> {
+fn unit_note(obj: ProveObjective, trials: &[ProveTrial]) -> Option<String> {
     let p50 = |kind: TrialKind| {
         let v: Vec<f64> = (trials.iter().filter(|t| t.kind == kind))
             .filter_map(|t| t.unit_p50_ms)
@@ -64,7 +64,12 @@ fn unit_note(trials: &[ProveTrial]) -> Option<String> {
     let (a, b) = (p50(TrialKind::Baseline)?, p50(TrialKind::Candidate)?);
     let ms = crate::util::fmt_ms;
     Some(format!(
-        "p99 is that of a unit of work the application labels, not of an operation; a unit's p50 {} → {}",
+        "{} of a unit of work the application labels, not of an operation; a unit's p50 {} → {}",
+        if obj == ProveObjective::UnitMean {
+            "the time judged and the p99 are those"
+        } else {
+            "p99 is that"
+        },
         ms(a),
         ms(b)
     ))
@@ -102,6 +107,10 @@ pub enum ProveObjective {
     Goodput,
     /// The p99 operation latency.
     P99,
+    /// How long a unit of work the application labels takes, on average: what a replay of such
+    /// an application is judged on (17.0). Its tail counts by how often it comes, so far fewer
+    /// units tell two operators apart than a p99 needs.
+    UnitMean,
 }
 
 impl ProveObjective {
@@ -117,19 +126,31 @@ impl ProveObjective {
         match self {
             Self::Goodput => "goodput",
             Self::P99 => "p99",
+            Self::UnitMean => "time per unit of work",
+        }
+    }
+
+    /// The trial field it reads.
+    pub(crate) fn metric(self) -> &'static str {
+        match self {
+            Self::Goodput => "goodput_ops_per_s",
+            Self::P99 => "p99_ms",
+            Self::UnitMean => "unit_mean_ms",
         }
     }
 
     /// The objective of a trial.
-    fn value(self, t: &ProveTrial) -> f64 {
+    pub(crate) fn value(self, t: &ProveTrial) -> f64 {
         match self {
             Self::Goodput => t.goodput_ops_per_s,
             Self::P99 => t.p99_ms,
+            // A trial without a unit has nothing to compare ([`AbPair::comparable`]).
+            Self::UnitMean => t.unit_mean_ms.unwrap_or_default(),
         }
     }
 
     /// More of the objective is better (goodput), or less is (p99).
-    fn higher_is_better(self) -> bool {
+    pub fn higher_is_better(self) -> bool {
         self == Self::Goodput
     }
 
@@ -137,7 +158,7 @@ impl ProveObjective {
     fn within(self, v: f64, best: f64) -> bool {
         match self {
             Self::Goodput => v >= best * (1.0 - KNEE_RATIO),
-            Self::P99 => v <= best * (1.0 + KNEE_RATIO),
+            Self::P99 | Self::UnitMean => v <= best * (1.0 + KNEE_RATIO),
         }
     }
 
@@ -145,7 +166,7 @@ impl ProveObjective {
     fn better(self, a: f64, b: f64) -> bool {
         match self {
             Self::Goodput => a > b,
-            Self::P99 => a < b,
+            Self::P99 | Self::UnitMean => a < b,
         }
     }
 }
@@ -289,6 +310,12 @@ pub struct ProveTrial {
     pub units_count: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit_p50_ms: Option<f64>,
+    /// How long one took on average (17.0; absent in earlier results), and the standard error of
+    /// that mean, as a share of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit_mean_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unit_mean_error_ratio: f64,
 }
 
 /// The time one stage takes of a trial's mean operation.
@@ -500,7 +527,7 @@ async fn prove_one(ctx: &Ctx, run: &Run, req: &ProveRequest, s: &Session) -> Res
     let obj = objective_of(
         req,
         planned.change.finding.as_deref(),
-        planned.base.workload.replay.is_some(),
+        &planned.base.workload,
     );
     ctx.out.info(format!(
         "{} {} · {} · run {} · prove {}",
@@ -578,22 +605,22 @@ async fn proof(
             max_throttle: sizing_throttle_limit(run, change.finding.as_deref(), max_throttle),
             max_error: crate::analysis::diagnosis::MAX_ERROR_RATIO,
             max_requests_per_s: change.max_requests_per_s,
+            max_requests_per_op: change.max_requests_per_op,
         },
         out: Vec::new(),
         target_name,
         breach: None,
         stalled: (0, 0),
     };
-    let obj = objective_of(
-        req,
-        change.finding.as_deref(),
-        base.workload.replay.is_some(),
-    );
+    let obj = objective_of(req, change.finding.as_deref(), &base.workload);
     // Step 2: size.
     let mut notes = change.notes.clone();
     notes.extend(window_note);
     if base.workload.replay.is_some() && req.objective == Some(ProveObjective::Goodput) {
-        notes.push("a replay starts its operations when the recorded ones started, so no change can raise its goodput: judged on p99".to_owned());
+        notes.push("a replay starts its operations when the recorded ones started, so no change can raise its goodput: judged on how long they take".to_owned());
+    }
+    if let Some(plan) = base.workload.replay.as_ref().and_then(|r| r.plan()) {
+        notes.extend(plan.too_few_units());
     }
     if base.workload.replay.as_ref().is_some_and(|r| r.undeclared) {
         notes.push(crate::replay::UNDECLARED.to_owned());
@@ -661,7 +688,7 @@ async fn proof(
         ));
     }
     notes.extend(t.stall_note());
-    notes.extend(unit_note(&t.out));
+    notes.extend(unit_note(obj, &t.out));
     // Step 4: decide.
     let decided = decide(
         ab,
@@ -692,12 +719,20 @@ async fn proof(
 }
 
 /// What a proof is judged on: the request's, else the finding's own (9.7 P1).
-fn objective_of(req: &ProveRequest, finding: Option<&str>, replay: bool) -> ProveObjective {
-    match req.objective {
+fn objective_of(
+    req: &ProveRequest,
+    finding: Option<&str>,
+    w: &crate::config::WorkloadSpec,
+) -> ProveObjective {
+    match (&w.replay, req.objective) {
         // A replay starts its operations when the recording did, whatever the operator: only
-        // how long they take can improve.
-        _ if replay => ProveObjective::P99,
-        Some(o) => o,
-        None => ProveObjective::of_finding(finding.unwrap_or("")),
+        // how long they take can improve, and the units of work they belong to when the
+        // application says what those are.
+        (Some(_), Some(ProveObjective::P99)) => ProveObjective::P99,
+        (Some(r), _) => match r.plan().and_then(|p| p.judged_unit_rate()) {
+            Some(_) => ProveObjective::UnitMean,
+            None => ProveObjective::P99,
+        },
+        (None, asked) => asked.unwrap_or_else(|| ProveObjective::of_finding(finding.unwrap_or(""))),
     }
 }

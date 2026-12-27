@@ -91,8 +91,9 @@ operator's warm-up is not part of the comparison when one of its layers forces a
 **A replay is compared with its recording** (`replay` in the report): operations, requests, p50 and
 p99, over the same part of the log. It matches when each is within 10 % (a quantile: beyond what
 its number of operations can tell apart, with 1 ms of slack), at least 100 operations ran, and at most 1 % of the
-recorded ones were left out (lists, copies, renames, and operations on missing objects are not
-replayed). With 100 [labelled](embedding.md#labels) units of work or more that hold 80 % of the operations' time, p50 and p99 are the units', and inside a unit each operation follows the one it followed
+recorded ones were left out (renames, and reads of more than 1 024 ranges, are not replayed; a listing
+sends as many pages as it did, of the replay's own objects; an object that was not there is asked for,
+and is not there). With 30 [labelled](embedding.md#labels) units of work or more that hold 80 % of the operations' time, p50, p99 and the mean are the units' (a p99 only as far as that many show one), and inside a unit each operation follows the one it followed
 when recorded. A URL starts from the layers and options the application [declared](embedding.md#say-how-your-operator-is-built), under `--set`. A replay that does not match says why, and `prove` refuses it (exit 2). Its objects, of more than 10 GiB in all, are
 only generated when `--max-bytes` allows them. Run it on a bucket for tests, in the region of the
 recorded one, from a machine as near: a replay writes objects and sends the recorded load again.
@@ -218,7 +219,7 @@ When the proof stops early because more pairs would not help, a note names the s
 its planned pairs could have shown at the noise it measured. An `inconclusive` proof that ran
 all its pairs ends in a takeaway: the trial length that would decide it if the change is as
 large as its estimate (`--trial`, within the run's own window), which `next` runs; or, when no
-such trial fits, that the effect is below the noise here. On `--objective p99`, when the
+such trial fits, that this workload has too little data to decide it. On `--objective p99`, when the
 latencies around a trial's p99 differ by more than 2×, a note says `p99 sits on a cliff: lengthen
 the trial`: pass a longer `--trial`, so that each trial has enough operations to place its p99.
 
@@ -267,9 +268,11 @@ part-way, it still prints and saves the partial result (`budget_exceeded: true`,
 
 `RUN` is a run id, an id prefix, `last`, `last~N` or a run's `.oprobe` file. `prove` refuses a production trace, and prints the `oprobe run` command to prove on instead:
 `--replay` of the trace when it [recorded its workload](embedding.md#recording-the-workload),
-else a similar workload on the service it recorded. A proof on a replay is judged on p99 whatever
-the objective asked for (a replay's operations, or units of work, start when the recorded ones did, so goodput cannot rise), that of the units when the trace has them, and each A/B
-pair replays the next part of the log. `FINDING` is a finding code (`throttling`, `tail_stragglers`, …); a finding whose
+else a similar workload on the service it recorded. A replay's operations, or units of work, start when the
+recorded ones did, so goodput cannot rise: a proof on one is judged on the time a unit of work takes on average
+(`unit_mean`) when the trace has 30 of them or more, and on p99 when it has not or `--objective p99` asks for it. Its trials
+are as long as it takes to tell that average (up to 200 units each), each A/B pair replays the next part of the log, and
+when the recording is too short to decide, the takeaway says how long a one would. `FINDING` is a finding code (`throttling`, `tail_stragglers`, …); a finding whose
 remedy is not a layer (`key_limit`, `client_bound`, a bandwidth cap on reads) has nothing to prove,
 and `prove` refuses it with where to look instead. Without `--objective`, a finding is proved on
 its own objective, the one its `next` command names: `p99` for `throttling` and `rate_limit` (a
@@ -287,7 +290,7 @@ the service at its limit). The objective's change prints with its 95 % interval
 | `--pairs N` | A/B pairs at most, 3 to 12 (default 12); a value outside that range is a usage error (exit 2) |
 | `--max-duration DURATION` | wall-time budget of the whole proof, e.g. `5m` |
 | `--save FILE\|OPERATOR` | when the verdict is `improved`, write the proven change to an `op.toml` file or to `[operators.OPERATOR]` in the config file. A new file gets the operator with its `${ENV}` references and without secret values; the run's own `op.toml` (or another of the same service) is patched in place; the config file's path saves to the run's `[operators.NAME]`. Any other existing file is refused before a trial runs. The proof is saved first: a save that fails is a note |
-| `--detail` | after the lead sentence, the statistics: the verdict's interval, the pairs and the noise, the sizing, the secondary metrics, every note. "high confidence" in the lead means the whole interval is at least half the estimate; "moderate" that it is beyond chance only |
+| `--detail` | after the lead sentence, the statistics: the verdict's interval, the pairs and the noise, the sizing, the secondary metrics, every note, and a change of layers as options of `Operator::from_uri` (`diff.options` in the JSON). "high confidence" in the lead means the whole interval is at least half the estimate; "moderate" that it is beyond chance only |
 | `--dry-run` | print the number of trials and the ETA of the whole proof, and exit (`-o json`: `schemas/prove-plan.json`) |
 | `--read-only` | refuse every write and delete (exit 5) |
 | `--max-requests N`, `--max-bytes SIZE` | send at most this many HTTP requests or body bytes, over every trial (exit 4) |

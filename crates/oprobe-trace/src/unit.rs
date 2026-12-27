@@ -31,6 +31,10 @@ const MAX_STEPS: usize = 64;
 const EXAMPLES: usize = 8;
 /// Units whose durations are kept one by one (a uniform sample of the window's beyond).
 pub const MAX_UNIT_ROWS: usize = 20_000;
+/// One operation held a unit up when it took this many times a typical one of the label's …
+pub const HELD_UP_FACTOR: f64 = 3.0;
+/// … and at least this share of the unit.
+pub const HELD_UP_SHARE: f64 = 1.0 / 3.0;
 /// Disjoint stretches of storage time a unit keeps open; the oldest are closed beyond.
 const MAX_SPANS: usize = 256;
 
@@ -285,6 +289,8 @@ pub(crate) struct Did {
     spans: Vec<(u64, u64)>,
     steps: Vec<UnitStep>,
     keys: Vec<u64>,
+    /// The operation that took longest.
+    slowest: (u64, &'static str),
 }
 
 impl Did {
@@ -294,6 +300,9 @@ impl Did {
         self.ops += 1;
         self.failed += u64::from(op.failed);
         self.requests += op.requests;
+        if op.ran_us > self.slowest.0 {
+            self.slowest = (op.ran_us, op.verb);
+        }
         if self.round_trips == 0 || start >= self.chain_end_us {
             self.waiting_reads += u64::from(self.round_trips > 0 && read && self.chain_read);
             self.round_trips += 1;
@@ -399,6 +408,20 @@ pub struct UnitStats {
     /// The share of the units' time with at least one operation running; the rest is the
     /// application's own.
     pub storage_ratio: f64,
+    /// The median operation in these units (of the first 64 of each to end).
+    #[serde(default)]
+    pub op_p50_ms: f64,
+    /// Units held up by one operation: it took at least three times [`Self::op_p50_ms`] and a
+    /// third of the unit. Many requests make a unit likely to meet a slow one, so this can be
+    /// most units where few requests are slow.
+    #[serde(default)]
+    pub held_up_ratio: f64,
+    /// How much longer than a typical operation those took, as a mean over every unit.
+    #[serde(default)]
+    pub held_up_ms_mean: f64,
+    /// The kind of operation that held units up longest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_up_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub example: Option<UnitExample>,
 }
@@ -416,10 +439,15 @@ pub struct UnitRow {
     /// Its end, µs from the window start.
     pub t_us: u64,
     pub latency_us: u64,
+    /// Its longest operation.
+    #[serde(default, skip_serializing_if = "crate::unit::is_zero")]
+    pub slowest_op_us: u64,
 }
 
 struct LabelAgg {
     latency: Histogram<u64>,
+    /// The operations of the units, to know a typical one.
+    ops_latency: Histogram<u64>,
     units: u64,
     cancelled: u64,
     with_errors: u64,
@@ -436,8 +464,8 @@ struct LabelAgg {
 #[derive(Default)]
 pub(crate) struct UnitAgg {
     labels: Vec<(Arc<str>, LabelAgg)>,
-    /// `(label, end, duration)`.
-    rows: Vec<(u32, u64, u64)>,
+    /// `(label, end, duration, longest operation)`.
+    rows: Vec<(u32, u64, u64, (u64, &'static str))>,
     seen: u64,
 }
 
@@ -468,6 +496,8 @@ impl UnitAgg {
                     label.clone(),
                     LabelAgg {
                         latency,
+                        ops_latency: Histogram::new_with_bounds(1, 86_400_000_000, 2)
+                            .expect("valid histogram bounds"),
                         units: 0,
                         cancelled: 0,
                         with_errors: 0,
@@ -498,6 +528,11 @@ impl UnitAgg {
         a.waiting_reads += did.waiting_reads;
         a.storage_us += did.storage_us().min(latency_us);
         a.total_us += latency_us;
+        for s in &did.steps {
+            let us = (s.duration_ms * 1000.0) as u64;
+            let _ = a.ops_latency.record(us.clamp(1, 86_400_000_000));
+        }
+        let slowest = did.slowest;
         if a.examples.len() < EXAMPLES {
             a.examples.push((latency_us, did));
         } else {
@@ -507,7 +542,7 @@ impl UnitAgg {
             }
         }
         self.seen += 1;
-        let row = (i as u32, t_us, latency_us);
+        let row = (i as u32, t_us, latency_us, slowest);
         if self.rows.len() < MAX_UNIT_ROWS {
             self.rows.push(row);
         } else {
@@ -522,7 +557,8 @@ impl UnitAgg {
         let mut v: Vec<UnitStats> = self
             .labels
             .iter()
-            .map(|(label, a)| {
+            .enumerate()
+            .map(|(i, (label, a))| {
                 let n = a.units.max(1) as f64;
                 let q = |q| {
                     if a.latency.is_empty() {
@@ -546,7 +582,17 @@ impl UnitAgg {
                             steps,
                         }
                     });
+                let op_p50_us = if a.ops_latency.is_empty() {
+                    0.0
+                } else {
+                    crate::quantile::of_histogram(&a.ops_latency, 0.5) as f64
+                };
+                let held = self.held_up(i as u32, op_p50_us);
                 UnitStats {
+                    op_p50_ms: op_p50_us / 1000.0,
+                    held_up_ratio: held.0,
+                    held_up_ms_mean: held.1,
+                    held_up_by: held.2.map(str::to_owned),
                     label: label.to_string(),
                     units_count: a.units,
                     cancelled_count: a.cancelled,
@@ -572,11 +618,36 @@ impl UnitAgg {
         v
     }
 
+    /// The share of label `i`'s units one operation held up, how much longer than `typical_us` it
+    /// took as a mean over all of them (ms), and the kind that did so longest.
+    fn held_up(&self, i: u32, typical_us: f64) -> (f64, f64, Option<&'static str>) {
+        let (mut units, mut held, mut beyond_us) = (0u64, 0u64, 0.0);
+        let mut by: Vec<(&'static str, f64)> = Vec::new();
+        for &(_, _, latency, (us, verb)) in self.rows.iter().filter(|r| r.0 == i) {
+            units += 1;
+            let us = us as f64;
+            if us < HELD_UP_FACTOR * typical_us || us < HELD_UP_SHARE * latency as f64 {
+                continue;
+            }
+            held += 1;
+            let beyond = us.min(latency as f64) - typical_us;
+            beyond_us += beyond;
+            match by.iter_mut().find(|b| b.0 == verb) {
+                Some(b) => b.1 += beyond,
+                None => by.push((verb, beyond)),
+            }
+        }
+        let n = units.max(1) as f64;
+        let most = by.iter().max_by(|a, b| a.1.total_cmp(&b.1)).map(|b| b.0);
+        (held as f64 / n, beyond_us / n / 1000.0, most)
+    }
+
     pub(crate) fn rows(&self) -> Vec<UnitRow> {
         let mut v = self.rows.clone();
         v.sort_by_key(|r| r.1);
         v.into_iter()
-            .map(|(label, t_us, latency_us)| UnitRow {
+            .map(|(label, t_us, latency_us, slowest)| UnitRow {
+                slowest_op_us: slowest.0,
                 label: self.labels[label as usize].0.to_string(),
                 t_us,
                 latency_us,
@@ -586,7 +657,7 @@ impl UnitAgg {
 
     /// An upper bound of the statistics' size as JSON.
     pub(crate) fn stats_json_len(&self) -> u64 {
-        const PER_LABEL: u64 = 1_000;
+        const PER_LABEL: u64 = 1_200;
         const PER_STEP: u64 = 180;
         self.labels
             .iter()
@@ -599,7 +670,7 @@ impl UnitAgg {
 
     /// About how many bytes the rows take as JSON.
     pub(crate) fn json_len(&self) -> u64 {
-        self.rows.len() as u64 * 110
+        self.rows.len() as u64 * 140
     }
 }
 
@@ -659,6 +730,37 @@ mod tests {
         ]);
         assert_eq!(d.round_trips, 3);
         assert_eq!(d.storage_us(), 100_000);
+    }
+
+    #[test]
+    fn one_slow_operation_among_many_holds_a_unit_up() {
+        let mut a = UnitAgg::default();
+        let label: Arc<str> = "query".into();
+        let add = |a: &mut UnitAgg, slow: Option<&'static str>| {
+            let mut ops: Vec<_> = (0..11).map(|_| ("read.range", 0, 7)).collect();
+            let end = if let Some(verb) = slow {
+                ops.push((verb, 7, 407));
+                407
+            } else {
+                ops.push(("stat", 7, 14));
+                14
+            };
+            a.add(&label, did(&ops), 0, end * 1000, false);
+        };
+        for i in 0..10 {
+            let verb = if i < 3 { "read.range" } else { "stat" };
+            add(&mut a, (i < 4).then_some(verb));
+        }
+        let s = &a.stats(1.0)[0];
+        assert!((s.op_p50_ms - 7.0).abs() < 0.2, "{s:?}");
+        assert_eq!(s.held_up_ratio, 0.4);
+        assert!((s.held_up_ms_mean - 0.4 * 393.0).abs() < 1.0, "{s:?}");
+        assert_eq!(s.held_up_by.as_deref(), Some("read.range"));
+        assert!(a.rows().iter().any(|r| r.slowest_op_us == 400_000));
+        // A unit of one operation is that operation: nothing else says it was slow.
+        let mut one = UnitAgg::default();
+        one.add(&label, did(&[("read.full", 0, 50)]), 0, 50_000, false);
+        assert_eq!(one.stats(1.0)[0].held_up_ratio, 0.0);
     }
 
     #[test]

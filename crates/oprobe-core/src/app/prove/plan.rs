@@ -60,8 +60,6 @@ pub(super) fn trial_window(
 
 /// The operations a trial of a replay brings at least, at the log's mean rate.
 const TRIAL_REPLAY_OPS: f64 = 200.0;
-/// … and at least this many of the application's units of work, when it says what they are.
-const TRIAL_REPLAY_UNITS: f64 = 100.0;
 
 /// How long a whole proof takes: its sizing trials and its interleaved A/B pairs, each trial
 /// a short run (`prove --dry-run`, and the first lines of every prove).
@@ -487,6 +485,8 @@ pub(super) struct Change {
     pub(super) long_warmup: bool,
     /// The request rate the finding fitted as the service's limit ([`Feasible`]).
     pub(super) max_requests_per_s: Option<f64>,
+    /// See [`Feasible::max_requests_per_op`].
+    pub(super) max_requests_per_op: Option<f64>,
     /// The shortest trial window that shows what the change removes, and why (a hang the
     /// baseline must pay in full, not cut short at the window).
     pub(super) min_window: Option<(Duration, &'static str)>,
@@ -560,7 +560,17 @@ pub(super) fn mean_request_s(run: &Run) -> f64 {
     ok.iter().sum::<i64>() as f64 / ok.len() as f64 / 1e6
 }
 
-/// The change of a finding's remedy.
+/// The percentile the deadline of a TailCutLayer follows when `share` of the requests are
+/// stragglers: the layer's default, or lower, so that three times the stragglers still leave it
+/// among the typical requests (17.0). Where the share is near what the percentile leaves out, the
+/// first few samples of an API decide whether the deadline is a typical request's or a
+/// straggler's: DataFusion's `stat`s at 3–5 % were cut in one trial and never in the next.
+pub(super) fn tail_cut_percentile(share: f64) -> u8 {
+    let default = crate::operator::TailCut::default().percentile;
+    let room = (1.0 - 3.0 * share.clamp(0.0, 1.0)) * 20.0;
+    ((room + 1e-9).floor() * 5.0).clamp(50.0, f64::from(default)) as u8
+}
+
 /// The `PATH=VALUE` pairs that bring a configured tail cut back to the layer's defaults: the
 /// values of `tc` that differ from them (a value left unset where the default sets one, and the
 /// reverse, by the default's own).
@@ -730,6 +740,10 @@ pub(super) fn remedy_template(f: &Finding) -> Option<&'static RemedyTemplate> {
         .find(|t| t.code == f.code && t.remedy_path.is_none_or(|p| Some(p) == path))
 }
 
+/// Merging requests sends at most this share of those sent before.
+const MERGED_REQUESTS_RATIO: f64 = 0.97;
+
+/// The change of a finding's remedy.
 pub(super) fn remedy_change(run: &Run, f: &Finding) -> Result<Change> {
     let mut c = remedy_change_of(run, f)?;
     // What the operator already has is not a change (it would lead the result as one).
@@ -770,6 +784,7 @@ pub(super) fn remedy_change_of(run: &Run, f: &Finding) -> Result<Change> {
         sized: None,
         long_warmup: false,
         max_requests_per_s: None,
+        max_requests_per_op: None,
         min_window: None,
         notes: Vec::new(),
     };
@@ -786,6 +801,11 @@ pub(super) fn remedy_change_of(run: &Run, f: &Finding) -> Result<Change> {
         fitted,
     };
     if let Some(t) = remedy_template(f) {
+        // Ranges of one object are merged when the gap spans what lies between them.
+        if t.sized.as_ref().is_some_and(|s| s.path == "read.gap") {
+            let per_op = r.connections.requests as f64 / r.summary.ops.max(1) as f64;
+            c.max_requests_per_op = Some(per_op * MERGED_REQUESTS_RATIO);
+        }
         if t.needs_retry && !retry_on {
             c.fixed.push(("layers.retry".into(), "on".into()));
         }
@@ -880,9 +900,24 @@ pub(super) fn remedy_change_of(run: &Run, f: &Finding) -> Result<Change> {
             // A layer already configured keeps its table on `on` (9.11 A2: a deadline set above
             // the stragglers was proved against itself): name each value that differs from the
             // layer's defaults instead.
+            let percentile = "layers.tail_cut.percentile";
             match &spec.layers.tail_cut {
-                Some(tc) => c.fixed.extend(tail_cut_back_to_defaults(tc)),
+                Some(tc) => {
+                    c.fixed.extend(tail_cut_back_to_defaults(tc));
+                    c.fixed.retain(|(k, _)| k != percentile);
+                }
                 None => c.fixed.push(("layers.tail_cut".into(), "on".into())),
+            }
+            let share = f.evidence.values.get("straggler_ratio").copied();
+            let p = tail_cut_percentile(share.unwrap_or_default());
+            let default = crate::operator::TailCut::default().percentile;
+            if p != spec
+                .layers
+                .tail_cut
+                .as_ref()
+                .map_or(default, |t| t.percentile)
+            {
+                c.fixed.push((percentile.into(), p.to_string()));
             }
             let us = crate::analysis::findings::TAIL_CUT_REISSUE_US;
             if retry_on {
@@ -1036,6 +1071,7 @@ pub(super) fn choose_change(run: &Run, req: &ProveRequest) -> Result<Change> {
             sized: None,
             long_warmup,
             max_requests_per_s: None,
+            max_requests_per_op: None,
             min_window: None,
             notes: Vec::new(),
         });
@@ -1331,8 +1367,10 @@ pub(super) fn plan_change(
             .unwrap_or(1.0)
             .max(crate::config::MIN_RATE);
         let units = base.workload.replay.as_ref().and_then(|r| r.plan());
-        let units = units.and_then(|p| p.judged_unit_rate());
-        let units_s = units.map_or(0.0, |rate| TRIAL_REPLAY_UNITS / rate);
+        // … and enough of the application's units of work, when it says what they are.
+        let units_s = units
+            .and_then(|p| Some(p.units_to_judge() / p.judged_unit_rate()?))
+            .unwrap_or_default();
         (
             Duration::from_secs_f64((TRIAL_REPLAY_OPS / rate).max(units_s).ceil()),
             "the replayed workload brings too few operations in less",

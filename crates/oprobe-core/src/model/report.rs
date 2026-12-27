@@ -1000,6 +1000,7 @@ pub(crate) fn evidence_label(key: &str, v: f64) -> (String, String) {
         "waiting_reads_per_unit_mean" => Some("Reads that waited per unit"),
         "unit_p50_ms" => Some("Unit p50"),
         "unit_storage_ratio" => Some("Unit time with the storage"),
+        "unit_held_up_ratio" => Some("Units one slow operation held up"),
         "units_count" => Some("Units"),
         "inflight_per_op_mean" => Some("In flight per operation"),
         "server_errors_count" => Some("Server errors"),

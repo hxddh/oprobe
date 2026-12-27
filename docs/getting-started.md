@@ -36,7 +36,7 @@ with 16 workers for 8 seconds:
         one had started its body
       next: oprobe prove 20261130-102347-bb72 tail_stragglers
   1001.7 ops/s · 56.4 MiB/s · p50 9.71ms · p99 261ms · errors 0.00%
-  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v16.0.0/docs/concepts.md#glossary
+  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v17.0.0/docs/concepts.md#glossary
 ```
 
 The brief that `run` prints has three parts:
@@ -74,7 +74,7 @@ number of trials and the ETA of the whole proof, and prints each trial as it end
 ```text
 prove the whole operator · run 20261205-030601-72eb · prove 20261205-030611-2e6c
 tail_stragglers · 6–24 trials (3–12 pairs of A and B) · ETA 22s – 54s
-step 1 tail_stragglers: layers.tail_cut=on layers.retry.min_delay=20ms
+step 1 tail_stragglers: layers.tail_cut=on layers.tail_cut.percentile=90 layers.retry.min_delay=20ms
 · B #1 : 1369.9 ops/s · p99 ≥ 82.0ms · 0.00 % throttled
 · A #1 : 1044.9 ops/s · p99 ≥ 261ms · 0.00 % throttled
 · A #2 : 1041.0 ops/s · p99 ≥ 261ms · 0.00 % throttled
@@ -90,18 +90,20 @@ leads, and only a proven change (`improved`, `trade_off`) ends with the diff; `-
 interval, the pairs, the noise and the notes between them:
 
 ```text
-Set `layers.tail_cut = on`, `layers.retry.min_delay = 20ms`: goodput 1007 ops/s → 1296 ops/s, p99 -68.4 %, moderate confidence.
-  ✓ kept      tail_stragglers: layers.tail_cut=on layers.retry.min_delay=20ms
-             goodput 1007 → 1296 ops/s, p99 -68.4 %; server −3.68ms, retry +0.47ms per operation
-+ TailCutLayer::builder().safety_factor(1.5).min_samples(32).min_deadline(Duration::from_millis(50)).max_deadline(Duration::from_secs(10)).build()
+Set `layers.tail_cut = on`, `layers.tail_cut.percentile = 90`, `layers.retry.min_delay = 20ms`: goodput 990 ops/s → 1357 ops/s, p99 -68.5 %, high confidence.
+  ✓ kept      tail_stragglers: layers.tail_cut=on layers.tail_cut.percentile=90 layers.retry.min_delay=20ms
+             goodput 990 → 1357 ops/s, p99 -68.5 %; server −5.15ms, retry +0.51ms per operation
+proven in step 1: 1 change tried, 1 kept
++ TailCutLayer::builder().percentile(90).safety_factor(1.5).min_samples(32).min_deadline(Duration::from_millis(50)).max_deadline(Duration::from_secs(10)).build()
 ~ RetryLayer::new().with_min_delay(Duration::from_millis(20))
 op.toml:
 [layers]
 retry = { min_delay = "20ms" }
-tail_cut = true
+tail_cut = { percentile = 90 }
 ```
 
-The diff is Rust you can paste into your operator, and the same change as `op.toml`. TailCutLayer
+The diff is Rust you can paste into your operator, and the same change as `op.toml`; `--detail` also gives it as
+OpenDAL 0.60's own options (`layers=timeout,tail_cut,retry`, …), for an operator built with `Operator::from_uri`. TailCutLayer
 sets no deadline before its first samples, so the first candidate trial warms it up for 2 s and
 the later ones reuse it. To prove a change of your own: `oprobe prove last --with layers.retry.jitter=on`.
 

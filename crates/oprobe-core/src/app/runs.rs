@@ -1097,6 +1097,12 @@ fn judge_against(
     let (base, now) = match p.objective {
         ProveObjective::Goodput => (na.goodput_ops_per_s, nb.goodput_ops_per_s),
         ProveObjective::P99 => (na.p99_ms, nb.p99_ms),
+        ProveObjective::UnitMean => {
+            let mean = |r: &crate::model::Report| {
+                Some(r.replay.as_ref()?.units.as_ref()?.replayed.mean_ms)
+            };
+            (mean(a)?, mean(b)?)
+        }
     };
     if base <= 0.0 || now <= 0.0 {
         return None;

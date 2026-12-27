@@ -1459,6 +1459,7 @@ fn units(m: &ProfileModel, cx: Ctx) -> Option<View> {
             .test_id("units")
             .child(whole_run(cx))
             .children(m.units.iter().map(insight::unit))
+            .child(insight::unit_parts(&m.units.iter().collect::<Vec<_>>()))
             .child(crate::report::units::UnitOrder::of(first).map(|o| insight::order(&o))),
     )
 }

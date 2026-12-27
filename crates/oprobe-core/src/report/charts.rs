@@ -226,10 +226,7 @@ impl Forest {
         if p.pairs_count == 0 {
             return None;
         }
-        let objective = match p.objective {
-            crate::app::prove::ProveObjective::Goodput => "goodput_ops_per_s",
-            crate::app::prove::ProveObjective::P99 => "p99_ms",
-        };
+        let objective = p.objective.metric();
         let mut rows = vec![ForestRow {
             metric: objective.to_owned(),
             objective: true,

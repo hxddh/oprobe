@@ -57,6 +57,7 @@ The workspace has three crates. Front ends call only `oprobe_core::app::App`.
 | `crates/oprobe/src/cli/` | The clap tree (`args.rs`), presentation (`commands.rs`) and the schema registry (`schema.rs`). |
 | `crates/oprobe/src/launch.rs`, `src/ui/` | Bare `oprobe` opens the nsh app: a sidebar of runs, a toolbar in the title bar, menus (`ui/menus.rs`), and Profile, Operator or Compare for the selection (design: `docs/design/app-native.md`). Its zh/en catalog is `ui/i18n.rs`, and `ui/data.rs` is its one adapter onto core. |
 | `crates/oprobe/tests/` | Integration tests (they spawn the binary); `ui.rs` runs nsh headless. |
+| `tests/datafusion/` | The whole loop on a real engine, outside the workspace (DataFusion is slow to build): `OPROBE_BIN=$PWD/target/debug/oprobe cargo test --manifest-path tests/datafusion/Cargo.toml` (~3 min after the build; CI's `engine` job). |
 | `schemas/` | Generated JSON Schemas, one per result type (11; v6.md §8 lists them). Do not edit them by hand. |
 
 ## Conventions

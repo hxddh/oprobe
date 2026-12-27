@@ -1038,6 +1038,11 @@
           "const": "p99",
           "description": "The p99 operation latency.",
           "type": "string"
+        },
+        {
+          "const": "unit_mean",
+          "description": "How long a unit of work the application labels takes, on average: what a replay of such\nan application is judged on (17.0). Its tail counts by how often it comes, so far fewer\nunits tell two operators apart than a p99 needs.",
+          "type": "string"
         }
       ]
     },
@@ -1638,7 +1643,7 @@
       "type": "object"
     }
   },
-  "$id": "https://raw.githubusercontent.com/hxddh/oprobe/v16.0.0/schemas/show.json",
+  "$id": "https://raw.githubusercontent.com/hxddh/oprobe/v17.0.0/schemas/show.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "The result of `oprobe show RUN -o json`: the report, where the run is stored, and `--by` / `--since --until` when given",
   "properties": {

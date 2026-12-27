@@ -160,6 +160,9 @@ internal_mods!(
     snapshot, stall, unit, util, workload
 );
 
+#[cfg(feature = "opendal-0-60")]
+internal_mods!(declared);
+
 #[cfg(feature = "otel")]
 pub mod otel;
 
@@ -189,7 +192,7 @@ internal_use!(record::classify_http);
 internal_use!(recorder::{Budget, DialRecord, InflightGuard, OpCompletion, Recorder, RowSink});
 internal_use!(rows::{OpBreakdownUs, OpRow, ReqRow, TraceInfo, WireProtocol});
 internal_use!(sample::{OpSampler, SampleConfig, SamplingStats});
-internal_use!(unit::{Unit, UnitExample, UnitRow, UnitStats, UnitStep});
+internal_use!(unit::{HELD_UP_FACTOR, HELD_UP_SHARE, Unit, UnitExample, UnitRow, UnitStats, UnitStep});
 internal_use!(workload::{RangeAsked, WorkloadLog, WorkloadOp, WorkloadUnit});
 internal_use!(scope::{OpScope, ScopePropagatingExecutor});
 
@@ -291,6 +294,36 @@ impl Config {
             String::new()
         };
         self.declared.push((path, value));
+        self
+    }
+
+    /// Say it all at once, for an operator built from OpenDAL 0.60's string configuration: pass
+    /// what [`Operator::from_uri`](opendal_core::Operator::from_uri) gets (for `via_iter(scheme,
+    /// options)`: `("scheme://", options)`). Its `layers` and `layer.*` options are read, and
+    /// nothing else of it; how the application reads and writes is still [`Self::declare`]'s.
+    ///
+    /// With this layer registered, the same configuration also puts it where it belongs,
+    /// innermost:
+    ///
+    /// ```
+    /// use opendal_core::{Operator, OperatorRegistry};
+    ///
+    /// # opendal_layer_retry::register_retry_layer(OperatorRegistry::get());
+    /// let uri = "memory://?layers=oprobe_trace,retry&layer.retry.max_times=5";
+    /// let cfg = oprobe_trace::Config::default().declare_uri(uri);
+    /// let (trace, handle) = oprobe_trace::layer(cfg);
+    /// OperatorRegistry::get().register_layer("oprobe_trace", move |_| Ok(trace.clone()));
+    /// let op = Operator::from_uri(uri)?;
+    /// # let _ = (op, handle);
+    /// # Ok::<(), opendal_core::Error>(())
+    /// ```
+    ///
+    /// A configuration OpenDAL cannot parse declares nothing: OpenDAL refuses it too.
+    #[cfg(feature = "opendal-0-60")]
+    pub fn declare_uri(mut self, uri: impl opendal_core::IntoOperatorUri) -> Self {
+        if let Ok(uri) = uri.into_operator_uri() {
+            self.declared.extend(declared::from_uri(&uri));
+        }
         self
     }
 
