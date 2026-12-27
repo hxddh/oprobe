@@ -1945,6 +1945,7 @@ async fn sizing_a_rate_limit_stays_under_the_fitted_rate() {
         max_throttle: 0.001,
         max_error: 0.01,
         max_requests_per_s: Some(270.0),
+        max_requests_per_op: None,
     };
     for obj in [ProveObjective::P99, ProveObjective::Goodput] {
         let mut lab = Lab(limits, Vec::new());
@@ -1988,6 +1989,7 @@ fn a_throttled_share_over_the_limit_by_chance_is_feasible() {
         max_throttle: 0.001,
         max_error: 0.01,
         max_requests_per_s: None,
+        max_requests_per_op: None,
     };
     assert!(limits.admits(1240, 1300, 3, 0.0, 1300.0));
     assert!(
@@ -2162,4 +2164,46 @@ fn the_tail_cut_follows_a_percentile_clear_of_the_stragglers() {
     assert_eq!(tail_cut_percentile(0.05), 85);
     assert_eq!(tail_cut_percentile(0.4), 50);
     assert_eq!(tail_cut_percentile(f64::MIN_POSITIVE), 95);
+}
+
+/// 17.0: `read.gap` is sized among the values that merge requests. A slow first trial made
+/// smaller gaps look as good, and the search went down to one that merged nothing.
+#[tokio::test]
+async fn a_gap_that_merges_nothing_is_never_chosen() {
+    const MIB: u64 = 1 << 20;
+    // The ranges lie `apart`; the first trial meets a slow moment.
+    struct Lab(u64, Vec<u64>);
+    impl Measure for Lab {
+        async fn measure(&mut self, v: u64) -> Result<Option<ProveTrial>> {
+            self.1.push(v);
+            let merged = v >= self.0;
+            let requests = if merged { 200 } else { 1640 };
+            let goodput = if merged && self.1.len() > 1 {
+                110.0
+            } else {
+                100.0
+            };
+            Ok(Some(ProveTrial {
+                requests_count: requests,
+                ..trial(goodput, 10.0, LIMITS.admits(100, requests, 0, 0.0, 1.0))
+            }))
+        }
+    }
+    const LIMITS: Feasible = Feasible {
+        max_throttle: 0.001,
+        max_error: 0.01,
+        max_requests_per_s: None,
+        max_requests_per_op: Some(16.4 * 0.97),
+    };
+    let d = Domain::Bytes {
+        min: 4 << 10,
+        max: 32 * MIB,
+    };
+    for (apart, at_most) in [(2 * MIB, 4 * MIB), (6 * MIB, 16 * MIB)] {
+        let mut lab = Lab(apart, Vec::new());
+        let got = search_merging(d, 2 * MIB, ProveObjective::Goodput, 8, LIMITS, &mut lab);
+        let (v, feasible) = got.await.unwrap();
+        assert!(feasible, "{:?}", lab.1);
+        assert!((apart..=at_most).contains(&v), "{v}: {:?}", lab.1);
+    }
 }

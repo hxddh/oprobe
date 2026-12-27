@@ -134,9 +134,34 @@ pub(super) async fn size(
     let trials = SizingTrials { t, c, d };
     if s.fitted {
         search_fitted(d, s.start, obj, max_trials, trials).await
+    } else if trials.t.limits.max_requests_per_op.is_some() {
+        let limits = trials.t.limits;
+        search_merging(d, s.start, obj, max_trials, limits, trials).await
     } else {
         search(d, s.start, obj, max_trials, trials).await
     }
+}
+
+/// The bracket search for a remedy that merges requests: from the first value, up from `start`,
+/// that merges any. Values below it merge nothing and are never chosen ([`Feasible`]).
+pub(super) async fn search_merging(
+    d: Domain,
+    start: u64,
+    obj: ProveObjective,
+    max_trials: usize,
+    limits: Feasible,
+    mut trial: impl Measure,
+) -> Result<(u64, bool)> {
+    let mut evals: BTreeMap<u64, ProveTrial> = BTreeMap::new();
+    let mut v = d.clamp(start);
+    while let Some(t) = eval_at(&mut evals, &mut trial, v, max_trials).await? {
+        let up = d.up(v);
+        if !limits.merges_nothing(t.ops_count, t.requests_count) || up == v {
+            break;
+        }
+        v = up;
+    }
+    search_with(evals, d, v, obj, max_trials, trial).await
 }
 
 /// The bracket search over one value of domain `d` from `start`, measuring each value with
@@ -319,6 +344,10 @@ pub(super) async fn size_step(
         };
         if !feasible {
             notes.push(match change.max_requests_per_s {
+                _ if change.max_requests_per_op.is_some() => format!(
+                    "no value of {} tried merged requests within --max-throttle: the last resort is tested",
+                    s.path
+                ),
                 Some(rps) => format!(
                     "no value met --max-throttle {:.2} % under the fitted rate limit ({rps:.0} requests/s): the least throttled one is tested",
                     max_throttle * 100.0

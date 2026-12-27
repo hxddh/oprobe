@@ -158,9 +158,20 @@ pub(super) struct Feasible {
     /// trial: on `lab://ratelimit` (fitted 270/s) a cap of 2 ran 311/s with no throttle
     /// while sizing, was chosen, then throttled 2.7 % in every A/B trial: `worse`.
     pub(super) max_requests_per_s: Option<f64>,
+    /// What a value of a remedy that merges requests must stay under: a trial that sends as many
+    /// requests an operation as the run did merged nothing, whatever its goodput. Goodput alone
+    /// chose a `read.gap` below OpenDAL's own default when a slow trial made it look as good
+    /// (macOS CI, 16.4 requests an operation before and after).
+    pub(super) max_requests_per_op: Option<f64>,
 }
 
 impl Feasible {
+    /// The remedy is to merge requests, and a trial of `ops` operations sent as many as before.
+    pub(super) fn merges_nothing(&self, ops: u64, requests: u64) -> bool {
+        self.max_requests_per_op
+            .is_some_and(|max| requests as f64 / ops.max(1) as f64 > max)
+    }
+
     /// A trial of the changed operator that counted `ops` operations, `throttled` of its
     /// `requests` throttled, `error_ratio` of its operations failed, at `requests_per_s`.
     ///
@@ -183,6 +194,7 @@ impl Feasible {
             && self
                 .max_requests_per_s
                 .is_none_or(|max| requests_per_s <= max)
+            && !self.merges_nothing(ops, requests)
     }
 }
 

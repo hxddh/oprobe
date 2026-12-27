@@ -605,6 +605,7 @@ async fn proof(
             max_throttle: sizing_throttle_limit(run, change.finding.as_deref(), max_throttle),
             max_error: crate::analysis::diagnosis::MAX_ERROR_RATIO,
             max_requests_per_s: change.max_requests_per_s,
+            max_requests_per_op: change.max_requests_per_op,
         },
         out: Vec::new(),
         target_name,

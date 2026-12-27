@@ -730,6 +730,7 @@ pub(super) async fn prove_operator(
             sized: None,
             long_warmup,
             max_requests_per_s: None,
+            max_requests_per_op: None,
             min_window,
             notes: Vec::new(),
         };

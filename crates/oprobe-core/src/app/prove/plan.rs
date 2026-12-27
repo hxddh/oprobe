@@ -485,6 +485,8 @@ pub(super) struct Change {
     pub(super) long_warmup: bool,
     /// The request rate the finding fitted as the service's limit ([`Feasible`]).
     pub(super) max_requests_per_s: Option<f64>,
+    /// See [`Feasible::max_requests_per_op`].
+    pub(super) max_requests_per_op: Option<f64>,
     /// The shortest trial window that shows what the change removes, and why (a hang the
     /// baseline must pay in full, not cut short at the window).
     pub(super) min_window: Option<(Duration, &'static str)>,
@@ -558,7 +560,6 @@ pub(super) fn mean_request_s(run: &Run) -> f64 {
     ok.iter().sum::<i64>() as f64 / ok.len() as f64 / 1e6
 }
 
-/// The change of a finding's remedy.
 /// The percentile the deadline of a TailCutLayer follows when `share` of the requests are
 /// stragglers: the layer's default, or lower, so that three times the stragglers still leave it
 /// among the typical requests (17.0). Where the share is near what the percentile leaves out, the
@@ -739,6 +740,10 @@ pub(super) fn remedy_template(f: &Finding) -> Option<&'static RemedyTemplate> {
         .find(|t| t.code == f.code && t.remedy_path.is_none_or(|p| Some(p) == path))
 }
 
+/// Merging requests sends at most this share of those sent before.
+const MERGED_REQUESTS_RATIO: f64 = 0.97;
+
+/// The change of a finding's remedy.
 pub(super) fn remedy_change(run: &Run, f: &Finding) -> Result<Change> {
     let mut c = remedy_change_of(run, f)?;
     // What the operator already has is not a change (it would lead the result as one).
@@ -779,6 +784,7 @@ pub(super) fn remedy_change_of(run: &Run, f: &Finding) -> Result<Change> {
         sized: None,
         long_warmup: false,
         max_requests_per_s: None,
+        max_requests_per_op: None,
         min_window: None,
         notes: Vec::new(),
     };
@@ -795,6 +801,11 @@ pub(super) fn remedy_change_of(run: &Run, f: &Finding) -> Result<Change> {
         fitted,
     };
     if let Some(t) = remedy_template(f) {
+        // Ranges of one object are merged when the gap spans what lies between them.
+        if t.sized.as_ref().is_some_and(|s| s.path == "read.gap") {
+            let per_op = r.connections.requests as f64 / r.summary.ops.max(1) as f64;
+            c.max_requests_per_op = Some(per_op * MERGED_REQUESTS_RATIO);
+        }
         if t.needs_retry && !retry_on {
             c.fixed.push(("layers.retry".into(), "on".into()));
         }
@@ -1060,6 +1071,7 @@ pub(super) fn choose_change(run: &Run, req: &ProveRequest) -> Result<Change> {
             sized: None,
             long_warmup,
             max_requests_per_s: None,
+            max_requests_per_op: None,
             min_window: None,
             notes: Vec::new(),
         });
