@@ -43,9 +43,18 @@ const TOLERANCE_MS: f64 = 1.0;
 const MAX_LEFT_OUT: f64 = 0.01;
 /// Fewer operations than this have no p99 to compare.
 const MIN_OPS: usize = 100;
+/// Fewer units of work than this say too little of how long one takes on average.
+const MIN_UNITS: usize = 30;
+/// How well a trial tells that average: its standard error, as a share of it …
+const UNIT_MEAN_ERROR: f64 = 0.1;
+/// … and the most units it takes for it.
+const MAX_TRIAL_UNITS: f64 = 200.0;
 /// The least share of the operations' time in units of work, for the units to stand for the
 /// whole (as when two traces are compared).
 const MIN_IN_UNITS: f64 = 0.8;
+
+/// The most pages of one listing replayed.
+const MAX_PAGES: u64 = 10_000;
 
 /// Bounds of a log's values (the file is untrusted input).
 const MAX_US: u64 = 366 * 86_400 * 1_000_000;
@@ -198,7 +207,15 @@ pub(crate) enum PlannedKind {
     Stat {
         object: usize,
     },
-    /// A write or a delete: any key does.
+    /// Pages of a listing, one after another: a page is a request, whatever is in it.
+    List {
+        pages: u32,
+    },
+    /// Ask for an object that is not there, as an application does to know whether it is.
+    Missing {
+        read: bool,
+    },
+    /// A write, a copy or a delete: any key does.
     Scratch(OpKind),
 }
 
@@ -210,7 +227,9 @@ impl PlannedKind {
             Self::Read { .. } => OpKind::Read {
                 size: Some(ByteSize(self.bytes(&[]))),
             },
-            Self::Stat { .. } => OpKind::Stat,
+            Self::Missing { read: true } => OpKind::Read { size: None },
+            Self::Stat { .. } | Self::Missing { read: false } => OpKind::Stat,
+            Self::List { .. } => OpKind::List { recursive: false },
             Self::Scratch(k) => k.clone(),
         }
     }
@@ -361,7 +380,10 @@ impl ReplayPlan {
                 })
             };
             let kind = match o.verb.as_str() {
-                _ if o.truncated || missing => None,
+                _ if o.truncated => None,
+                "stat" if missing => Some(PlannedKind::Missing { read: false }),
+                "read.full" | "read.range" if missing => Some(PlannedKind::Missing { read: true }),
+                _ if missing => None,
                 "read.full" => Some(PlannedKind::Read {
                     object: object(),
                     ranges: Box::default(),
@@ -390,6 +412,12 @@ impl ReplayPlan {
                     size: ByteSize(o.bytes),
                 })),
                 "delete" => Some(PlannedKind::Scratch(OpKind::Delete { batch: 1 })),
+                "copy" => Some(PlannedKind::Scratch(OpKind::Copy)),
+                // An object of no bytes, where directories are objects.
+                "create_dir" => Some(PlannedKind::Scratch(OpKind::Write { size: ByteSize(0) })),
+                "list" if o.requests_count > 0 => Some(PlannedKind::List {
+                    pages: o.requests_count.min(MAX_PAGES) as u32,
+                }),
                 _ => None,
             };
             match kind {
@@ -472,8 +500,31 @@ impl ReplayPlan {
             let ops = self.ops.iter().filter(|o| !in_unit || o.unit.is_some());
             ops.map(|o| o.latency_us as f64).sum()
         };
-        (self.units.len() >= MIN_OPS && spent(true) >= MIN_IN_UNITS * spent(false))
+        (self.units.len() >= MIN_UNITS && spent(true) >= MIN_IN_UNITS * spent(false))
             .then(|| self.units.len() as f64 / self.window.as_secs_f64().max(1e-6))
+    }
+
+    /// How many units tell their mean to [`UNIT_MEAN_ERROR`], by how much they differ: those a
+    /// trial should hold.
+    pub(crate) fn units_to_judge(&self) -> f64 {
+        let us: Vec<u64> = self.units.iter().map(|u| u.latency_us).collect();
+        let (_, spread) = mean_and_spread(&us);
+        (spread / UNIT_MEAN_ERROR)
+            .powi(2)
+            .clamp(MIN_UNITS as f64, MAX_TRIAL_UNITS)
+    }
+
+    /// Why the units the application labels are not what a proof is judged on: too few.
+    pub(crate) fn too_few_units(&self) -> Option<String> {
+        let n = self.units.len();
+        (n > 0 && n < MIN_UNITS).then(|| {
+            format!(
+                "the recording holds {n} units of work: it takes at least {MIN_UNITS} to be judged on how long one takes, so this is judged on the operations' p99; record for {} to have them",
+                crate::util::HumanDuration(Duration::from_secs(
+                    (self.window.as_secs_f64() * MIN_UNITS as f64 / n as f64 * 1.2).ceil() as u64
+                ))
+            )
+        })
     }
 
     /// The mean rate of the operations replayed.
@@ -753,7 +804,8 @@ pub struct ReplayCheck {
     /// were recorded: their durations are then what the replay is judged by, and `prove` too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub units: Option<ReplayedUnits>,
-    /// Recorded operations that were not replayed (lists, copies, reads of missing objects).
+    /// Recorded operations that were not replayed (renames, listings no request answered, reads of too many
+    /// ranges).
     pub left_out_count: u64,
 }
 
@@ -779,6 +831,11 @@ pub struct UnitNumbers {
     pub units_count: u64,
     pub p50_ms: f64,
     pub p99_ms: f64,
+    /// How long one took on average, and the standard error of that mean as a share of it.
+    #[serde(default)]
+    pub mean_ms: f64,
+    #[serde(default)]
+    pub mean_error_ratio: f64,
     /// How far apart the latencies at the ends of the p99's 95 % rank interval are, as their
     /// log-ratio's standard deviation.
     pub p99_spread_ratio: f64,
@@ -788,17 +845,32 @@ impl UnitNumbers {
     /// Of `us`, which it sorts.
     fn of(us: &mut [u64]) -> Self {
         let q = crate::analysis::stats::exact_quantiles(us).unwrap_or_default();
+        let (mean, spread) = mean_and_spread(us);
         let ms = |rank: u64| us[(rank.max(1) as usize - 1).min(us.len() - 1)] as f64 / 1000.0;
         Self {
             units_count: us.len() as u64,
             p50_ms: q.p50,
             p99_ms: q.p99,
+            mean_ms: mean / 1000.0,
+            mean_error_ratio: if us.is_empty() {
+                0.0
+            } else {
+                spread / (us.len() as f64).sqrt()
+            },
             p99_spread_ratio: crate::analysis::verdict::p99_rank_band(us.len() as u64)
                 .map_or(0.0, |(lo, hi)| {
                     crate::analysis::verdict::p99_spread(ms(lo), ms(hi))
                 }),
         }
     }
+}
+
+/// The mean of `us`, and their standard deviation as a share of it.
+fn mean_and_spread(us: &[u64]) -> (f64, f64) {
+    let n = us.len() as f64;
+    let mean = us.iter().map(|u| *u as f64).sum::<f64>() / n.max(1.0);
+    let var = us.iter().map(|u| (*u as f64 - mean).powi(2)).sum::<f64>() / (n - 1.0).max(1.0);
+    (mean, if mean > 0.0 { var.sqrt() / mean } else { 0.0 })
 }
 
 /// The ranks that hold quantile `q` of `n` samples 95 times in 100.
@@ -1022,7 +1094,7 @@ mod tests {
                 op(1, "read.full", 3, 1000),
                 ranged(vec![(Some(100), Some(50)), (Some(9000), Some(1000))]),
                 ranged(vec![(None, Some(64))]),
-                op(4, "list", 4, 0),
+                op(4, "rename", 4, 0),
                 missing,
                 op(6, "write", 3, 2000),
                 op(99, "stat", 3, 0),
@@ -1050,8 +1122,8 @@ mod tests {
                 ranges: std::iter::once(10_000 - 64..10_000).collect()
             }
         );
-        assert_eq!(p.ops.len(), 4, "the last one starts past the window");
-        assert_eq!(p.left_out.len(), 2);
+        assert_eq!(p.ops.len(), 5, "the last one starts past the window");
+        assert_eq!(p.left_out.len(), 1);
         assert_eq!(p.max_write(), 2000);
         assert_eq!(p.peak_in_flight, 7 - 1);
     }
@@ -1089,6 +1161,41 @@ mod tests {
             ]
         );
         assert_eq!(p.left_out.len(), 1, "a read that returned nothing");
+    }
+
+    /// What a query engine does besides reading: it lists a table's files, asks for files that
+    /// may not be there, and copies.
+    #[test]
+    fn listings_copies_and_missing_objects_are_replayed() {
+        let missing = |verb: &str| WorkloadOp {
+            error: Some("storage.not_found".into()),
+            ..op(3, verb, 0, 0)
+        };
+        let l = log(
+            vec![
+                WorkloadOp {
+                    requests_count: 3,
+                    ..op(1, "list", 0, 0)
+                },
+                op(2, "copy", 0, 0),
+                missing("stat"),
+                missing("read.range"),
+                missing("copy"),
+            ],
+            100,
+        );
+        let p = ReplayPlan::new(&l, Duration::from_millis(50));
+        let kinds: Vec<_> = p.ops.iter().map(|o| o.kind.clone()).collect();
+        assert_eq!(
+            kinds,
+            [
+                PlannedKind::List { pages: 3 },
+                PlannedKind::Scratch(OpKind::Copy),
+                PlannedKind::Missing { read: false },
+                PlannedKind::Missing { read: true },
+            ]
+        );
+        assert_eq!(p.left_out.len(), 1);
     }
 
     /// The measured window replays the log from where it starts; the warm-up what comes
@@ -1162,7 +1269,7 @@ mod tests {
             vec![
                 op(1, "stat", 0, 0),
                 in_unit(10, 5, "stat"),
-                in_unit(15, 10, "list"),
+                in_unit(15, 10, "rename"),
                 in_unit(26, 10, "read.full"),
                 in_unit(26, 20, "read.full"),
                 // A pool: it started when the first of the two ended.

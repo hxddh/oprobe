@@ -509,6 +509,8 @@ impl Trials<'_> {
             ),
             units_count: units.map(|u| u.units_count),
             unit_p50_ms: units.map(|u| u.p50_ms),
+            unit_mean_ms: units.map(|u| u.mean_ms),
+            unit_mean_error_ratio: units.map_or(0.0, |u| u.mean_error_ratio),
             backend_bytes: r.bytes.backend_down + r.bytes.backend_up,
             logical_bytes: r.bytes.logical_read + r.bytes.logical_write,
             stages: crate::report::charts::stage_ms_per_op(r, Some(&m.run))

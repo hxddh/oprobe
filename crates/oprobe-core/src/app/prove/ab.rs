@@ -44,6 +44,7 @@ pub(super) fn ab_pair(
         resolution: match objective {
             ProveObjective::Goodput => 0.0,
             ProveObjective::P99 => a.p99_spread_ratio.hypot(b.p99_spread_ratio),
+            ProveObjective::UnitMean => a.unit_mean_error_ratio.hypot(b.unit_mean_error_ratio),
         },
         candidate_first,
     }
@@ -157,7 +158,7 @@ fn gated(verdict: ProveVerdict, note: String) -> (ProveVerdict, Option<String>) 
 pub(super) fn counterpart(obj: ProveObjective) -> (&'static str, bool) {
     match obj {
         ProveObjective::P99 => ("goodput_ops_per_s", true),
-        ProveObjective::Goodput => ("p99_ms", false),
+        ProveObjective::Goodput | ProveObjective::UnitMean => ("p99_ms", false),
     }
 }
 
@@ -210,7 +211,7 @@ pub(super) fn trade_off_gate(
     };
     let what = match obj {
         ProveObjective::P99 => "goodput",
-        ProveObjective::Goodput => "p99",
+        ProveObjective::Goodput | ProveObjective::UnitMean => "p99",
     };
     let note = format!(
         "trade-off: the objective improved at the cost of {what} {:+.1} % [{:+.1} %, {:+.1} %]: choose it for the objective, or keep the current operator",
@@ -399,7 +400,7 @@ pub(super) fn secondary(
         }
     };
     match obj {
-        ProveObjective::Goodput => {
+        ProveObjective::Goodput | ProveObjective::UnitMean => {
             let sq = |t: &ProveTrial| t.p99_spread_ratio.powi(2);
             v.push(positive(
                 "p99_ms",
@@ -470,6 +471,9 @@ pub(super) fn secondary(
     v
 }
 
+/// The longest run or recording an inconclusive prove asks for.
+const MAX_ADVISED_WINDOW_S: f64 = 3600.0;
+
 /// What an inconclusive prove means (9.10): a change that moves the objective by less than
 /// 5 % either way neither helps nor hurts it at this load, and is decided on its cost; a wider
 /// interval is one more pairs or longer trials would narrow. At the most pairs (11.1 U7: the
@@ -477,13 +481,15 @@ pub(super) fn secondary(
 /// would decide it is named and returned: the interval narrows with the square root of a
 /// trial's length, so trials (half-width / estimate)² × 1.5 as long (the margin covers the
 /// sequential boundary) would exclude no change if the estimate holds. When no trial the run
-/// allows (`cap`, its own window) is that long, the effect is below the noise here.
+/// allows (`cap`, its own window) is that long, there is too little data: how long a run (or,
+/// of a `replay`, a recording) would hold enough is said, never that the change does not help.
 pub(super) fn inconclusive_takeaway(
     d: &Interval,
     pairs: u64,
     max_pairs: u64,
     trial: Duration,
     cap: Duration,
+    replay: bool,
 ) -> (String, Option<Duration>) {
     if d.low.abs().max(d.high.abs()) <= 0.05 {
         return ("takeaway: the change moves the objective by less than 5 % either way at this load: it neither helps nor hurts here; decide on its cost (the secondary metrics)".to_owned(), None);
@@ -520,16 +526,26 @@ pub(super) fn inconclusive_takeaway(
         ),
         None => (
             format!(
-                "takeaway: the effect is below the noise here: {pairs} pairs of {} trials could not tell the change from noise (the interval spans {span:.0} points), and no trial within the run's {} window would decide it; {}",
+                "takeaway: too little data to tell: {pairs} pairs of {} trials could not tell the change from noise (the interval spans {span:.0} points), and the {} holds only {}; {}{}",
                 crate::util::HumanDuration(trial),
+                if replay { "recording" } else { "run" },
                 crate::util::HumanDuration(cap),
-                if more_pairs.is_empty() {
-                    "keep the current operator".to_owned()
-                } else {
-                    format!(
-                        "more pairs (--pairs, at most {MAX_PAIRS}) may, else keep the current operator"
-                    )
-                }
+                match needed
+                    .map(|t| t.ceil())
+                    .filter(|t| *t <= MAX_ADVISED_WINDOW_S)
+                {
+                    Some(t) => {
+                        let t = crate::util::HumanDuration(Duration::from_secs(t as u64));
+                        if replay {
+                            format!("a recording of about {t}, replayed whole, can decide it")
+                        } else {
+                            format!("a run of about {t} (-d {t}) can decide it")
+                        }
+                    }
+                    None => "a change this small is not worth measuring here: decide on its cost"
+                        .to_owned(),
+                },
+                more_pairs
             ),
             None,
         ),

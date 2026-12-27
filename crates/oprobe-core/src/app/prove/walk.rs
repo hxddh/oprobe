@@ -40,6 +40,9 @@ pub struct ArmMeans {
     /// `p99_ms` is a lower bound: a trial ended before its slowest operations did.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub p99_censored: bool,
+    /// How long a unit of work takes on average, when the application labels its work (17.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit_mean_ms: Option<f64>,
 }
 
 impl ArmMeans {
@@ -48,6 +51,10 @@ impl ArmMeans {
             goodput_ops_per_s: mean(trials, |t| t.goodput_ops_per_s),
             p99_ms: mean(trials, |t| t.p99_ms),
             p99_censored: trials.iter().any(|t| t.censored_ops_count > 0),
+            unit_mean_ms: trials
+                .iter()
+                .any(|t| t.unit_mean_ms.is_some())
+                .then(|| mean(trials, |t| t.unit_mean_ms.unwrap_or_default())),
         }
     }
 }
@@ -223,6 +230,11 @@ impl ProveStep {
             |m: &ArmMeans| format!("{}{}", if m.p99_censored { "≥ " } else { "" }, ms(m.p99_ms));
         let moved = match self.objective {
             ProveObjective::P99 => format!("p99 {} → {}", p99(a), p99(b)),
+            ProveObjective::UnitMean => format!(
+                "time per unit of work {} → {}",
+                ms(a.unit_mean_ms.unwrap_or_default()),
+                ms(b.unit_mean_ms.unwrap_or_default())
+            ),
             ProveObjective::Goodput => format!(
                 "goodput {:.0} → {:.0} ops/s",
                 a.goodput_ops_per_s, b.goodput_ops_per_s
@@ -488,7 +500,6 @@ pub(super) async fn prove_operator(
     s: &Session,
 ) -> Result<ProveOutcome> {
     refuse_run(run, req)?;
-    let replay = run.report.spec.profile.workload.replay.is_some();
     // Each remedy the run names, planned on the run: what the whole is estimated from, and a
     // change that cannot be made refused before anything runs.
     let probe = ProveRequest {
@@ -626,7 +637,7 @@ pub(super) async fn prove_operator(
         ctx.out.bus().emit(crate::events::EventKind::ProveStep {
             step: steps.len() as u64,
             finding: Some(code.clone()),
-            objective: objective_of(&step_req, Some(&code), replay),
+            objective: objective_of(&step_req, Some(&code), &run.report.spec.profile.workload),
         });
         let (warm, window) = (planned.change.long_warmup, planned.change.min_window);
         pair_s = pair_s.max(planned.times.a_s + planned.times.b_warm_s + planned.times.cool_s);
@@ -732,7 +743,7 @@ pub(super) async fn prove_operator(
             ctx.out.bus().emit(crate::events::EventKind::ProveStep {
                 step: steps.len() as u64,
                 finding: None,
-                objective: objective_of(&total_req, None, replay),
+                objective: objective_of(&total_req, None, &run.report.spec.profile.workload),
             });
             match proof(ctx, run, &total_req, s, planned).await {
                 Ok(m) if m.pairs > 0 => {
@@ -801,7 +812,7 @@ fn either_metric(run: &Run, mut m: Measured) -> Measured {
     }
     let other = match m.obj {
         ProveObjective::Goodput => ProveObjective::P99,
-        ProveObjective::P99 => ProveObjective::Goodput,
+        ProveObjective::P99 | ProveObjective::UnitMean => ProveObjective::Goodput,
     };
     let min_pairs = crate::config::defaults()
         .prove

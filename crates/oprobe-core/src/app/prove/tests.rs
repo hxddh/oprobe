@@ -220,6 +220,8 @@ fn trial(v: f64, p99: f64, feasible: bool) -> ProveTrial {
         stages: Vec::new(),
         units_count: None,
         unit_p50_ms: None,
+        unit_mean_ms: None,
+        unit_mean_error_ratio: 0.0,
         logical_bytes: 0,
     }
 }
@@ -282,30 +284,37 @@ fn an_inconclusive_prove_says_what_it_means() {
         high: h,
     };
     let s = Duration::from_secs;
-    let (cost, longer) = inconclusive_takeaway(&iv(-0.03, 0.04), 6, 6, s(1), s(30));
+    let (cost, longer) = inconclusive_takeaway(&iv(-0.03, 0.04), 6, 6, s(1), s(30), false);
     assert!(cost.contains("decide on its cost"), "{cost}");
     assert_eq!(longer, None);
     // ±30 points around +10 %: trials (3×)² × 1.5 longer decide it, 14 s of a 30 s run.
-    let (wide, longer) = inconclusive_takeaway(&iv(-0.2, 0.4), 12, 12, s(1), s(30));
+    let (wide, longer) = inconclusive_takeaway(&iv(-0.2, 0.4), 12, 12, s(1), s(30), false);
     assert_eq!(longer, Some(s(14)), "{wide}");
     assert!(
         wide.contains("--trial 14s") && wide.contains("60 points") && !wide.contains("--pairs"),
         "{wide}"
     );
-    // The run is too short to hold such a trial: the effect is below the noise here.
-    let (noise, longer) = inconclusive_takeaway(&iv(-0.2, 0.4), 12, 12, s(1), s(8));
+    // The run is too short to hold such a trial: there is too little data, and how much is
+    // needed is said; not that the change does not help (17.0).
+    let (noise, longer) = inconclusive_takeaway(&iv(-0.2, 0.4), 12, 12, s(1), s(8), false);
     assert_eq!(longer, None);
-    assert!(noise.contains("below the noise"), "{noise}");
+    assert!(
+        noise.contains("too little data") && noise.contains("-d 14s"),
+        "{noise}"
+    );
+    assert!(!noise.contains("keep the current operator"), "{noise}");
+    let (recorded, _) = inconclusive_takeaway(&iv(-0.2, 0.4), 12, 12, s(1), s(8), true);
+    assert!(recorded.contains("a recording of about 14s"), "{recorded}");
     assert!(!noise.contains("--trial"), "{noise}");
     // A plan of fewer pairs than the most: more pairs can decide it too.
-    let (fewer, _) = inconclusive_takeaway(&iv(-0.2, 0.4), 6, 6, s(1), s(30));
+    let (fewer, _) = inconclusive_takeaway(&iv(-0.2, 0.4), 6, 6, s(1), s(30), false);
     assert!(fewer.contains("--pairs"), "{fewer}");
-    let (stopped, longer) = inconclusive_takeaway(&iv(-0.2, 0.4), 3, 6, s(1), s(30));
+    let (stopped, longer) = inconclusive_takeaway(&iv(-0.2, 0.4), 3, 6, s(1), s(30), false);
     assert!(stopped.contains("--pairs"), "{stopped}");
     assert_eq!(longer, None);
     // A trial already at the window cap: a longer one is never suggested past it (11.1
     // suggested `--trial 5s` with a 4 s cap).
-    let (capped, longer) = inconclusive_takeaway(&iv(0.02, 0.18), 12, 12, s(4), s(4));
+    let (capped, longer) = inconclusive_takeaway(&iv(0.02, 0.18), 12, 12, s(4), s(4), false);
     assert_eq!(longer, None, "{capped}");
     assert!(!capped.contains("--trial"), "{capped}");
 }
@@ -911,21 +920,33 @@ fn the_config_budget_paces_the_proof() {
 #[test]
 fn a_proof_is_judged_on_its_findings_objective_unless_told() {
     let req = ProveRequest::default();
+    let w = crate::config::WorkloadSpec::default();
+    let replay = crate::config::WorkloadSpec {
+        replay: Some(crate::replay::ReplaySpec {
+            file: "app.oprobe".into(),
+            fingerprint: String::new(),
+            window: Default::default(),
+            undeclared: false,
+            at: Default::default(),
+            plan: Default::default(),
+        }),
+        ..Default::default()
+    };
     assert_eq!(
-        objective_of(&req, Some("throttling"), false),
+        objective_of(&req, Some("throttling"), &w),
         ProveObjective::P99
     );
     assert_eq!(
-        objective_of(&req, Some("rate_limit"), false),
+        objective_of(&req, Some("rate_limit"), &w),
         ProveObjective::P99
     );
     assert_eq!(
-        objective_of(&req, Some("tail_stragglers"), false),
+        objective_of(&req, Some("tail_stragglers"), &w),
         ProveObjective::Goodput
     );
-    assert_eq!(objective_of(&req, None, false), ProveObjective::Goodput);
+    assert_eq!(objective_of(&req, None, &w), ProveObjective::Goodput);
     assert_eq!(
-        objective_of(&req, None, true),
+        objective_of(&req, None, &replay),
         ProveObjective::P99,
         "a replay's arrivals are given: its goodput cannot rise"
     );
@@ -934,7 +955,7 @@ fn a_proof_is_judged_on_its_findings_objective_unless_told() {
         ..ProveRequest::default()
     };
     assert_eq!(
-        objective_of(&told, Some("throttling"), false),
+        objective_of(&told, Some("throttling"), &w),
         ProveObjective::Goodput
     );
 }
@@ -991,6 +1012,8 @@ fn pair_trial(kind: TrialKind, pair: u64, goodput: f64, p99: f64, censored: bool
         stages: Vec::new(),
         units_count: None,
         unit_p50_ms: None,
+        unit_mean_ms: None,
+        unit_mean_error_ratio: 0.0,
         logical_bytes: 0,
     }
 }
@@ -2127,4 +2150,16 @@ async fn signed_by(key: &str, lab: &str) -> (String, std::sync::Arc<std::sync::a
         }
     });
     (endpoint, refused)
+}
+
+/// 17.0: a deadline that follows p95 is a straggler's own time once about one request in twenty
+/// is one: the percentile leaves room for three times as many as were seen.
+#[test]
+fn the_tail_cut_follows_a_percentile_clear_of_the_stragglers() {
+    assert_eq!(tail_cut_percentile(0.005), 95);
+    assert_eq!(tail_cut_percentile(0.016), 95);
+    assert_eq!(tail_cut_percentile(0.03), 90);
+    assert_eq!(tail_cut_percentile(0.05), 85);
+    assert_eq!(tail_cut_percentile(0.4), 50);
+    assert_eq!(tail_cut_percentile(f64::MIN_POSITIVE), 95);
 }

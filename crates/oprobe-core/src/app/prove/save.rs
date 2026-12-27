@@ -121,6 +121,7 @@ pub(super) fn save_step(
             max_pairs as u64,
             trial_window,
             run.report.spec.profile.workload.duration.get(),
+            run.report.spec.profile.workload.replay.is_some(),
         );
         notes.push(note);
         longer_trials = longer.map(|t| {

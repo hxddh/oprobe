@@ -32,17 +32,30 @@ pub fn steps(steps: &[ProveStep], total: Option<(&ArmMeans, &ArmMeans)>) -> Opti
         .flat_map(|s| [&s.baseline, &s.candidate])
         .chain(total.into_iter().flat_map(|(a, b)| [a, b]))
         .collect();
-    let top = |f: fn(&ArmMeans) -> f64| arms.iter().map(|a| f(a)).fold(1e-9, f64::max);
-    let (good_top, p99_top) = (top(|a| a.goodput_ops_per_s), top(|a| a.p99_ms));
+    // A replay's goodput is given by its arrivals: how long a unit of work takes stands there
+    // when the application labels its work.
+    let units = arms.iter().any(|a| a.unit_mean_ms.is_some());
+    let main = move |a: &ArmMeans| {
+        if units {
+            a.unit_mean_ms.unwrap_or_default()
+        } else {
+            a.goodput_ops_per_s
+        }
+    };
+    let shown = move |a: &ArmMeans| {
+        if units {
+            fmt::dur_ms(main(a))
+        } else {
+            format!("{}/s", fmt::compact(main(a)))
+        }
+    };
+    let main_top = arms.iter().map(|a| main(a)).fold(1e-9, f64::max);
+    let p99_top = arms.iter().map(|a| a.p99_ms).fold(1e-9, f64::max);
     let bars = move |m: &ArmMeans, tok: &'static str| {
         view()
             .flex_row()
             .gap_3()
-            .child(metered(
-                m.goodput_ops_per_s / good_top,
-                tok,
-                format!("{}/s", fmt::compact(m.goodput_ops_per_s)),
-            ))
+            .child(metered(main(m) / main_top, tok, shown(m)))
             .child(metered(m.p99_ms / p99_top, tok, p99(m)))
     };
     let first = steps.iter().find(|s| s.pairs_count > 0);
@@ -72,7 +85,14 @@ pub fn steps(steps: &[ProveStep], total: Option<(&ArmMeans, &ArmMeans)>) -> Opti
                 view()
                     .flex_row()
                     .gap_3()
-                    .child(small(tr("metric.goodput")).flex_1())
+                    .child(
+                        small(tr(if units {
+                            "metric.unit_mean"
+                        } else {
+                            "metric.goodput"
+                        }))
+                        .flex_1(),
+                    )
                     .child(small(tr("metric.p99")).flex_1()),
             )
             .child(first.map(|s| {
@@ -108,13 +128,7 @@ pub fn steps(steps: &[ProveStep], total: Option<(&ArmMeans, &ArmMeans)>) -> Opti
             .child(total.map(|(a, b)| {
                 row(
                     tr("prove.total").to_owned(),
-                    format!(
-                        "{} → {} · p99 {} → {}",
-                        fmt::compact(a.goodput_ops_per_s),
-                        fmt::compact(b.goodput_ops_per_s),
-                        p99(a),
-                        p99(b)
-                    ),
+                    format!("{} → {} · p99 {} → {}", shown(a), shown(b), p99(a), p99(b)),
                     Tone::Info,
                     Some(b),
                     "series-a",
@@ -195,18 +209,29 @@ pub fn stages(v: &[StageDelta]) -> Option<View> {
     )
 }
 
+/// What `objective` is called.
+pub fn objective_key(objective: ProveObjective) -> &'static str {
+    match objective {
+        ProveObjective::Goodput => "metric.goodput",
+        ProveObjective::P99 => "metric.p99",
+        ProveObjective::UnitMean => "metric.unit_mean",
+    }
+}
+
 /// A sizing sweep: the objective and the other metric at each value tried, whose readout says
 /// how much was throttled and sent there.
 pub fn sizing(v: &[SizingView], path: Option<&str>, objective: ProveObjective) -> Option<View> {
-    let on_p99 = objective == ProveObjective::P99;
-    let main = plots::sizing(v, on_p99, false)?;
-    let other = plots::sizing(v, on_p99, true);
+    let time = !objective.higher_is_better();
+    let main = plots::sizing(v, time, false)?;
+    // Beside a unit's time, its p99: a time too.
+    let other_time = objective != ProveObjective::P99;
+    let other = plots::sizing(v, other_time, true);
     let heading = match path {
         Some(path) => trf("plot.sizing_of", &[&path]),
         None => tr("plot.sizing").to_owned(),
     };
     // The objective's is the sweep itself; the other says which metric it is.
-    let name = if on_p99 {
+    let name = if objective == ProveObjective::P99 {
         "metric.goodput"
     } else {
         "metric.p99"

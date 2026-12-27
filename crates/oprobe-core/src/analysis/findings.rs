@@ -1304,6 +1304,9 @@ fn waits_for_first_byte(q: &ReqRow) -> bool {
 /// The recorder counts the client's stalls from this length on (`oprobe_trace`'s `MIN_STALL`).
 const UNCOUNTED_STALL_MS: f64 = 100.0;
 
+/// The percentile that still finds the typical request when up to a quarter are stragglers.
+const FREQUENT_STRAGGLERS_PERCENTILE: u8 = 75;
+
 fn tail_stragglers(c: &Ctx) -> Option<Finding> {
     let run = c.run;
     // The window's requests: the warm-up's are not the run's (11.2).
@@ -1388,6 +1391,13 @@ fn tail_stragglers(c: &Ctx) -> Option<Finding> {
         setup.params = crate::operator::TailCut::default().params(c.spec().call_timeout());
         affected = affected_with(&setup);
         too_loose = !affected.is_empty();
+    }
+    // More stragglers than the percentile leaves out are the percentile (17.0: the more there
+    // were, the less was found).
+    if affected.is_empty() {
+        setup.params.percentile = FREQUENT_STRAGGLERS_PERCENTILE;
+        affected = affected_with(&setup);
+        too_loose = configured && !affected.is_empty();
     }
     if affected.is_empty() {
         return None;

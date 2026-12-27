@@ -391,7 +391,9 @@ pub(crate) fn planned_verb(op: &PlannedKind) -> &'static str {
     match op {
         PlannedKind::Read { ranges, .. } if ranges.is_empty() => "read.full",
         PlannedKind::Read { .. } => "read.range",
-        PlannedKind::Stat { .. } => "stat",
+        PlannedKind::Stat { .. } | PlannedKind::Missing { read: false } => "stat",
+        PlannedKind::Missing { read: true } => "read.full",
+        PlannedKind::List { .. } => "list",
         PlannedKind::Scratch(kind) => verb(kind),
     }
 }
@@ -422,6 +424,33 @@ pub(crate) async fn execute_planned(
             key.clone_from(&obj.path);
             ctx.op.stat(&obj.path).await?;
             Ok(read(0))
+        }
+        PlannedKind::List { pages } => {
+            let parts = &ctx.dataset.partitions;
+            let prefix = parts.first().unwrap_or(&ctx.dataset.prefix);
+            key.clone_from(prefix);
+            for _ in 0..*pages {
+                // The first entry takes the page with it.
+                let mut lister = ctx.op.lister(prefix).await?;
+                lister.try_next().await?;
+            }
+            Ok(read(0))
+        }
+        PlannedKind::Missing { read: whole } => {
+            *key = format!("{}missing-{slot:05}.bin", ctx.scratch_prefix);
+            let asked = if *whole {
+                ctx.op.read(key).await.map(|_| ())
+            } else {
+                ctx.op.stat(key).await.map(|_| ())
+            };
+            match asked {
+                // The answer the application got.
+                Err(e) if e.kind() == opendal::ErrorKind::NotFound => Ok(read(0)),
+                other => {
+                    other?;
+                    Ok(read(0))
+                }
+            }
         }
         PlannedKind::Read { object: i, ranges } => {
             let obj = object(*i)?;

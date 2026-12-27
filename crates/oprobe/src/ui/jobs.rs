@@ -182,6 +182,7 @@ pub fn metric_label(metric: &str) -> String {
     let key = match metric {
         "p99_ms" => "metric.p99",
         "goodput_ops_per_s" => "metric.goodput",
+        "unit_mean_ms" => "metric.unit_mean",
         "throttled_request_ratio" => "metric.throttled",
         "error_ratio" => "metric.errors",
         "requests_per_op" => "metric.requests_per_op",
