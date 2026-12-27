@@ -189,7 +189,7 @@ internal_use!(record::classify_http);
 internal_use!(recorder::{Budget, DialRecord, InflightGuard, OpCompletion, Recorder, RowSink});
 internal_use!(rows::{OpBreakdownUs, OpRow, ReqRow, TraceInfo, WireProtocol});
 internal_use!(sample::{OpSampler, SampleConfig, SamplingStats});
-internal_use!(unit::{Unit, UnitExample, UnitRow, UnitStats, UnitStep});
+internal_use!(unit::{HELD_UP_FACTOR, HELD_UP_SHARE, Unit, UnitExample, UnitRow, UnitStats, UnitStep});
 internal_use!(workload::{RangeAsked, WorkloadLog, WorkloadOp, WorkloadUnit});
 internal_use!(scope::{OpScope, ScopePropagatingExecutor});
 

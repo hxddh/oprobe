@@ -1039,11 +1039,13 @@ pub(crate) fn units_section(units: &[crate::trace::UnitStats], detail: bool) -> 
                 n(u.round_trips_per_unit),
                 n(u.waiting_reads_per_unit),
                 percent(u.storage_ratio, 0),
+                percent(u.held_up_ratio, 0),
             ]
         })
         .collect();
     let head = [
         "unit", "count", "p50", "p99", "ops", "requests", "in a row", "waited", "storage",
+        "held up",
     ];
     out.push_str(&table(&head, &rows, 2));
     let _ = writeln!(
@@ -1054,8 +1056,25 @@ pub(crate) fn units_section(units: &[crate::trace::UnitStats], detail: bool) -> 
     let _ = writeln!(
         out,
         "  {}",
-        dim("read ended; storage: share of the unit with an operation running")
+        dim("read ended; storage: share of the unit with an operation running; held up: units one")
     );
+    let _ = writeln!(
+        out,
+        "  {}",
+        dim("operation held up, 3 times as long as a typical one and a third of the unit")
+    );
+    for u in units.iter().filter(|u| u.held_up_ratio >= 0.05) {
+        let _ = writeln!(
+            out,
+            "  {}: one slow {} held up {} of them, {} of a mean {} (a typical operation takes {})",
+            u.label,
+            u.held_up_by.as_deref().unwrap_or("operation"),
+            percent(u.held_up_ratio, 0),
+            fmt_ms(u.held_up_ms_mean),
+            fmt_ms(u.mean_ms),
+            fmt_ms(u.op_p50_ms)
+        );
+    }
     let order = units
         .first()
         .and_then(|u| UnitOrder::of(u))
@@ -1064,7 +1083,7 @@ pub(crate) fn units_section(units: &[crate::trace::UnitStats], detail: bool) -> 
         section(
             &mut out,
             &format!(
-                "THE ORDER IN ONE `{}`  ({}; ▒ a read sent after another ended)",
+                "THE ORDER IN ONE `{}`  ({}; ▒ a read sent after another ended, ▓ slow)",
                 o.label,
                 fmt_ms(o.duration_ms)
             ),
@@ -1075,7 +1094,14 @@ pub(crate) fn units_section(units: &[crate::trace::UnitStats], detail: bool) -> 
         for l in &o.lanes[..shown] {
             let from = (at(l.start_ms) as usize).min(BAR - 1);
             let to = (at(l.start_ms + l.duration_ms).round() as usize).clamp(from + 1, BAR);
-            let bar = if l.waited { "▒" } else { "█" }.repeat(to - from);
+            let bar = if l.slow {
+                "▓"
+            } else if l.waited {
+                "▒"
+            } else {
+                "█"
+            }
+            .repeat(to - from);
             let _ = writeln!(
                 out,
                 "  {:<16}{}{}{}  {}",

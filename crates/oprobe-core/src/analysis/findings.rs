@@ -1448,6 +1448,20 @@ fn tail_stragglers(c: &Ctx) -> Option<Finding> {
         .collect::<Vec<_>>()
         .join("; ");
     text += &format!("; operation p50 {} · p99 {}", fmt_ms(p50), fmt_ms(p99));
+    // What few slow requests do to work that sends many (17.0).
+    let held = (c.r.units.iter())
+        .filter(|u| u.held_up_ratio > 0.0)
+        .max_by(|a, b| a.held_up_ms_mean.total_cmp(&b.held_up_ms_mean));
+    if let Some(u) = held {
+        text += &format!(
+            "; one slow operation held up {} of the `{}`s ({} operations each), for {} of their mean {}",
+            crate::util::percent(u.held_up_ratio, 0),
+            u.label,
+            number(u.ops_per_unit),
+            fmt_ms(u.held_up_ms_mean),
+            fmt_ms(u.mean_ms)
+        );
+    }
     // What the stragglers cost: the wait beyond a typical request of every request that waits
     // for its first byte past its API's deadline, as a share of all request time.
     let mut ttfb_all: Vec<(u64, f64)> = c
@@ -1503,6 +1517,10 @@ fn tail_stragglers(c: &Ctx) -> Option<Finding> {
                 ("replayed_p99_ms", affected[0].3.prediction.predicted),
                 ("affected_apis_count", per_api.len() as f64),
                 (COST_KEY, excess / total),
+                (
+                    "unit_held_up_ratio",
+                    held.map_or(f64::NAN, |u| u.held_up_ratio),
+                ),
             ]),
             op_ids: slowest_ops(
                 run,
