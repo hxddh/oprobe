@@ -21,3 +21,12 @@ updates:
         update-types: [minor, patch]
     commit-message:
       prefix: build
+  - package-ecosystem: cargo
+    directory: /tests/datafusion
+    schedule:
+      interval: monthly
+    groups:
+      engine:
+        patterns: ["*"]
+    commit-message:
+      prefix: build

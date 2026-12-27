@@ -1211,6 +1211,11 @@ fn bandwidth_cap(c: &Ctx) -> Option<(Finding, Direction)> {
         .map(|q| if upload { upload_us(q) } else { q.body_us() } as f64)
         .sum();
     let total: f64 = c.reqs().map(|q| q.total_us() as f64).sum::<f64>().max(1.0);
+    // A cap the requests barely wait on limits nothing: a memory copy's speed fits one too
+    // (a replay beside its server: 3 % of the time was the body, "capped" at 3.6 GiB/s).
+    if moving / total < 0.1 {
+        return None;
+    }
     // What one transfer under the cap takes: the time a saturated client's scheduling lag
     // would have to explain for the cap to be its own doing ([`basis`]).
     let transfers: Vec<f64> = c

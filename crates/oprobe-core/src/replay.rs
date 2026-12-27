@@ -873,18 +873,56 @@ fn mean_and_spread(us: &[u64]) -> (f64, f64) {
     (mean, if mean > 0.0 { var.sqrt() / mean } else { 0.0 })
 }
 
-/// The ranks that hold quantile `q` of `n` samples 95 times in 100.
-fn rank_band(n: usize, q: f64) -> (usize, usize) {
+/// The ranks that hold quantile `q` of `n` samples 95 times in 100. No upper one when it is
+/// past the slowest sample: the p99 of 75 queries may be slower than any of them was.
+fn rank_band(n: usize, q: f64) -> (usize, Option<usize>) {
     let (n_f, sd) = (n as f64, (n as f64 * q * (1.0 - q)).sqrt());
     let lo = (n_f * q - 1.96 * sd).floor().max(0.0) as usize;
     let hi = (n_f * q + 1.96 * sd).ceil() as usize;
-    (lo.min(n - 1), hi.min(n - 1))
+    (lo.min(n - 1), (hi < n).then_some(hi))
 }
 
 /// Whether `a` and `b` are the same within [`TOLERANCE`], given the interval each may be in.
 fn close(a: f64, band_a: (f64, f64), b: f64, band_b: (f64, f64)) -> bool {
     let near = |a: f64, b: f64| (a - b).abs() <= (a.max(b) * TOLERANCE).max(TOLERANCE_MS);
     near(a, b) || (band_a.0 <= band_b.1 && band_b.0 <= band_a.1)
+}
+
+/// What the units of a replay do not have in common with the recorded ones: their p50, their
+/// p99 as far as so many show one, and the mean, which a proof on them is judged by. `a` and
+/// `b` are their durations, sorted.
+fn units_apart(u: &ReplayedUnits, a: &[u64], b: &[u64]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (name, q, recorded, replayed) in [
+        ("p50", 0.5, u.recorded.p50_ms, u.replayed.p50_ms),
+        ("p99", 0.99, u.recorded.p99_ms, u.replayed.p99_ms),
+    ] {
+        let band = |us: &[u64]| {
+            let (lo, hi) = rank_band(us.len(), q);
+            let ms = |rank: usize| us[rank] as f64 / 1000.0;
+            (ms(lo), hi.map_or(f64::INFINITY, ms))
+        };
+        if !close(recorded, band(a), replayed, band(b)) {
+            out.push(format!(
+                "a unit's {name} {}, {} when recorded",
+                crate::util::fmt_ms(replayed),
+                crate::util::fmt_ms(recorded)
+            ));
+        }
+    }
+    let band = |u: &UnitNumbers| {
+        let half = 1.96 * u.mean_error_ratio * u.mean_ms;
+        (u.mean_ms - half, u.mean_ms + half)
+    };
+    let (a, b) = (&u.recorded, &u.replayed);
+    if !close(a.mean_ms, band(a), b.mean_ms, band(b)) {
+        out.push(format!(
+            "a unit takes {} on average, {} when recorded",
+            crate::util::fmt_ms(b.mean_ms),
+            crate::util::fmt_ms(a.mean_ms)
+        ));
+    }
+    out
 }
 
 /// Compare the report `r` of a replay with the part of the log it replayed.
@@ -967,23 +1005,8 @@ pub(crate) fn check(
             ));
         }
         if let Some(u) = &c.units {
-            let (a, b) = (&recorded_units, &replayed_units);
-            for (name, q, recorded, replayed) in [
-                ("p50", 0.5, u.recorded.p50_ms, u.replayed.p50_ms),
-                ("p99", 0.99, u.recorded.p99_ms, u.replayed.p99_ms),
-            ] {
-                let band = |us: &[u64]| {
-                    let (lo, hi) = rank_band(us.len(), q);
-                    (us[lo] as f64 / 1000.0, us[hi] as f64 / 1000.0)
-                };
-                if !close(recorded, band(a), replayed, band(b)) {
-                    c.reasons.push(format!(
-                        "a unit's {name} {}, {} when recorded",
-                        crate::util::fmt_ms(replayed),
-                        crate::util::fmt_ms(recorded)
-                    ));
-                }
-            }
+            c.reasons
+                .extend(units_apart(u, &recorded_units, &replayed_units));
             c.matched = c.reasons.is_empty();
             return Some(c);
         }
@@ -992,7 +1015,9 @@ pub(crate) fn check(
             ("p99", 0.99, c.recorded.p99_ms, c.replayed.p99_ms),
         ] {
             let (lo, hi) = rank_band(us.len(), q);
-            let band_a = (us[lo] as f64 / 1000.0, us[hi] as f64 / 1000.0);
+            let ms = |rank: usize| us[rank] as f64 / 1000.0;
+            // Nothing else is compared here, so the slowest one stands for the end of the band.
+            let band_a = (ms(lo), ms(hi.unwrap_or(us.len() - 1)));
             let n = r.latency_histogram.total() as usize;
             let (lo, hi) = rank_band(n.max(1), q);
             let at = |rank: usize| {
@@ -1000,7 +1025,7 @@ pub(crate) fn check(
                     .quantile_ms((rank as f64 + 0.5) / n.max(1) as f64)
             };
             // The histogram's bins are 12 % wide: only how far apart its ranks are is used.
-            let spread = match (at(lo), at(hi)) {
+            let spread = match (at(lo), at(hi.unwrap_or(n.max(1) - 1))) {
                 (Some(lo), Some(hi)) if lo > 0.0 => (hi / lo).sqrt(),
                 _ => 1.0,
             };
@@ -1232,8 +1257,35 @@ mod tests {
         assert!(!close(100.0, (99.0, 101.0), 120.0, (118.0, 122.0)));
         assert!(close(100.0, (90.0, 119.0), 120.0, (118.0, 130.0)));
         assert!(close(0.4, (0.4, 0.4), 1.2, (1.2, 1.2)), "a timer's worth");
-        assert_eq!(rank_band(1000, 0.5), (469, 531));
-        assert_eq!(rank_band(100, 0.99), (97, 99));
+        assert_eq!(rank_band(1000, 0.5), (469, Some(531)));
+        assert_eq!(rank_band(75, 0.99), (72, None));
+        assert_eq!(rank_band(1000, 0.99), (983, Some(997)));
+    }
+
+    /// 17.0: of 75 queries, one that met two stragglers instead of one is the whole p99: that
+    /// refused a faithful replay of DataFusion. A replay that is slower is still told.
+    #[test]
+    fn one_slow_unit_of_few_is_no_difference() {
+        let apart = |a: Vec<u64>, b: Vec<u64>| {
+            let (mut a, mut b) = (a, b);
+            let u = ReplayedUnits {
+                recorded: UnitNumbers::of(&mut a),
+                replayed: UnitNumbers::of(&mut b),
+            };
+            units_apart(&u, &a, &b)
+        };
+        // Every other query waits for a straggler.
+        let queries = |ms: u64| -> Vec<u64> {
+            (0..75)
+                .map(|i| (ms + i % 9 + 400 * (i % 2)) * 1000)
+                .collect()
+        };
+        let mut twice = queries(40);
+        twice[1] = 833_000;
+        assert_eq!(apart(queries(40), twice), Vec::<String>::new());
+        let slower: Vec<u64> = queries(40).iter().map(|us| us * 2).collect();
+        let said = apart(queries(40), slower);
+        assert!(said.iter().any(|s| s.contains("on average")), "{said:?}");
     }
 
     #[test]

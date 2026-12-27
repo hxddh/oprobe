@@ -291,6 +291,27 @@ jobs:
           scripts/release-manifests.sh "$v" "$d" hxddh/oprobe
           python3 -c "import json,sys; d=json.load(open(sys.argv[1])); n=[a['name'] for a in d['assets']]; assert any(x.startswith('oprobe-cli-') for x in n), n" "$d/latest.json"
 
+  engine:
+    name: a real engine (DataFusion)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            .
+            tests/datafusion
+      - run: cargo build --locked -p oprobe --no-default-features --features cli
+      # Recorded, replayed, explained and proved, then the proven change applied in DataFusion
+      # itself: what it gains there has to be what was proved, within 15 %.
+      - name: The whole loop, on DataFusion's own queries
+        env:
+          OPROBE_BIN: ${{ github.workspace }}/target/debug/oprobe
+        run: cargo test --locked --manifest-path tests/datafusion/Cargo.toml -- --nocapture
+
   backends:
     name: real backends (MinIO, fake-gcs-server, Azurite)
     runs-on: ubuntu-latest

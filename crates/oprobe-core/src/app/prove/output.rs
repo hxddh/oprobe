@@ -305,7 +305,7 @@ impl ProveOutput {
                     o += &dim(&format!("{n}\n"));
                 }
             }
-            return o + &self.change_text(measured);
+            return o + &self.change_text(measured, detail);
         }
         let verdict = match self.verdict {
             ProveVerdict::Improved => green("improved"),
@@ -379,7 +379,7 @@ impl ProveOutput {
         for n in &self.notes {
             o += &dim(&format!("note: {n}\n"));
         }
-        o + &self.change_text(measured)
+        o + &self.change_text(measured, detail)
     }
 
     /// What the steps of a proof of the whole operator add up to.
@@ -405,7 +405,7 @@ impl ProveOutput {
     }
 
     /// The change: not tested, not proven, or the proven diff (and where it was saved).
-    pub(super) fn change_text(&self, measured: bool) -> String {
+    pub(super) fn change_text(&self, measured: bool, detail: bool) -> String {
         let mut o = String::new();
         if !measured {
             // Nothing was compared: a diff here would read as a finished proof.
@@ -434,7 +434,7 @@ impl ProveOutput {
         if !self.diff.toml.is_empty() {
             o += &format!("{}\n{}", dim("op.toml:"), self.diff.toml);
         }
-        if !self.diff.options.is_empty() {
+        if detail && !self.diff.options.is_empty() {
             let title = "or as options of Operator::from_uri (OpenDAL 0.60):";
             o += &format!("{}\n{}", dim(title), self.diff.options);
         }

@@ -2509,7 +2509,7 @@
           "type": "string"
         },
         "left_out_count": {
-          "description": "Recorded operations that were not replayed (lists, copies, reads of missing objects).",
+          "description": "Recorded operations that were not replayed (renames, listings no request answered, reads of too many\nranges).",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -3975,6 +3975,17 @@
     "UnitNumbers": {
       "description": "How long the units of one side took.",
       "properties": {
+        "mean_error_ratio": {
+          "default": 0.0,
+          "format": "double",
+          "type": "number"
+        },
+        "mean_ms": {
+          "default": 0.0,
+          "description": "How long one took on average, and the standard error of that mean as a share of it.",
+          "format": "double",
+          "type": "number"
+        },
         "p50_ms": {
           "format": "double",
           "type": "number"
@@ -3998,6 +4009,8 @@
         "units_count",
         "p50_ms",
         "p99_ms",
+        "mean_ms",
+        "mean_error_ratio",
         "p99_spread_ratio"
       ],
       "type": "object"
@@ -4021,10 +4034,35 @@
             }
           ]
         },
+        "held_up_by": {
+          "description": "The kind of operation that held units up longest.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "held_up_ms_mean": {
+          "default": 0.0,
+          "description": "How much longer than a typical operation those took, as a mean over every unit.",
+          "format": "double",
+          "type": "number"
+        },
+        "held_up_ratio": {
+          "default": 0.0,
+          "description": "Units held up by one operation: it took at least three times [`Self::op_p50_ms`] and a\nthird of the unit. Many requests make a unit likely to meet a slow one, so this can be\nmost units where few requests are slow.",
+          "format": "double",
+          "type": "number"
+        },
         "label": {
           "type": "string"
         },
         "mean_ms": {
+          "format": "double",
+          "type": "number"
+        },
+        "op_p50_ms": {
+          "default": 0.0,
+          "description": "The median operation in these units (of the first 64 of each to end).",
           "format": "double",
           "type": "number"
         },
@@ -4088,7 +4126,10 @@
         "requests_per_unit_mean",
         "round_trips_per_unit_mean",
         "waiting_reads_per_unit_mean",
-        "storage_ratio"
+        "storage_ratio",
+        "op_p50_ms",
+        "held_up_ratio",
+        "held_up_ms_mean"
       ],
       "type": "object"
     },
@@ -4534,7 +4575,7 @@
       "type": "object"
     }
   },
-  "$id": "https://raw.githubusercontent.com/hxddh/oprobe/v16.0.0/schemas/report.json",
+  "$id": "https://raw.githubusercontent.com/hxddh/oprobe/v17.0.0/schemas/report.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "The report (oprobe.report/11): the profile of one run, as `show -o json` and `run --detail -o json` carry it (the other schemas refer to it)",
   "properties": {
