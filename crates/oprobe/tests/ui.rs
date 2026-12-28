@@ -1295,6 +1295,8 @@ fn a_term_says_what_it_means_where_it_stands() {
     let mut app = cx.start();
     choose(&mut app, "English");
     wait_long(&mut app, "id:term-metric.goodput");
+    // The page is built again when its rows land, and the test's pointer rests on what it left.
+    app.wait_for_gone("id:rows-pending", LONG).unwrap();
     assert!(!has(&app, "id:term-card"));
     app.hover("id:term-metric.goodput").unwrap();
     wait_long(&mut app, "text:/^Successful operations per second/");
