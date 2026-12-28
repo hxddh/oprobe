@@ -513,6 +513,8 @@ fn take_where(v: &mut Vec<Parked>, f: impl Fn(&Parked) -> bool) -> Vec<Parked> {
 pub struct RetryNotify {
     recorder: Arc<Recorder>,
     linker: Arc<Linker>,
+    /// Hears the retries of operators without the trace layer too: those are not its own.
+    traced_only: bool,
 }
 
 impl std::fmt::Debug for RetryNotify {
@@ -525,7 +527,18 @@ impl RetryNotify {
     pub(crate) fn new(recorder: Arc<Recorder>, linker: Arc<Linker>) -> Self {
         linker.enabled.store(true, Ordering::Relaxed);
         recorder.set_retries_linked(true);
-        Self { recorder, linker }
+        Self {
+            recorder,
+            linker,
+            traced_only: false,
+        }
+    }
+
+    /// For a retry layer that operators without the trace layer have too.
+    #[cfg(feature = "opendal-0-60")]
+    pub(crate) fn of_traced_only(mut self) -> Self {
+        self.traced_only = true;
+        self
     }
 
     /// The retry layer is about to wait `backoff` before retrying after `err`.
@@ -533,6 +546,9 @@ impl RetryNotify {
         let throttled = err.kind() == ErrorKind::RateLimited;
         let tail_cut = err.message().contains("tail cut");
         let scope = self.retried_scope(backoff);
+        if scope.is_none() && self.traced_only {
+            return;
+        }
         if let Some(e) = self.recorder.exporter() {
             // The status of the attempt that failed tells 503 from a network error.
             let last = scope

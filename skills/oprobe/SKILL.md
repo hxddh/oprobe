@@ -119,7 +119,7 @@ To profile a service's real traffic, add the `oprobe-trace` layer to its operato
 `handle.save("prod.oprobe")`, then `oprobe show prod.oprobe -o json`.
 Wrap each unit of work somebody waits for in `oprobe_trace::label("scan", future)`: `units[]` then has its
 duration, round trips and share of time with the storage, and comparisons and proofs go by it.
-`Config::declare("layers.retry.max_times", 5)`, one call per setting (or `Config::declare_uri(uri)`, for an operator built with `Operator::from_uri`), says how the operator is built, so a replay
+`Config::declare("layers.retry.max_times", 5)`, one call per setting (or, for an operator built with `Operator::from_uri`, `Config::declare_uri(uri)` and `oprobe_trace::register(config)` in place of `layer`), says how the operator is built, so a replay
 starts from it. `Config::record_workload(MAX_OPS)` also records what the application asked for: `oprobe run
 OPERATOR --replay prod.oprobe` issues it again on generated objects (give it a bucket for tests,
 not the production one), its `replay.matched` says whether it behaved as recorded, and

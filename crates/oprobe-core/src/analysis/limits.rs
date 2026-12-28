@@ -1826,10 +1826,20 @@ fn stream(dir: Direction, o: &Obs) -> ((i64, i64), u64) {
     }
 }
 
-/// For each successful transfer of at least 128 KiB that lasted 1 ms, the log of the streams
-/// that ran beside it (its time-averaged count, itself included) and the log of its rate.
-/// `None` with fewer than 30 transfers or 60 stream events.
-fn rates_on_streams(streams: &[(bool, (i64, i64), u64)]) -> Option<(Vec<f64>, Vec<f64>)> {
+/// The smallest body whose rate says something of the bandwidth.
+pub(crate) const RATED_BYTES: u64 = 128 * 1024;
+/// A shared cap is told from the streams' durations: typical ones this many times what the
+/// client's own scheduling adds (its lag p99, at least 1 ms). Shorter ones stretch as more run
+/// because the client gets to them later, not because the service sends them slower.
+const RATED_LAG_FACTOR: f64 = 2.0;
+
+/// The logs of the streams beside each transfer and of its rate, and the durations (µs).
+type RatesOnStreams = (Vec<f64>, Vec<f64>, Vec<f64>);
+
+/// For each successful transfer of at least [`RATED_BYTES`] that lasted 1 ms, the log of the
+/// streams that ran beside it (its time-averaged count, itself included), the log of its rate
+/// and its duration. `None` with fewer than 30 transfers or 60 stream events.
+fn rates_on_streams(streams: &[(bool, (i64, i64), u64)]) -> Option<RatesOnStreams> {
     // Concurrent bodies over time.
     let mut ev: Vec<(i64, i32)> = streams
         .iter()
@@ -1862,16 +1872,18 @@ fn rates_on_streams(streams: &[(bool, (i64, i64), u64)]) -> Option<(Vec<f64>, Ve
     };
     let mut xs = Vec::new();
     let mut ys = Vec::new();
+    let mut took = Vec::new();
     for (_, span, bytes) in streams
         .iter()
-        .filter(|(ok, span, bytes)| *ok && *bytes >= 128 * 1024 && span.1 - span.0 >= 1000)
+        .filter(|(ok, span, bytes)| *ok && *bytes >= RATED_BYTES && span.1 - span.0 >= 1000)
     {
         let d = (span.1 - span.0) as f64;
         let nbar = ((area_at(span.1) - area_at(span.0)) / d).max(1.0);
         xs.push(nbar.ln());
         ys.push((*bytes as f64 / (d / 1e6)).ln());
+        took.push(d);
     }
-    (xs.len() >= 30).then_some((xs, ys))
+    (xs.len() >= 30).then_some((xs, ys, took))
 }
 
 /// The slope of ln rate on ln streams over the response bodies of successful `reqs`: 0 when
@@ -1890,7 +1902,7 @@ pub(crate) fn download_stream_slope(reqs: &[&ReqRow]) -> Option<f64> {
             )
         })
         .collect();
-    let (xs, ys) = rates_on_streams(&streams)?;
+    let (xs, ys, _) = rates_on_streams(&streams)?;
     let n = xs.len() as f64;
     let mx = xs.iter().sum::<f64>() / n;
     let my = ys.iter().sum::<f64>() / n;
@@ -1909,7 +1921,8 @@ pub(crate) fn download_stream_slope(reqs: &[&ReqRow]) -> Option<f64> {
 
 /// Aggregate vs per-stream bandwidth over the body rates of large transfers in one
 /// direction: responses, or — by the same standards — request bodies (a saturated uplink
-/// slows uploads as a shared cap slows downloads).
+/// slows uploads as a shared cap slows downloads). With them, the median duration of the
+/// transfers fitted (µs).
 fn bandwidth_fits(obs: &[Obs], dir: Direction) -> Option<(Fit, Fit, f64)> {
     let streams: Vec<(bool, (i64, i64), u64)> = obs
         .iter()
@@ -1918,7 +1931,7 @@ fn bandwidth_fits(obs: &[Obs], dir: Direction) -> Option<(Fit, Fit, f64)> {
             (o.ok, span, bytes)
         })
         .collect();
-    let (xs, ys) = rates_on_streams(&streams)?;
+    let (xs, ys, took) = rates_on_streams(&streams)?;
     let n = xs.len() as f64;
     let mx = xs.iter().sum::<f64>() / n;
     let my = ys.iter().sum::<f64>() / n;
@@ -1975,7 +1988,7 @@ fn bandwidth_fits(obs: &[Obs], dir: Direction) -> Option<(Fit, Fit, f64)> {
             mib(agg_mean.exp())
         )],
     };
-    Some((agg, per, slope))
+    Some((agg, per, super::stats::median(&took)))
 }
 
 fn confidence_of(gap: f64, enough: bool) -> Confidence {
@@ -2157,8 +2170,10 @@ fn fit_rows(
     let q_gain = q
         .as_ref()
         .map_or(f64::NEG_INFINITY, |(q, nl, _)| gain(q, nl));
+    let lag_us = inputs.sched_lag_p99_us.unwrap_or(0.0).max(1000.0);
     let bw_gain = bw
         .as_ref()
+        .filter(|(_, _, typical_us)| *typical_us > RATED_LAG_FACTOR * lag_us)
         .map_or(f64::NEG_INFINITY, |(a, p, _)| gain(a, p));
     let mut pick: Option<Vec<Hypothesis>> = None;
     if bw_gain > 0.0 && bw_gain >= q_gain {
@@ -3695,6 +3710,28 @@ pub(crate) mod tests {
         }
         let hs = fit(&reqs, &ops, (i64::MIN, i64::MAX), &FitInputs::default());
         assert_ne!(selected(&hs).kind, HypothesisKind::BandwidthCap, "{hs:#?}");
+    }
+
+    /// 18.0: a replayed engine's bodies took 1 to 2 ms, longer as more ran because the client
+    /// (which woke 2 ms late) got to them later: "capped at 1.4 GiB/s, high confidence", on a
+    /// service without a cap.
+    #[test]
+    fn transfers_as_short_as_the_clients_lag_are_no_cap() {
+        let (mut reqs, ops) = capped_link(false);
+        // The same shape on a link 80 times faster: 1.6 ms for a stream alone, 12.5 for eight.
+        for r in &mut reqs {
+            r.body_us /= 80;
+            r.total_us = r.send_us + r.ttfb_us + r.body_us;
+        }
+        let at = |lag_ms: f64| FitInputs {
+            sched_lag_p99_us: Some(lag_ms * 1e3),
+            ..Default::default()
+        };
+        let hs = fit(&reqs, &ops, (i64::MIN, i64::MAX), &at(6.0));
+        assert_ne!(selected(&hs).kind, HypothesisKind::BandwidthCap, "{hs:#?}");
+        // A client on time saw the link's own doing.
+        let hs = fit(&reqs, &ops, (i64::MIN, i64::MAX), &at(0.5));
+        assert_eq!(selected(&hs).kind, HypothesisKind::BandwidthCap, "{hs:#?}");
     }
 
     /// Bursts of `widths(burst)` requests, each waiting ≈10 ms of service behind 4 servers:

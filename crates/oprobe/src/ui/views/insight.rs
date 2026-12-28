@@ -8,7 +8,7 @@ use nsh_core::prelude::*;
 use crate::report::insight::{
     Efficiency, FEW_ROWS, Headroom, InflightCurve, LatencyBand, LayerEffects, SizeBucket,
 };
-use crate::report::units::{StepLane, UnitOrder, UnitParts};
+use crate::report::units::{StepLane, UnitOrder, UnitPace, UnitParts};
 use crate::ui::chart::chart;
 use crate::ui::i18n::{stage, tr, trf};
 use crate::ui::kit::{self, caption, meter, small, stage_token, swatch, token};
@@ -283,6 +283,22 @@ pub fn unit_parts(units: &[&crate::trace::UnitStats]) -> Option<View> {
                     .child(key(SENT, "units.storage"))
                     .child(key(SLOW, "units.slow"))
                     .child(key("stage-client", "units.own")),
+            ),
+    )
+}
+
+/// How many units run at once, what they wait for, and whether one starts when another ends.
+pub fn unit_pace(p: &UnitPace, window_s: f64) -> Option<View> {
+    let plot = plots::unit_pace(p, window_s)?;
+    Some(
+        view()
+            .gap_1()
+            .pt_2()
+            .test_id("unit-pace")
+            .child(chart(tr("units.pace"), 110.0, move || Some(plot.clone())))
+            .child(
+                p.follow
+                    .map(|f| small(tr(if f { "units.follow" } else { "units.scheduled" }))),
             ),
     )
 }

@@ -51,6 +51,7 @@ checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if",
  "const-random",
+ "getrandom 0.3.4",
  "getrandom 0.4.4",
  "once_cell",
  "version_check",
@@ -2763,6 +2764,7 @@ dependencies = [
  "opendal-core",
  "opendal-executor-tokio",
  "opendal-http-transport-reqwest",
+ "opendal-layer-concurrent-limit",
  "opendal-layer-retry",
  "opendal-layer-tail-cut",
  "opendal-layer-timeout",
@@ -2818,6 +2820,18 @@ dependencies = [
  "opendal-core",
  "reqwest",
  "serde",
+]
+
+[[package]]
+name = "opendal-layer-concurrent-limit"
+version = "0.60.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "db2688e0aa7ad298f662e57b5315e556dce498df45a1c6a87730e6c1bf833dec"
+dependencies = [
+ "asyncband",
+ "futures",
+ "http",
+ "opendal-core",
 ]
 
 [[package]]
@@ -2897,7 +2911,7 @@ dependencies = [
 
 [[package]]
 name = "oprobe-trace"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "anyhow",
  "await-tree",
@@ -4068,7 +4082,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

@@ -1152,6 +1152,38 @@ pub(crate) fn insight_section(i: &super::insight::Insight) -> String {
         .collect();
     out.push_str(&table(&head, &rows, 2));
 
+    if let Some(p) = &i.unit_pace {
+        section(
+            &mut out,
+            "UNITS IN PROGRESS  (on average over the interval, by what they wait for)",
+        );
+        let _ = writeln!(out, "  {}", p.line());
+        if p.intervals.len() > 1 {
+            let k = p.intervals.len().div_ceil(20);
+            let rows: Vec<Vec<String>> = (p.intervals.chunks(k))
+                .map(|c| {
+                    let len: f64 = c.iter().map(|t| t.len_s).sum();
+                    let mean = |f: fn(&super::units::PaceInterval) -> f64| {
+                        c.iter().map(|t| f(t) * t.len_s).sum::<f64>() / len.max(1e-9)
+                    };
+                    let v = [
+                        mean(|t| t.storage_count),
+                        mean(|t| t.retry_count),
+                        mean(|t| t.own_count),
+                    ];
+                    let mut row = vec![
+                        format!("{:.1}s", c[0].t_s),
+                        format!("{:.1}", v.iter().sum::<f64>()),
+                    ];
+                    row.extend(v.iter().map(|v| format!("{v:.1}")));
+                    row
+                })
+                .collect();
+            let head = ["t", "all", "storage", "retry", "own"];
+            out.push_str(&table(&head, &rows, 2));
+        }
+    }
+
     if i.stage_timeline.len() > 1 {
         section(
             &mut out,

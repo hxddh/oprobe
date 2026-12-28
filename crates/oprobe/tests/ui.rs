@@ -1295,6 +1295,8 @@ fn a_term_says_what_it_means_where_it_stands() {
     let mut app = cx.start();
     choose(&mut app, "English");
     wait_long(&mut app, "id:term-metric.goodput");
+    // The page is built again when its rows land, and the test's pointer rests on what it left.
+    app.wait_for_gone("id:rows-pending", LONG).unwrap();
     assert!(!has(&app, "id:term-card"));
     app.hover("id:term-metric.goodput").unwrap();
     wait_long(&mut app, "text:/^Successful operations per second/");
@@ -2018,6 +2020,7 @@ fn a_labelled_trace_shows_its_units_of_work() {
                         .await
                         .unwrap();
                 }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             })
             .await;
         }
@@ -2035,6 +2038,9 @@ fn a_labelled_trace_shows_its_units_of_work() {
     wait_long(&mut app, "id:unit-order");
     wait_long(&mut app, "text:/^The order in one scan /");
     wait_long(&mut app, "text:read sent after another read ended");
+    wait_long(&mut app, "id:unit-pace");
+    wait_long(&mut app, "text:Units in progress, by what they wait for");
+    wait_long(&mut app, "text:/^Each starts when another is done/");
 }
 
 /// 11.0 speed budget: a store that changed on disk is re-read off the UI thread, and a list

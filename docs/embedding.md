@@ -20,7 +20,7 @@ With `opendal-core` alone (no `opendal` facade), install an executor before buil
 
 ```toml
 [dependencies]
-oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v17.0.0" }
+oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v18.0.0" }
 ```
 
 `oprobe-trace` is not on crates.io yet: the git dependency above is the one that resolves today
@@ -60,7 +60,7 @@ let op = op.layer(cache_layer).layer(handle.cache_layer());
 oprobe-trace builds against one OpenDAL minor, 0.60 by default. For another, turn the default off:
 
 ```toml
-oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v17.0.0", default-features = false, features = ["opendal-0-59"] }
+oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v18.0.0", default-features = false, features = ["opendal-0-59"] }
 ```
 
 `opendal-0-58`, `opendal-0-59` and `opendal-0-60` are exclusive: with none or two of them the build
@@ -128,6 +128,7 @@ Each step of the integration adds signals; the smallest one changes no client:
 | `.layer(trace)` with `keep_http_transport(true)` | yes | no | no |
 | `.layer(trace)` (the instrumented client) | yes | yes | no |
 | either, plus `RetryLayer::with_notify(handle.retry_notify())` | yes | as above | yes |
+| `oprobe_trace::register(config)`, for an operator built from [OpenDAL 0.60's string configuration](#say-how-your-operator-is-built) | yes | as above | yes |
 
 Without `retry_notify`, every attempt of a retried call is an operation of its own (a retried
 failure is a failed operation) and `retries_count` stays 0. A trace says so:
@@ -401,12 +402,18 @@ oprobe prove last                                        # its remedy, on that w
 The replay says whether it behaved as the recording did, and `prove` refuses one that did not
 ([CLI](cli.md#oprobe-run-operator)).
 
-**Units of work.** Each [labelled](#labels) unit starts when it was recorded, and inside it an
+**Units of work.** Each [labelled](#labels) unit starts when it was recorded to, and inside it an
 operation starts when the one it followed has ended, after the recorded gap: a faster request makes
-the unit faster, as in your application. With 30 units or more that hold 80 % of the operations' time, the replay is compared with the recording, and a
-remedy proved, on how long a *unit* takes. Your own time between operations is replayed as it was. An application that starts a unit only when the
-last one is done is not slowed down like that in a replay: against a service that throttles, the replay
-can send more at once than production did. It then does not match, and nothing is proved on it.
+the unit faster, as in your application. Your own time between operations is replayed as it was.
+
+An application that starts a unit when another is done (a worker's loop, one query after another) is recognised from the
+recording, and replayed so: a faster unit brings the next one sooner, a slower one later, and the service gets
+what your application would give it. The replay says `each after another as in the application`, and the app's chart of units in progress says which of
+the two yours is.
+
+With 10 units or more that hold 80 % of the operations' time, the replay is compared with the recording, and a
+remedy proved, on how long a *unit* takes; with fewer, on the operations, and oprobe says how long to record. A trial of a proof takes at least 15 units, and as many
+as it needs to know their mean within 10 %.
 
 ### Say how your operator is built
 
@@ -428,20 +435,20 @@ the file. When OPERATOR is an `op.toml` or a name, that file says how the operat
 a declaration, oprobe warns that it starts from OpenDAL's defaults.
 
 **An operator built from OpenDAL 0.60's string configuration** (`Operator::from_uri`, `via_iter`) says it in one
-call. Pass the same text, and register the layer so that the configuration can place it:
+call. Pass the same text, and `register` the layer, which lets the configuration place it by name:
 
 ```rust
 let uri = "s3://my-bucket?layers=oprobe_trace,timeout,retry&layer.retry.max_times=5";
-let (trace, handle) = oprobe_trace::layer(oprobe_trace::Config::default().declare_uri(uri));
-OperatorRegistry::get().register_layer("oprobe_trace", move |_| Ok(trace.clone()));
+let handle = oprobe_trace::register(oprobe_trace::Config::default().declare_uri(uri));
 let op = Operator::from_uri(uri)?;      // via_iter("s3", options): declare_uri(("s3://", options))
 ```
 
 `layers` lists them inner to outer, so `oprobe_trace` comes first ([why](#where-the-layer-goes)). Only `layers`
 and `layer.*` are read, never the service's own options; an option left out is OpenDAL's default. How the
 application reads and writes (`read.*`, `write.*`) is still `declare`'s to say. A layer oprobe does not have, such
-as `hedge`, is named when the file is replayed: the replay runs without it. The registry's `retry` has no
-notifier, so each attempt is an operation of its own ([what that changes](#where-the-layer-goes)). `prove` prints a proven change
+as `hedge`, is named when the file is replayed: the replay runs without it. `register` also gives the registry's `retry` the notifier that counts an operation's retries as its own; it builds the same
+`RetryLayer` from the same options. If your application registers a `retry` of its own, call `register` first and give yours
+`handle.retry_notify()`. `prove` prints a proven change
 of layers in the same form.
 
 ## DataFusion and other engines
@@ -464,9 +471,9 @@ ctx.register_object_store(&url, Arc::new(object_store_opendal::OpendalStore::new
 let rows = oprobe_trace::label("daily report", async { ctx.sql(sql).await?.collect().await }).await?;
 ```
 
-`tests/datafusion` in the repository does exactly this, and CI holds the whole loop to it: queries are recorded,
-the recording is replayed, a change is proved on the replay, and the same change in DataFusion has to gain what was
-proved, within 15 % of a query's time (it was within 3 % when this was written).
+`tests/datafusion` in the repository does exactly this, and CI holds the whole loop to it, for slow answers, a limit on requests in flight and failing requests met by queries, and
+the first two met by a table's rewrite: what DataFusion does is recorded and replayed, a change is proved on the replay, and the same change in
+DataFusion has to gain what was proved, within 15 % of a round's time.
 
 **iceberg-rust** (0.11) builds its operators inside `iceberg-storage-opendal`, with a timeout and a retry layer, and takes no
 layer from outside: it cannot be traced as it is. What works without a change to it is a `StorageFactory` of your own

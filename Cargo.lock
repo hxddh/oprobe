@@ -15,6 +15,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df3ca8d1551af9c10613a1d38022524dc2ea76206f87b36e9d273bbe8e3e8d05"
 dependencies = [
  "cfg-if",
+ "getrandom 0.3.4",
  "getrandom 0.4.4",
  "once_cell",
  "serde",
@@ -1391,12 +1392,11 @@ dependencies = [
 
 [[package]]
 name = "field-offset"
-version = "0.3.6"
+version = "0.3.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "38e2275cc4e4fc009b0669731a1e5ab7ebf11f469eaede2bab9309a5b4d6057f"
+checksum = "ad8997c5852f91b33ca373ba3682ce7bb3f17e42f92b801a138cd9ecec0b596c"
 dependencies = [
  "memoffset",
- "rustc_version",
 ]
 
 [[package]]
@@ -4405,7 +4405,7 @@ dependencies = [
 
 [[package]]
 name = "oprobe"
-version = "17.0.0"
+version = "18.0.0"
 dependencies = [
  "anyhow",
  "await-tree",
@@ -4443,7 +4443,7 @@ dependencies = [
 
 [[package]]
 name = "oprobe-core"
-version = "17.0.0"
+version = "18.0.0"
 dependencies = [
  "anyhow",
  "await-tree",
@@ -4488,7 +4488,7 @@ dependencies = [
 
 [[package]]
 name = "oprobe-trace"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "anyhow",
  "await-tree",
@@ -6419,7 +6419,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

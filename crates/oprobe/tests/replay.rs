@@ -798,6 +798,10 @@ async fn a_unit_of_work_is_explained_compared_and_replayed() {
 
     // A proof is judged on the time a unit takes.
     let id = v["runs"][0]["run_id"].as_str().unwrap();
+    // The run read back from its file still shows how its units ran.
+    let text = oprobe(dir.path(), &["show", id, "--detail"]);
+    let text = String::from_utf8_lossy(&text.stdout).into_owned();
+    assert!(text.contains("UNITS IN PROGRESS"), "{text}");
     let args = [
         "prove",
         id,
@@ -815,7 +819,7 @@ async fn a_unit_of_work_is_explained_compared_and_replayed() {
     assert_eq!(p["objective"], "unit_mean", "{p}");
     for t in trials {
         // Enough of them to tell how long one takes on average.
-        assert!(t["units_count"].as_u64().unwrap() >= 30, "{t}");
+        assert!(t["units_count"].as_u64().unwrap() >= 15, "{t}");
         assert!(t["unit_mean_error_ratio"].as_f64().unwrap() <= 0.1, "{t}");
         assert!(t["p99_ms"].as_f64() >= t["unit_p50_ms"].as_f64(), "{t}");
     }

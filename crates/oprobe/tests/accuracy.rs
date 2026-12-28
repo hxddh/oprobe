@@ -12,6 +12,10 @@
 //! - `lab_causes`: the lab's faults, on a quiet client, on one whose CPUs are all busy, and (Unix)
 //!   on one that stops now and then: what a laptop, a VM or a shared runner does to a process, and
 //!   what made 13.0 to 15.0 sure of stragglers that were its own pause.
+//! - `lab_causes_in_an_engines_traffic`: the lab's faults met by what a query engine does (bursts
+//!   of footers, then of column chunks from tens of kilobytes to megabytes, query after query),
+//!   recorded and replayed. The even load of a preset hides what such traffic shows: until 18.0
+//!   replays of DataFusion's queries read a bandwidth cap no service had.
 //! - `real_service_causes`: causes the client makes (no keep-alive, small list pages, ranges not
 //!   coalesced), on the operator `OPROBE_ACCURACY_TARGET` names (a URL, or an `op.toml` with
 //!   `${ENV}` credentials). Without the variable it has no service to measure and returns with
@@ -73,11 +77,15 @@ struct Tally {
 }
 
 fn run(dir: &Path, args: &[&str], client: Client) -> Value {
+    // A replay names the lab by its endpoint, which has credentials of its own.
+    let replay = args.contains(&"--replay");
     let (out, err) = (dir.join("stdout"), dir.join("stderr"));
     let mut child = Command::new(env!("CARGO_BIN_EXE_oprobe"))
         .env("OPROBE_DATA_DIR", dir.join("data"))
         .env("OPROBE_CONFIG", dir.join("config.toml"))
         .env_remove("OPROBE_OUTPUT")
+        .envs(replay.then_some(("AWS_ACCESS_KEY_ID", "oprobe-lab")))
+        .envs(replay.then_some(("AWS_SECRET_ACCESS_KEY", "oprobe-lab-secret")))
         .args(["--color", "never", "-q", "run"])
         .args(args)
         .args(["--detail", "-o", "json"])
@@ -315,6 +323,117 @@ fn lab_causes_on_a_paused_client() {
         &["-d", "2s"],
         Client::Paused,
     );
+}
+
+/// A query engine for `queries` turns on `lab`: a listing, every file's footer at once, then the
+/// column chunks of the files, 16 at a time. Leaves what it did in `file`.
+async fn engine(lab: &str, file: &Path, queries: usize) {
+    use futures::{StreamExt, TryStreamExt};
+    let opts = [
+        ("bucket", "app-bucket"),
+        ("region", "us-east-1"),
+        ("endpoint", lab),
+        ("access_key_id", "oprobe-lab"),
+        ("secret_access_key", "oprobe-lab-secret"),
+        ("disable_config_load", "true"),
+    ];
+    let cfg = oprobe::trace::Config::default()
+        .proxy(None)
+        .record_workload(100_000);
+    let (layer, handle) = oprobe::trace::layer(cfg);
+    let retries = handle.retry_notify();
+    opendal::install_default();
+    let op = opendal::Operator::via_iter("s3", opts.map(|(k, v)| (k.to_owned(), v.to_owned())))
+        .unwrap()
+        .layer(layer)
+        .layer(opendal::layers::RetryLayer::new().with_notify(retries));
+    const FILES: usize = 12;
+    const SIZE: u64 = 4 << 20;
+    for i in 0..FILES {
+        let body = vec![i as u8; SIZE as usize];
+        op.write(&format!("t/{i}"), body).await.unwrap();
+    }
+    handle.save_and_reset(file.with_extension("setup")).unwrap();
+    for q in 0..queries {
+        oprobe::trace::label("query", async {
+            assert_eq!(op.list("t/").await?.len(), FILES);
+            let read = |(i, from, len): (usize, u64, u64)| {
+                let op = op.clone();
+                async move {
+                    op.read_with(&format!("t/{i}"))
+                        .range(from..from + len)
+                        .await
+                }
+            };
+            let footers = (0..FILES).map(|i| (i, SIZE - (64 << 10), 64 << 10));
+            let _: Vec<_> = futures::stream::iter(footers.map(read))
+                .buffer_unordered(16)
+                .try_collect()
+                .await?;
+            // One query reads a narrow column of every file, the next one a wide one.
+            let len = [40 << 10, 300 << 10, 1500 << 10][q % 3];
+            let chunks = (0..FILES * 2).map(|k| (k % FILES, (k / FILES) as u64 * (2 << 20), len));
+            let _: Vec<_> = futures::stream::iter(chunks.map(read))
+                .buffer_unordered(16)
+                .try_collect()
+                .await?;
+            Ok::<(), opendal::Error>(())
+        })
+        .await
+        .unwrap();
+    }
+    handle.save(file).unwrap();
+}
+
+#[test]
+fn lab_causes_in_an_engines_traffic() {
+    use oprobe::lab::Scenario;
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    // It serves the labs until the replays are done.
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut cases = Vec::new();
+    let mut labs = Vec::new();
+    // `serial_reads` is true of all: a query reads nothing before it has the footers.
+    const ALSO: &[&str] = &["repeated_reads", "serial_reads"];
+    for (name, scenario, cause, queries) in [
+        ("clean", Scenario::Clean, None, 60),
+        ("throttle", Scenario::Throttle, Some("throttling"), 12),
+        ("bandwidth", Scenario::Bandwidth, Some("bandwidth_cap"), 12),
+        (
+            "stragglers",
+            Scenario::Stragglers,
+            Some("tail_stragglers"),
+            20,
+        ),
+        ("flaky", Scenario::Flaky, Some("errors"), 20),
+        ("dial", Scenario::Dial, None, 30),
+    ] {
+        let file = dir.path().join(format!("{name}.oprobe"));
+        let server = rt.block_on(async {
+            let server = oprobe::lab::LabServer::spawn("127.0.0.1:0", scenario.config())
+                .await
+                .unwrap();
+            engine(&server.endpoint_url, &file, queries).await;
+            server
+        });
+        let endpoint = format!("options.endpoint={}", server.endpoint_url);
+        let args: [&'static str; 7] = [
+            "s3://test-bucket/x",
+            "--replay",
+            file.to_str().unwrap().to_owned().leak(),
+            "--set",
+            endpoint.leak(),
+            "--set",
+            "options.region=us-east-1",
+        ];
+        cases.push(Case {
+            args: args.to_vec(),
+            ..lab(name, cause, ALSO)
+        });
+        labs.push(server);
+    }
+    measure("Lab, an engine's traffic", &cases, &[], Client::Quiet);
 }
 
 #[test]

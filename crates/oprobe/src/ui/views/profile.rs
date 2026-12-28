@@ -1460,6 +1460,10 @@ fn units(m: &ProfileModel, cx: Ctx) -> Option<View> {
             .child(whole_run(cx))
             .children(m.units.iter().map(insight::unit))
             .child(insight::unit_parts(&m.units.iter().collect::<Vec<_>>()))
+            .child(
+                (m.insight.as_ref())
+                    .and_then(|i| insight::unit_pace(i.unit_pace.as_ref()?, m.window_s)),
+            )
             .child(crate::report::units::UnitOrder::of(first).map(|o| insight::order(&o))),
     )
 }

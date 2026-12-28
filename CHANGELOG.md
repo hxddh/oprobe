@@ -4,6 +4,44 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## v18.0.0 — 2026-12-28
+
+Conclusions and proofs that hold on a real engine. 17.0 closed the loop on DataFusion for one kind of trouble;
+throttling, failing requests and writes now close it as well, and a healthy service is no longer said to have a bandwidth cap. No
+command, page or finding is new, and files of 17.x open unchanged. The design is `docs/design/v18.md`. oprobe-trace is 1.6.0.
+
+### Not shown yet
+
+- The engine ran against the local lab, not a cloud service, and no team outside this project has run oprobe on its
+  own workload.
+- `oprobe-trace` is not on crates.io.
+
+### Added
+
+- **How many units of work are in progress, and what they wait for**: the storage, a retry, or the application itself, over
+  time, in `show --detail`, the JSON (`insight.unit_pace`) and the app. It says as well whether a unit starts when another is done.
+- **`oprobe_trace::register`** (OpenDAL 0.60) sets up the layer for operators built from a string configuration, retries
+  included: the attempts of one call are one operation, and its retries and their waits are counted.
+
+### Changed
+
+- **A replay keeps the application's pace.** Units of work started one after another are replayed so, not at their recorded
+  times: a faster operator gets the next one sooner. 17.0 proved −53 % on a rate limit that gave DataFusion −27 %, and refused to
+  prove anything on a throttled engine.
+- **Ten units of work are enough** to compare a replay and judge a proof by them (30 before), and trials are shorter. With fewer, the
+  result says how long to record.
+- **The engine test covers five kinds of trouble**, writes included (one before), each within 15 % between proof and engine.
+
+### Fixed
+
+- **`bandwidth_cap` at high confidence on a service without one.** Bodies of 1 to 2 ms look slower the more run at once, because the
+  client gets to them later. They have to take twice the client's own lag now. The accuracy test replays an
+  engine's bursts, which show it.
+- A replay that ran slower than its recording was cut at the recorded length and called another workload.
+- Units of different kinds (a short query beside a long one) were taken for noise, which made proofs longer or undecided.
+- A replay whose recording did not link its retries says so when it does not match.
+- `field-offset` 0.3.6 was yanked; the lock file has 0.3.8.
+
 ## v17.0.0 — 2026-12-27
 
 The loop on a real engine. DataFusion's queries are recorded, replayed, explained and proved on, and the

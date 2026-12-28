@@ -857,6 +857,17 @@
             "$ref": "#/$defs/StageInterval"
           },
           "type": "array"
+        },
+        "unit_pace": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UnitPace"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Absent when the application labels no unit of its work."
         }
       },
       "required": [
@@ -1023,6 +1034,42 @@
         "title",
         "cli",
         "argv"
+      ],
+      "type": "object"
+    },
+    "PaceInterval": {
+      "description": "One interval of [`UnitPace`]: the units in progress on average over it, by what each\nwaited for. A unit's time is spread evenly over it.",
+      "properties": {
+        "len_s": {
+          "format": "double",
+          "type": "number"
+        },
+        "own_count": {
+          "description": "None was: the application's own time.",
+          "format": "double",
+          "type": "number"
+        },
+        "retry_count": {
+          "description": "Every operation that ran was waiting to be retried.",
+          "format": "double",
+          "type": "number"
+        },
+        "storage_count": {
+          "description": "An operation was running.",
+          "format": "double",
+          "type": "number"
+        },
+        "t_s": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "t_s",
+        "len_s",
+        "storage_count",
+        "retry_count",
+        "own_count"
       ],
       "type": "object"
     },
@@ -1519,6 +1566,50 @@
       ],
       "type": "object"
     },
+    "UnitPace": {
+      "description": "How many units of work the application runs at once, what they wait for, and whether one\nstarts when another is done (18.0).",
+      "properties": {
+        "follow": {
+          "description": "A unit starts when another is done: what makes one faster gives the application the next\none sooner, and so a replay runs them. Otherwise they come at times of their own.\nAbsent with too few units to tell.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "intervals": {
+          "items": {
+            "$ref": "#/$defs/PaceInterval"
+          },
+          "type": "array"
+        },
+        "own_ratio": {
+          "format": "double",
+          "type": "number"
+        },
+        "retry_ratio": {
+          "format": "double",
+          "type": "number"
+        },
+        "storage_ratio": {
+          "description": "Shares of the units' time.",
+          "format": "double",
+          "type": "number"
+        },
+        "units_mean_count": {
+          "description": "Units in progress on average over the window.",
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "intervals",
+        "units_mean_count",
+        "storage_ratio",
+        "retry_ratio",
+        "own_ratio"
+      ],
+      "type": "object"
+    },
     "VerbView": {
       "description": "One verb (`read.range`, `write.multipart`) with its numbers and where its time went.",
       "properties": {
@@ -1643,7 +1734,7 @@
       "type": "object"
     }
   },
-  "$id": "https://raw.githubusercontent.com/hxddh/oprobe/v17.0.0/schemas/show.json",
+  "$id": "https://raw.githubusercontent.com/hxddh/oprobe/v18.0.0/schemas/show.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "The result of `oprobe show RUN -o json`: the report, where the run is stored, and `--by` / `--since --until` when given",
   "properties": {

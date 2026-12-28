@@ -93,8 +93,8 @@ p99, over the same part of the log. It matches when each is within 10 % (a quant
 its number of operations can tell apart, with 1 ms of slack), at least 100 operations ran, and at most 1 % of the
 recorded ones were left out (renames, and reads of more than 1 024 ranges, are not replayed; a listing
 sends as many pages as it did, of the replay's own objects; an object that was not there is asked for,
-and is not there). With 30 [labelled](embedding.md#labels) units of work or more that hold 80 % of the operations' time, p50, p99 and the mean are the units' (a p99 only as far as that many show one), and inside a unit each operation follows the one it followed
-when recorded. A URL starts from the layers and options the application [declared](embedding.md#say-how-your-operator-is-built), under `--set`. A replay that does not match says why, and `prove` refuses it (exit 2). Its objects, of more than 10 GiB in all, are
+and is not there). With 10 [labelled](embedding.md#labels) units of work or more that hold 80 % of the operations' time, p50, p99 and the mean are the units' (a p99 only as far as that many show one), and inside a unit each operation follows the one it followed
+when recorded. Units the application started one after another are replayed so (`units_follow`), for up to twice the time they took. A URL starts from the layers and options the application [declared](embedding.md#say-how-your-operator-is-built), under `--set`. A replay that does not match says why, and `prove` refuses it (exit 2). Its objects, of more than 10 GiB in all, are
 only generated when `--max-bytes` allows them. Run it on a bucket for tests, in the region of the
 recorded one, from a machine as near: a replay writes objects and sends the recorded load again.
 
@@ -268,9 +268,8 @@ part-way, it still prints and saves the partial result (`budget_exceeded: true`,
 
 `RUN` is a run id, an id prefix, `last`, `last~N` or a run's `.oprobe` file. `prove` refuses a production trace, and prints the `oprobe run` command to prove on instead:
 `--replay` of the trace when it [recorded its workload](embedding.md#recording-the-workload),
-else a similar workload on the service it recorded. A replay's operations, or units of work, start when the
-recorded ones did, so goodput cannot rise: a proof on one is judged on the time a unit of work takes on average
-(`unit_mean`) when the trace has 30 of them or more, and on p99 when it has not or `--objective p99` asks for it. Its trials
+else a similar workload on the service it recorded. A replay does the work that was recorded and no more, so goodput says nothing of it: a proof on one is judged on the time a unit of work takes on average
+(`unit_mean`) when the trace has 10 of them or more, and on p99 when it has not or `--objective p99` asks for it. Its trials
 are as long as it takes to tell that average (up to 200 units each), each A/B pair replays the next part of the log, and
 when the recording is too short to decide, the takeaway says how long a one would. `FINDING` is a finding code (`throttling`, `tail_stragglers`, …); a finding whose
 remedy is not a layer (`key_limit`, `client_bound`, a bandwidth cap on reads) has nothing to prove,

@@ -15,7 +15,7 @@ name = "closed_loop"
 datafusion = { version = "56", default-features = false, features = ["parquet", "sql"] }
 futures = "0.3"
 object_store_opendal = "0.61"
-opendal = { version = "0.60", default-features = false, features = ["services-s3", "http-transport-reqwest-rustls", "executors-tokio", "layers-retry", "layers-tail-cut", "layers-timeout"] }
+opendal = { version = "0.60", default-features = false, features = ["services-s3", "http-transport-reqwest-rustls", "executors-tokio", "layers-concurrent-limit", "layers-retry", "layers-tail-cut", "layers-timeout"] }
 oprobe-trace = { path = "../../crates/oprobe-trace" }
 serde_json = "1"
 tempfile = "3"

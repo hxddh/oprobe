@@ -3308,7 +3308,7 @@ impl RetryView {
     /// What an unlinked trace's retry numbers mean, and how to link them; `None` otherwise.
     pub(crate) fn unlinked_note(&self) -> Option<&'static str> {
         self.unlinked.then_some(
-            "retries were not linked: each attempt is an operation and none is counted as a retry; pass handle.retry_notify() to RetryLayer::with_notify",
+            "retries were not linked: each attempt is an operation and none is counted as a retry; pass handle.retry_notify() to RetryLayer::with_notify, or set the layer up with oprobe_trace::register",
         )
     }
 

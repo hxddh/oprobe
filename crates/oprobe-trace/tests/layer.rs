@@ -1080,12 +1080,8 @@ async fn ranges_opendal_reads_on_its_own_tasks_count_in_the_unit() {
 #[cfg(feature = "opendal-0-60")]
 #[tokio::test]
 async fn a_string_configuration_places_the_layer_and_declares_the_operator() {
-    use opendal_core::OperatorRegistry;
-    let registry = OperatorRegistry::get();
-    opendal_layer_retry::register_retry_layer(registry);
     let uri = "memory://?layers=oprobe_trace,retry&layer.retry.max_times=5&token=do-not-write";
-    let (trace, handle) = oprobe_trace::layer(oprobe_trace::Config::default().declare_uri(uri));
-    registry.register_layer("oprobe_trace", move |_| Ok(trace.clone()));
+    let handle = oprobe_trace::register(oprobe_trace::Config::default().declare_uri(uri));
     let op = Operator::from_uri(uri).unwrap();
     op.write("a", vec![0u8; 64]).await.unwrap();
     op.stat("a").await.unwrap();

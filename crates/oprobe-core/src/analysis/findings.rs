@@ -1218,8 +1218,13 @@ fn bandwidth_cap(c: &Ctx) -> Option<(Finding, Direction)> {
     }
     // What one transfer under the cap takes: the time a saturated client's scheduling lag
     // would have to explain for the cap to be its own doing ([`basis`]).
+    // Of the bodies the cap was fitted on: many small ones beside them say nothing of it.
     let transfers: Vec<f64> = c
         .reqs()
+        .filter(|q| {
+            let bytes = if upload { q.bytes_up() } else { q.bytes_down() };
+            bytes >= super::limits::RATED_BYTES
+        })
         .map(|q| if upload { upload_us(q) } else { q.body_us() } as f64)
         .filter(|us| *us > 0.0)
         .collect();

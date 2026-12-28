@@ -84,6 +84,21 @@ time (`lab://timevarying`) is not told from the pauses.
 | lab://parquet -c 48 | `throttling` | 1 | 2 | 0 | 0 | 0 |
 | lab://listing | `metadata_cost` | 3 | 0 | 0 | 3 | 0 |
 
+### The lab, under an engine's traffic
+
+A query engine's requests, recorded and replayed: bursts of footers, then of column chunks of 40 KiB to 1.5 MiB, query after
+query. Debug build of 18.0, one run of each case, not in the totals above. Until 17.0 such replays could be sure of a `bandwidth_cap` no
+service had: bodies of 1 to 2 ms look slower the more run at once, because the client gets to them later.
+
+| Case | Cause | Right | Unsure | Missed | Sure findings | Of them wrong |
+|---|---|---|---|---|---|---|
+| clean | none | – | – | – | 0 | 0 |
+| throttle | `throttling` | 1 | 0 | 0 | 1 | 0 |
+| bandwidth | `bandwidth_cap` | 1 | 0 | 0 | 1 | 0 |
+| stragglers | `tail_stragglers` | 1 | 0 | 0 | 1 | 0 |
+| flaky | `errors` | 1 | 0 | 0 | 1 | 0 |
+| dial | none | – | – | – | 0 | 0 |
+
 ### MinIO, causes the client makes
 
 | Case | Cause | Right | Unsure | Missed | Sure findings | Of them wrong |
@@ -116,5 +131,5 @@ OPROBE_ACCURACY_TARGET='s3://test-bucket/accuracy?region=eu-west-1' OPROBE_ACCUR
 ```
 
 The target is any [OPERATOR](operator.md): a URL, or an `op.toml` with `${ENV}` credentials. The
-lab's tables: `lab_causes`, `lab_causes_on_a_busy_client` and `lab_causes_on_a_paused_client` in place of `real_service_causes`,
+lab's tables: `lab_causes`, `lab_causes_on_a_busy_client`, `lab_causes_on_a_paused_client` and `lab_causes_in_an_engines_traffic` in place of `real_service_causes`,
 without the target. Numbers from a real service are welcome in an issue.

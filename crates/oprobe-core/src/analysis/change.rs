@@ -824,6 +824,9 @@ mod tests {
             r.units = (0..n)
                 .map(|i| crate::trace::UnitRow {
                     slowest_op_us: 0,
+                    storage_us: None,
+                    retry_us: 0,
+                    inner: false,
                     label: "scan".into(),
                     t_us: (i as f64 / n as f64 * 600e6) as u64,
                     latency_us: (ms * (0.1 * normal(&mut rng)).exp() * 1000.0) as u64,

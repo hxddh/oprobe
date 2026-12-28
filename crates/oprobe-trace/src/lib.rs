@@ -192,7 +192,7 @@ internal_use!(record::classify_http);
 internal_use!(recorder::{Budget, DialRecord, InflightGuard, OpCompletion, Recorder, RowSink});
 internal_use!(rows::{OpBreakdownUs, OpRow, ReqRow, TraceInfo, WireProtocol});
 internal_use!(sample::{OpSampler, SampleConfig, SamplingStats});
-internal_use!(unit::{HELD_UP_FACTOR, HELD_UP_SHARE, Unit, UnitExample, UnitRow, UnitStats, UnitStep});
+internal_use!(unit::{HELD_UP_FACTOR, HELD_UP_SHARE, MAX_UNIT_ROWS, Unit, UnitExample, UnitRow, UnitStats, UnitStep});
 internal_use!(workload::{RangeAsked, WorkloadLog, WorkloadOp, WorkloadUnit});
 internal_use!(scope::{OpScope, ScopePropagatingExecutor});
 
@@ -302,17 +302,13 @@ impl Config {
     /// options)`: `("scheme://", options)`). Its `layers` and `layer.*` options are read, and
     /// nothing else of it; how the application reads and writes is still [`Self::declare`]'s.
     ///
-    /// With this layer registered, the same configuration also puts it where it belongs,
+    /// With [`register`], the same configuration also puts this layer where it belongs,
     /// innermost:
     ///
     /// ```
-    /// use opendal_core::{Operator, OperatorRegistry};
-    ///
-    /// # opendal_layer_retry::register_retry_layer(OperatorRegistry::get());
+    /// # use opendal_core::Operator;
     /// let uri = "memory://?layers=oprobe_trace,retry&layer.retry.max_times=5";
-    /// let cfg = oprobe_trace::Config::default().declare_uri(uri);
-    /// let (trace, handle) = oprobe_trace::layer(cfg);
-    /// OperatorRegistry::get().register_layer("oprobe_trace", move |_| Ok(trace.clone()));
+    /// let handle = oprobe_trace::register(oprobe_trace::Config::default().declare_uri(uri));
     /// let op = Operator::from_uri(uri)?;
     /// # let _ = (op, handle);
     /// # Ok::<(), opendal_core::Error>(())
@@ -688,6 +684,35 @@ impl Snapshot {
     }
 }
 
+/// [`layer`], for operators built from OpenDAL 0.60's string configuration: registers it as
+/// `oprobe_trace`, and OpenDAL's `retry` (the same options, the same defaults) with
+/// [`Handle::retry_notify`], so that the attempts of one call are one operation and its retries
+/// are counted. Operators without `oprobe_trace` retry as before.
+///
+/// Name `oprobe_trace` first in `layers` ([`Config::declare_uri`]). With the `opendal` facade
+/// built without `auto-register-services`, call `opendal::install_default()` before this: it
+/// registers its own `retry`.
+///
+/// ```
+/// # use opendal_core::Operator;
+/// let uri = "memory://?layers=oprobe_trace,retry";
+/// let handle = oprobe_trace::register(oprobe_trace::Config::default().declare_uri(uri));
+/// let op = Operator::from_uri(uri)?;
+/// # let _ = (op, handle);
+/// # Ok::<(), opendal_core::Error>(())
+/// ```
+#[cfg(feature = "opendal-0-60")]
+pub fn register(cfg: Config) -> Handle {
+    let (trace, handle) = layer(cfg);
+    let registry = opendal_core::OperatorRegistry::get();
+    registry.register_layer("oprobe_trace", move |_| Ok(trace.clone()));
+    let notify = handle.retry_notify().of_traced_only();
+    registry.register_layer("retry", move |options| {
+        Ok(declared::retry_layer(&options)?.with_notify(notify.clone()))
+    });
+    handle
+}
+
 /// Instrument an operator: `op.layer(layer)`, then `handle.snapshot()` or `handle.save(path)`.
 pub fn layer(cfg: Config) -> (TraceLayer, Handle) {
     let recorder = Recorder::always_on(cfg.max_rows);
@@ -733,4 +758,53 @@ pub fn layer(cfg: Config) -> (TraceLayer, Handle) {
             linker,
         },
     )
+}
+
+#[cfg(all(test, feature = "opendal-0-60"))]
+mod register_tests {
+    use crate::net::testserver;
+    use opendal_core::Operator;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// 18.0: with the string configuration a retried call was one operation per attempt, none
+    /// of them a retry, and its replay did not match.
+    #[tokio::test]
+    async fn a_registered_layer_links_the_retries_of_the_configurations_own_layer() {
+        opendal_executor_tokio::install_default();
+        opendal_service_http::register_http_service(opendal_core::OperatorRegistry::get());
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let server = testserver::serve(move |_| {
+            let n = calls.fetch_add(1, Ordering::SeqCst);
+            async move { testserver::respond(if n % 3 < 2 { 503 } else { 200 }, "hello") }
+        })
+        .await;
+        let uri = |layers: &str| {
+            let options = [
+                ("endpoint", format!("http://{}", server.addr)),
+                ("layers", layers.to_owned()),
+                ("layer.retry.min_delay", "1ms".to_owned()),
+                ("layer.retry.max_delay", "2ms".to_owned()),
+            ];
+            let options: Vec<_> = options
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v))
+                .collect();
+            ("http", options)
+        };
+        let traced = uri("oprobe_trace,retry");
+        let cfg = crate::Config::default().https(false).proxy(None);
+        let handle = crate::register(cfg.declare_uri(traced.clone()));
+        let op = Operator::from_uri(traced).unwrap();
+        // One without the layer retries, and is none of this profile's.
+        opendal_core::HttpTransporter::install_default(
+            opendal_http_transport_reqwest::ReqwestTransport::default(),
+        );
+        let other = Operator::from_uri(uri("retry")).unwrap();
+        for op in [&op, &other, &op] {
+            assert_eq!(op.read("k").await.unwrap().to_vec(), b"hello");
+        }
+        let s = handle.snapshot();
+        assert_eq!((s.summary.ops, s.resilience.retries), (2, 4));
+        assert_eq!(s.resilience.retry_linking, crate::RetryLinking::Linked);
+    }
 }

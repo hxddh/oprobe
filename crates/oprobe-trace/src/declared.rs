@@ -100,6 +100,50 @@ pub fn from_uri(uri: &OperatorUri) -> Vec<(String, String)> {
     out
 }
 
+/// OpenDAL's `retry` as the string configuration builds it (`register_retry_layer`): the one
+/// factory of [`crate::register`], which gives it a notifier.
+pub fn retry_layer(
+    options: &std::collections::HashMap<String, String>,
+) -> opendal_core::Result<opendal_layer_retry::RetryLayer> {
+    use opendal_core::{Error, ErrorKind};
+    let invalid = |why: &str| Error::new(ErrorKind::ConfigInvalid, why.to_owned());
+    let mut layer = opendal_layer_retry::RetryLayer::new();
+    if let Some(v) = options.get("jitter") {
+        match v.to_ascii_lowercase().as_str() {
+            "true" | "on" => layer = layer.with_jitter(),
+            "false" | "off" => {}
+            _ => return Err(invalid("jitter must be true, false, on, or off")),
+        }
+    }
+    if let Some(v) = options.get("factor") {
+        let factor = v.parse::<f32>().ok();
+        let factor = factor.filter(|f| f.is_finite() && *f >= 1.0);
+        layer = layer
+            .with_factor(factor.ok_or_else(|| invalid("factor must be finite and at least 1"))?);
+    }
+    let delay = |name: &'static str| {
+        let Some(v) = options.get(name) else {
+            return Ok(None);
+        };
+        match opendal_core::raw::signed_to_duration(v) {
+            Ok(d) if !d.is_zero() => Ok(Some(d)),
+            _ => Err(invalid("expected a positive duration").with_context("option", name)),
+        }
+    };
+    if let Some(d) = delay("min_delay")? {
+        layer = layer.with_min_delay(d);
+    }
+    if let Some(d) = delay("max_delay")? {
+        layer = layer.with_max_delay(d);
+    }
+    if let Some(v) = options.get("max_times") {
+        let n = v.parse::<usize>();
+        layer = layer
+            .with_max_times(n.map_err(|_| invalid("max_times must be a nonnegative integer"))?);
+    }
+    Ok(layer)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,6 +194,49 @@ mod tests {
                 "layers.concurrent_limit.http=4",
                 "layers.concurrent_limit.read_permits=2",
             ]
+        );
+    }
+
+    /// The factory of `register` builds what OpenDAL's own does, and refuses what it refuses.
+    #[test]
+    fn retry_is_built_as_opendal_builds_it() {
+        use opendal_core::{Operator, OperatorRegistry};
+        let registry = OperatorRegistry::get();
+        opendal_layer_retry::register_retry_layer(registry);
+        registry.register_layer("retry_of_oprobe", |o| retry_layer(&o));
+        let built = |name: &str, options: &str| {
+            let options = options.replace("layer.", &format!("&layer.{name}."));
+            Operator::from_uri(format!("memory://?layers={name}{options}").as_str())
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        };
+        for options in [
+            "",
+            "layer.jitter=onlayer.factor=1.5layer.min_delay=20mslayer.max_delay=PT1Slayer.max_times=0",
+            "layer.jitter=maybe",
+            "layer.factor=0.5",
+            "layer.factor=NaN",
+            "layer.min_delay=0s",
+            "layer.max_delay=soon",
+            "layer.max_times=-1",
+        ] {
+            assert_eq!(
+                built("retry_of_oprobe", options),
+                built("retry", options),
+                "{options}"
+            );
+        }
+        let options = [("max_times", "7"), ("min_delay", "20ms"), ("factor", "3")];
+        let options = options.map(|(k, v)| (k.to_owned(), v.to_owned()));
+        assert_eq!(
+            format!("{:?}", retry_layer(&options.into()).unwrap()),
+            format!(
+                "{:?}",
+                opendal_layer_retry::RetryLayer::new()
+                    .with_max_times(7)
+                    .with_min_delay(std::time::Duration::from_millis(20))
+                    .with_factor(3.0)
+            )
         );
     }
 }

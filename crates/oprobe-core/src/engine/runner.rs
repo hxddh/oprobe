@@ -20,7 +20,7 @@ use super::ops::{OpCtx, error_class, execute, execute_planned, planned_verb, ver
 use super::upload::Aborts;
 use crate::config::{Knobs, OpKind, OpSpec, Profile, TargetSpec};
 use crate::guard::Guard;
-use crate::replay::Arrival;
+use crate::replay::{After, Arrival};
 use crate::trace::{OpCompletion, OpScope, OpenLoopStats, Phase, Recorder, Snapshot, TraceRows};
 
 /// Cooperative cancellation shared with signal handlers, the app and the budget guard.
@@ -739,7 +739,16 @@ impl Session {
         recorder: &Arc<Recorder>,
         tree: Option<&await_tree::Registry>,
     ) -> Result<()> {
-        let deadline = Instant::now() + window;
+        // Units that follow one another are done when they are done: a slower turn than the
+        // recorded one takes longer for the same work, up to twice as long.
+        let plan = (self.profile.workload.replay.as_ref()).and_then(|r| r.plan());
+        let follows = plan.is_some_and(|p| p.follows());
+        let longest = if follows && measured {
+            window * 2
+        } else {
+            window
+        };
+        let deadline = Instant::now() + longest;
         let started = Arc::new(AtomicU64::new(0));
         let cum: Vec<(u32, OpKind)> = {
             let mut acc = 0;
@@ -877,7 +886,7 @@ impl Session {
                 let slots = SlotPool::new(conc as u64 * 4);
                 let wl = &self.profile.workload;
                 let t0 = Instant::now();
-                let horizon = deadline.saturating_duration_since(t0);
+                let horizon = window.min(deadline.saturating_duration_since(t0));
                 let replay = wl
                     .replay
                     .as_ref()
@@ -937,9 +946,27 @@ impl Session {
                     }
                 };
                 let mut pending = src.next(horizon).map(|(d, op)| (t0 + d, op));
+                // The units of a replay in progress, and when the last one ended.
+                let (progress, _) = tokio::sync::watch::channel((0usize, t0));
+                let progress = Arc::new(progress);
+                let mut previous = t0;
                 // `pending` holds the next arrival until it is dispatched, so the arrivals still
                 // due when the loop stops are counted as missed below.
                 'arrivals: while let Some((mut next, mut planned)) = pending {
+                    match src.after() {
+                        Some(After::Units { running, gap }) => {
+                            let mut left = progress.subscribe();
+                            tokio::select! {
+                                r = left.wait_for(|(n, _)| *n <= running) => {
+                                    next = r.map_or(t0, |r| r.1) + gap;
+                                }
+                                () = tokio::time::sleep_until(deadline.into()) => break,
+                                () = self.cancel.cancelled() => break,
+                            }
+                        }
+                        Some(After::Previous(gap)) => next = previous + gap,
+                        None => {}
+                    }
                     if next >= deadline
                         || self.cancel.is_cancelled()
                         || max_ops.is_some_and(|m| issued >= m)
@@ -1038,6 +1065,7 @@ impl Session {
                         }
                     }
                     max_lag = max_lag.max(next.elapsed());
+                    previous = next;
                     let ops = src.ops_of(planned);
                     started.fetch_add(ops, Ordering::Relaxed);
                     issued += ops;
@@ -1058,8 +1086,11 @@ impl Session {
                                 cancel: self.cancel.clone(),
                             };
                             let (stopped, seed) = (stopped.clone(), rng.random());
+                            let progress = progress.clone();
+                            progress.send_modify(|p| p.0 += 1);
                             set.spawn(async move {
                                 let n = unit.run(next, seed).await;
+                                progress.send_modify(|p| *p = (p.0 - 1, Instant::now()));
                                 stopped.fetch_add(n, Ordering::Relaxed);
                                 drop(permit);
                             });
@@ -1103,10 +1134,22 @@ impl Session {
                 if pending.is_some() {
                     cut_short();
                 }
+                // What followed what was in progress was due at no time of its own: nothing was
+                // missed. The window is the part of the log replayed: it ends with it, however
+                // soon a faster operator gets there.
+                if follows {
+                    pending = None;
+                    let mut left = progress.subscribe();
+                    tokio::select! {
+                        _ = left.wait_for(|(n, _)| *n == 0) => {}
+                        () = tokio::time::sleep_until(deadline.into()) => {}
+                        () = self.cancel.cancelled() => {}
+                    }
+                }
                 // The schedule has no arrival left in the window: the window still runs to
                 // its deadline (9.3.3 closed it at the last arrival, so `--rate 2 -d 2s` had a
                 // 1.5 s window and reported 2.66 ops/s, and `--rate 0.001` reported 1000 ops/s).
-                if !max_ops.is_some_and(|m| issued >= m) {
+                if !follows && !max_ops.is_some_and(|m| issued >= m) {
                     while !self.cancel.is_cancelled() {
                         let now = Instant::now();
                         if now >= deadline {
@@ -1507,6 +1550,14 @@ impl Source {
         match self {
             Self::Clock { clock, rng } => clock.next(rng, horizon).map(|d| (d, None)),
             Self::Log { arrivals, .. } => arrivals.next(horizon).map(|(d, i)| (d, Some(i))),
+        }
+    }
+
+    /// What the arrival [`Self::next`] returned last waits for, when it is not a time.
+    fn after(&self) -> Option<After> {
+        match self {
+            Self::Clock { .. } => None,
+            Self::Log { arrivals, .. } => arrivals.after(),
         }
     }
 
@@ -2217,6 +2268,90 @@ mod tests {
             let ol = snap.open_loop.expect("open-loop stats");
             assert_eq!(ol.intended_count, 1, "{ol:?}");
             s.close().await;
+        }
+    }
+
+    /// 18.0: units recorded one after another are replayed so: a faster service gets the next
+    /// one sooner, the same units run, and the window ends with the last.
+    #[tokio::test]
+    async fn units_that_follow_one_another_do_not_wait_for_the_recorded_clock() {
+        let (n, each_ms) = (40u64, 50);
+        let log = one_after_another(n, each_ms, 49);
+        let mut p = profile("memory://");
+        crate::replay::apply_log(&mut p, &log, Duration::from_millis(n * each_ms));
+        let s = Session::open(p, Cancel::new(), quiet()).await.unwrap();
+        let o = opts(n * each_ms, s.profile.workload.rate);
+        let snap = s.run(&Knobs::of(&s.profile), &o, None).await.unwrap();
+        s.close().await;
+        assert_eq!(snap.summary.ops, n);
+        let ol = snap.open_loop.expect("open-loop stats");
+        assert_eq!((ol.intended_count, ol.missed), (n, 0), "{ol:?}");
+        assert!(
+            snap.elapsed_s < 1.0,
+            "2 s of units of 49 ms, now of 1 ms or so: {} s",
+            snap.elapsed_s
+        );
+    }
+
+    /// … and a slower service gets as long as the same units take: a window that ended with the
+    /// recorded one replayed 36 of 45 and was called another workload.
+    #[tokio::test]
+    async fn units_that_follow_one_another_are_all_replayed_by_a_slower_service() {
+        let lab = crate::lab::LabServer::spawn(
+            "127.0.0.1:0",
+            crate::lab::LabConfig {
+                base_ttfb_delay: Duration::from_millis(60),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let (n, each_ms) = (20u64, 45);
+        let mut p = profile("s3://test-bucket/x");
+        for (k, v) in [
+            ("endpoint", lab.endpoint_url.as_str()),
+            ("region", "us-east-1"),
+            ("access_key_id", "oprobe-lab"),
+            ("secret_access_key", "oprobe-lab-secret"),
+        ] {
+            p.operator.options.insert(k.into(), v.into());
+        }
+        let log = one_after_another(n, each_ms, 44);
+        crate::replay::apply_log(&mut p, &log, Duration::from_millis(n * each_ms));
+        let s = Session::open(p, Cancel::new(), quiet()).await.unwrap();
+        let o = opts(n * each_ms, s.profile.workload.rate);
+        let snap = s.run(&Knobs::of(&s.profile), &o, None).await.unwrap();
+        s.close().await;
+        assert_eq!(snap.summary.ops, n);
+        assert!(snap.elapsed_s > 1.0, "{} s for 20 × 60 ms", snap.elapsed_s);
+    }
+
+    /// `n` units of one `stat`, `each_ms` apart, of `took_ms`.
+    fn one_after_another(n: u64, each_ms: u64, took_ms: u64) -> crate::trace::WorkloadLog {
+        crate::trace::WorkloadLog {
+            complete_us: n * each_ms * 1000,
+            unfinished_count: 0,
+            ops: (0..n)
+                .map(|i| crate::trace::WorkloadOp {
+                    t_us: i * each_ms * 1000,
+                    verb: "stat".into(),
+                    key: 0,
+                    bytes: 0,
+                    latency_us: took_ms * 1000,
+                    requests_count: 1,
+                    error: None,
+                    ranges: Vec::new(),
+                    truncated: false,
+                    unit: Some(i as u32),
+                })
+                .collect(),
+            units: (0..n)
+                .map(|i| crate::trace::WorkloadUnit {
+                    label: "job".into(),
+                    t_us: i * each_ms * 1000,
+                    latency_us: took_ms * 1000,
+                })
+                .collect(),
         }
     }
 
