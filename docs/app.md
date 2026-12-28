@@ -266,7 +266,9 @@ Each finding carries the evidence it rests on:
 | `errors` | failed operations per second |
 
 When the application [labels](embedding.md#labels) its work, **Units of work** comes right after the findings: how long a unit takes, what it waits for, and
-the order of the operations in one, with the reads that waited for another read marked.
+the order of the operations in one, with the reads that waited for another read marked. One chart over time says how many units are in
+progress and what they wait for: the storage, a retry, or the application itself; under it, whether one starts when another is
+done or at a time of its own, which is how a replay runs them.
 
 Below the findings, the charts that explain a run ([what each says](reading-the-profile.md#what-the-charts-say)):
 the operations in each stage over time and where each latency band's time goes; behind **What more

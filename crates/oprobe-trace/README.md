@@ -13,7 +13,8 @@ handle.save("prod.oprobe")?; // then: oprobe show prod.oprobe
 
 - **Operations:** every OpenDAL call is an operation linked to the requests it issued (verbs,
   latency and where it went, slow operations, hot keys and prefixes with keys hashed);
-  `Handle::retry_notify()` for OpenDAL's `RetryLayer::with_notify` counts retries.
+  `Handle::retry_notify()` for OpenDAL's `RetryLayer::with_notify` counts retries. For an operator built from OpenDAL 0.60's string
+  configuration, `register(Config) -> Handle` sets up both: name `oprobe_trace` first in `layers`.
 - **The API:** `layer(Config) -> (TraceLayer, Handle)`, `Handle::snapshot()` for the aggregates
   (per API and stage, per verb, connections, bytes, timeline), `Handle::save(path)` /
   `Handle::save_and_reset(path)` / `Snapshot::save(path)` for a `.oprobe` file (format

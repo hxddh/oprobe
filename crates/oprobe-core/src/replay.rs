@@ -29,6 +29,9 @@ pub(crate) fn unused_declaration(paths: &[String]) -> String {
     )
 }
 
+/// Why a replay cannot match a recording whose retries are operations of their own.
+const UNLINKED: &str = "the recording has each attempt of a retried operation as one of its own, so a replay retries what was retried already: record with `oprobe_trace::register`, or give the RetryLayer `Handle::retry_notify`";
+
 /// The longest part of a log replayed when no `-d` asks for more.
 const DEFAULT_WINDOW: Duration = Duration::from_secs(60);
 /// The most in-flight operations a replay allows by default.
@@ -125,6 +128,8 @@ pub(crate) struct ReplayPlan {
     left_out: Vec<(Duration, String)>,
     /// The most operations in flight at once in the recording.
     pub peak_in_flight: usize,
+    /// Operations failed in it, and nothing linked their retries to them.
+    unlinked: bool,
 }
 
 /// What an arrival waits for in a replay whose units follow one another. At their recorded
@@ -313,8 +318,24 @@ pub(crate) fn fingerprint(log: &WorkloadLog) -> String {
     format!("crc32c:{:08x}", crate::util::crc32c(&bytes))
 }
 
+/// What a replay takes from a trace file.
+struct Recorded {
+    log: WorkloadLog,
+    service: Option<crate::trace::ServiceRecord>,
+    /// Retries were not linked to their operation (no `RetryNotify`).
+    unlinked: bool,
+}
+
+impl Recorded {
+    fn plan(&self, window: Duration) -> ReplayPlan {
+        let mut plan = ReplayPlan::new(&self.log, window);
+        plan.unlinked = self.unlinked && self.log.ops.iter().any(|o| o.error.is_some());
+        plan
+    }
+}
+
 /// The recorded workload of trace file `path`, and the service it names.
-fn read_log(path: &std::path::Path) -> Result<(WorkloadLog, Option<crate::trace::ServiceRecord>)> {
+fn read_log(path: &std::path::Path) -> Result<Recorded> {
     let shown = path.display();
     let bytes = std::fs::read(path).map_err(|e| {
         bad(
@@ -335,6 +356,7 @@ fn read_log(path: &std::path::Path) -> Result<(WorkloadLog, Option<crate::trace:
         )
     })?;
     let service = file.service;
+    let linking = file.snapshot.resilience.retry_linking;
     let log = file.workload.ok_or_else(|| {
         bad(
             format!("trace file `{shown}` records no workload to replay"),
@@ -347,7 +369,11 @@ fn read_log(path: &std::path::Path) -> Result<(WorkloadLog, Option<crate::trace:
             "save the profile again with oprobe-trace's `Handle::save`",
         )
     })?;
-    Ok((log, service))
+    Ok(Recorded {
+        log,
+        service,
+        unlinked: linking == crate::trace::RetryLinking::Unlinked,
+    })
 }
 
 /// Every value of `log` in range (times in order, sizes an object can have).
@@ -557,6 +583,7 @@ impl ReplayPlan {
             window,
             left_out,
             peak_in_flight: of_ops.max(of_arrivals),
+            unlinked: false,
         }
     }
 
@@ -761,11 +788,12 @@ pub(crate) fn apply(
     sets: &[(String, String)],
 ) -> Result<()> {
     let path = std::path::absolute(file).unwrap_or_else(|_| file.into());
-    let (log, service) = read_log(&path)?;
+    let recorded = read_log(&path)?;
+    let log = &recorded.log;
     let mut undeclared = false;
-    if let Some(s) = service.filter(|_| from_url) {
+    if let Some(s) = recorded.service.as_ref().filter(|_| from_url) {
         let mut operator = p.operator.clone();
-        let declared = operator.apply_declared(&s);
+        let declared = operator.apply_declared(s);
         undeclared = declared.is_none()
             && !sets.iter().any(|(k, _)| {
                 ["layers.", "read.", "write."]
@@ -786,7 +814,7 @@ pub(crate) fn apply(
                 ),
                 format!(
                     "pass a shorter -d, or none to replay what the file holds{}",
-                    unfinished_note(&log)
+                    unfinished_note(log)
                 ),
             ));
         }
@@ -795,20 +823,20 @@ pub(crate) fn apply(
     };
     // Whole milliseconds: what a stored spec keeps of a duration.
     let window = Duration::from_millis(window.as_millis() as u64);
-    let plan = ReplayPlan::new(&log, window);
+    let plan = recorded.plan(window);
     if plan.ops.is_empty() {
         return Err(bad(
             format!("the replay file `{file}` holds no operation to replay"),
             format!(
                 "record the reads, writes and stats of a busier period{}",
-                unfinished_note(&log)
+                unfinished_note(log)
             ),
         ));
     }
     let w = &mut p.workload;
     w.replay = Some(ReplaySpec {
         file: path.display().to_string(),
-        fingerprint: fingerprint(&log),
+        fingerprint: fingerprint(log),
         window: HumanDuration(window),
         undeclared,
         at: HumanDuration(Duration::ZERO),
@@ -829,14 +857,14 @@ pub(crate) fn load(p: &mut Profile) -> Result<()> {
     let Some(r) = p.workload.replay.as_ref().filter(|r| r.plan().is_none()) else {
         return Ok(());
     };
-    let (log, _) = read_log(std::path::Path::new(&r.file))?;
-    if fingerprint(&log) != r.fingerprint {
+    let recorded = read_log(std::path::Path::new(&r.file))?;
+    if fingerprint(&recorded.log) != r.fingerprint {
         return Err(bad(
             format!("the replay file `{}` changed since the run", r.file),
             "run the replay again with `oprobe run OPERATOR --replay FILE`, then prove that run",
         ));
     }
-    let plan = ReplayPlan::new(&log, r.window.get());
+    let plan = recorded.plan(r.window.get());
     install(p, plan);
     Ok(())
 }
@@ -1109,6 +1137,7 @@ pub(crate) fn check(
             replayed: UnitNumbers::of(&replayed_units),
         });
     }
+    let unlinked = plan.unlinked && p.operator.layers.retry.is_some();
     let apart = |a: u64, b: u64| (a as f64 - b as f64).abs() > a as f64 * TOLERANCE;
     if c.units.is_none() && ((s.ops as usize) < MIN_OPS || us.len() < MIN_OPS) {
         c.reasons.push(format!(
@@ -1131,6 +1160,9 @@ pub(crate) fn check(
         if let Some(u) = &c.units {
             c.reasons
                 .extend(units_apart(u, &recorded_units, &replayed_units));
+            if !c.reasons.is_empty() && unlinked {
+                c.reasons.push(UNLINKED.into());
+            }
             c.matched = c.reasons.is_empty();
             return Some(c);
         }
@@ -1170,6 +1202,7 @@ pub(crate) fn check(
     // Judged on operations for want of units: a few slow ones among them decide it.
     if !c.reasons.is_empty() {
         c.reasons.extend(plan.too_few_units());
+        c.reasons.extend(unlinked.then(|| UNLINKED.to_owned()));
     }
     c.matched = c.reasons.is_empty();
     Some(c)
