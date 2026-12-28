@@ -7,6 +7,7 @@
 //! kind 1  header         RunHeader: format, run id, spec, versions
 //! kind 2  segment        Segment: columnar op and request rows of one time slice
 //! kind 3  interval       IntervalBlock: one per-second slice of the timeline
+//! kind 5  units          UnitsBlock: the units of the application's work, when it labels them
 //! kind 4  report         the Report, written last
 //! ```
 //!
@@ -44,6 +45,7 @@ use crate::model::{
     TcpRow, TlsRow, WireProtocol,
 };
 use crate::trace::rows::FailureCode;
+use crate::trace::{MAX_UNIT_ROWS, UnitRow};
 
 const ZSTD_LEVEL: i32 = 3;
 /// Rows (operations plus requests) a writer puts in one segment at most.
@@ -61,6 +63,7 @@ const KIND_HEADER: u8 = 1;
 const KIND_SEGMENT: u8 = 2;
 const KIND_INTERVAL: u8 = 3;
 const KIND_REPORT: u8 = 4;
+const KIND_UNITS: u8 = 5;
 
 /// The largest segment block a run file may hold, as JSON. A row is about 220 bytes in a lab
 /// run (a segment of [`SEGMENT_ROWS`] rows: 2 to 7 MiB), so this leaves 4 KiB a row for long
@@ -106,7 +109,7 @@ impl Limits {
     /// segment: it is skipped, not buffered).
     fn block(&self, kind: u8) -> u32 {
         match kind {
-            KIND_HEADER | KIND_INTERVAL | KIND_REPORT => self.block_bytes,
+            KIND_HEADER | KIND_INTERVAL | KIND_REPORT | KIND_UNITS => self.block_bytes,
             _ => self.segment_bytes,
         }
     }
@@ -468,6 +471,25 @@ where
     T: Deserialize<'de>,
 {
     capped::<D, T, MAX_SEGMENT_ROWS>(d)
+}
+
+/// The rows of the units of work ([`crate::trace::UnitRow`]), which a recorder bounds at
+/// [`MAX_UNIT_ROWS`]. Oprobe 17 and earlier skip the block, and wrote none.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(transparent)]
+pub(crate) struct UnitsBlock(#[serde(deserialize_with = "unit_rows")] Vec<UnitRow>);
+
+/// The longest time of a unit's row (µs), a year: the sums over them stay in range.
+const MAX_UNIT_US: u64 = 366 * 86_400 * 1_000_000;
+
+fn unit_rows<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Vec<UnitRow>, D::Error> {
+    let rows = capped::<D, UnitRow, MAX_UNIT_ROWS>(d)?;
+    if rows.iter().any(|u| u.t_us.max(u.latency_us) > MAX_UNIT_US) {
+        return Err(serde::de::Error::custom("a unit's time is out of range"));
+    }
+    Ok(rows)
 }
 
 /// The string table: at most [`MAX_SEGMENT_STRINGS`] entries.
@@ -1020,6 +1042,7 @@ pub(crate) enum Block {
     // Parsed to validate the block; only the tests read it.
     #[cfg_attr(not(test), allow(dead_code))]
     Interval(IntervalBlock),
+    Units(UnitsBlock),
     Report(Box<Report>),
     /// A kind this version does not know (skipped by [`read_run`]).
     #[cfg_attr(not(test), allow(dead_code))]
@@ -1168,6 +1191,18 @@ impl RunFileWriter {
         self.frame(KIND_INTERVAL, &payload)
     }
 
+    /// Append the units of work, which the report's room is never given up for.
+    pub(crate) fn write_units(&mut self, units: &[UnitRow]) -> Result<()> {
+        if units.is_empty() {
+            return Ok(());
+        }
+        let payload = serde_json::to_vec(&units[..units.len().min(MAX_UNIT_ROWS)])?;
+        if 5 + payload.len() as u64 > self.room() {
+            return Ok(());
+        }
+        self.frame(KIND_UNITS, &payload)
+    }
+
     /// Rows written so far.
     #[cfg(test)]
     pub(crate) fn rows_written(&self) -> (u64, u64) {
@@ -1297,7 +1332,7 @@ impl<R: Read> RunFileReader<R> {
         self.account(5 + u64::from(len))?;
         if !matches!(
             kind,
-            KIND_HEADER | KIND_SEGMENT | KIND_INTERVAL | KIND_REPORT
+            KIND_HEADER | KIND_SEGMENT | KIND_INTERVAL | KIND_REPORT | KIND_UNITS
         ) {
             // A kind this version does not know: skipped without buffering it.
             let skipped = std::io::copy(
@@ -1335,6 +1370,9 @@ impl<R: Read> RunFileReader<R> {
             KIND_SEGMENT => Block::Segment(Box::new(parse_segment(payload)?)),
             KIND_INTERVAL => {
                 Block::Interval(serde_json::from_slice(payload).map_err(|e| bad("interval", e))?)
+            }
+            KIND_UNITS => {
+                Block::Units(serde_json::from_slice(payload).map_err(|e| bad("units", e))?)
             }
             // Straight into its type: a `Value` of the block first would take many times its
             // bytes.
@@ -1445,6 +1483,7 @@ pub(crate) fn write_run(
         r.sort_by_key(|r| (r.t_us, r.op_id));
         w.write_rows(&o, &r)?;
     }
+    w.write_units(&run.units)?;
     w.finish(&run.report)
 }
 
@@ -1646,7 +1685,7 @@ impl RunFileStream {
     }
 
     /// Write the intervals and the report, close the stream and move the file into place.
-    pub(crate) fn finish(&self, report: &Report) -> Result<PathBuf> {
+    pub(crate) fn finish(&self, report: &Report, units: &[UnitRow]) -> Result<PathBuf> {
         let rest = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.closed = true;
@@ -1666,6 +1705,7 @@ impl RunFileStream {
         for p in &report.timeline {
             w.write_interval(&IntervalBlock::of(p))?;
         }
+        w.write_units(units)?;
         w.finish(report)
     }
 
@@ -1866,7 +1906,7 @@ pub(crate) fn read_report_file(path: &Path) -> Result<Report> {
         f.seek(SeekFrom::Start(0))?;
     }
     let mut rd = RunFileReader::with_limits(BufReader::new(f), Limits::default())?;
-    read_blocks(&mut rd, None, &std::sync::atomic::AtomicBool::new(false)).map(|r| *r)
+    read_blocks(&mut rd, None, &std::sync::atomic::AtomicBool::new(false)).map(|r| *r.0)
 }
 
 /// Read a whole `oprobe.run/10` file into a [`Run`] (rows sorted by start time).
@@ -1933,7 +1973,7 @@ fn read_run_within(r: impl Read, limits: Limits) -> Result<Run> {
     if let Some((_, e)) = first {
         return Err(e);
     }
-    let report = read?;
+    let (report, units) = read?;
     parts.sort_unstable_by_key(|p| p.0);
     let mut ops = Vec::with_capacity(parts.iter().map(|p| p.1.len()).sum());
     let mut reqs = Vec::with_capacity(parts.iter().map(|p| p.2.len()).sum());
@@ -1949,19 +1989,20 @@ fn read_run_within(r: impl Read, limits: Limits) -> Result<Run> {
         report: *report,
         ops,
         reqs,
-        units: Vec::new(),
+        units,
     })
 }
 
 /// Reads a run file's blocks in order, sending each segment's payload, numbered, to `tx` (or
-/// skipping it without one), and returns its report. It stops early when a segment `failed`.
+/// skipping it without one), and returns its report and units. It stops early when a segment `failed`.
 fn read_blocks<R: Read>(
     rd: &mut RunFileReader<R>,
     tx: Option<&std::sync::mpsc::SyncSender<(usize, Vec<u8>)>>,
     failed: &std::sync::atomic::AtomicBool,
-) -> Result<Box<Report>> {
+) -> Result<(Box<Report>, Vec<UnitRow>)> {
     let mut header = false;
     let mut report = None;
+    let mut units = Vec::new();
     let mut seq = 0;
     loop {
         if failed.load(std::sync::atomic::Ordering::Relaxed) {
@@ -2012,6 +2053,7 @@ fn read_blocks<R: Read>(
                     header = true;
                 }
                 Block::Report(r) => report = Some(r),
+                Block::Units(u) => units = u.0,
                 Block::Segment(_) | Block::Interval(_) | Block::Unknown => {}
             },
             None => {}
@@ -2020,7 +2062,8 @@ fn read_blocks<R: Read>(
     if !header {
         bail!("not an oprobe run file (no header)");
     }
-    report.context("the run file has no report (the run did not finish)")
+    let report = report.context("the run file has no report (the run did not finish)")?;
+    Ok((report, units))
 }
 
 /// Sorts rows by `(t_us, op_id)`, stably, the way `sort_by_key` would, but without moving
@@ -2224,7 +2267,19 @@ mod tests {
     fn a_run_file_streams_and_reads_back() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("r.oprobe");
-        let run = rows();
+        let mut run = rows();
+        // 18.0: a stored run lost them, and with them the chart of its units in progress.
+        run.units = (1..4u64)
+            .map(|i| UnitRow {
+                label: "scan".into(),
+                t_us: i * 1000,
+                latency_us: 900,
+                slowest_op_us: 500,
+                storage_us: Some(800),
+                retry_us: i,
+                inner: i == 2,
+            })
+            .collect();
         write_run(&path, &run, None).unwrap();
         assert!(!path.with_extension("oprobe.tmp").exists());
         let back = read_run(std::fs::File::open(&path).unwrap()).unwrap();
@@ -2240,12 +2295,26 @@ mod tests {
                 Block::Segment(_) => 's',
                 Block::Interval(_) => 'i',
                 Block::Report(_) => 'r',
+                Block::Units(_) => 'u',
                 Block::Unknown => '?',
             });
         }
         assert_eq!(kinds.first(), Some(&'h'));
         assert_eq!(kinds.last(), Some(&'r'));
-        assert!(kinds.contains(&'s'));
+        assert!(kinds.contains(&'s') && kinds.contains(&'u'));
+        // Bounded as every column is.
+        let units = |row: &str, n: usize| {
+            serde_json::from_str::<UnitsBlock>(&format!("[{}]", vec![row; n].join(",")))
+        };
+        let row = r#"{"label":"a","t_us":1,"latency_us":1}"#;
+        assert!(units(row, MAX_UNIT_ROWS).is_ok() && units(row, MAX_UNIT_ROWS + 1).is_err());
+        assert!(
+            units(
+                r#"{"label":"a","t_us":18446744073709551615,"latency_us":1}"#,
+                1
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -2297,7 +2366,7 @@ mod tests {
         st.describe(&mut report);
         assert!(report.run.sampled);
         assert_eq!(report.sampling.seen_ops_count, 30_000);
-        let out = st.finish(&report).unwrap();
+        let out = st.finish(&report, &[]).unwrap();
         assert_eq!(out, path);
         assert!(!path.with_extension("oprobe.tmp").exists());
         let back = read_run(std::fs::File::open(&path).unwrap()).unwrap();
@@ -3147,6 +3216,7 @@ mod tests {
                 Block::Segment(s) => ('s', len, s.ops_count(), s.requests_count()),
                 Block::Interval(_) => ('i', len, 0, 0),
                 Block::Report(_) => ('r', len, 0, 0),
+                Block::Units(_) => ('u', len, 0, 0),
                 Block::Unknown => ('?', len, 0, 0),
             });
         }
@@ -3255,7 +3325,7 @@ mod tests {
         st.describe(&mut report);
         assert!(report.run.sampled);
         assert!(report.warnings.is_empty(), "thinned, not full");
-        st.finish(&report).unwrap();
+        st.finish(&report, &[]).unwrap();
         let back = read_run(std::fs::File::open(&path).unwrap()).unwrap();
         assert_eq!(back.ops.len() as u64, s.kept_ops);
         assert!((1..=1_000).all(|id| back.op(id).is_some_and(|o| o.weight == 1.0)));
@@ -3413,7 +3483,7 @@ mod tests {
                 warned.contains("the run file is full") && warned.contains("of 20000 operations"),
                 "{warned}"
             );
-            st.finish(&report).unwrap();
+            st.finish(&report, &[]).unwrap();
             let bytes = std::fs::read(&path).unwrap();
             let back = read_run_within(&bytes[..], limits)
                 .unwrap_or_else(|e| panic!("{name}: the stream's own file is refused: {e:#}"));
@@ -3462,7 +3532,7 @@ mod tests {
         let (o, r) = failing(0, &base);
         st.on_op(&o, std::slice::from_ref(&r));
         assert_eq!(st.sampling().kept_ops, 0, "no segment fits");
-        st.finish(&base.report).unwrap();
+        st.finish(&base.report, &[]).unwrap();
         let bytes = std::fs::read(&path).unwrap();
         let kinds: String = blocks(&bytes, tight).iter().map(|b| b.0).collect();
         assert_eq!(kinds, "hr");
@@ -3489,7 +3559,7 @@ mod tests {
             r.t_us = i as i64;
             st.on_unscoped(&r);
         }
-        st.finish(&base.report).unwrap();
+        st.finish(&base.report, &[]).unwrap();
         let bytes = std::fs::read(&path).unwrap();
         let segs: Vec<usize> = blocks(&bytes, Limits::default())
             .iter()

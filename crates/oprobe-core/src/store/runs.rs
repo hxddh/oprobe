@@ -443,7 +443,7 @@ impl RunStore {
             "the streamed run file is not `{}`",
             self.run_path(id).display()
         );
-        let path = stream.finish(&run.report)?;
+        let path = stream.finish(&run.report, &run.units)?;
         let summary = RunSummary::from(&run.report);
         super::atomic_write(
             &self.sidecar_path(id),
@@ -1385,6 +1385,7 @@ pub(crate) mod tests {
                 super::super::runfile::Block::Segment(_) => "segment",
                 super::super::runfile::Block::Interval(_) => "interval",
                 super::super::runfile::Block::Report(_) => "report",
+                super::super::runfile::Block::Units(_) => "units",
                 super::super::runfile::Block::Unknown => "unknown",
             });
         }
