@@ -1046,6 +1046,16 @@ static EN: &[(&str, &str)] = &[
     ("units.storage", "storage"),
     ("units.own", "the application's own"),
     ("units.parts", "Where a unit's time goes (mean)"),
+    ("units.pace", "Units in progress, by what they wait for"),
+    ("units.retry", "waiting for a retry"),
+    (
+        "units.follow",
+        "Each starts when another is done: a faster unit brings the next one sooner. A replay runs them so too.",
+    ),
+    (
+        "units.scheduled",
+        "They start at times of their own: a faster unit leaves more time between them.",
+    ),
     (
         "units.held_up",
         "{} were held up by one slow operation ({}): {} of the mean {}; a typical operation takes {}",
@@ -2248,6 +2258,16 @@ static ZH: &[(&str, &str)] = &[
     ("units.storage", "存储"),
     ("units.own", "应用自身"),
     ("units.parts", "一次业务的时间花在哪里（平均）"),
+    ("units.pace", "同时进行的业务，以及它们在等什么"),
+    ("units.retry", "等待重试"),
+    (
+        "units.follow",
+        "做完一次才开始下一次：一次变快，下一次就来得更早。回放也按这个节奏进行。",
+    ),
+    (
+        "units.scheduled",
+        "每次业务按自己的时间开始：一次变快，只是中间空闲更多。",
+    ),
     (
         "units.held_up",
         "{} 被单个慢操作（{}）拖住：平均多花 {}（一次平均 {}，常见操作只需 {}）",

@@ -264,9 +264,41 @@ pub(crate) struct UnitOp<'a> {
     pub started: Instant,
     /// How long it ran from `started`.
     pub ran_us: u64,
+    /// When it backed off before a retry, from `started`, in order.
+    pub waits: &'a [(u64, u64)],
     pub bytes: u64,
     pub requests: u64,
     pub failed: bool,
+}
+
+/// The time a unit's stretches cover together.
+#[derive(Clone, Debug, Default)]
+struct Covered {
+    closed_us: u64,
+    /// The open ones: disjoint, in order.
+    spans: Vec<(u64, u64)>,
+}
+
+impl Covered {
+    fn add(&mut self, mut s: u64, mut e: u64) {
+        if e <= s {
+            return;
+        }
+        let from = self.spans.partition_point(|x| x.1 < s);
+        let to = self.spans.partition_point(|x| x.0 <= e);
+        if from < to {
+            (s, e) = (s.min(self.spans[from].0), e.max(self.spans[to - 1].1));
+        }
+        self.spans.splice(from..to, [(s, e)]);
+        if self.spans.len() > MAX_SPANS {
+            let (a, b) = self.spans.remove(0);
+            self.closed_us += b - a;
+        }
+    }
+
+    fn us(&self) -> u64 {
+        self.closed_us + self.spans.iter().map(|(a, b)| b - a).sum::<u64>()
+    }
 }
 
 /// What a unit did, kept as its operations end (so in the order of their ends).
@@ -284,9 +316,9 @@ pub(crate) struct Did {
     chain_read: bool,
     /// Reads that were sent only after another read had ended.
     waiting_reads: u64,
-    /// Closed stretches with an operation running, and the open ones (disjoint, in order).
-    storage_us: u64,
-    spans: Vec<(u64, u64)>,
+    /// With an operation running, and with one that was not backing off before a retry.
+    running: Covered,
+    working: Covered,
     steps: Vec<UnitStep>,
     keys: Vec<u64>,
     /// The operation that took longest.
@@ -309,19 +341,13 @@ impl Did {
             self.chain_end_us = end;
             self.chain_read = read;
         }
-        let (mut s, mut e) = (start, end);
-        while let Some(&(a, b)) = self.spans.last() {
-            if b < s {
-                break;
-            }
-            (s, e) = (s.min(a), e.max(b));
-            self.spans.pop();
+        self.running.add(start, end);
+        let mut from = start;
+        for (a, b) in op.waits {
+            self.working.add(from, (start + a).min(end));
+            from = (start + b).min(end);
         }
-        self.spans.push((s, e));
-        if self.spans.len() > MAX_SPANS {
-            let (a, b) = self.spans.remove(0);
-            self.storage_us += b - a;
-        }
+        self.working.add(from, end);
         if self.steps.len() < MAX_STEPS {
             let hash = {
                 use std::hash::{BuildHasher, BuildHasherDefault};
@@ -345,7 +371,12 @@ impl Did {
 
     /// The time an operation was running.
     fn storage_us(&self) -> u64 {
-        self.storage_us + self.spans.iter().map(|(a, b)| b - a).sum::<u64>()
+        self.running.us()
+    }
+
+    /// The part of it in which every operation that ran was waiting to be retried.
+    fn retry_us(&self) -> u64 {
+        self.running.us().saturating_sub(self.working.us())
     }
 }
 
@@ -442,6 +473,26 @@ pub struct UnitRow {
     /// Its longest operation.
     #[serde(default, skip_serializing_if = "crate::unit::is_zero")]
     pub slowest_op_us: u64,
+    /// With an operation running, and the part of it in which each of them only waited to be
+    /// retried. (Written since 1.6.)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_us: Option<u64>,
+    #[serde(default, skip_serializing_if = "crate::unit::is_zero")]
+    pub retry_us: u64,
+    /// Part of another unit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inner: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Row {
+    label: u32,
+    t_us: u64,
+    latency_us: u64,
+    slowest: (u64, &'static str),
+    storage_us: u64,
+    retry_us: u64,
+    inner: bool,
 }
 
 struct LabelAgg {
@@ -464,8 +515,7 @@ struct LabelAgg {
 #[derive(Default)]
 pub(crate) struct UnitAgg {
     labels: Vec<(Arc<str>, LabelAgg)>,
-    /// `(label, end, duration, longest operation)`.
-    rows: Vec<(u32, u64, u64, (u64, &'static str))>,
+    rows: Vec<Row>,
     seen: u64,
 }
 
@@ -486,6 +536,7 @@ impl UnitAgg {
         t_us: u64,
         latency_us: u64,
         cancelled: bool,
+        inner: bool,
     ) {
         let i = match self.labels.iter().position(|(l, _)| l == label) {
             Some(i) => i,
@@ -526,7 +577,9 @@ impl UnitAgg {
         a.requests += did.requests;
         a.round_trips += did.round_trips;
         a.waiting_reads += did.waiting_reads;
-        a.storage_us += did.storage_us().min(latency_us);
+        let storage_us = did.storage_us().min(latency_us);
+        let retry_us = did.retry_us().min(storage_us);
+        a.storage_us += storage_us;
         a.total_us += latency_us;
         for s in &did.steps {
             let us = (s.duration_ms * 1000.0) as u64;
@@ -542,7 +595,15 @@ impl UnitAgg {
             }
         }
         self.seen += 1;
-        let row = (i as u32, t_us, latency_us, slowest);
+        let row = Row {
+            label: i as u32,
+            t_us,
+            latency_us,
+            slowest,
+            storage_us,
+            retry_us,
+            inner,
+        };
         if self.rows.len() < MAX_UNIT_ROWS {
             self.rows.push(row);
         } else {
@@ -623,7 +684,8 @@ impl UnitAgg {
     fn held_up(&self, i: u32, typical_us: f64) -> (f64, f64, Option<&'static str>) {
         let (mut units, mut held, mut beyond_us) = (0u64, 0u64, 0.0);
         let mut by: Vec<(&'static str, f64)> = Vec::new();
-        for &(_, _, latency, (us, verb)) in self.rows.iter().filter(|r| r.0 == i) {
+        for r in self.rows.iter().filter(|r| r.label == i) {
+            let (latency, (us, verb)) = (r.latency_us, r.slowest);
             units += 1;
             let us = us as f64;
             if us < HELD_UP_FACTOR * typical_us || us < HELD_UP_SHARE * latency as f64 {
@@ -644,13 +706,16 @@ impl UnitAgg {
 
     pub(crate) fn rows(&self) -> Vec<UnitRow> {
         let mut v = self.rows.clone();
-        v.sort_by_key(|r| r.1);
+        v.sort_by_key(|r| r.t_us);
         v.into_iter()
-            .map(|(label, t_us, latency_us, slowest)| UnitRow {
-                slowest_op_us: slowest.0,
-                label: self.labels[label as usize].0.to_string(),
-                t_us,
-                latency_us,
+            .map(|r| UnitRow {
+                slowest_op_us: r.slowest.0,
+                label: self.labels[r.label as usize].0.to_string(),
+                t_us: r.t_us,
+                latency_us: r.latency_us,
+                storage_us: Some(r.storage_us),
+                retry_us: r.retry_us,
+                inner: r.inner,
             })
             .collect()
     }
@@ -670,7 +735,7 @@ impl UnitAgg {
 
     /// About how many bytes the rows take as JSON.
     pub(crate) fn json_len(&self) -> u64 {
-        self.rows.len() as u64 * 140
+        self.rows.len() as u64 * 210
     }
 }
 
@@ -690,6 +755,7 @@ mod tests {
                     key: "k",
                     started: Instant::now(),
                     ran_us: (b - a) * 1000,
+                    waits: &[],
                     bytes: 1,
                     requests: 1,
                     failed: false,
@@ -720,6 +786,32 @@ mod tests {
         assert_eq!(d.storage_us(), 17_000, "3 ms were the application's own");
     }
 
+    /// 18.0: a unit waits for a retry while nothing else of it is under way.
+    #[test]
+    fn a_retry_is_waited_for_only_when_nothing_else_runs() {
+        let mut d = Did::default();
+        let mut note = |a: u64, b: u64, waits: &[(u64, u64)]| {
+            let op = UnitOp {
+                verb: "read.full",
+                key: "k",
+                started: Instant::now(),
+                ran_us: b - a,
+                waits,
+                bytes: 1,
+                requests: 1,
+                failed: false,
+            };
+            d.note(&op, a);
+        };
+        // Three at once: one done at 30, two throttled at 10 and sent again at 110 and 210.
+        note(0, 30, &[]);
+        note(0, 120, &[(10, 110)]);
+        note(0, 220, &[(10, 110), (115, 210)]);
+        assert_eq!(d.storage_us(), 220);
+        // 30 to 110, and 120 to 210.
+        assert_eq!(d.retry_us(), 80 + 90);
+    }
+
     #[test]
     fn a_long_one_does_not_hide_the_chain_beside_it() {
         let d = did(&[
@@ -745,7 +837,7 @@ mod tests {
                 ops.push(("stat", 7, 14));
                 14
             };
-            a.add(&label, did(&ops), 0, end * 1000, false);
+            a.add(&label, did(&ops), 0, end * 1000, false, false);
         };
         for i in 0..10 {
             let verb = if i < 3 { "read.range" } else { "stat" };
@@ -759,7 +851,7 @@ mod tests {
         assert!(a.rows().iter().any(|r| r.slowest_op_us == 400_000));
         // A unit of one operation is that operation: nothing else says it was slow.
         let mut one = UnitAgg::default();
-        one.add(&label, did(&[("read.full", 0, 50)]), 0, 50_000, false);
+        one.add(&label, did(&[("read.full", 0, 50)]), 0, 50_000, false, false);
         assert_eq!(one.stats(1.0)[0].held_up_ratio, 0.0);
     }
 
@@ -768,16 +860,17 @@ mod tests {
         let mut a = UnitAgg::default();
         for i in 0..50_000u64 {
             let label: Arc<str> = format!("l{}", i % 100).into();
-            a.add(&label, did(&[("stat", 0, 1)]), i, 1000 + i % 7, i % 9 == 0);
+            let did = did(&[("stat", 0, 1)]);
+            a.add(&label, did, i, 1000 + i % 7, i % 9 == 0, false);
         }
         assert_eq!(a.rows.len(), MAX_UNIT_ROWS);
-        assert!(a.rows.iter().filter(|r| r.1 > 25_000).count() > 8_000);
+        assert!(a.rows.iter().filter(|r| r.t_us > 25_000).count() > 8_000);
         let s = a.stats(1.0);
         assert_eq!(s.len(), MAX_LABELS);
         assert!(s.iter().all(|s| s.example.is_some() && s.cancelled_count > 0));
         let many: Vec<_> = (0..1000).map(|i| ("stat", i * 2, i * 2 + 1)).collect();
         let d = did(&many);
-        assert!(d.spans.len() <= MAX_SPANS && d.steps.len() == MAX_STEPS);
+        assert!(d.running.spans.len() <= MAX_SPANS && d.steps.len() == MAX_STEPS);
         assert_eq!((d.storage_us(), d.round_trips), (1_000_000, 1000));
     }
 }

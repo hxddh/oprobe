@@ -617,7 +617,7 @@ async fn proof(
     let mut notes = change.notes.clone();
     notes.extend(window_note);
     if base.workload.replay.is_some() && req.objective == Some(ProveObjective::Goodput) {
-        notes.push("a replay starts its operations when the recorded ones started, so no change can raise its goodput: judged on how long they take".to_owned());
+        notes.push("a replay does the work that was recorded, no more: judged on how long it takes, not on goodput".to_owned());
     }
     if let Some(plan) = base.workload.replay.as_ref().and_then(|r| r.plan()) {
         notes.extend(plan.too_few_units());

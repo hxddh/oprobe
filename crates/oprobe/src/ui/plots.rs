@@ -1279,20 +1279,48 @@ pub fn tail_overlay(ms: &[&ProfileModel]) -> Option<Plot> {
 /// (14.0). What each interval held is in the readout.
 pub fn stage_timeline(v: &[crate::report::insight::StageInterval], window_s: f64) -> Option<Plot> {
     use crate::report::insight::STAGES;
+    let names = STAGES.map(|s| (crate::ui::i18n::stage(s), crate::ui::kit::stage_token(s)));
+    let rows: Vec<_> = (v.iter())
+        .map(|t| (t.t_s, t.len_s, t.ops_in_stage.clone()))
+        .collect();
+    stacked_over_time(&names, &rows, window_s)
+}
+
+/// The units of work in progress, by what each waits for (18.0).
+pub fn unit_pace(p: &crate::report::units::UnitPace, window_s: f64) -> Option<Plot> {
+    let names = [
+        (tr("units.storage").to_owned(), "stage-server"),
+        (tr("units.retry").to_owned(), "stage-retry"),
+        (tr("units.own").to_owned(), "stage-client"),
+    ];
+    let rows: Vec<_> = (p.intervals.iter())
+        .map(|t| {
+            let v = vec![t.storage_count, t.retry_count, t.own_count];
+            (t.t_s, t.len_s, v)
+        })
+        .collect();
+    stacked_over_time(&names, &rows, window_s)
+}
+
+/// Counts that add up, by name and color, over intervals: `(start, length, one per name)`.
+fn stacked_over_time(
+    names: &[(String, &'static str)],
+    v: &[(f64, f64, Vec<f64>)],
+    window_s: f64,
+) -> Option<Plot> {
     if v.len() < 2 {
         return None;
     }
-    let total = |t: &crate::report::insight::StageInterval| t.ops_in_stage.iter().sum::<f64>();
+    let total = |t: &(f64, f64, Vec<f64>)| t.2.iter().sum::<f64>();
     let top = v.iter().map(total).fold(0.0, f64::max);
     if top <= 0.0 {
         return None;
     }
-    let name = |k: usize| crate::ui::i18n::stage(STAGES[k]);
     let mut below = vec![0.0f64; v.len()];
     let mut bands = Vec::new();
-    // A stage that never holds a hundredth of the operations draws nothing.
-    let used: Vec<usize> = (0..STAGES.len())
-        .filter(|k| v.iter().any(|t| t.ops_in_stage[*k] >= top * 0.01))
+    // What never holds a hundredth of them draws nothing.
+    let used: Vec<usize> = (0..names.len())
+        .filter(|k| v.iter().any(|t| t.2[*k] >= top * 0.01))
         .collect();
     for k in &used {
         let pts = v
@@ -1300,47 +1328,42 @@ pub fn stage_timeline(v: &[crate::report::insight::StageInterval], window_s: f64
             .zip(&mut below)
             .map(|(t, b)| {
                 let lo = *b;
-                *b += t.ops_in_stage[*k];
-                (t.t_s, lo, *b)
+                *b += t.2[*k];
+                (t.0, lo, *b)
             })
             .collect();
         bands.push(Band {
-            label: name(*k),
-            token: crate::ui::kit::stage_token(STAGES[*k]),
+            label: names[*k].0.clone(),
+            token: names[*k].1,
             pts,
             step: true,
             alpha: 0.85,
         });
     }
     let mut plot = Plot::over_time(window_s, Scale::zero_based(top), Unit::Count, Vec::new());
-    plot.step_w = v.last().map_or(1.0, |t| t.len_s);
+    plot.step_w = v.last().map_or(1.0, |t| t.1);
     plot.bands = bands;
     plot.notes = v
         .iter()
         .map(|t| {
             let parts: Vec<String> = used
                 .iter()
-                .filter(|k| t.ops_in_stage[**k] >= 0.05)
-                .map(|k| format!("{} {}", name(*k), crate::ui::fmt::sig3(t.ops_in_stage[*k])))
+                .filter(|k| t.2[**k] >= 0.05)
+                .map(|k| format!("{} {}", names[*k].0, crate::ui::fmt::sig3(t.2[*k])))
                 .collect();
-            (t.t_s, t.t_s + t.len_s, parts.join(" · "))
+            (t.0, t.0 + t.1, parts.join(" · "))
         })
         .collect();
-    // The stage most of the run was in.
+    // Where most of the time went.
     plot.fact = used
         .iter()
-        .map(|k| {
-            (
-                *k,
-                v.iter().map(|t| t.ops_in_stage[*k] * t.len_s).sum::<f64>(),
-            )
-        })
+        .map(|k| (*k, v.iter().map(|t| t.2[*k] * t.1).sum::<f64>()))
         .max_by(|a, b| a.1.total_cmp(&b.1))
         .map(|(k, sum)| {
-            let all: f64 = v.iter().map(|t| total(t) * t.len_s).sum();
+            let all: f64 = v.iter().map(|t| total(t) * t.1).sum();
             trf(
                 "chart.fact_stage",
-                &[&name(k), &crate::ui::fmt::ratio(sum / all.max(1e-9))],
+                &[&names[k].0, &crate::ui::fmt::ratio(sum / all.max(1e-9))],
             )
         });
     Some(plot)

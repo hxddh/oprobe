@@ -1367,12 +1367,10 @@ pub(super) fn plan_change(
             .unwrap_or(1.0)
             .max(crate::config::MIN_RATE);
         let units = base.workload.replay.as_ref().and_then(|r| r.plan());
-        // … and enough of the application's units of work, when it says what they are.
-        let units_s = units
-            .and_then(|p| Some(p.units_to_judge() / p.judged_unit_rate()?))
-            .unwrap_or_default();
+        // … or enough of the application's units of work, when it says what they are.
+        let units_s = units.and_then(|p| Some(p.units_to_judge() / p.judged_unit_rate()?));
         (
-            Duration::from_secs_f64((TRIAL_REPLAY_OPS / rate).max(units_s).ceil()),
+            Duration::from_secs_f64(units_s.unwrap_or(TRIAL_REPLAY_OPS / rate).ceil()),
             "the replayed workload brings too few operations in less",
         )
     });

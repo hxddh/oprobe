@@ -1845,8 +1845,14 @@ impl Recorder {
         let latency_us = ended.saturating_duration_since(unit.started).as_micros() as u64;
         let (mut a, window_start) = self.agg_at();
         let at = |t: Instant| t.saturating_duration_since(window_start).as_micros() as u64;
-        a.units
-            .add(&unit.label, did, at(ended), latency_us, cancelled);
+        a.units.add(
+            &unit.label,
+            did,
+            at(ended),
+            latency_us,
+            cancelled,
+            !unit.is_outermost(),
+        );
         // One that started before the window (a reset while it ran) is not the window's to
         // replay: its operations stand on their own.
         if !cancelled
@@ -1879,6 +1885,7 @@ impl Recorder {
                     key: &c.key,
                     started: c.started,
                     ran_us: c.latency_us.saturating_sub(c.schedule_us.unwrap_or(0)),
+                    waits: &c.data.retry_waits,
                     bytes: c.logical_read + c.logical_write,
                     requests: c.data.requests.len() as u64 + c.data.dropped_requests,
                     failed: c.error.is_some(),

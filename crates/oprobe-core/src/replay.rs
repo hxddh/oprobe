@@ -44,7 +44,9 @@ const MAX_LEFT_OUT: f64 = 0.01;
 /// Fewer operations than this have no p99 to compare.
 const MIN_OPS: usize = 100;
 /// Fewer units of work than this say too little of how long one takes on average.
-const MIN_UNITS: usize = 30;
+pub(crate) const MIN_UNITS: usize = 10;
+/// The fewest a trial takes, when the log holds them.
+const MIN_TRIAL_UNITS: f64 = 15.0;
 /// How well a trial tells that average: its standard error, as a share of it …
 const UNIT_MEAN_ERROR: f64 = 0.1;
 /// … and the most units it takes for it.
@@ -112,6 +114,9 @@ pub(crate) struct ReplayPlan {
     pub units: Vec<PlannedUnit>,
     /// What starts when the log says: the units, and the operations in none.
     arrivals: Vec<(Duration, Arrival)>,
+    /// The application started a unit when another was done ([`follows`]): what each arrival
+    /// waits for. Empty when units came at times of their own.
+    after: Vec<After>,
     /// The size of each dataset object.
     pub sizes: Arc<[u64]>,
     /// The length of the replayed part.
@@ -120,6 +125,56 @@ pub(crate) struct ReplayPlan {
     left_out: Vec<(Duration, String)>,
     /// The most operations in flight at once in the recording.
     pub peak_in_flight: usize,
+}
+
+/// What an arrival waits for in a replay whose units follow one another. At their recorded
+/// times, a faster operator would leave the application idle between its units, and a service
+/// at its limit less to do than the application gives it: 17.0 proved -53 % on a rate limit
+/// that gave DataFusion -27 %.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum After {
+    /// A unit: `gap` after no more than `running` units are left in progress.
+    Units { running: usize, gap: Duration },
+    /// An operation in no unit: this long after the arrival before it.
+    Previous(Duration),
+}
+
+/// How close to the end of a unit the next one starts, as a share of the mean time between two
+/// starts, when one waits for the other; and how many of them have to.
+const FOLLOWS_WITHIN: f64 = 0.10;
+const FOLLOWS_SHARE: f64 = 0.90;
+
+/// Whether the units (start and length, µs, in order of their start) follow one another: for
+/// each, how many were in progress when it started, and how long after the last end that was.
+/// Units that come by a clock, or from many clients, start at any moment between two ends: a
+/// tenth of them within [`FOLLOWS_WITHIN`]. An application that pauses between its units is
+/// told by the pauses being steadier than the time from start to start.
+pub(crate) fn follows(units: &[(u64, u64)]) -> Option<Vec<(usize, u64)>> {
+    if units.len() < MIN_UNITS {
+        return None;
+    }
+    let mut ends: Vec<u64> = units.iter().map(|(at, us)| at + us).collect();
+    ends.sort_unstable();
+    let mut out = Vec::with_capacity(units.len());
+    let (mut gaps, mut apart) = (Vec::new(), Vec::new());
+    for (i, (at, _)) in units.iter().enumerate() {
+        let ended = ends.partition_point(|e| e <= at).min(i);
+        let gap = if ended == 0 { 0 } else { at - ends[ended - 1] };
+        out.push((i - ended, gap));
+        if ended > 0 {
+            gaps.push(gap);
+            apart.push(at - units[i - 1].0);
+        }
+    }
+    if gaps.len() < MIN_UNITS / 2 {
+        return None;
+    }
+    let ((_, gap_spread), (mean, spread)) = (mean_and_spread(&gaps), mean_and_spread(&apart));
+    let near = gaps.iter().filter(|g| **g as f64 <= mean * FOLLOWS_WITHIN);
+    let at_once = near.count() as f64 >= gaps.len() as f64 * FOLLOWS_SHARE;
+    let mean_gap = gaps.iter().sum::<u64>() as f64 / gaps.len() as f64;
+    let after_a_pause = gap_spread * mean_gap < 0.25 * spread * mean;
+    (at_once || after_a_pause).then_some(out)
 }
 
 /// What a replay starts at a recorded time.
@@ -467,6 +522,24 @@ impl ReplayPlan {
             )
             .collect();
         arrivals.sort_by_key(|(at, _)| *at);
+        let spans: Vec<(u64, u64)> = (units.iter())
+            .map(|u| (u.at.as_micros() as u64, u.latency_us))
+            .collect();
+        let after = follows(&spans).map_or_else(Vec::new, |f| {
+            let mut last = Duration::ZERO;
+            (arrivals.iter())
+                .map(|(at, a)| {
+                    let since = at.saturating_sub(std::mem::replace(&mut last, *at));
+                    match a {
+                        Arrival::Unit(i) => After::Units {
+                            running: f[*i].0,
+                            gap: Duration::from_micros(f[*i].1),
+                        },
+                        Arrival::Op(_) => After::Previous(since),
+                    }
+                })
+                .collect()
+        });
         let of_ops = peak(used.iter().map(|o| (o.t_us, o.latency_us)));
         let of_arrivals = peak(arrivals.iter().map(|(at, a)| {
             let us = match a {
@@ -479,11 +552,17 @@ impl ReplayPlan {
             ops,
             units,
             arrivals,
+            after,
             sizes: sizes.into(),
             window,
             left_out,
             peak_in_flight: of_ops.max(of_arrivals),
         }
+    }
+
+    /// Its units follow one another, and so do the replay's.
+    pub(crate) fn follows(&self) -> bool {
+        !self.after.is_empty()
     }
 
     /// How long past the window's end a trial waits for the units that run on.
@@ -507,11 +586,13 @@ impl ReplayPlan {
     /// How many units tell their mean to [`UNIT_MEAN_ERROR`], by how much they differ: those a
     /// trial should hold.
     pub(crate) fn units_to_judge(&self) -> f64 {
-        let us: Vec<u64> = self.units.iter().map(|u| u.latency_us).collect();
-        let (_, spread) = mean_and_spread(&us);
+        let units: Vec<(&str, u64)> = (self.units.iter())
+            .map(|u| (&*u.label, u.latency_us))
+            .collect();
+        let (_, spread) = mean_and_spread_by_label(&units);
         (spread / UNIT_MEAN_ERROR)
             .powi(2)
-            .clamp(MIN_UNITS as f64, MAX_TRIAL_UNITS)
+            .clamp(MIN_TRIAL_UNITS, MAX_TRIAL_UNITS)
     }
 
     /// Why the units the application labels are not what a proof is judged on: too few.
@@ -519,7 +600,7 @@ impl ReplayPlan {
         let n = self.units.len();
         (n > 0 && n < MIN_UNITS).then(|| {
             format!(
-                "the recording holds {n} units of work: it takes at least {MIN_UNITS} to be judged on how long one takes, so this is judged on the operations' p99; record for {} to have them",
+                "the recording holds {n} units of work: it takes at least {MIN_UNITS} to be judged on how long one takes, so this is judged on the operations; record for {} to have them",
                 crate::util::HumanDuration(Duration::from_secs(
                     (self.window.as_secs_f64() * MIN_UNITS as f64 / n as f64 * 1.2).ceil() as u64
                 ))
@@ -635,6 +716,11 @@ impl Arrivals {
     /// The operations of unit `u`.
     pub(crate) fn unit_ops(&self, u: usize) -> u64 {
         self.plan.units[u].steps.len() as u64
+    }
+
+    /// What the last arrival [`Self::next`] returned waits for, when units follow one another.
+    pub(crate) fn after(&self) -> Option<After> {
+        self.plan.after.get(self.next.checked_sub(1)?).copied()
     }
 
     /// The next arrival and when it is due, before `horizon`.
@@ -807,6 +893,11 @@ pub struct ReplayCheck {
     /// Recorded operations that were not replayed (renames, listings no request answered, reads of too many
     /// ranges).
     pub left_out_count: u64,
+    /// The application started a unit of work when another was done, and so did the replay (and
+    /// a proof on it): a faster operator gets more to do. Otherwise everything starts when it
+    /// was recorded to.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub units_follow: bool,
 }
 
 /// One side of a [`ReplayCheck`].
@@ -842,10 +933,11 @@ pub struct UnitNumbers {
 }
 
 impl UnitNumbers {
-    /// Of `us`, which it sorts.
-    fn of(us: &mut [u64]) -> Self {
-        let q = crate::analysis::stats::exact_quantiles(us).unwrap_or_default();
-        let (mean, spread) = mean_and_spread(us);
+    /// Of each unit's label and length, µs.
+    fn of(units: &[(&str, u64)]) -> Self {
+        let (mean, spread) = mean_and_spread_by_label(units);
+        let mut us: Vec<u64> = units.iter().map(|u| u.1).collect();
+        let q = crate::analysis::stats::exact_quantiles(&mut us).unwrap_or_default();
         let ms = |rank: u64| us[(rank.max(1) as usize - 1).min(us.len() - 1)] as f64 / 1000.0;
         Self {
             units_count: us.len() as u64,
@@ -863,6 +955,30 @@ impl UnitNumbers {
                 }),
         }
     }
+}
+
+/// The mean of the units (label and length), and their standard deviation as a share of it,
+/// each from its label's mean. A trial runs the same units as the other of its pair: that a
+/// report takes longer than a lookup is no doubt about either (17.0 took it for one, and a
+/// proof whose trials agreed within 0.1 % ran five pairs). Labels of one unit each say
+/// nothing of that: the spread is then that of all.
+fn mean_and_spread_by_label(units: &[(&str, u64)]) -> (f64, f64) {
+    let us: Vec<u64> = units.iter().map(|u| u.1).collect();
+    let (mean, all) = mean_and_spread(&us);
+    let mut by: BTreeMap<&str, Vec<u64>> = BTreeMap::new();
+    for (label, us) in units {
+        by.entry(label).or_default().push(*us);
+    }
+    let within = us.len() - by.len();
+    if within * 2 < us.len() || mean <= 0.0 {
+        return (mean, all);
+    }
+    let squares = by.values().map(|us| {
+        let (mean, spread) = mean_and_spread(us);
+        (mean * spread).powi(2) * (us.len() - 1) as f64
+    });
+    let sd = (squares.sum::<f64>() / within as f64).sqrt();
+    (mean, sd / mean)
 }
 
 /// The mean of `us`, and their standard deviation as a share of it.
@@ -890,8 +1006,14 @@ fn close(a: f64, band_a: (f64, f64), b: f64, band_b: (f64, f64)) -> bool {
 
 /// What the units of a replay do not have in common with the recorded ones: their p50, their
 /// p99 as far as so many show one, and the mean, which a proof on them is judged by. `a` and
-/// `b` are their durations, sorted.
-fn units_apart(u: &ReplayedUnits, a: &[u64], b: &[u64]) -> Vec<String> {
+/// `b` are their labels and durations.
+fn units_apart(u: &ReplayedUnits, a: &[(&str, u64)], b: &[(&str, u64)]) -> Vec<String> {
+    let sorted = |units: &[(&str, u64)]| {
+        let mut us: Vec<u64> = units.iter().map(|u| u.1).collect();
+        us.sort_unstable();
+        us
+    };
+    let (a, b) = (&sorted(a), &sorted(b));
     let mut out = Vec::new();
     for (name, q, recorded, replayed) in [
         ("p50", 0.5, u.recorded.p50_ms, u.replayed.p50_ms),
@@ -943,8 +1065,9 @@ pub(crate) fn check(
         .filter(|o| o.unit.is_none_or(|u| part.contains(&plan.units[u].at)))
         .collect();
     let in_part = plan.units.iter().filter(|u| part.contains(&u.at));
-    let mut recorded_units: Vec<u64> = in_part.map(|u| u.latency_us).collect();
-    let mut replayed_units: Vec<u64> = units.iter().map(|u| u.latency_us).collect();
+    let recorded_units: Vec<(&str, u64)> = in_part.map(|u| (&*u.label, u.latency_us)).collect();
+    let replayed_units: Vec<(&str, u64)> =
+        units.iter().map(|u| (&*u.label, u.latency_us)).collect();
     let mut left_out: BTreeMap<&str, u64> = BTreeMap::new();
     for (_, verb) in plan.left_out.iter().filter(|(at, _)| part.contains(at)) {
         *left_out.entry(verb).or_default() += 1;
@@ -968,6 +1091,7 @@ pub(crate) fn check(
             p99_ms: s.latency.p99,
         },
         left_out_count,
+        units_follow: plan.follows(),
         ..Default::default()
     };
     let total = c.recorded.ops_count + left_out_count;
@@ -981,12 +1105,12 @@ pub(crate) fn check(
     if plan.judged_unit_rate().is_some() && !recorded_units.is_empty() && !replayed_units.is_empty()
     {
         c.units = Some(ReplayedUnits {
-            recorded: UnitNumbers::of(&mut recorded_units),
-            replayed: UnitNumbers::of(&mut replayed_units),
+            recorded: UnitNumbers::of(&recorded_units),
+            replayed: UnitNumbers::of(&replayed_units),
         });
     }
     let apart = |a: u64, b: u64| (a as f64 - b as f64).abs() > a as f64 * TOLERANCE;
-    if (s.ops as usize) < MIN_OPS || us.len() < MIN_OPS {
+    if c.units.is_none() && ((s.ops as usize) < MIN_OPS || us.len() < MIN_OPS) {
         c.reasons.push(format!(
             "{} operations are too few to compare a p99 (at least {MIN_OPS})",
             s.ops.min(us.len() as u64)
@@ -1043,6 +1167,10 @@ pub(crate) fn check(
             }
         }
     }
+    // Judged on operations for want of units: a few slow ones among them decide it.
+    if !c.reasons.is_empty() {
+        c.reasons.extend(plan.too_few_units());
+    }
     c.matched = c.reasons.is_empty();
     Some(c)
 }
@@ -1052,8 +1180,13 @@ impl ReplayCheck {
     pub(crate) fn line(&self) -> String {
         if let (true, Some(u)) = (self.matched, &self.units) {
             format!(
-                "matches the recording: {} units of work, p50 {} ({} recorded), p99 {} ({} recorded)",
+                "matches the recording: {} units of work{}, p50 {} ({} recorded), p99 {} ({} recorded)",
                 u.replayed.units_count,
+                if self.units_follow {
+                    ", each after another as in the application"
+                } else {
+                    ""
+                },
                 crate::util::fmt_ms(u.replayed.p50_ms),
                 crate::util::fmt_ms(u.recorded.p50_ms),
                 crate::util::fmt_ms(u.replayed.p99_ms),
@@ -1267,10 +1400,11 @@ mod tests {
     #[test]
     fn one_slow_unit_of_few_is_no_difference() {
         let apart = |a: Vec<u64>, b: Vec<u64>| {
-            let (mut a, mut b) = (a, b);
+            let of = |us: Vec<u64>| us.into_iter().map(|us| ("q", us)).collect::<Vec<_>>();
+            let (a, b) = (of(a), of(b));
             let u = ReplayedUnits {
-                recorded: UnitNumbers::of(&mut a),
-                replayed: UnitNumbers::of(&mut b),
+                recorded: UnitNumbers::of(&a),
+                replayed: UnitNumbers::of(&b),
             };
             units_apart(&u, &a, &b)
         };
@@ -1286,6 +1420,89 @@ mod tests {
         let slower: Vec<u64> = queries(40).iter().map(|us| us * 2).collect();
         let said = apart(queries(40), slower);
         assert!(said.iter().any(|s| s.contains("on average")), "{said:?}");
+    }
+
+    /// 18.0: an application that starts a unit when another is done, with or without a pause of
+    /// its own, is told from one whose units come by a clock or from many clients.
+    #[test]
+    fn units_that_follow_one_another_are_told_from_a_schedule() {
+        // Lengths that vary like those of queries behind a service that sometimes throttles.
+        let mut x = 7u64;
+        let mut rand = |n: u64| {
+            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (x >> 33) % n
+        };
+        let len: Vec<u64> = (0..200)
+            .map(|_| 50_000 + rand(20_000) + if rand(4) == 0 { 1_000_000 } else { 0 })
+            .collect();
+        let one = |pause: u64| {
+            let mut t = 0;
+            let next = |us: &u64| {
+                let at = t;
+                t += us + pause;
+                (at, *us)
+            };
+            len.iter().map(next).collect::<Vec<_>>()
+        };
+        let f = follows(&one(300)).unwrap();
+        assert!(f[1..].iter().all(|x| *x == (0, 300)), "{f:?}");
+        assert_eq!(follows(&one(500_000)).unwrap()[9], (0, 500_000));
+        // Four workers over one queue.
+        let mut free = [0u64; 4];
+        let four: Vec<(u64, u64)> = (len.iter())
+            .map(|us| {
+                let w = (0..4).min_by_key(|w| free[*w]).unwrap();
+                let at = free[w];
+                free[w] += us + 200;
+                (at, *us)
+            })
+            .collect();
+        let f = follows(&four).unwrap();
+        assert!(f[10..].iter().all(|x| x.0 == 3), "{f:?}");
+        // A clock, sparse or overlapping, and independent clients.
+        for every in [2_000_000, 40_000] {
+            let clock: Vec<_> = (len.iter().enumerate())
+                .map(|(i, us)| (i as u64 * every, *us))
+                .collect();
+            assert_eq!(follows(&clock), None, "every {every}");
+        }
+        for mean in [1_500_000, 100_000] {
+            let mut t = 0;
+            let clients: Vec<_> = (len.iter())
+                .map(|us| {
+                    t += rand(2 * mean);
+                    (t, *us)
+                })
+                .collect();
+            assert_eq!(follows(&clients), None, "mean {mean}");
+        }
+        assert_eq!(follows(&one(300)[..9]), None, "too few to tell");
+    }
+
+    #[test]
+    fn units_of_different_kinds_do_not_blur_their_mean() {
+        let of = |labels: [&'static str; 3]| {
+            let units: Vec<(&str, u64)> = (0..30)
+                .map(|i| {
+                    (
+                        labels[i % 3],
+                        [50_000, 60_000, 1_000_000][i % 3] + i as u64 * 100,
+                    )
+                })
+                .collect();
+            mean_and_spread_by_label(&units)
+        };
+        let (mean, spread) = of(["agg", "point", "top"]);
+        assert!((371_000.0..372_000.0).contains(&mean) && spread < 0.01);
+        assert!(of(["q", "q", "q"]).1 > 1.0);
+        let one_each: Vec<String> = (0..30).map(|i| i.to_string()).collect();
+        let units: Vec<(&str, u64)> = (one_each.iter().enumerate())
+            .map(|(i, l)| (&**l, i as u64))
+            .collect();
+        assert!(
+            mean_and_spread_by_label(&units).1 > 0.5,
+            "nothing to tell by"
+        );
     }
 
     #[test]

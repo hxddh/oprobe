@@ -340,6 +340,9 @@ pub struct Insight {
     /// Absent for a production trace, which does not know the application's layers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layers: Option<LayerEffects>,
+    /// Absent when the application labels no unit of its work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit_pace: Option<super::units::UnitPace>,
     pub efficiency: Efficiency,
     pub headroom: Headroom,
 }
@@ -443,6 +446,14 @@ fn bands(ops: &[(&OpRow, f64)], stages: &[[f64; 8]]) -> Vec<LatencyBand> {
 /// Intervals of the stage timeline at most.
 const MAX_INTERVALS: f64 = 120.0;
 
+/// A readable step of at least a twentieth of a second for a `window` long timeline.
+pub(crate) fn readable_step(window: f64) -> f64 {
+    [0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 300.0]
+        .into_iter()
+        .find(|s| window / s <= MAX_INTERVALS)
+        .unwrap_or(window / MAX_INTERVALS)
+}
+
 fn stage_timeline(
     ops: &[(&OpRow, f64)],
     stages: &[[f64; 8]],
@@ -452,11 +463,7 @@ fn stage_timeline(
     if window <= 0.0 || ops.is_empty() {
         return Vec::new();
     }
-    // A readable step of at least a twentieth of a second.
-    let step = [0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 300.0]
-        .into_iter()
-        .find(|s| window / s <= MAX_INTERVALS)
-        .unwrap_or(window / MAX_INTERVALS);
+    let step = readable_step(window);
     // At least a dozen operations to an interval, or it draws noise.
     let step = step.max((window * 12.0 / ops.len() as f64).min(window / 4.0));
     let n = (window / step - 1e-9).ceil().max(1.0) as usize;
@@ -951,6 +958,7 @@ impl Insight {
             sizes,
             connections,
             layers: rows.layers(),
+            unit_pace: super::units::UnitPace::of(run, window),
             efficiency: rows.efficiency(),
             headroom: Headroom {
                 inflight_mean,
