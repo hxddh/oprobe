@@ -385,10 +385,12 @@ async fn engine(lab: &str, file: &Path, queries: usize) {
     handle.save(file).unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn lab_causes_in_an_engines_traffic() {
+#[test]
+fn lab_causes_in_an_engines_traffic() {
     use oprobe::lab::Scenario;
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    // It serves the labs until the replays are done.
+    let rt = tokio::runtime::Runtime::new().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let mut cases = Vec::new();
     let mut labs = Vec::new();
@@ -407,11 +409,14 @@ async fn lab_causes_in_an_engines_traffic() {
         ("flaky", Scenario::Flaky, Some("errors"), 20),
         ("dial", Scenario::Dial, None, 30),
     ] {
-        let server = oprobe::lab::LabServer::spawn("127.0.0.1:0", scenario.config())
-            .await
-            .unwrap();
         let file = dir.path().join(format!("{name}.oprobe"));
-        engine(&server.endpoint_url, &file, queries).await;
+        let server = rt.block_on(async {
+            let server = oprobe::lab::LabServer::spawn("127.0.0.1:0", scenario.config())
+                .await
+                .unwrap();
+            engine(&server.endpoint_url, &file, queries).await;
+            server
+        });
         let endpoint = format!("options.endpoint={}", server.endpoint_url);
         let args: [&'static str; 7] = [
             "s3://test-bucket/x",
@@ -428,11 +433,7 @@ async fn lab_causes_in_an_engines_traffic() {
         });
         labs.push(server);
     }
-    tokio::task::spawn_blocking(move || {
-        measure("Lab, an engine's traffic", &cases, &[], Client::Quiet);
-    })
-    .await
-    .unwrap();
+    measure("Lab, an engine's traffic", &cases, &[], Client::Quiet);
 }
 
 #[test]

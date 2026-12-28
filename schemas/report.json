@@ -2541,6 +2541,10 @@
             }
           ],
           "description": "The units of the application's work (each call of `oprobe_trace::label`), when enough\nwere recorded: their durations are then what the replay is judged by, and `prove` too."
+        },
+        "units_follow": {
+          "description": "The application started a unit of work when another was done, and so did the replay (and\na proof on it): a faster operator gets more to do. Otherwise everything starts when it\nwas recorded to.",
+          "type": "boolean"
         }
       },
       "required": [
@@ -4575,7 +4579,7 @@
       "type": "object"
     }
   },
-  "$id": "https://raw.githubusercontent.com/hxddh/oprobe/v17.0.0/schemas/report.json",
+  "$id": "https://raw.githubusercontent.com/hxddh/oprobe/v18.0.0/schemas/report.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "The report (oprobe.report/11): the profile of one run, as `show -o json` and `run --detail -o json` carry it (the other schemas refer to it)",
   "properties": {

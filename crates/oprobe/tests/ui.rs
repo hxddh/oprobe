@@ -2018,6 +2018,7 @@ fn a_labelled_trace_shows_its_units_of_work() {
                         .await
                         .unwrap();
                 }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             })
             .await;
         }
@@ -2035,6 +2036,9 @@ fn a_labelled_trace_shows_its_units_of_work() {
     wait_long(&mut app, "id:unit-order");
     wait_long(&mut app, "text:/^The order in one scan /");
     wait_long(&mut app, "text:read sent after another read ended");
+    wait_long(&mut app, "id:unit-pace");
+    wait_long(&mut app, "text:Units in progress, by what they wait for");
+    wait_long(&mut app, "text:/^Each starts when another is done/");
 }
 
 /// 11.0 speed budget: a store that changed on disk is re-read off the UI thread, and a list

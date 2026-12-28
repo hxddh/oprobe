@@ -1319,6 +1319,30 @@ mod tests {
         assert_eq!(p.peak_in_flight, 7 - 1);
     }
 
+    /// 18.0: attempts recorded as operations of their own are said to be why a replay, which
+    /// retries them again, does not match.
+    #[test]
+    fn a_recording_of_unlinked_retries_is_known() {
+        let failed = WorkloadOp {
+            error: Some("throttled".into()),
+            ..op(1, "stat", 0, 0)
+        };
+        let plan = |ops: Vec<WorkloadOp>, unlinked| {
+            let recorded = Recorded {
+                log: log(ops, 100),
+                service: None,
+                unlinked,
+            };
+            recorded.plan(Duration::from_millis(50)).unlinked
+        };
+        assert!(plan(vec![failed.clone(), op(2, "stat", 0, 0)], true));
+        assert!(!plan(vec![failed], false), "the notifier was there");
+        assert!(
+            !plan(vec![op(2, "stat", 0, 0)], true),
+            "nothing was retried"
+        );
+    }
+
     /// #73 review: an object read only to its end was as long as where the read started, and the
     /// read was left out.
     #[test]

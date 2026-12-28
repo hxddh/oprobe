@@ -2764,6 +2764,7 @@ dependencies = [
  "opendal-core",
  "opendal-executor-tokio",
  "opendal-http-transport-reqwest",
+ "opendal-layer-concurrent-limit",
  "opendal-layer-retry",
  "opendal-layer-tail-cut",
  "opendal-layer-timeout",
@@ -2819,6 +2820,18 @@ dependencies = [
  "opendal-core",
  "reqwest",
  "serde",
+]
+
+[[package]]
+name = "opendal-layer-concurrent-limit"
+version = "0.60.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "db2688e0aa7ad298f662e57b5315e556dce498df45a1c6a87730e6c1bf833dec"
+dependencies = [
+ "asyncband",
+ "futures",
+ "http",
+ "opendal-core",
 ]
 
 [[package]]
