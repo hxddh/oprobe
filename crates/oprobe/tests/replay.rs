@@ -618,8 +618,9 @@ async fn a_replay_that_differs_from_its_recording_is_not_proved_on() {
     );
 }
 
-/// 18.2: tasks that share one `Reader` read on their own: each read is an operation, recorded
-/// at its time, and the replay sends as many. 18.1 recorded the reads of a whole second as one.
+/// 18.2: tasks that share one chunked `Reader` and read the same bytes (a file's footer): each
+/// read is an operation, recorded at its time, and the replay sends as many. 18.1 recorded all
+/// of them as one.
 #[tokio::test(flavor = "multi_thread")]
 async fn reads_through_a_shared_reader_replay_as_they_were_sent() {
     let dir = tempfile::tempdir().unwrap();
@@ -644,16 +645,16 @@ async fn reads_through_a_shared_reader_replay_as_they_were_sent() {
     op.write("table", vec![7u8; 1 << 20]).await.unwrap();
     let file = dir.path().join("prod.oprobe");
     handle.save_and_reset(file.with_extension("setup")).unwrap();
-    let reader = std::sync::Arc::new(op.reader("table").await.unwrap());
+    let reader = op.reader_with("table").chunk(256 << 10).await.unwrap();
+    let reader = std::sync::Arc::new(reader);
     let start = tokio::time::Instant::now();
     let tasks: Vec<_> = (0..120u32)
         .map(|i| {
             let reader = reader.clone();
             tokio::spawn(async move {
                 tokio::time::sleep_until(start + Duration::from_millis(20) * i).await;
-                // Every other 4 KiB block, in no order an object is read in.
-                let at = u64::from(i * 37 % 120) * 8192;
-                assert_eq!(reader.read(at..at + 4096).await.unwrap().len(), 4096);
+                let footer = (1 << 20) - 4096..1 << 20;
+                assert_eq!(reader.read(footer).await.unwrap().len(), 4096);
             })
         })
         .collect();
@@ -668,8 +669,11 @@ async fn reads_through_a_shared_reader_replay_as_they_were_sent() {
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     let v = json(&o);
     let r = &v["runs"][0]["report"];
-    assert_eq!(r["summary"]["ops"], 120, "{:#}", r["replay"]);
-    assert_eq!(r["connections"]["requests"], 120);
+    for side in ["recorded", "replayed"] {
+        let c = &r["replay"][side];
+        assert_eq!(c["ops_count"], 120, "{side}: {:#}", r["replay"]);
+        assert_eq!(c["requests_count"], 120, "{side}: {:#}", r["replay"]);
+    }
     assert!(as_recorded(&v), "{:#}", r["replay"]);
 }
 

@@ -1921,7 +1921,8 @@ oprobe drives: `stat`, `read.full` / `read.range` (one `open` until its stream e
 read), `write` / `write.multipart` (the writer's life), `list`, `delete` (a batch), `copy`,
 `rename`, `create_dir`. The ranges of one `fetch`, or of one chunked read, count as one read, as long as
 they come one after another in the object or at once without overlapping; separate reads through a shared `Reader`
-count each on their own. So a trace has verbs, operation latency and where its time went (queue,
+count each on their own when they ask for bytes another one asked for. (Reads of different ranges at the same time look like the
+parts of one: give each task its own `Reader` to tell them apart.) So a trace has verbs, operation latency and where its time went (queue,
 backend, retry, client), the slowest operations with their requests, hot keys and prefixes, size
 buckets, cold and warm reads, and over-read. A call your code drops (a timeout, a cancelled
 future) is recorded as `cancelled`; one dropped while it waits to be retried is counted when its

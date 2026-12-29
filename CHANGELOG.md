@@ -15,8 +15,9 @@ A release of corrections only: what an independent review of 18.1 found. No comm
   untraced operator does.
 - **A file left by a save that was killed stopped every later save** where the process always has the same id, as in a container.
 - **A unit of work whose last call failed after its retries was not counted**, so failures of the slowest units were missing.
-- **Reads that share a `Reader` were recorded as one operation.** They are operations of their own, with their own times; the
-  ranges of one `fetch` or one chunked read still count as one read.
+- **Reads of the same bytes through a shared, chunked `Reader` were recorded as one operation.** They are operations of their
+  own, with their own times. The ranges of one `fetch` or one chunked read still count as one read, and so do reads of different
+  ranges at the same time, which look the same to a layer.
 - Two things that should have been hidden were kept: the id of a Google Cloud Storage resumable upload, as a request id, and
   the rest of a key after an apostrophe, in the text of an error.
 
