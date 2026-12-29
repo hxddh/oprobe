@@ -130,6 +130,8 @@ pub struct Launch {
     /// While it holds `true`, reading a run waits (tests: a slow disk, to see what the window
     /// shows meanwhile).
     pub hold_reads: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// The same for the rows of a run whose report is shown already.
+    pub hold_rows: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 static LAUNCH: std::sync::Mutex<Option<Launch>> = std::sync::Mutex::new(None);
@@ -278,6 +280,8 @@ pub struct Store {
     models: Stored<Vec<Cached>>,
     /// Reads of a run wait while this holds `true` ([`Launch::hold_reads`]).
     hold_reads: Stored<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>>,
+    /// [`Launch::hold_rows`].
+    hold_rows: Stored<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>>,
     /// Notifications were asked for (once a session, when a job starts).
     asked_notifications: Stored<bool>,
     /// Jobs that ended while the window was in the background (the Dock's or taskbar's
@@ -432,6 +436,7 @@ impl Store {
             refresh_seq: stored(0),
             models: stored(Vec::new()),
             hold_reads: stored(l.hold_reads.clone()),
+            hold_rows: stored(l.hold_rows.clone()),
             asked_notifications: stored(false),
             unseen: stored(0),
             last_run: stored(settings.last_run.clone()),
@@ -1224,7 +1229,12 @@ impl Store {
 
     /// The reads of a run, off the UI thread: what waits while [`Launch::hold_reads`] holds.
     fn reads_held(&self) -> impl Fn() + Send + Clone + 'static {
-        let hold = self.hold_reads.with(|h| h.clone());
+        Self::held(self.hold_reads.with(|h| h.clone()))
+    }
+
+    fn held(
+        hold: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> impl Fn() + Send + Clone + 'static {
         move || {
             while hold
                 .as_ref()
@@ -1322,15 +1332,12 @@ impl Store {
                 // Its file's look before its rows are read: a run rewritten meanwhile is not
                 // kept under the old look.
                 let print = file_print(&s.run_file(&id));
-                let shown = s.current.with_untracked(|c| {
-                    c.as_ref()
-                        .filter(|_| painted)
-                        .map(|m| (m.proves.clone(), m.case.clone()))
-                });
-                let read_case = shown.is_none();
+                let read_case = !painted || s.current.with_untracked(|c| c.is_none());
+                let rows_held = Self::held(s.hold_rows.with(|h| h.clone()));
                 let res = jobs::off_thread({
                     let id = id.clone();
                     move || {
+                        rows_held();
                         // The proves and case the report's model read already.
                         let mut m = data::profile_rows(&app, &id)?;
                         if read_case {
@@ -1353,10 +1360,14 @@ impl Store {
                 match res {
                     // The rows of the run already shown: the same choices, now with its rows.
                     Some(Ok(mut m)) if !read_case => {
-                        if let Some((proves, case)) = shown {
-                            m.proves = proves;
-                            m.case = case;
-                        }
+                        // As they are now: a change saved, or a prove done, while the rows
+                        // were read (18.1 went back to what they had been before).
+                        s.current.with_untracked(|c| {
+                            if let Some(c) = c.as_ref().filter(|c| c.id == m.id) {
+                                m.proves = c.proves.clone();
+                                m.case = c.case.clone();
+                            }
+                        });
                         s.current.set(Some(Rc::new(m)));
                     }
                     Some(Ok(m)) => s.show_run(m, preferred_prove),

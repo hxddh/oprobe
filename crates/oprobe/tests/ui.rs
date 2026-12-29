@@ -440,7 +440,14 @@ fn proven_change_saves_back_to_op_toml() {
     assert!(!has(&app, "id:save-operator"));
     drop(app);
     cx.store_verdict("improved");
-    cx.launch(Some(id.clone()));
+    // The change is saved while the run's rows are still being read.
+    let hold = std::sync::Arc::new(AtomicBool::new(true));
+    oprobe::ui::set_launch(oprobe::ui::Launch {
+        paths: Some(cx.paths()),
+        open: Some(id.clone()),
+        hold_rows: Some(hold.clone()),
+        ..Default::default()
+    });
     let mut app = cx.start();
     app.press_key("ctrl+1").unwrap();
     wait_long(&mut app, "id:profile");
@@ -462,6 +469,12 @@ fn proven_change_saves_back_to_op_toml() {
     app.press_key("ctrl+1").unwrap();
     wait_long(&mut app, "id:case-verify");
     assert!(app.shows("Case: saved"), "{:?}", app.screen().texts());
+    // The rows, once they are there, leave the case as it is by then.
+    assert!(has(&app, "id:rows-pending"));
+    hold.store(false, Ordering::Relaxed);
+    app.wait_for_gone("id:rows-pending", LONG).unwrap();
+    assert!(app.shows("Case: saved"), "{:?}", app.screen().texts());
+    assert!(has(&app, "id:case-verify"));
     // Verify (9.10): it runs the saved file on the run's workload, planned first as a file's
     // run is; it then opens beside the run it was proved on.
     app.press("id:case-verify").unwrap();

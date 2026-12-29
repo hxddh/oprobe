@@ -38,6 +38,7 @@ A release of corrections only: what an independent review of 18.1 found. No comm
 - Two production traces are not called improved without a word when the p99 may be worse.
 - A mistyped `fs://` path left the directories OpenDAL had made for it.
 - The hint for a missing option lost a part of its text.
+- In the app, a change saved while the rows of its run were still being read went back to "proved", without its Verify.
 - In the app: a run stopped by its budget says so and opens; one that cannot be read, or that was deleted elsewhere,
   leaves no page behind; New Run shows the plan of the form as it is; warnings are not drawn over the terminal.
 
