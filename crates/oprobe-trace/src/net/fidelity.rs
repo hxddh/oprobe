@@ -2009,6 +2009,42 @@ mod tests {
         })
     }
 
+    /// 18.2: the request id GCS answers a resumable upload with is the session's `upload_id`,
+    /// which lets whoever has it write the object. Any other request keeps its id.
+    #[test]
+    fn a_gcs_upload_session_is_not_a_request_id() {
+        let id = |api, op, location: Option<&'static str>| {
+            let mut record = crate::net::stats::tests::rec();
+            record.api = api;
+            record.service_op = op;
+            let mut headers = http::HeaderMap::new();
+            headers.insert("x-guploader-uploadid", "SESSION".parse().unwrap());
+            if let Some(l) = location {
+                headers.insert(http::header::LOCATION, l.parse().unwrap());
+            }
+            super::answered(
+                &mut record,
+                None,
+                http::StatusCode::OK,
+                http::Version::HTTP_11,
+                &headers,
+            );
+            record.request_id.map(|v| v.to_string())
+        };
+        use crate::Api;
+        assert_eq!(id(Api::CreateMultipart, None, None), None);
+        assert_eq!(id(Api::UploadPart, None, None), None);
+        assert_eq!(
+            id(
+                Api::PutObject,
+                None,
+                Some("https://storage.googleapis.com/upload?upload_id=SESSION")
+            ),
+            None
+        );
+        assert_eq!(id(Api::GetObject, None, None).as_deref(), Some("SESSION"));
+    }
+
     /// v11.1 review: proxy attribution matched dials by the proxy's addresses (a blocking
     /// lookup when the layer was built), ignored `NO_PROXY` and dropped every proxy but
     /// `http://`. A request's dials now go through the proxy reqwest's own matcher picks for

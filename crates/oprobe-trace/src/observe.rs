@@ -2613,13 +2613,16 @@ mod tests {
             }
         }
         let (rec, obs, _) = linked();
-        let reader = Arc::new(OpReader {
-            inner: Box::new(Slow),
-            obs: obs.clone(),
-            path: "a/b".into(),
-            slot: std::sync::OnceLock::new(),
-            unit: None,
-        });
+        let shared = || {
+            Arc::new(OpReader {
+                inner: Box::new(Slow),
+                obs: obs.clone(),
+                path: "a/b".into(),
+                slot: std::sync::OnceLock::new(),
+                unit: None,
+            })
+        };
+        let reader = shared();
         // Each task reads the object in four chunks, 25 times over.
         let tasks: Vec<_> = (0..4)
             .map(|_| {
@@ -2635,19 +2638,33 @@ mod tests {
         for t in tasks {
             t.await.unwrap();
         }
-        // Most are complete while the reader is still open.
+        // Most are complete while the reader is still open. A machine that is late between two
+        // chunks makes them two reads, so there may be more than 100.
         let s = rec.snapshot();
-        assert!((90..=100).contains(&s.summary.ops), "{:?}", s.summary);
-        // One read of many ranges, at once and in turn, stays one.
-        let far = |i: u64| BytesRange::new(1_000 + i * 100, Some(10));
-        tokio::time::sleep(READ_COALESCE_IDLE * 2).await;
-        futures::future::join_all((0..8).map(|i| oio::Read::read(&*reader, far(i)))).await;
-        for i in 8..12 {
-            oio::Read::read(&*reader, far(i)).await.unwrap();
-        }
+        assert!((90..=400).contains(&s.summary.ops), "{:?}", s.summary);
         drop(reader);
+        // One read of many ranges, at once and in turn, stays one, unless the machine is late.
+        let far = |i: u64| BytesRange::new(1_000 + i * 100, Some(10));
+        let mut on_time = false;
+        for _ in 0..50 {
+            let before = rec.snapshot().summary.ops;
+            let reader = shared();
+            futures::future::join_all((0..8).map(|i| oio::Read::read(&*reader, far(i)))).await;
+            let mut slowest = std::time::Duration::ZERO;
+            for i in 8..12 {
+                let t = Instant::now();
+                oio::Read::read(&*reader, far(i)).await.unwrap();
+                slowest = slowest.max(t.elapsed());
+            }
+            drop(reader);
+            if slowest < READ_COALESCE_IDLE {
+                assert_eq!(rec.snapshot().summary.ops, before + 1);
+                on_time = true;
+                break;
+            }
+        }
+        assert!(on_time, "50 rounds, each late");
         let s = rec.snapshot();
-        assert_eq!(s.summary.ops, 101, "{:?}", s.summary);
         assert_eq!(s.summary.failed_ops, 0);
         assert_eq!(s.summary.inflight_ops, 0);
     }

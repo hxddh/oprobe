@@ -176,6 +176,8 @@ observed). Memory stays bounded, the overhead is benchmarked (budget ≤ 2 µs p
 
 ## The app
 
+![Profile of the demo: the verdict, the proof, the finding and where the time went](docs/images/app-profile.png)
+
 Run `oprobe` with no arguments: a native window when there is a display, the same app in your
 terminal otherwise (also over SSH). On Linux the native window comes with the
 `oprobe-desktop` build (it needs GTK 4); `install.sh` installs the terminal app. A sidebar lists your **runs**; the selection

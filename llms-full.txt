@@ -183,6 +183,8 @@ observed). Memory stays bounded, the overhead is benchmarked (budget ≤ 2 µs p
 
 ## The app
 
+![Profile of the demo: the verdict, the proof, the finding and where the time went](docs/images/app-profile.png)
+
 Run `oprobe` with no arguments: a native window when there is a display, the same app in your
 terminal otherwise (also over SSH). On Linux the native window comes with the
 `oprobe-desktop` build (it needs GTK 4); `install.sh` installs the terminal app. A sidebar lists your **runs**; the selection
@@ -2309,6 +2311,10 @@ The app has no logic of its own: it calls the same service layer as the CLI (`ru
 `show`), so a run started in the app is a run in `oprobe show --list`, and the reverse.
 
 ## The window
+
+![The Profile page of `oprobe demo`](images/app-profile.png)
+
+![The proof on the Operator page: before is blue, after is orange](images/app-prove.png)
 
 The window works like other professional tools on your platform (design:
 [app-native](design/app-native.md)):

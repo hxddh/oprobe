@@ -146,6 +146,8 @@ handle.save("prod.oprobe")?;          // 之后：oprobe show prod.oprobe
 
 ## 应用
 
+![demo 的剖析页：结论、证明结果、发现、时间花在哪里](docs/images/app-profile-zh.png)
+
 不带参数运行 `oprobe`：有显示器时是原生窗口，否则在终端中打开同一个应用（SSH 下也可用）。Linux 上原生窗口需要 `oprobe-desktop` 版本（依赖 GTK 4）；`install.sh` 安装的是终端应用。侧栏列出**运行记录**，选中的运行在三个视图里打开：**Profile**（结论、时间去向、最慢操作的请求瀑布图、时间线、热力图）、**Operator**（你的 layer 栈与每条补救措施并列：切换一个 layer，点 *Prove*，看 A/B 对实时流入，复制 diff）以及**对比**。界面支持简体中文和英文，跟随系统语言，也可在应用内切换。[更多 →](docs/app.md)
 
 ## 脚本与智能体

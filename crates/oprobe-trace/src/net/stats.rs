@@ -129,12 +129,11 @@ pub fn tcp_kernel(reqs: &[ReqRow]) -> Option<TcpKernelStats> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::rows::{TcpRow, TlsRow};
 
-    fn row(conn: u64, t: i64) -> ReqRow {
-        crate::log::req_row(
+    pub(crate) fn rec() -> crate::RequestRecord {
             crate::RequestRecord {
                 operation: None,
                 api: crate::Api::GetObject,
@@ -142,7 +141,7 @@ mod tests {
                 status: 200,
                 protocol: crate::Protocol::Http1,
                 reused: true,
-                conn_id: conn,
+                conn_id: 0,
                 start_offset_us: 0,
                 timing: Default::default(),
                 bytes_up: 0,
@@ -157,6 +156,14 @@ mod tests {
                 tls: None,
                 tcp: None,
                 detail: None,
+            }
+    }
+
+    fn row(conn: u64, t: i64) -> ReqRow {
+        crate::log::req_row(
+            crate::RequestRecord {
+                conn_id: conn,
+                ..rec()
             },
             1,
             t,
