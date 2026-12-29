@@ -669,13 +669,28 @@ const CUT_LATE_US: u64 = 20_000;
 /// its connection", and one that hung for 1 s where the others take 2 ms was "still being
 /// answered".
 fn client_cuts(c: &Ctx) -> Option<Cuts> {
-    let t = c.spec().layers.timeout.as_ref()?;
+    let failed = c.r.resilience.error_classes.get("timeout").copied();
+    // An application that did not declare its layers: what it dropped lasted as long as its
+    // timeout.
+    let assumed = || {
+        failed.filter(|n| *n > 0)?;
+        let mut dropped: Vec<(u64, f64)> = c
+            .reqs()
+            .filter(|q| q.detail().is_some_and(|d| d.aborted && !d.cut))
+            .map(|q| (q.total_us(), 1.0))
+            .collect();
+        let ms = weighted_quantile_us_ms(&mut dropped, 0.5).round() as u64;
+        let at = crate::util::HumanDuration(std::time::Duration::from_millis(ms));
+        (ms > 0).then_some((at, at))
+    };
+    let declared = c.spec().layers.timeout.as_ref().map(|t| (t.io, t.op));
+    let (io_limit, op_limit) = declared.or_else(assumed)?;
     let cut_at = |limit: std::time::Duration, q: &ReqRow| {
         let (at, took) = (limit.as_micros() as u64, q.total_us());
         took >= ((at as f64 * CUT_EARLY_RATIO) as u64).min(at.saturating_sub(CUT_EARLY_US))
             && took <= ((at as f64 * CUT_LATE_RATIO) as u64).max(at + CUT_LATE_US)
     };
-    let (io, op) = (t.io.get(), t.op.get());
+    let (io, op) = (io_limit.get(), op_limit.get());
     let w = c.run.op_weights();
     let (mut by_io, mut by_op) = (0.0, 0.0);
     let mut ended: Vec<(u64, f64)> = Vec::new();
@@ -690,15 +705,14 @@ fn client_cuts(c: &Ctx) -> Option<Cuts> {
             by_op += weight;
         }
     }
-    let failed = c.r.resilience.error_classes.get("timeout").copied();
     let requests = ((by_io + by_op).round() as u64).max(failed.unwrap_or(0));
     if requests == 0 {
         return None;
     }
     let (variant, which, limit) = if by_io > by_op || (by_io == by_op && io <= op) {
-        ("timeout_io", "I/O", t.io)
+        ("timeout_io", "I/O", io_limit)
     } else {
-        ("timeout_op", "operation", t.op)
+        ("timeout_op", "operation", op_limit)
     };
     let median_ms = weighted_quantile_us_ms(&mut ended, 0.5);
     Some(Cuts {
@@ -5108,6 +5122,17 @@ pub(crate) mod tests {
         );
         assert!(!e.evidence.text.contains("lost their connection"), "{e:#?}");
         assert!(!short.iter().any(|f| f.code == "hung_requests"));
+
+        // An application that declared nothing: its timeout is read from what it dropped.
+        let mut run = with_cuts("5s", 20);
+        run.report.spec.profile.operator.layers.timeout = None;
+        run.report
+            .resilience
+            .error_classes
+            .insert("timeout".into(), 8);
+        let f = derive(&run);
+        let h = f.iter().find(|f| f.code == "hung_requests").expect("hung");
+        assert_eq!(h.evidence.values["cut_requests_count"], 20.0, "{h:#?}");
     }
 
     /// 18.2: ranges answered in microseconds (`memory://`) have no round trip to save.
