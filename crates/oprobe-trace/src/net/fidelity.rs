@@ -1524,7 +1524,20 @@ pub(super) fn answered(
         Protocol::Http1
     };
     record.status = status.as_u16();
+    // In a resumable session GCS's request id is the session's `upload_id`, a credential.
+    let session = record.service_op.is_some_and(|o| o.contains("Resumable"))
+        || (record.service_op.is_none()
+            && matches!(
+                record.api,
+                crate::Api::CreateMultipart | crate::Api::UploadPart | crate::Api::AbortMultipart
+            ))
+        || headers
+            .get(http::header::LOCATION)
+            .is_some_and(|v| v.as_bytes().windows(10).any(|w| w == b"upload_id="));
     record.request_id = REQUEST_ID_HEADERS.iter().find_map(|h| {
+        if session && *h == "x-guploader-uploadid" {
+            return None;
+        }
         headers
             .get(*h)
             .and_then(|v| v.to_str().ok())

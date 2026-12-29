@@ -47,7 +47,7 @@ oprobe                           # 应用：运行记录、Profile、Operator、
         one had started its body
       next: oprobe prove 20261130-102347-bb72 tail_stragglers
   1001.7 ops/s · 56.4 MiB/s · p50 9.71ms · p99 261ms · errors 0.00%
-  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v18.1.0/docs/concepts.md#glossary
+  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v18.2.0/docs/concepts.md#glossary
 ```
 
 `prove last` 逐项尝试补救措施，交替运行当前 operator（A）与改动后的 operator（B），说明保留或放弃了什么、为什么，最后给出一份 diff（这次用时 20 秒；`--detail` 附上统计数据）：
@@ -129,7 +129,7 @@ version = "auto"                # auto | h1 | h2
 
 ```toml
 [dependencies]
-oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v18.1.0" }   # 尚未发布到 crates.io
+oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v18.2.0" }   # 尚未发布到 crates.io
 ```
 
 ```rust
@@ -146,7 +146,7 @@ handle.save("prod.oprobe")?;          // 之后：oprobe show prod.oprobe
 
 ## 应用
 
-不带参数运行 `oprobe`：有显示器时是原生窗口，否则在终端中打开同一个应用（SSH 下也可用）。Linux 上原生窗口需要 `oprobe-desktop` 版本（依赖 GTK 4）；`install.sh` 安装的是终端应用。四个视图：**运行记录**、**Profile**（结论、时间去向、最慢操作的请求瀑布图、时间线、热力图）、**Operator**（你的 layer 栈与每条补救措施并列：切换一个 layer，点 *Prove*，看 A/B 对实时流入，复制 diff）以及**对比**。界面支持简体中文和英文，跟随系统语言，也可在应用内切换。[更多 →](docs/app.md)
+不带参数运行 `oprobe`：有显示器时是原生窗口，否则在终端中打开同一个应用（SSH 下也可用）。Linux 上原生窗口需要 `oprobe-desktop` 版本（依赖 GTK 4）；`install.sh` 安装的是终端应用。侧栏列出**运行记录**，选中的运行在三个视图里打开：**Profile**（结论、时间去向、最慢操作的请求瀑布图、时间线、热力图）、**Operator**（你的 layer 栈与每条补救措施并列：切换一个 layer，点 *Prove*，看 A/B 对实时流入，复制 diff）以及**对比**。界面支持简体中文和英文，跟随系统语言，也可在应用内切换。[更多 →](docs/app.md)
 
 ## 脚本与智能体
 
@@ -169,7 +169,7 @@ oprobe prove last --with layers.retry.max_times=5 --max-duration 5m -o json > pr
 | macOS / Linux | `curl -fsSL https://github.com/hxddh/oprobe/releases/latest/download/install.sh \| sh`（`-s -- --cli` 只装命令行，不含应用） |
 | Windows | `irm https://github.com/hxddh/oprobe/releases/latest/download/install.ps1 \| iex` 或 `.msi` |
 | Debian / Ubuntu、Fedora / RHEL | 发布页上的 `.deb` / `.rpm` |
-| Rust（从源码） | `cargo install --locked --git https://github.com/hxddh/oprobe --tag v18.1.0 oprobe`（`--no-default-features --features cli` 只装命令行；Linux 上 `--features gui` 启用原生窗口） |
+| Rust（从源码） | `cargo install --locked --git https://github.com/hxddh/oprobe --tag v18.2.0 oprobe`（`--no-default-features --features cli` 只装命令行；Linux 上 `--features gui` 启用原生窗口） |
 
 macOS 和 Windows 安装包**没有代码签名**：首次打开需要确认一次（[方法](docs/install.md#first-open-of-unsigned-packages)）。每个文件在 `SHA256SUMS` 中都有 SHA-256，并带有 SLSA 构建来源证明；安装脚本会校验 SHA-256，并在 GitHub CLI 已登录时校验来源证明（[校验方法](docs/install.md#verifying-a-download)）。
 

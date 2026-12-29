@@ -479,8 +479,19 @@ pub fn flush_stderr(timeout: std::time::Duration) -> bool {
         .is_ok()
 }
 
+static STDERR_MUTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// While the app fills the terminal, progress and warning lines on stderr would be drawn over
+/// it (18.1 did); they still reach the event bus.
+pub fn mute_stderr(on: bool) {
+    STDERR_MUTED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Write one line to stderr. Never panics and never fails: see the module documentation.
 pub fn stderr_line(line: impl std::fmt::Display) {
+    if STDERR_MUTED.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     stderr_text(&format!("{line}\n"));
 }
 

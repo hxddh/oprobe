@@ -61,7 +61,7 @@ each with its remedy as an `op.toml` path, and the next command:
         one had started its body
       next: oprobe prove 20261130-102347-bb72 tail_stragglers
   1001.7 ops/s · 56.4 MiB/s · p50 9.71ms · p99 261ms · errors 0.00%
-  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v18.1.0/docs/concepts.md#glossary
+  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v18.2.0/docs/concepts.md#glossary
 ```
 
 `prove last` tries each remedy: trials of the current operator (A) and of the changed one (B),
@@ -149,7 +149,7 @@ Add one layer to your own operator and save a profile the workbench opens like a
 
 ```toml
 [dependencies]
-oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v18.1.0" }   # not on crates.io yet
+oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v18.2.0" }   # not on crates.io yet
 ```
 
 ```rust
@@ -178,10 +178,11 @@ observed). Memory stays bounded, the overhead is benchmarked (budget ≤ 2 µs p
 
 Run `oprobe` with no arguments: a native window when there is a display, the same app in your
 terminal otherwise (also over SSH). On Linux the native window comes with the
-`oprobe-desktop` build (it needs GTK 4); `install.sh` installs the terminal app. Four views: **Runs**, **Profile** (verdict, where the time
-went, the request waterfall of the slowest operations, timeline, heatmap), **Operator** (your layer
+`oprobe-desktop` build (it needs GTK 4); `install.sh` installs the terminal app. A sidebar lists your **runs**; the selection
+opens in **Profile** (verdict, where the time went, the request waterfall of the slowest operations,
+timeline, heatmap), **Operator** (your layer
 stack beside each remedy: toggle a layer, press *Prove*, watch the trials stream in, copy the
-diff) and **Compare**. It speaks 简体中文 and English. [More →](docs/app.md)
+diff) or, for several runs, **Compare**. It speaks 简体中文 and English. [More →](docs/app.md)
 
 ## For scripts and agents
 
@@ -208,7 +209,7 @@ oprobe prove last --with layers.retry.max_times=5 --max-duration 5m -o json > pr
 | macOS / Linux | `curl -fsSL https://github.com/hxddh/oprobe/releases/latest/download/install.sh \| sh` (`-s -- --cli` for the CLI without the app) |
 | Windows | `irm https://github.com/hxddh/oprobe/releases/latest/download/install.ps1 \| iex` or the `.msi` |
 | Debian / Ubuntu, Fedora / RHEL | `.deb` / `.rpm` from the release page |
-| Rust (from source) | `cargo install --locked --git https://github.com/hxddh/oprobe --tag v18.1.0 oprobe` (`--no-default-features --features cli` for the CLI only, `--features gui` for native windows on Linux) |
+| Rust (from source) | `cargo install --locked --git https://github.com/hxddh/oprobe --tag v18.2.0 oprobe` (`--no-default-features --features cli` for the CLI only, `--features gui` for native windows on Linux) |
 
 The macOS and Windows packages are **not code-signed**: the first open needs one confirmation
 ([how](docs/install.md#first-open-of-unsigned-packages)). Every asset has a SHA-256 in `SHA256SUMS`

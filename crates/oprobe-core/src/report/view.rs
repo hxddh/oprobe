@@ -333,6 +333,12 @@ pub fn findings(r: &Report) -> Vec<FindingView> {
     r.findings.iter().map(FindingView::of).collect()
 }
 
+/// A run without findings held its load steady, so it cannot show a limit (the headline says
+/// so in English; the app in its own language).
+pub fn load_not_varied(r: &Report) -> bool {
+    crate::model::build::load_not_varied(r)
+}
+
 /// The finding a run's case is about: the first whose remedy `prove` would prove (the one the
 /// run's `next` names), which need not be the top finding (11.1 U17: the app said "a finding
 /// names an operator remedy" under a top finding that names none).

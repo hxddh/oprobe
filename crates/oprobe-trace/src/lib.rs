@@ -603,6 +603,9 @@ impl Handle {
     /// successive saves hold the rows recorded since the previous one; the aggregates are
     /// cumulative. Open the file with `oprobe show FILE` or in the workbench.
     ///
+    /// It blocks while it writes the file: from async code, call it in
+    /// `tokio::task::spawn_blocking`.
+    ///
     /// A path that cannot be written (a missing directory, a directory, no permission) or a
     /// disk without room for the file fails before anything is taken: the rows stay for the
     /// next save. The room is reserved first, so once the rows are taken only an I/O error of
@@ -634,7 +637,7 @@ impl Handle {
 
     /// [`Handle::save`], then start a fresh window: the aggregates start again from zero, so
     /// each file profiles only its own period (hourly files are hourly profiles). The reset is
-    /// atomic with the snapshot: nothing recorded in between is lost.
+    /// atomic with the snapshot: nothing recorded in between is lost. It blocks as `save` does.
     ///
     /// ```no_run
     /// # fn demo(handle: oprobe_trace::Handle) -> std::io::Result<()> {

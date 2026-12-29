@@ -8,7 +8,7 @@ use crate::app::prove::{ArmMeans, ProveStep, StageDelta, StepOutcome};
 use crate::report::view::SizingView;
 use crate::ui::chart::chart;
 use crate::ui::i18n::{finding_title, stage, tr, trf};
-use crate::ui::kit::{self, Tone, caption, small, stage_token, strong};
+use crate::ui::kit::{self, Tone, caption, small, strong};
 use crate::ui::views::insight::metered;
 use crate::ui::{fmt, plots};
 
@@ -101,7 +101,7 @@ pub fn steps(steps: &[ProveStep], total: Option<(&ArmMeans, &ArmMeans)>) -> Opti
                     String::new(),
                     Tone::Neutral,
                     Some(&s.baseline),
-                    "series-b",
+                    "series-a",
                     String::new(),
                 )
             }))
@@ -117,7 +117,7 @@ pub fn steps(steps: &[ProveStep], total: Option<(&ArmMeans, &ArmMeans)>) -> Opti
                     tone,
                     (s.pairs_count > 0).then_some(&s.candidate),
                     if s.outcome == StepOutcome::Kept {
-                        "series-a"
+                        "series-b"
                     } else {
                         "inconclusive"
                     },
@@ -131,7 +131,7 @@ pub fn steps(steps: &[ProveStep], total: Option<(&ArmMeans, &ArmMeans)>) -> Opti
                     format!("{} → {} · p99 {} → {}", shown(a), shown(b), p99(a), p99(b)),
                     Tone::Info,
                     Some(b),
-                    "series-a",
+                    "series-b",
                     String::new(),
                 )
                 .test_id("prove-total")
@@ -139,7 +139,8 @@ pub fn steps(steps: &[ProveStep], total: Option<(&ArmMeans, &ArmMeans)>) -> Opti
     )
 }
 
-/// The time each stage takes of the mean operation, before and after, with the change and its
+/// The time each stage takes of the mean operation, before (A) and after (B) in the colours the
+/// other charts of a proof give them, with the change and its
 /// 95 % interval.
 pub fn stages(v: &[StageDelta]) -> Option<View> {
     let v: Vec<&StageDelta> = v
@@ -177,12 +178,12 @@ pub fn stages(v: &[StageDelta]) -> Option<View> {
                             .gap(px(2.0))
                             .child(metered(
                                 s.baseline_ms / max,
-                                "series-b",
+                                "series-a",
                                 format!("A {}", fmt::dur_ms(s.baseline_ms)),
                             ))
                             .child(metered(
                                 s.candidate_ms / max,
-                                stage_token(&s.stage),
+                                "series-b",
                                 format!("B {}", fmt::dur_ms(s.candidate_ms)),
                             )),
                     )

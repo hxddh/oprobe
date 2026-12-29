@@ -107,9 +107,41 @@ pub(crate) fn backend_config_hint(
         format!("set {}", missing.join(" and "))
     };
     format!(
-        "{what}: pass `--set options.KEY=VALUE` (or `?KEY=VALUE` in the URL), or add it under \
+        "{what}: pass `--set options.KEY=VALUE` (or as a query of the URL), or add it under \
          [operators.NAME.options] in the config file"
     )
+}
+
+/// The directories of an `fs` target's root that do not exist yet: OpenDAL creates them when
+/// it builds the operator. On drop those left empty are removed again, so a mistyped path
+/// leaves nothing behind.
+pub(crate) struct MadeDirs(Vec<std::path::PathBuf>);
+
+impl MadeDirs {
+    pub(crate) fn of(target: &TargetSpec) -> Self {
+        let root = (target.scheme == "fs")
+            .then(|| target.options.get("root"))
+            .flatten();
+        Self(root.map_or_else(Vec::new, |r| {
+            std::path::Path::new(r)
+                .ancestors()
+                .take_while(|p| !p.as_os_str().is_empty() && !p.exists())
+                .map(std::path::Path::to_path_buf)
+                .collect()
+        }))
+    }
+}
+
+impl Drop for MadeDirs {
+    fn drop(&mut self) {
+        // Deepest first; one that holds anything (kept data, another run's) stays, and so do
+        // those above it.
+        for d in &self.0 {
+            if std::fs::remove_dir(d).is_err() {
+                return;
+            }
+        }
+    }
 }
 
 /// Where the region of an S3 target comes from.
@@ -979,6 +1011,31 @@ pub(crate) fn admin_operator_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directories_made_for_a_run_go_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("a/b");
+        let mut t = TargetSpec {
+            scheme: "fs".into(),
+            ..Default::default()
+        };
+        t.options.insert("root".into(), root.display().to_string());
+        let made = MadeDirs::of(&t);
+        std::fs::create_dir_all(&root).unwrap();
+        drop(made);
+        assert!(!dir.path().join("a").exists() && dir.path().exists());
+        // What holds something stays.
+        let made = MadeDirs::of(&t);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(dir.path().join("a/kept"), "x").unwrap();
+        drop(made);
+        assert!(!root.exists() && dir.path().join("a/kept").exists());
+        // One that was there before is never removed.
+        std::fs::create_dir(&root).unwrap();
+        drop(MadeDirs::of(&t));
+        assert!(root.exists());
+    }
 
     /// A request is in flight in the lab until its response body has been sent: a second
     /// request while a slow body streams is over `max_inflight_before_503: 1`. 9.3.5 released

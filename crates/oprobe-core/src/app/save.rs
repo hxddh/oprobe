@@ -42,6 +42,9 @@ pub struct SavedOperator {
     pub file: Option<PathBuf>,
     /// The operator as saved.
     pub operator: OperatorSpec,
+    /// What else the destination lacked of the operator that was tested, written with the
+    /// change.
+    pub also: Vec<(String, String)>,
     /// The OPERATOR argument that runs the saved operator: the file's path, or NAME for
     /// `[operators.NAME]` of oprobe's own config file. `None` for an entry of another config
     /// file, which no OPERATOR argument names: the run keeps its reference.
@@ -103,6 +106,24 @@ fn clean_operator(base: &OperatorSpec, pairs: &[(String, String)]) -> Result<Ope
     spec.options.retain(|_, v| v.trim() != REDACTED);
     spec.validate()?;
     Ok(spec)
+}
+
+/// What a saved operator `file`, patched with the change, still lacks of the one that was tested
+/// (`tested`: the run's with the change): the values its run gave with `--set`, or that the
+/// file no longer has. 18.1 left them out without a word: a proof of six retries was saved as
+/// one. Secrets, `${ENV}` references, paths and options only the file has are the file's.
+fn missing_edits(file: &OperatorSpec, tested: &OperatorSpec) -> Vec<(String, String)> {
+    crate::model::spec::operator_edits(file, tested)
+        .into_iter()
+        .filter(|(path, value)| match path.strip_prefix("options.") {
+            Some(k) => {
+                value != "none"
+                    && !crate::util::is_secret_key(k)
+                    && !file.options.get(k).is_some_and(|v| v.contains("${"))
+            }
+            None => !matches!(path.as_str(), "http.ca_cert" | "http.proxy"),
+        })
+        .collect()
 }
 
 fn with_file(e: OprobeError, path: &Path) -> OprobeError {
@@ -247,6 +268,7 @@ impl App {
                 let spec = clean_operator(base, &pairs)?;
                 crate::store::atomic_write(&path, spec.to_toml().as_bytes())?;
                 Ok(SavedOperator {
+                    also: Vec::new(),
                     to: path.display().to_string(),
                     operator_ref: Some(path.display().to_string()),
                     file: Some(path),
@@ -254,8 +276,9 @@ impl App {
                 })
             }
             SaveTo::File(path) => {
-                let spec = patch_operator_file(&path, &pairs)?;
+                let (spec, also) = patch_operator_file(&path, base, &pairs)?;
                 Ok(SavedOperator {
+                    also,
                     to: path.display().to_string(),
                     operator_ref: Some(path.display().to_string()),
                     file: Some(path),
@@ -263,12 +286,13 @@ impl App {
                 })
             }
             SaveTo::Config { path, name } => {
-                let spec = patch_config_operator(&path, &name, base, &pairs)?;
+                let (spec, also) = patch_config_operator(&path, &name, base, &pairs)?;
                 let own = same_path(&path, &self.paths.config_file);
                 if own {
                     self.invalidate_config();
                 }
                 Ok(SavedOperator {
+                    also,
                     to: format!("[operators.{name}] in {}", path.display()),
                     file: None,
                     operator: spec,
@@ -281,7 +305,11 @@ impl App {
 
 /// Apply `pairs` to the `op.toml` at `path` in place, preserving comments, whitespace, unedited
 /// options, `${ENV}` references and relative paths.
-fn patch_operator_file(path: &Path, pairs: &[(String, String)]) -> Result<OperatorSpec> {
+fn patch_operator_file(
+    path: &Path,
+    base: &OperatorSpec,
+    pairs: &[(String, String)],
+) -> Result<(OperatorSpec, Vec<(String, String)>)> {
     let raw = std::fs::read_to_string(path).map_err(|e| {
         OprobeError::new(
             ErrorCode::ConfigInvalid,
@@ -299,11 +327,15 @@ fn patch_operator_file(path: &Path, pairs: &[(String, String)]) -> Result<Operat
             ),
         )
     })?;
+    let parsed = |doc: &toml_edit::DocumentMut| {
+        OperatorSpec::parse(&doc.to_string()).map_err(|e| with_file(e, path))
+    };
     crate::operator::patch_toml_table(doc.as_table_mut(), pairs)?;
-    let out = doc.to_string();
-    let spec = OperatorSpec::parse(&out).map_err(|e| with_file(e, path))?;
-    crate::store::atomic_replace(path, out.as_bytes())?;
-    Ok(spec)
+    let also = missing_edits(&parsed(&doc)?, &clean_operator(base, pairs)?);
+    crate::operator::patch_toml_table(doc.as_table_mut(), &also)?;
+    let spec = parsed(&doc)?;
+    crate::store::atomic_replace(path, doc.to_string().as_bytes())?;
+    Ok((spec, also))
 }
 
 /// Apply `pairs` to `[operators.NAME]` of the config file at `path` (created from `base` when
@@ -314,7 +346,7 @@ fn patch_config_operator(
     name: &str,
     base: &OperatorSpec,
     pairs: &[(String, String)],
-) -> Result<OperatorSpec> {
+) -> Result<(OperatorSpec, Vec<(String, String)>)> {
     let invalid = |e: String| {
         OprobeError::new(
             ErrorCode::ConfigInvalid,
@@ -344,8 +376,12 @@ fn patch_config_operator(
         let t = it.clone().into_table();
         ops[name] = toml_edit::Item::Table(t);
     }
+    let mut also = Vec::new();
     if let Some(toml_edit::Item::Table(t)) = ops.get_mut(name) {
         crate::operator::patch_toml_table(t, pairs)?;
+        let patched = OperatorSpec::parse(&t.to_string()).map_err(|e| invalid(e.message))?;
+        also = missing_edits(&patched, &clean_operator(base, pairs)?);
+        crate::operator::patch_toml_table(t, &also)?;
     } else {
         let spec = clean_operator(base, pairs)?;
         let sub: toml_edit::DocumentMut = spec
@@ -369,7 +405,7 @@ fn patch_config_operator(
         })?;
     }
     crate::store::atomic_replace(path, out.as_bytes())?;
-    Ok(validated.operators[name].clone())
+    Ok((validated.operators[name].clone(), also))
 }
 
 #[cfg(test)]
@@ -402,6 +438,39 @@ mod tests {
             config_file: dir.join("config.toml"),
             data_dir: dir.join("data"),
         })
+    }
+
+    /// 18.2: the file ends up as the operator that was tested: what the run changed with `--set`
+    /// (`base`) and the file does not have is written with the proven change, and said.
+    #[test]
+    fn a_saved_change_brings_what_the_tested_operator_had() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("op.toml");
+        let app = app(dir.path());
+        let mut base = OperatorSpec::from_url("s3://b/x");
+        base.apply_edits(&[
+            ("layers.retry.max_times".to_owned(), "6".to_owned()),
+            ("options.region".to_owned(), "eu-west-1".to_owned()),
+        ])
+        .unwrap();
+        let edits = ["layers.concurrent_limit.http=24".to_owned()];
+        std::fs::write(
+            &p,
+            "url = \"s3://b/x\"\n[options]\nregion = \"${REGION}\"\n[layers.retry]\nmax_times = 1 # once\n",
+        )
+        .unwrap();
+        let file = p.to_str().unwrap();
+        let saved = app.save_operator(file, &base, file, &edits).unwrap();
+        assert_eq!(
+            saved.also,
+            [("layers.retry.max_times".to_owned(), "6".to_owned())]
+        );
+        let disk = std::fs::read_to_string(&p).unwrap();
+        assert!(disk.contains("max_times = 6"), "{disk}");
+        assert!(disk.contains("${REGION}"), "{disk}");
+        // Saved again, the file already has it all.
+        let saved = app.save_operator(file, &base, file, &edits).unwrap();
+        assert!(saved.also.is_empty(), "{:?}", saved.also);
     }
 
     #[test]

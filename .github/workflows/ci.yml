@@ -107,6 +107,10 @@ jobs:
           cargo check --locked -p oprobe --no-default-features --features cli
       # nextest does not run doctests.
       - run: cargo test --workspace --locked --doc
+      # Here rather than a job of its own: five macOS jobs run at once (see `lab`).
+      - name: install.sh against a fake release (macOS)
+        if: runner.os == 'macOS'
+        run: sh scripts/test-install.sh
       - name: CLI smoke (demo, run, show, prove)
         shell: bash
         env:
@@ -122,9 +126,9 @@ jobs:
 
   # The lab tests, in three shards balanced by hand (.github/scripts/lab-shards.sh):
   # - Linux on every pull request, and macOS too on a pull request into main: macOS-only
-  #   failures surfaced only at release (three attempts for 11.0). With `test`, `gui` and
-  #   `install-script`, that is 6 macOS jobs a pull request against GitHub Free's 5 at once:
-  #   one queues for a few minutes, and `cancel-in-progress` keeps it to one run a pull request;
+  #   failures surfaced only at release (three attempts for 11.0). With `test` and `gui` (on main
+  #   and nightly `installers`) that is 5 macOS jobs a run, GitHub Free's 5 at once: more of
+  #   them waited until they were cancelled ("not acquired by Runner", the nightlies of 18.1);
   # - macOS and Windows on main (which the release waits for) and nightly;
   # - nightly, every lab test runs 5 times (`ROUNDS`), never retrying a failure into a pass, and
   #   the failures go to `nightly-issue`.
@@ -250,7 +254,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # macOS: a step of `test`.
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Shellcheck
@@ -469,7 +474,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-latest, windows-latest]
+        # On main and nightly `installers` builds the macOS app.
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-24.04", "macos-latest", "windows-latest"]' || '["ubuntu-24.04", "windows-latest"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master

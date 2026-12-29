@@ -284,11 +284,11 @@ fn an_inconclusive_prove_says_what_it_means() {
         high: h,
     };
     let s = Duration::from_secs;
-    let (cost, longer) = inconclusive_takeaway(&iv(-0.03, 0.04), 6, 6, s(1), s(30), false);
+    let (cost, longer) = inconclusive_takeaway(&iv(-0.03, 0.04), 6, 6, s(1), s(30), false, None);
     assert!(cost.contains("decide on its cost"), "{cost}");
     assert_eq!(longer, None);
     // ±30 points around +10 %: trials (3×)² × 1.5 longer decide it, 14 s of a 30 s run.
-    let (wide, longer) = inconclusive_takeaway(&iv(-0.2, 0.4), 12, 12, s(1), s(30), false);
+    let (wide, longer) = inconclusive_takeaway(&iv(-0.2, 0.4), 12, 12, s(1), s(30), false, None);
     assert_eq!(longer, Some(s(14)), "{wide}");
     assert!(
         wide.contains("--trial 14s") && wide.contains("60 points") && !wide.contains("--pairs"),
@@ -296,25 +296,31 @@ fn an_inconclusive_prove_says_what_it_means() {
     );
     // The run is too short to hold such a trial: there is too little data, and how much is
     // needed is said; not that the change does not help (17.0).
-    let (noise, longer) = inconclusive_takeaway(&iv(-0.2, 0.4), 12, 12, s(1), s(8), false);
+    let (noise, longer) = inconclusive_takeaway(&iv(-0.2, 0.4), 12, 12, s(1), s(8), false, None);
     assert_eq!(longer, None);
     assert!(
         noise.contains("too little data") && noise.contains("-d 14s"),
         "{noise}"
     );
     assert!(!noise.contains("keep the current operator"), "{noise}");
-    let (recorded, _) = inconclusive_takeaway(&iv(-0.2, 0.4), 12, 12, s(1), s(8), true);
+    let (recorded, _) = inconclusive_takeaway(&iv(-0.2, 0.4), 12, 12, s(1), s(8), true, None);
     assert!(recorded.contains("a recording of about 14s"), "{recorded}");
     assert!(!noise.contains("--trial"), "{noise}");
     // A plan of fewer pairs than the most: more pairs can decide it too.
-    let (fewer, _) = inconclusive_takeaway(&iv(-0.2, 0.4), 6, 6, s(1), s(30), false);
+    let (fewer, _) = inconclusive_takeaway(&iv(-0.2, 0.4), 6, 6, s(1), s(30), false, None);
     assert!(fewer.contains("--pairs"), "{fewer}");
-    let (stopped, longer) = inconclusive_takeaway(&iv(-0.2, 0.4), 3, 6, s(1), s(30), false);
+    let (stopped, longer) = inconclusive_takeaway(&iv(-0.2, 0.4), 3, 6, s(1), s(30), false, None);
     assert!(stopped.contains("--pairs"), "{stopped}");
+    assert_eq!(longer, None);
+    // Stopped because more pairs cannot decide it: never "more pairs can" (18.1 said both).
+    let (futile, longer) =
+        inconclusive_takeaway(&iv(-0.06, 0.04), 7, 12, s(1), s(30), false, Some(0.08));
+    assert!(futile.contains("8 % or more is ruled out"), "{futile}");
+    assert!(!futile.contains("--pairs"), "{futile}");
     assert_eq!(longer, None);
     // A trial already at the window cap: a longer one is never suggested past it (11.1
     // suggested `--trial 5s` with a 4 s cap).
-    let (capped, longer) = inconclusive_takeaway(&iv(0.02, 0.18), 12, 12, s(4), s(4), false);
+    let (capped, longer) = inconclusive_takeaway(&iv(0.02, 0.18), 12, 12, s(4), s(4), false, None);
     assert_eq!(longer, None, "{capped}");
     assert!(!capped.contains("--trial"), "{capped}");
 }

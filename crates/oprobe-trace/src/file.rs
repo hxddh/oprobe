@@ -172,14 +172,23 @@ impl Pending {
             ));
         }
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let mut tmp = path.as_os_str().to_owned();
-        tmp.push(format!(".{}-{n}.tmp", std::process::id()));
-        let tmp = std::path::PathBuf::from(tmp);
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
+        let (tmp, file) = loop {
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut tmp = path.as_os_str().to_owned();
+            tmp.push(format!(".{}-{n}.tmp", std::process::id()));
+            let tmp = std::path::PathBuf::from(tmp);
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+            {
+                Ok(file) => break (tmp, file),
+                // Left by a process of the same id that was killed while it saved (in a
+                // container the id is 1 every time): 1.6.0 failed every save after it.
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        };
         Ok(Self {
             path: path.to_path_buf(),
             tmp,
@@ -412,6 +421,24 @@ impl TraceFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A process killed while it saved leaves its temporary file; in a container the next one
+    /// has the same process id, and 1.6.0 failed every save after it.
+    #[test]
+    fn a_file_left_by_a_killed_save_does_not_stop_the_next() {
+        let dir = std::env::temp_dir().join(format!("oprobe-left-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("prod.oprobe");
+        // More than the other saves of this test process can use up.
+        for n in 0..500 {
+            let left = format!("prod.oprobe.{}-{n}.tmp", std::process::id());
+            std::fs::write(dir.join(left), "").unwrap();
+        }
+        let p = Pending::create(&path).unwrap();
+        assert!(p.tmp.exists());
+        drop(p);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn doc(format: &str) -> Vec<u8> {
         serde_json::to_vec(&serde_json::json!({

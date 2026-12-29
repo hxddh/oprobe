@@ -213,6 +213,10 @@ pub struct Store {
     pub form: Form,
     pub run_state: Signal<Option<State>>,
     pub prove_state: Signal<Option<State>>,
+    /// The running prove, whichever run is shown (`None` when none runs): what Stop, the
+    /// toolbar, the close guard and a second prove look at. 18.1 looked at `prove_state`, the
+    /// shown run's, and lost the prove when another run was selected.
+    pub proving_state: Signal<Option<State>>,
     /// The Operator view's changes to the current run's operator (`PATH → VALUE`).
     pub edits: Signal<BTreeMap<String, String>>,
     pub objective: Signal<ProveObjective>,
@@ -391,6 +395,7 @@ impl Store {
             },
             run_state: signal(None),
             prove_state: signal(None),
+            proving_state: signal(None),
             edits: signal(BTreeMap::new()),
             objective: signal(ProveObjective::Goodput),
             prove_budget: signal("5m".to_owned()),
@@ -665,7 +670,36 @@ impl Store {
                 }
                 // An unchanged list leaves the sidebar as it is: it rebuilds a row per run.
                 if self.runs.with_untracked(|r| *r != runs) {
+                    let listed =
+                        |id: &str| self.runs.with_untracked(|r| r.iter().any(|x| x.id == id));
+                    // Removed by another process (`oprobe show --rm`): its page closes, with its
+                    // buttons, and says so.
+                    let gone: Vec<String> = self
+                        .selection
+                        .get_untracked()
+                        .into_iter()
+                        .filter(|id| {
+                            listed(id)
+                                && !runs.iter().any(|x| x.id == *id)
+                                && !self.run_file(id).exists()
+                        })
+                        .collect();
                     self.runs.set(runs);
+                    if !gone.is_empty() {
+                        let left: Vec<String> = self
+                            .selection
+                            .get_untracked()
+                            .into_iter()
+                            .filter(|id| !gone.contains(id))
+                            .collect();
+                        if left.is_empty() {
+                            self.selection.set(Vec::new());
+                            self.current.set(None);
+                        } else {
+                            self.show_selection(left);
+                        }
+                        self.say(i18n::trf("runs.gone", &[&gone.join(", ")]), Tone::Neutral);
+                    }
                 }
             }
             Err(e) => self.say(format!("{e:#}"), Tone::Crit),
@@ -715,8 +749,7 @@ impl Store {
     }
 
     pub fn proving(&self) -> bool {
-        self.prove_state
-            .with(|s| s.as_ref().is_some_and(|s| s.outcome.is_none()))
+        self.proving_state.with(|s| s.is_some())
     }
 
     /// The form's fields as the service layer takes them (the key of a message for the notice
@@ -769,8 +802,8 @@ impl Store {
             }
         };
         let (app, s) = (self.app(), *self);
-        self.plan_for
-            .replace(Some(untracked(|| self.form.values())));
+        let asked = untracked(|| self.form.values());
+        self.plan_for.replace(Some(asked.clone()));
         self.plan.set(Some(PlanState::Planning));
         self.root.run(|| {
             spawn(async move {
@@ -780,8 +813,11 @@ impl Store {
                         .map_err(|e| format!("{e:#}"))
                 })
                 .await;
-                // A change of the form meanwhile dropped what this plan was for.
-                if s.plan.get_untracked() != Some(PlanState::Planning) {
+                // A change of the form meanwhile dropped what this plan was for, also when a
+                // newer plan is under way (18.1 showed the older form's plan then).
+                if s.plan.get_untracked() != Some(PlanState::Planning)
+                    || s.plan_for.with(|p| p.as_ref() != Some(&asked))
+                {
                     return;
                 }
                 s.plan.set(Some(match res {
@@ -1324,8 +1360,20 @@ impl Store {
                         s.current.set(Some(Rc::new(m)));
                     }
                     Some(Ok(m)) => s.show_run(m, preferred_prove),
-                    Some(Err(e)) => s.say(e, Tone::Crit),
-                    None => s.say(i18n::tr("app.failed"), Tone::Crit),
+                    // The run shown before is not the one selected now: its page would read as
+                    // the unreadable run's.
+                    res => {
+                        if !painted {
+                            s.current.set(None);
+                        }
+                        s.say(
+                            match res {
+                                Some(Err(e)) => e,
+                                _ => i18n::tr("app.failed").to_owned(),
+                            },
+                            Tone::Crit,
+                        )
+                    }
                 }
             })
         });
@@ -1845,7 +1893,11 @@ impl Store {
                 self.say(msg, Tone::Neutral);
                 self.trashed.set(Some(t));
             }
-            Err(e) => self.say(format!("{e:#}"), Tone::Crit),
+            Err(e) => {
+                self.say(format!("{e:#}"), Tone::Crit);
+                self.refresh();
+                return;
+            }
         }
         let left: Vec<String> = self
             .selection
@@ -1984,8 +2036,16 @@ impl Store {
                         });
                         s.compared.set(ms.into_iter().map(Rc::new).collect())
                     }
-                    Some(Err(e)) => s.say(e, Tone::Crit),
-                    None => s.say(i18n::tr("app.failed"), Tone::Crit),
+                    res => {
+                        s.compared.set(Vec::new());
+                        s.say(
+                            match res {
+                                Some(Err(e)) => e,
+                                _ => i18n::tr("app.failed").to_owned(),
+                            },
+                            Tone::Crit,
+                        )
+                    }
                 }
             })
         });
@@ -2087,6 +2147,7 @@ impl Store {
         self.dismiss();
         self.prove_run_id.replace(Some(run_id));
         self.prove_state.set(Some(job.peek()));
+        self.proving_state.set(Some(job.peek()));
         self.prove_job.replace(Some(job));
         // The sidebar shows the case as proving.
         self.refresh();
@@ -2354,13 +2415,18 @@ impl Store {
                     }
                     Outcome::Ran(ids) if ids.len() == 1 => self.open_run(&ids[0]),
                     Outcome::Ran(ids) if ids.len() > 1 => self.show_selection(ids),
-                    Outcome::Failed { message, hint } => self.say(
-                        match hint {
-                            Some(h) => format!("{message} — {h}"),
-                            None => message,
-                        },
-                        Tone::Crit,
-                    ),
+                    Outcome::Failed { message, hint, run } => {
+                        if let Some(id) = run {
+                            self.open_run(&id);
+                        }
+                        self.say(
+                            match hint {
+                                Some(h) => format!("{message} — {h}"),
+                                None => message,
+                            },
+                            Tone::Crit,
+                        )
+                    }
                     _ => {}
                 }
             }
@@ -2373,6 +2439,10 @@ impl Store {
                 .current
                 .with_untracked(|c| c.as_ref().map(|m| m.id.clone()))
                 == origin;
+            let running = ended.is_none().then(|| st.clone());
+            if self.proving_state.with_untracked(|s| *s != running) {
+                self.proving_state.set(running);
+            }
             if on_origin && self.prove_state.with_untracked(|s| s.as_ref() != Some(&st)) {
                 self.prove_state.set(Some(st));
             }
@@ -2409,7 +2479,7 @@ impl Store {
                     i18n::tr("notify.prove_done").to_owned(),
                     body,
                 );
-                if let Outcome::Failed { message, hint } = o {
+                if let Outcome::Failed { message, hint, .. } = o {
                     self.say(
                         match hint {
                             Some(h) => format!("{message} — {h}"),

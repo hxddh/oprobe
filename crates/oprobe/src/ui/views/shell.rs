@@ -267,7 +267,7 @@ fn heading_of(s: Store) -> impl IntoElement {
 fn job_status(s: Store) -> impl IntoElement {
     dynamic(move || {
         let run = s.run_state.get().filter(|st| st.outcome.is_none());
-        let prove = s.prove_state.get().filter(|st| st.outcome.is_none());
+        let prove = s.proving_state.get();
         untracked(|| {
             let (what, frac) = match (&run, &prove) {
                 (Some(st), _) => (
@@ -510,7 +510,7 @@ fn install_window_keys(s: Store) {
 /// The running job's progress for the Dock icon or the taskbar button.
 fn progress(s: Store) -> Option<WindowProgress> {
     let run = s.run_state.get().filter(|st| st.outcome.is_none());
-    let prove = s.prove_state.get().filter(|st| st.outcome.is_none());
+    let prove = s.proving_state.get();
     match (run, prove) {
         (Some(st), _) if st.total_s > 0.0 => {
             let mut p = WindowProgress::default();

@@ -464,6 +464,15 @@ pub(crate) async fn prove(ctx: &Ctx, req: ProveRequest, cancel: Cancel) -> Resul
     let unstored = unstored_secrets(ctx, &run.report.spec);
     let scheme = run.report.spec.profile.operator.scheme();
     let s = Session::new(ctx, &req, cancel)?;
+    // Dropped last: after the trials' own cleanup.
+    let _made = run
+        .report
+        .spec
+        .profile
+        .operator
+        .target()
+        .ok()
+        .map(|t| crate::engine::operator::MadeDirs::of(&t));
     // Neither a finding nor a change named: the whole operator (14.0).
     let res = if req.finding.is_none() && req.with.is_empty() {
         walk::prove_operator(ctx, &run, &req, &s).await

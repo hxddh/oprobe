@@ -214,6 +214,8 @@ pub enum Outcome {
     Failed {
         message: String,
         hint: Option<String>,
+        /// The partial run saved before it failed (a budget stopped it).
+        run: Option<String>,
     },
     Stopped,
 }
@@ -378,6 +380,7 @@ impl Job {
                 Outcome::Failed {
                     message: body.message,
                     hint: body.hint,
+                    run: None,
                 }
             }
         };
@@ -402,20 +405,20 @@ impl Job {
         let (job, sink) = Self::start(total, JobKind::Run, &req.operators.join(" "));
         let (state, cancel) = (job.state.clone(), job.cancel.clone());
         runtime().spawn(async move {
-            let res = app
-                .run(req, sink, cancel.clone())
-                .await
-                .and_then(|o| match o {
-                    RunOutcome::Run(set) => match set.error {
-                        // A spent budget is the job's error, as before (the partial run is
-                        // saved).
-                        Some(e) => Err(crate::errors::OprobeError::new(e.code, e.message).into()),
-                        None => Ok(Outcome::Ran(
-                            set.runs.into_iter().map(|r| r.run_id).collect(),
-                        )),
+            let res = app.run(req, sink, cancel.clone()).await.map(|o| match o {
+                RunOutcome::Run(set) => match set.error {
+                    // A spent budget is the job's error, and the partial run is saved. It
+                    // cancels the run itself: as an `Err` it read as "stopped" (18.1 said
+                    // nothing).
+                    Some(e) => Outcome::Failed {
+                        message: e.message,
+                        hint: e.hint,
+                        run: set.runs.into_iter().map(|r| r.run_id).next_back(),
                     },
-                    RunOutcome::Plan(_) => Ok(Outcome::Ran(Vec::new())),
-                });
+                    None => Outcome::Ran(set.runs.into_iter().map(|r| r.run_id).collect()),
+                },
+                RunOutcome::Plan(_) => Outcome::Ran(Vec::new()),
+            });
             Self::finish(&state, &cancel, &scheme, res);
         });
         job

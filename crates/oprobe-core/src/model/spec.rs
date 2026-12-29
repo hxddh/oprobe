@@ -287,25 +287,7 @@ impl RunSpec {
         // The operator: what differs from the one its reference names (as a spec stores
         // one: secrets redacted).
         let base = redact_operator(given);
-        for c in crate::operator::diff::diff(&base, &p.operator).changes {
-            // A layer the default operator lacks is one change (`on`), which says the layer
-            // with its defaults: a layer with other values is named value by value.
-            if c.kind == crate::operator::diff::ChangeKind::Added
-                && let Some(values) = added_layer_values(&base, &p.operator, &c.path)
-            {
-                sets.extend(values);
-                continue;
-            }
-            let v = match &c.to {
-                Some(v) => v.trim_matches('"').to_owned(),
-                None if c.path.starts_with("layers.") => "off".into(),
-                None => "none".into(),
-            };
-            if v == REDACTED || c.path == "url" {
-                continue;
-            }
-            sets.push((c.path, v));
-        }
+        sets.extend(operator_edits(&base, &p.operator));
         // The 5.x SLA keys and the run label are no longer flags (6.3): a command never
         // names them, whatever an older run stored.
         let sets = sets.into_iter().map(|(k, v)| format!("{k}={v}")).collect();
@@ -353,6 +335,31 @@ impl RunSpec {
         }
         command_line(&args)
     }
+}
+
+/// The `PATH=VALUE` pairs that turn `base` into `to`, without redacted values and the URL.
+pub(crate) fn operator_edits(base: &OperatorSpec, to: &OperatorSpec) -> Vec<(String, String)> {
+    let mut sets = Vec::new();
+    for c in crate::operator::diff::diff(base, to).changes {
+        // A layer the default operator lacks is one change (`on`), which says the layer
+        // with its defaults: a layer with other values is named value by value.
+        if c.kind == crate::operator::diff::ChangeKind::Added
+            && let Some(values) = added_layer_values(base, to, &c.path)
+        {
+            sets.extend(values);
+            continue;
+        }
+        let v = match &c.to {
+            Some(v) => v.trim_matches('"').to_owned(),
+            None if c.path.starts_with("layers.") => "off".into(),
+            None => "none".into(),
+        };
+        if v == REDACTED || c.path == "url" {
+            continue;
+        }
+        sets.push((c.path, v));
+    }
+    sets
 }
 
 /// The values of the layer at `path` (`layers.tail_cut`) of `to` as `PATH=VALUE` pairs, when

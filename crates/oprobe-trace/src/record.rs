@@ -530,8 +530,20 @@ fn hide_in_urls(text: &str, keys: &[&str]) -> String {
     while let Some(i) = next_url(rest) {
         out.push_str(&rest[..i]);
         let url = &rest[i..];
+        // A `'` ends a URL that one opened, before what no key goes on with; elsewhere it is the
+        // key's (OpenDAL does not encode it): `payroll/O'Brien.csv` was hashed up to it only.
+        let quoted = out.ends_with('\'');
+        let closes = |i: usize| {
+            quoted
+                && !url[i + 1..]
+                    .starts_with(|c: char| c.is_alphanumeric() || "%/-_.~'?&=".contains(c))
+        };
         let end = url
-            .find(|c: char| c.is_whitespace() || matches!(c, ',' | '}' | '"' | '\''))
+            .char_indices()
+            .find(|&(i, c)| {
+                c.is_whitespace() || matches!(c, ',' | '}' | '"') || (c == '\'' && closes(i))
+            })
+            .map(|(i, _)| i)
             .unwrap_or(url.len());
         let (token, tail) = url.split_at(end);
         // Split before decoding: a key's `%3F` or `%26` is the key's, not the query's (9.10 T4).
@@ -732,6 +744,22 @@ mod tests {
 
     /// 9.8 T2: a key in a URL is found whatever the encoding: OpenDAL's (which leaves `()`),
     /// GCS's (`/` as `%2F`), or none.
+    /// 1.6.0 ended every URL at a `'`, and OpenDAL leaves a key's as it is.
+    #[test]
+    fn a_key_with_an_apostrophe_is_hidden_whole() {
+        let key = ["payroll/O'Brien salary 2026.csv".to_owned()];
+        for text in [
+            "send: http://127.0.0.1:9/b/payroll/O'Brien%20salary%202026.csv failed",
+            "url 'http://127.0.0.1:9/b/payroll/O'Brien%20salary%202026.csv' failed",
+        ] {
+            for known in [&key[..], &[]] {
+                let out = super::without_keys(text, known);
+                assert!(!out.contains("Brien") && !out.contains("salary"), "{out}");
+                assert!(out.ends_with(" failed"), "{out}");
+            }
+        }
+    }
+
     #[test]
     fn a_key_in_a_url_is_hidden_whatever_its_encoding() {
         let key = "reports/payroll (final).csv";

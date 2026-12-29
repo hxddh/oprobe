@@ -20,7 +20,7 @@ With `opendal-core` alone (no `opendal` facade), install an executor before buil
 
 ```toml
 [dependencies]
-oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v18.1.0" }
+oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v18.2.0" }
 ```
 
 `oprobe-trace` is not on crates.io yet: the git dependency above is the one that resolves today
@@ -60,7 +60,7 @@ let op = op.layer(cache_layer).layer(handle.cache_layer());
 oprobe-trace builds against one OpenDAL minor, 0.60 by default. For another, turn the default off:
 
 ```toml
-oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v18.1.0", default-features = false, features = ["opendal-0-59"] }
+oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v18.2.0", default-features = false, features = ["opendal-0-59"] }
 ```
 
 `opendal-0-58`, `opendal-0-59` and `opendal-0-60` are exclusive: with none or two of them the build
@@ -150,10 +150,13 @@ What was not observed is not reported as a number. With `keep_http_transport(tru
 Every OpenDAL call is one **operation**, linked to the backend requests it issued, as in a run
 oprobe drives: `stat`, `read.full` / `read.range` (one `open` until its stream ends, or one ranged
 read), `write` / `write.multipart` (the writer's life), `list`, `delete` (a batch), `copy`,
-`rename`, `create_dir`. So a trace has verbs, operation latency and where its time went (queue,
+`rename`, `create_dir`. The ranges of one `fetch`, or of one chunked read, count as one read, as long as
+they come one after another in the object or at once without overlapping; separate reads through a shared `Reader`
+count each on their own. So a trace has verbs, operation latency and where its time went (queue,
 backend, retry, client), the slowest operations with their requests, hot keys and prefixes, size
 buckets, cold and warm reads, and over-read. A call your code drops (a timeout, a cancelled
-future) is recorded as `cancelled`. Keys are recorded hashed: see [The file](#the-file).
+future) is recorded as `cancelled`; one dropped while it waits to be retried is counted when its
+labelled unit of work ends, or else not at all. Keys are recorded hashed: see [The file](#the-file).
 
 - **`handle.snapshot()`**: a `Snapshot` with the aggregates so far: per storage API and stage
   (queue, connect, send, TTFB, body, stall; count, mean, p50/p90/p99/p99.9/max), per verb,
@@ -164,6 +167,8 @@ future) is recorded as `cancelled`. Keys are recorded hashed: see [The file](#th
   `Config::max_rows`). The rows saved are moved out of memory, so periodic saves hold the
   operations of each period; the aggregates are cumulative. `snapshot.save(path)` writes the
   aggregates alone.
+  A save blocks while it writes the file: from async code, call it in
+  `tokio::task::spawn_blocking`.
 - **`handle.save_and_reset(path)`**: the same, then a fresh window: the aggregates start again
   from zero (atomically with the snapshot), so hourly files are hourly profiles.
 - A save that cannot be written (a missing directory, a directory, no permission, a disk

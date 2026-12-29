@@ -635,6 +635,8 @@ fn prove_state(s: Store, st: crate::ui::jobs::State, obj: ProveObjective, has_fi
                 ProveVerdict::Worse => (Tone::Crit, "prove.worse"),
                 ProveVerdict::Inconclusive => (Tone::Inconclusive, "prove.inconclusive"),
             };
+            // Only a change that held is offered for saving, as `prove --save` does.
+            let held = p.verdict == ProveVerdict::Improved;
             let (e, lo, hi) = p.delta;
             v.test_id("prove-result")
                 .child(
@@ -713,7 +715,11 @@ fn prove_state(s: Store, st: crate::ui::jobs::State, obj: ProveObjective, has_fi
                             kit::prop(tr("operator.prove_environment"), p.environment.clone())
                         }))
                 }))
-                .child(caption(tr("operator.proven_diff")))
+                .child(caption(tr(if held {
+                    "operator.proven_diff"
+                } else {
+                    "operator.tested_diff"
+                })))
                 .child(code(p.rust.clone()))
                 .child((!p.toml.is_empty()).then(|| code(p.toml.clone())))
                 .child({
@@ -732,7 +738,7 @@ fn prove_state(s: Store, st: crate::ui::jobs::State, obj: ProveObjective, has_fi
                         }))
                         .flex_wrap()
                         .items_center();
-                    if has_file && !p.change.is_empty() {
+                    if held && has_file && !p.change.is_empty() {
                         let change = p.change.clone();
                         let run_id = p.run_id.clone();
                         actions = actions.child(
@@ -746,7 +752,7 @@ fn prove_state(s: Store, st: crate::ui::jobs::State, obj: ProveObjective, has_fi
                             ))))
                             .test_id("save-operator"),
                         );
-                    } else if !has_file && !p.change.is_empty() && !kit::in_terminal() {
+                    } else if held && !has_file && !p.change.is_empty() && !kit::in_terminal() {
                         let change = p.change.clone();
                         let run_id = p.run_id.clone();
                         actions = actions.child(

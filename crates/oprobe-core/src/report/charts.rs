@@ -781,6 +781,7 @@ mod tests {
             prove_id: Some("p".into()),
             verdict: None,
             objective: Some(crate::app::ProveObjective::Goodput),
+            change_ratio: None,
             record: Default::default(),
         };
         let expected = Interval {

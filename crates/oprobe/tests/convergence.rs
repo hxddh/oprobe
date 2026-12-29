@@ -79,8 +79,11 @@ impl Env {
         let run = || self.json(&a)["runs"][0]["report"].clone();
         let mut r = run();
         for _ in 0..2 {
-            let stalled = r["self"]["client_stalled_ms"].as_f64().unwrap_or(0.0) > 0.0;
-            if !stalled || finding(&r, code).is_some() {
+            // A client that stood still or was busy withholds timing findings by design: that
+            // says nothing about the fault, so it is measured again.
+            let disturbed = r["self"]["client_stalled_ms"].as_f64().unwrap_or(0.0) > 0.0
+                || r["self"]["client_saturated"] == true;
+            if !disturbed || finding(&r, code).is_some() {
                 break;
             }
             r = run();
