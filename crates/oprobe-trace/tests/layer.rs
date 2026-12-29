@@ -1186,3 +1186,42 @@ async fn each_call_of_label_is_a_unit_of_work() {
     );
     let _ = std::fs::remove_file(&path);
 }
+
+/// 1.6.0 read an in-process stream to its end before it returned it: a traced `fs` operator held
+/// every file it streamed in memory, and a stream dropped early had read it all.
+#[tokio::test]
+async fn a_streamed_file_is_read_as_the_application_reads_it() {
+    use futures::StreamExt;
+    let dir = std::env::temp_dir().join(format!("oprobe-stream-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let size = 32u64 << 20;
+    std::fs::File::create(dir.join("big"))
+        .unwrap()
+        .set_len(size)
+        .unwrap();
+    let (trace, handle) = oprobe_trace::layer(oprobe_trace::Config::default());
+    let fs = opendal_service_fs::Fs::default().root(dir.to_str().unwrap());
+    let op = Operator::new(fs).unwrap().layer(trace);
+    let r = op.reader("big").await.unwrap();
+    let mut s = r.clone().into_stream(..).await.unwrap();
+    let first = s.next().await.unwrap().unwrap();
+    assert!((first.len() as u64) < size, "{} bytes at once", first.len());
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    drop(s);
+    let mut s = r.into_stream(..).await.unwrap();
+    while let Some(b) = s.next().await {
+        b.unwrap();
+    }
+    drop(s);
+    let snap = handle.snapshot();
+    let get = &snap.apis[0];
+    assert_eq!(get.count, 2, "{get:?}");
+    // What was read, and the time reading took: not the application's 100 ms between reads.
+    let read = get.bytes_down;
+    assert!(
+        read >= size + first.len() as u64 && read < 2 * size,
+        "{read}"
+    );
+    assert!(get.stages.total.p50 < 100.0, "{:?}", get.stages.total);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

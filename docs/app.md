@@ -23,6 +23,10 @@ The app has no logic of its own: it calls the same service layer as the CLI (`ru
 
 ## The window
 
+![The Profile page of `oprobe demo`](images/app-profile.png)
+
+![The proof on the Operator page: before is blue, after is orange](images/app-prove.png)
+
 The window works like other professional tools on your platform (design:
 [app-native](design/app-native.md)):
 

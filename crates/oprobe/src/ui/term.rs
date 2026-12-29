@@ -249,12 +249,14 @@ impl Guard {
         out.execute(event::EnableMouseCapture)?;
         out.execute(event::EnableBracketedPaste)?;
         out.execute(event::EnableFocusChange)?;
+        crate::output::mute_stderr(true);
         Ok(Self)
     }
 }
 
 impl Drop for Guard {
     fn drop(&mut self) {
+        crate::output::mute_stderr(false);
         let mut out = io::stdout();
         let _ = out.execute(event::DisableFocusChange);
         let _ = out.execute(event::DisableBracketedPaste);
@@ -262,6 +264,28 @@ impl Drop for Guard {
         let _ = out.execute(terminal::LeaveAlternateScreen);
         let _ = terminal::disable_raw_mode();
     }
+}
+
+/// Set once the event loop has left: what follows is `run`'s.
+static LEFT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// After a stop signal: give the event loop a moment to see it and stop as Ctrl+C does. One
+/// that does not is stuck on a terminal that is gone: stop the jobs, wait for their cleanup
+/// and exit.
+fn leave_if_stuck() {
+    let left = || LEFT.load(std::sync::atomic::Ordering::SeqCst);
+    let since = Instant::now();
+    jobs::stop_all();
+    while !left() && since.elapsed() < crate::app::STOP_GRACE && jobs::busy() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    for _ in 0..20 {
+        if left() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::process::exit(crate::ui::stop::EXIT_SIGNALLED.into());
 }
 
 /// Whether a stop signal arrived that is not handled yet (and it is now).
@@ -320,7 +344,17 @@ pub fn run(monochrome: bool) -> io::Result<()> {
     // A second Ctrl+C: leave without waiting any longer.
     let mut hurried = false;
     // SIGTERM, SIGHUP and SIGINT count as Ctrl+C (`stop`), each seen within 100 ms.
-    crate::ui::stop::watch(|_| {});
+    // A closed terminal has no more events, and waiting for one never returns (18.1 spun at
+    // 100 % of a CPU, deaf to SIGTERM): the signals' own thread stops the jobs then, and leaves.
+    crate::ui::stop::watch(|n| {
+        if n > 1 {
+            return;
+        }
+        let spawned = std::thread::Builder::new()
+            .name("oprobe-stop".into())
+            .spawn(leave_if_stuck);
+        drop(spawned);
+    });
     let mut signals = 0;
     let res = run_app(&mut term, &mut view, |timeout: Duration| {
         if let Some(since) = stopping
@@ -359,6 +393,7 @@ pub fn run(monochrome: bool) -> io::Result<()> {
         }
         Ok(convert(ev.expect("a key event")))
     });
+    LEFT.store(true, std::sync::atomic::Ordering::SeqCst);
     drop(term);
     drop(guard);
     std::panic::set_hook(Box::new(move |info| prev(info)));

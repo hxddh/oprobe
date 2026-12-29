@@ -321,7 +321,11 @@ fn headline(m: &ProfileModel) -> String {
         return m.headline.clone();
     }
     if m.findings.is_empty() {
-        return tr("headline.clean").to_owned();
+        return if crate::report::view::load_not_varied(&m.rows.0.report) {
+            tr("headline.steady").to_owned()
+        } else {
+            tr("headline.clean").to_owned()
+        };
     }
     m.findings
         .iter()
@@ -381,7 +385,23 @@ fn case_strip(s: Store, m: &ProfileModel) -> Option<View> {
                     .map(finding_title)
                     .unwrap_or_default()],
             ),
-            CaseState::Proved => tr("case.proved_line").to_owned(),
+            CaseState::Proved => match m
+                .proves
+                .iter()
+                .find(|p| Some(&p.prove_id) == c.prove_id.as_ref())
+            {
+                // What it was worth, on the first page.
+                Some(p) => fill(
+                    "case.proved_by_line",
+                    &[
+                        &tr(super::proved::objective_key(p.objective)),
+                        &pct(p.delta.0),
+                        &pct(p.delta.1),
+                        &pct(p.delta.2),
+                    ],
+                ),
+                None => tr("case.proved_line").to_owned(),
+            },
             _ => tr("case.not_holding_line").to_owned(),
         }
     };

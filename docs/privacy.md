@@ -96,6 +96,8 @@ issue.
 ## Test data in your bucket
 
 `oprobe run` writes under `<prefix>/oprobe-run-<id>/` and deletes it at the end, verifying the
-prefix is empty. `--read-only` and `--existing` never write; `--dry-run` sends nothing. A run
+prefix is empty. `--read-only` and `--existing` never write; A run's `--dry-run` measures nothing and
+only checks access: it lists the prefix, and writes and deletes one 1-byte object unless the run is
+read-only; `prove --dry-run` sends nothing. A run
 killed hard (a second Ctrl-C, OOM, power loss) can leave its prefix behind; delete it with your
 usual tools.

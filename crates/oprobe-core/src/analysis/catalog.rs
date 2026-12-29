@@ -71,7 +71,7 @@ const ENTRIES: &[Entry] = &[
         code: "bandwidth_cap",
         title: "Every stream shares one bandwidth cap",
         severity: Severity::Warning,
-        meaning: "The aggregate throughput is flat while a stream's rate falls as more streams run beside it: a shared cap (a NIC, proxy, endpoint or bucket limit), on the response bodies or on the request bodies (a saturated uplink: its slow uploads are the cap's doing, not hung requests). OpenDAL's ThrottleLayer shapes writes only: the remedy is `layers.throttle.bandwidth` (sized by prove) when the cap is on the request bodies (a capped uplink); on the response bodies the cap is not a layer, whatever else the workload does.",
+        meaning: "The aggregate throughput is flat while a stream's rate falls as more streams run beside it: a shared cap (a NIC, proxy, endpoint or bucket limit), on the response bodies or on the request bodies (a saturated uplink: its slow uploads are the cap's doing, not hung requests). The remedy is `layers.throttle.bandwidth` (sized by prove) when the cap is on the request bodies (a capped uplink); on the response bodies the cap is not a layer, whatever else the workload does.",
         causes: &[
             "a network link, NAT gateway or proxy at its capacity",
             "an uplink narrower than the downlink (uploads from an office, a home or a metered egress)",
@@ -92,7 +92,7 @@ const ENTRIES: &[Entry] = &[
         code: "hung_requests",
         title: "Requests hang far beyond the median",
         severity: Severity::Warning,
-        meaning: "Some requests took seconds and twenty times the median request or more, or operations failed with a timeout: an I/O timeout would retry them instead of waiting. A long body or upload is hung only when it also moved far slower than the others: a large object that moves at the usual rate is slow, not stuck.",
+        meaning: "Some requests took seconds and twenty times the median request or more, or were still waiting when a timeout that long cut them: a shorter I/O timeout retries them instead of waiting. (A timeout near what a request takes cut requests the service was still answering: that is `errors`, and the remedy is a longer one.) A long body or upload is hung only when it also moved far slower than the others: a large object that moves at the usual rate is slow, not stuck.",
         causes: &[
             "a stalled connection or a lost response",
             "a server that accepts a request and never answers",
@@ -174,7 +174,7 @@ const ENTRIES: &[Entry] = &[
         code: "errors",
         title: "Requests or operations failed",
         severity: Severity::Warning,
-        meaning: "Operations failed for reasons other than throttling, or requests failed with a 5xx (including 503s that follow no load pattern) or a lost connection and retries absorbed them. When retries recovered the failures (every operation, or all but a few that ran out of attempts on the same 5xx or lost connections), the time goes to the retry backoff (OpenDAL waits a full second first): the remedy is a shorter first backoff with jitter, `layers.retry.min_delay` sized by prove. Writes that OpenDAL's ThrottleLayer refuses because they are larger than `layers.throttle.burst` fail as rate-limited with no 429/503 from the service: raise the burst. Requests that the operator's own TimeoutLayer cut while the service was still answering fail as `timeout`: raise `layers.timeout.io` (or `layers.timeout.op`, whichever is shorter), sized by prove when the run can be judged. Transient failures that reach the application because the operator has no RetryLayer, or its attempts ran out, name `layers.retry` or `layers.retry.max_times`. Other failures that reach the application are not a layer: fix their cause.",
+        meaning: "Operations failed for reasons other than throttling, or requests failed with a 5xx (including 503s that follow no load pattern) or a lost connection and retries absorbed them. When retries recovered the failures (every operation, or all but a few that ran out of attempts on the same 5xx or lost connections), the time goes to the retry backoff (OpenDAL waits a full second first): the remedy is a shorter first backoff with jitter, `layers.retry.min_delay` sized by prove. Writes that OpenDAL's ThrottleLayer refuses because they are larger than `layers.throttle.burst` fail as rate-limited with no 429/503 from the service: raise the burst. Requests that the operator's own TimeoutLayer cut while the service was still answering fail as `timeout` or are sent again: raise `layers.timeout.io` (or `layers.timeout.op`, whichever is shorter), sized by prove when the run can be judged. Transient failures that reach the application because the operator has no RetryLayer, or its attempts ran out, name `layers.retry` or `layers.retry.max_times`. Other failures that reach the application are not a layer: fix their cause.",
         causes: &[
             "missing permissions or wrong credentials",
             "objects or buckets that do not exist",

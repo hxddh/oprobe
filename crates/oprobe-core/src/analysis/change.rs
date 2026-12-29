@@ -388,7 +388,21 @@ fn judge(
             )],
         );
     }
-    (verdict, Vec::new())
+    // One latency better does not say the other is not worse (18.1 said "improved" beside a p99
+    // whose estimate had risen, without a word).
+    let mut why = Vec::new();
+    if verdict == Improved {
+        for (name, i) in [("p50", p50), ("p99", p99)] {
+            if i.estimate >= MIN_CHANGE {
+                why.push(format!(
+                    "{name} is {:+.0} % at its estimate and could be worse (up to {:+.0} %): record longer traces to tell",
+                    i.estimate * 100.0,
+                    i.high * 100.0
+                ));
+            }
+        }
+    }
+    (verdict, why)
 }
 
 /// The change of p50 and p99 at the traces' common mix, and what was left out of it.

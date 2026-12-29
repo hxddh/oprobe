@@ -618,6 +618,65 @@ async fn a_replay_that_differs_from_its_recording_is_not_proved_on() {
     );
 }
 
+/// 18.2: tasks that share one chunked `Reader` and read the same bytes (a file's footer): each
+/// read is an operation, recorded at its time, and the replay sends as many. 18.1 recorded all
+/// of them as one.
+#[tokio::test(flavor = "multi_thread")]
+async fn reads_through_a_shared_reader_replay_as_they_were_sent() {
+    let dir = tempfile::tempdir().unwrap();
+    let lab = LabServer::spawn("127.0.0.1:0", service()).await.unwrap();
+    let opts = [
+        ("bucket", "app-bucket"),
+        ("root", "/prod"),
+        ("region", "us-east-1"),
+        ("endpoint", lab.endpoint_url.as_str()),
+        ("access_key_id", "oprobe-lab"),
+        ("secret_access_key", "oprobe-lab-secret"),
+        ("disable_config_load", "true"),
+    ];
+    let cfg = oprobe::trace::Config::default()
+        .proxy(None)
+        .record_workload(10_000);
+    let (layer, handle) = oprobe::trace::layer(cfg);
+    opendal::install_default();
+    let op = opendal::Operator::via_iter("s3", opts.map(|(k, v)| (k.to_owned(), v.to_owned())))
+        .unwrap()
+        .layer(layer);
+    op.write("table", vec![7u8; 1 << 20]).await.unwrap();
+    let file = dir.path().join("prod.oprobe");
+    handle.save_and_reset(file.with_extension("setup")).unwrap();
+    let reader = op.reader_with("table").chunk(256 << 10).await.unwrap();
+    let reader = std::sync::Arc::new(reader);
+    let start = tokio::time::Instant::now();
+    let tasks: Vec<_> = (0..120u32)
+        .map(|i| {
+            let reader = reader.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep_until(start + Duration::from_millis(20) * i).await;
+                let footer = (1 << 20) - 4096..1 << 20;
+                assert_eq!(reader.read(footer).await.unwrap().len(), 4096);
+            })
+        })
+        .collect();
+    for t in tasks {
+        t.await.unwrap();
+    }
+    drop(reader);
+    handle.save(&file).unwrap();
+    let set = against(&lab);
+    let f = file.to_str().unwrap();
+    let o = oprobe(dir.path(), &run_args(f, &set, &["-o", "json", "--detail"]));
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let v = json(&o);
+    let r = &v["runs"][0]["report"];
+    for side in ["recorded", "replayed"] {
+        let c = &r["replay"][side];
+        assert_eq!(c["ops_count"], 120, "{side}: {:#}", r["replay"]);
+        assert_eq!(c["requests_count"], 120, "{side}: {:#}", r["replay"]);
+    }
+    assert!(as_recorded(&v), "{:#}", r["replay"]);
+}
+
 /// Recording is opt-in, a full log replays up to where it is complete, and what the file
 /// says cannot be overridden.
 #[tokio::test(flavor = "multi_thread")]

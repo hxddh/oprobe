@@ -79,8 +79,11 @@ impl Env {
         let run = || self.json(&a)["runs"][0]["report"].clone();
         let mut r = run();
         for _ in 0..2 {
-            let stalled = r["self"]["client_stalled_ms"].as_f64().unwrap_or(0.0) > 0.0;
-            if !stalled || finding(&r, code).is_some() {
+            // A client that stood still or was busy withholds timing findings by design: that
+            // says nothing about the fault, so it is measured again.
+            let disturbed = r["self"]["client_stalled_ms"].as_f64().unwrap_or(0.0) > 0.0
+                || r["self"]["client_saturated"] == true;
+            if !disturbed || finding(&r, code).is_some() {
                 break;
             }
             r = run();
@@ -610,9 +613,11 @@ fn a_large_single_put_is_split_into_concurrent_parts() {
     improved(&p);
 }
 
-/// Sixteen 16 KiB column chunks in each 32 MiB file, read four at a time: the chunks sit 2 MiB
-/// apart, beyond OpenDAL's default 1 MiB coalescing gap, so each scan sends about sixteen range
-/// requests. `small_ranges` names `read.gap`; prove sizes it and proves it, and says what the
+/// Sixteen 16 KiB column chunks in each 24 MiB file, read two at a time: the chunks sit 1.5 MiB
+/// apart, beyond OpenDAL's default 1 MiB coalescing gap, so each scan sends about fifteen range
+/// requests. (At four at a time and 2 MiB apart the bytes between the chunks took most of the
+/// gain: 15 to 25 %, which a noisy macOS machine could not tell from its 15 % noise floor.)
+/// `small_ranges` names `read.gap`; prove sizes it and proves it, and says what the
 /// fewer requests cost in bytes.
 #[test]
 fn far_apart_small_ranges_are_coalesced() {
@@ -626,11 +631,11 @@ fn far_apart_small_ranges_are_coalesced() {
             "--objects",
             "8",
             "--object-size",
-            "32MiB",
+            "24MiB",
             "--set",
-            "read.concurrent=4",
+            "read.concurrent=2",
             "-c",
-            "4",
+            "2",
             "-d",
             "2s",
         ],
@@ -776,9 +781,9 @@ fn transient_failures_that_reach_the_application_name_the_retry() {
 }
 
 /// Every response stream shares 16 MiB/s: a bandwidth cap, named as such, with the fitted cap
-/// in its evidence. OpenDAL's ThrottleLayer shapes writes only, so on this read workload the
-/// cap is not a layer (K16: 7.0 named `layers.throttle.bandwidth`, which cannot help reads)
-/// and there is nothing to prove.
+/// in its evidence. OpenDAL's ThrottleLayer only spreads the same bytes over time, so on this
+/// read workload no layer lifts the cap (K16: 7.0 named `layers.throttle.bandwidth`) and there
+/// is nothing to prove.
 #[test]
 fn a_shared_bandwidth_cap_on_reads_is_not_a_layer() {
     let env = Env::new();
@@ -788,7 +793,7 @@ fn a_shared_bandwidth_cap_on_reads_is_not_a_layer() {
     let f = finding(&r, "bandwidth_cap").unwrap();
     assert!(f["remedy"]["path"].is_null(), "{f:#}");
     let text = f["remedy"]["text"].as_str().unwrap();
-    assert!(text.contains("not a layer"), "{text}");
+    assert!(text.contains("no layer lifts the cap"), "{text}");
     let id = r["run"]["id"].as_str().unwrap();
     assert_eq!(
         f["remedy"]["next"].as_str().unwrap(),

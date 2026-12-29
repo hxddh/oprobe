@@ -873,7 +873,7 @@ pub(super) fn remedy_change_of(run: &Run, f: &Finding) -> Result<Change> {
             if !writes {
                 return Err(OprobeError::new(
                     ErrorCode::UsageInvalidArgument,
-                    "finding `bandwidth_cap` on a read workload has no operator remedy to prove (OpenDAL's ThrottleLayer shapes writes only)",
+                    "finding `bandwidth_cap` on a read workload has no operator remedy to prove (OpenDAL's ThrottleLayer cannot lift a cap on the responses)",
                 )
                 .with_hint("pass the change to test with --with PATH=VALUE")
                 .into());

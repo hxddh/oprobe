@@ -158,7 +158,7 @@ pub struct Unit {
 /// Something that holds an operation of a unit open past its last call (a reader, which joins
 /// the ranges it is asked for).
 pub(crate) trait EndsWithUnit: Send + Sync {
-    fn unit_ended(&self);
+    fn unit_ended(&self, unit: &Unit);
 }
 
 impl std::fmt::Debug for dyn EndsWithUnit {
@@ -197,7 +197,8 @@ impl Unit {
         let mut at_end = self.at_end.lock().unwrap_or_else(|e| e.into_inner());
         // A unit may be long and read much: those gone are let go before the list grows.
         if at_end.len() == at_end.capacity() {
-            at_end.retain(|w| w.strong_count() > 0);
+            let mut seen = std::collections::HashSet::new();
+            at_end.retain(|w| w.strong_count() > 0 && seen.insert(w.as_ptr().cast::<()>()));
         }
         at_end.push(it);
     }
@@ -237,9 +238,16 @@ impl Unit {
     /// It is over: `cancelled` when its future was dropped, its duration then being none.
     pub fn end(&self, cancelled: bool) {
         let ended = Instant::now();
-        let at_end = std::mem::take(&mut *self.at_end.lock().unwrap_or_else(|e| e.into_inner()));
-        for it in at_end.iter().filter_map(Weak::upgrade) {
-            it.unit_ended();
+        // Until none is left: a read that ends as failed waits for its retry in turn.
+        loop {
+            let at_end =
+                std::mem::take(&mut *self.at_end.lock().unwrap_or_else(|e| e.into_inner()));
+            if at_end.is_empty() {
+                break;
+            }
+            for it in at_end.iter().filter_map(Weak::upgrade) {
+                it.unit_ended(self);
+            }
         }
         let did = std::mem::take(&mut *self.did.lock().unwrap_or_else(|e| e.into_inner()));
         if !self.measured {

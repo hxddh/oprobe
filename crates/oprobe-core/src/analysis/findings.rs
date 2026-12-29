@@ -63,6 +63,8 @@ const VALID_ON_BROKEN_RUNS: &[&str] = &[
     "rate_limit",
     "key_limit",
     "client_bound",
+    // Raised here by the requests a timeout cut: failures, not timing.
+    "hung_requests",
     "errors",
     "invalid_run",
 ];
@@ -149,7 +151,7 @@ pub(crate) fn remedy(code: &str, variant: Option<&str>) -> Remedy {
             &[],
             "",
             false,
-            "the cap is not a layer: OpenDAL's ThrottleLayer shapes writes only, so on reads keep the streams to what the cap carries, or raise the cap itself (a wider link, another endpoint)",
+            "no layer lifts the cap: OpenDAL's ThrottleLayer only spreads the same bytes over time. Keep the streams to what the cap carries, or raise the cap itself (a wider link, another endpoint)",
         ),
         ("bandwidth_cap", _) => r(
             Some("layers.throttle.bandwidth"),
@@ -641,13 +643,113 @@ fn too_few_errors(n: u64, of: u64) -> bool {
     n < MIN_ERRORS || (n as f64) < of.max(1) as f64 * MIN_ERROR_SHARE
 }
 
-fn errors(c: &Ctx, random_throttle: bool) -> Option<Finding> {
+/// The requests the client's own TimeoutLayer cut, and what that says (18.2).
+struct Cuts {
+    /// The variant of [`remedy`]'s `errors`, its name and its length.
+    variant: &'static str,
+    which: &'static str,
+    limit: crate::util::HumanDuration,
+    /// The requests cut, whether a retry then answered or the operation failed.
+    requests: u64,
+    /// The timeout is far beyond what a request takes here ([`HUNG_FACTOR`] times the median
+    /// of those that ended by themselves): what it cut had hung (`hung_requests`), and a
+    /// longer one would only wait longer. Else the service was still answering, and the
+    /// timeout is too short (`errors`).
+    hung: bool,
+}
+
+/// How far from a timeout a request it cut can end: the clock starts with the call, before
+/// the request does, and the cut runs when the client's thread gets to it.
+const CUT_EARLY_RATIO: f64 = 0.8;
+const CUT_EARLY_US: u64 = 2_000;
+const CUT_LATE_RATIO: f64 = 1.5;
+const CUT_LATE_US: u64 = 20_000;
+
+/// 18.1 read the failed operations alone, so a cut request that a retry recovered had "lost
+/// its connection", and one that hung for 1 s where the others take 2 ms was "still being
+/// answered".
+fn client_cuts(c: &Ctx) -> Option<Cuts> {
+    let failed = c.r.resilience.error_classes.get("timeout").copied();
+    // An application that did not declare its layers: what it dropped lasted as long as its
+    // timeout.
+    let assumed = || {
+        failed.filter(|n| *n > 0)?;
+        let mut dropped: Vec<(u64, f64)> = c
+            .reqs()
+            .filter(|q| q.detail().is_some_and(|d| d.aborted && !d.cut))
+            .map(|q| (q.total_us(), 1.0))
+            .collect();
+        let ms = weighted_quantile_us_ms(&mut dropped, 0.5).round() as u64;
+        let at = crate::util::HumanDuration(std::time::Duration::from_millis(ms));
+        (ms > 0).then_some((at, at))
+    };
+    let declared = c.spec().layers.timeout.as_ref().map(|t| (t.io, t.op));
+    let (io_limit, op_limit) = declared.or_else(assumed)?;
+    let cut_at = |limit: std::time::Duration, q: &ReqRow| {
+        let (at, took) = (limit.as_micros() as u64, q.total_us());
+        took >= ((at as f64 * CUT_EARLY_RATIO) as u64).min(at.saturating_sub(CUT_EARLY_US))
+            && took <= ((at as f64 * CUT_LATE_RATIO) as u64).max(at + CUT_LATE_US)
+    };
+    let (io, op) = (io_limit.get(), op_limit.get());
+    let w = c.run.op_weights();
+    let (mut by_io, mut by_op) = (0.0, 0.0);
+    let mut ended: Vec<(u64, f64)> = Vec::new();
+    for q in c.reqs() {
+        let weight = w.get(&q.op_id()).copied().unwrap_or(1.0);
+        // Given up by the client: a lost connection or an error answer is not a cut.
+        if !q.detail().is_some_and(|d| d.aborted && !d.cut) {
+            ended.push((q.total_us(), weight));
+        } else if cut_at(io, q) {
+            by_io += weight;
+        } else if cut_at(op, q) {
+            by_op += weight;
+        }
+    }
+    let requests = ((by_io + by_op).round() as u64).max(failed.unwrap_or(0));
+    if requests == 0 {
+        return None;
+    }
+    let (variant, which, limit) = if by_io > by_op || (by_io == by_op && io <= op) {
+        ("timeout_io", "I/O", io_limit)
+    } else {
+        ("timeout_op", "operation", op_limit)
+    };
+    let median_ms = weighted_quantile_us_ms(&mut ended, 0.5);
+    Some(Cuts {
+        variant,
+        which,
+        limit,
+        requests,
+        hung: ended.len() >= MIN_ENDED
+            && limit.get().as_secs_f64() * 1000.0 >= median_ms * HUNG_FACTOR,
+    })
+}
+
+/// The fewest requests whose median says what a request takes.
+const MIN_ENDED: usize = 20;
+
+fn errors(c: &Ctx, random_throttle: bool, cuts: Option<&Cuts>) -> Option<Finding> {
     let r = c.r;
-    let failed = non_throttle_failures(r);
+    // What a hang cost is `hung_requests`'.
+    let hung = cuts.filter(|x| x.hung);
+    let hung_failed = hung.map_or(0, |_| {
+        r.resilience
+            .error_classes
+            .get("timeout")
+            .copied()
+            .unwrap_or(0)
+    });
+    let failed = non_throttle_failures(r).saturating_sub(hung_failed);
     let refused = refused_by_client(r);
     let server = r.resilience.server_errors;
     // Requests that got no response (connection resets, refused or dropped connections).
-    let network = r.resilience.network_errors;
+    let network = r
+        .resilience
+        .network_errors
+        .saturating_sub(hung.map_or(0, |x| x.requests));
+    // Of those, the requests a timeout too short for the service cut.
+    let cut = cuts.filter(|x| !x.hung);
+    let cut_requests = cut.map_or(0, |x| x.requests);
     let requests = r.connections.requests.max(1);
     let thr = r.resilience.throttled_responses;
     // Random 503s count as service errors (A5): no limit to cap.
@@ -660,7 +762,8 @@ fn errors(c: &Ctx, random_throttle: bool) -> Option<Finding> {
     if !failed_counts && too_few_errors(retried, requests) {
         return None;
     }
-    let classes = failure_classes(r);
+    let mut classes = failure_classes(r);
+    classes.retain(|(k, _)| hung.is_none() || *k != "timeout");
     let by_class: Vec<String> = classes.iter().map(|(k, n)| format!("{k} ×{n}")).collect();
     // The failed operations are the transient failures the retries recovered everywhere else
     // (a 5xx, a lost connection): a few ran out of attempts. They are the same finding with
@@ -680,25 +783,20 @@ fn errors(c: &Ctx, random_throttle: bool) -> Option<Finding> {
     let burst = refused > 0 && refused * 2 >= failed;
     // Most of the failures are the client's own TimeoutLayer cutting requests the service was
     // still answering: the timeout is set below what the service takes (9.x said "fix
-    // credentials, permissions" of a 4 ms I/O timeout against a 5 ms service). The shorter of
-    // the two timeouts is the one that fired.
+    // credentials, permissions" of a 4 ms I/O timeout against a 5 ms service), whether the
+    // operations failed or sent the request again.
     let timeouts = classes
         .iter()
         .find(|(k, _)| *k == "timeout")
         .map_or(0, |(_, n)| *n);
-    let cut_by = c
-        .spec()
-        .layers
-        .timeout
-        .as_ref()
-        .filter(|_| !burst && failed > 0 && timeouts * 2 >= failed)
-        .map(|t| {
-            if t.io.get() <= t.op.get() {
-                ("timeout_io", "I/O", t.io)
+    let cut_by = cut.filter(|_| {
+        !burst
+            && if failed > 0 {
+                timeouts * 2 >= failed
             } else {
-                ("timeout_op", "operation", t.op)
+                cut_requests * 2 >= retried
             }
-        });
+    });
     // Most failed operations are transient failures (a 5xx, a lost connection) that no retry
     // recovered: the operator has no RetryLayer, or its attempts ran out (10.0 said "fix
     // credentials, permissions" of 6 % failures behind `max_times = 0`). A reset the retries
@@ -751,18 +849,18 @@ fn errors(c: &Ctx, random_throttle: bool) -> Option<Finding> {
             }
         );
     }
-    match cut_by {
-        Some((_, which, limit)) if network > 0 => {
-            text += &format!(
-                "; {network} of {requests} requests were cut by the {which} timeout ({limit}) before a response"
-            );
-        }
-        _ if network > 0 => {
-            text += &format!(
-                "; {network} of {requests} requests lost their connection before a response"
-            );
-        }
-        _ => {}
+    let cut_network = cut_requests.min(network);
+    if let Some(x) = cut.filter(|_| cut_network > 0) {
+        text += &format!(
+            "; {cut_network} of {requests} requests were cut by the {} timeout ({}) before the response ended",
+            x.which, x.limit
+        );
+    }
+    if network > cut_network {
+        text += &format!(
+            "; {} of {requests} requests lost their connection before a response",
+            network - cut_network
+        );
     }
     if recovered && retried > 0 {
         // The backoff after the throttled responses is the throttling finding's, unless the
@@ -784,6 +882,13 @@ fn errors(c: &Ctx, random_throttle: bool) -> Option<Finding> {
             "{:.2}% of operations failed: OpenDAL's ThrottleLayer refused {refused} writes larger than `layers.throttle.burst` (it sends none of them; the service throttled nothing).",
             error_ratio * 100.0
         )
+    } else if let Some(x) = cut_by.filter(|_| failed == 0) {
+        format!(
+            "{:.2}% of requests were cut by the {} timeout ({}) while the service was still answering, and sent again: the time goes to the wait and the retry backoff.",
+            cut_requests as f64 / requests as f64 * 100.0,
+            x.which,
+            x.limit
+        )
     } else if failed == 0 {
         format!(
             "{:.2}% of requests failed with a server error or a lost connection and were retried: the time goes to the retry backoff.",
@@ -802,10 +907,12 @@ fn errors(c: &Ctx, random_throttle: bool) -> Option<Finding> {
                 ),
             }
         )
-    } else if let Some((_, which, limit)) = cut_by {
+    } else if let Some(x) = cut_by {
         format!(
-            "{:.2}% of operations failed: the {which} timeout ({limit}) cut requests the service was still answering.",
-            error_ratio * 100.0
+            "{:.2}% of operations failed: the {} timeout ({}) cut requests the service was still answering.",
+            error_ratio * 100.0,
+            x.which,
+            x.limit
         )
     } else if recovered {
         format!(
@@ -828,8 +935,8 @@ fn errors(c: &Ctx, random_throttle: bool) -> Option<Finding> {
     // prove (K1). A write the client's own ThrottleLayer refuses is fixed in the operator.
     let variant = if burst {
         Some("burst")
-    } else if let Some((v, ..)) = cut_by {
-        Some(v)
+    } else if let Some(x) = cut_by {
+        Some(x.variant)
     } else if exhausted {
         Some(if retry.is_none() {
             "no_retry"
@@ -1202,8 +1309,9 @@ fn bandwidth_cap(c: &Ctx) -> Option<(Finding, Direction)> {
     // Fitted on the request bodies, the uplink is what is shared.
     let direction = h.params.direction.unwrap_or(Direction::Download);
     let upload = direction == Direction::Upload;
-    // ThrottleLayer shapes writes only (K16): it is the remedy of a capped uplink, and of
-    // nothing else. On a capped downlink the cap is not a layer, whether or not the workload
+    // ThrottleLayer is the remedy of a capped uplink alone (K16). It paces reads too since
+    // OpenDAL 0.60, by the bytes asked for, but the service sends a response as fast as the
+    // cap lets it either way. On a capped downlink the cap is not a layer, whether or not the workload
     // also writes: 9.3.2 offered the throttle whenever the mix held a write, and shaping the
     // uploads does nothing for the response bodies that share the cap.
     let moving: f64 = c
@@ -1616,7 +1724,8 @@ fn upload_us(q: &ReqRow) -> u64 {
 /// request that spends its time moving its body that way — sending it on a capped uplink,
 /// receiving it on a capped downlink — is slow like every other stream, not hung: a timeout
 /// would only move the same bytes again.
-fn hung_requests(c: &Ctx, capped: Option<Direction>) -> Option<Finding> {
+/// `cuts`: what the client's own timeouts cut; those that had hung are this finding's.
+fn hung_requests(c: &Ctx, capped: Option<Direction>, cuts: Option<&Cuts>) -> Option<Finding> {
     // Weighted: sampled rows over-weigh the slow requests.
     let w = c.run.op_weights();
     let mut totals: Vec<(u64, f64)> = c
@@ -1628,12 +1737,14 @@ fn hung_requests(c: &Ctx, capped: Option<Direction>) -> Option<Finding> {
     }
     let median_ms = weighted_quantile_us_ms(&mut totals, 0.5);
     let bound = HUNG_MIN_US.max((median_ms * 1000.0 * HUNG_FACTOR) as u64);
-    let timeouts =
+    let cut = cuts.filter(|x| x.hung);
+    let timeouts = cut.map_or(0, |_| {
         c.r.resilience
             .error_classes
             .get("timeout")
             .copied()
-            .unwrap_or(0);
+            .unwrap_or(0)
+    });
     // A long body is hung only when it also moved far slower than the bodies of the requests
     // that were not slow: a large object among small requests takes long and is not stuck.
     let body_rate = |q: &ReqRow| q.bytes_down() as f64 / (q.body_us().max(1) as f64 / 1e6);
@@ -1697,24 +1808,44 @@ fn hung_requests(c: &Ctx, capped: Option<Direction>) -> Option<Finding> {
                 }
         })
         .collect();
-    if hung.is_empty() && timeouts == 0 {
+    if hung.is_empty() && cut.is_none() {
         return None;
     }
     let has_io = c.spec().layers.timeout.is_some();
     let worst_ms = hung.iter().map(|q| q.total_us()).max().unwrap_or(0) as f64 / 1000.0;
-    let timed_out = if timeouts > 0 {
-        format!("{timeouts} operations failed with a timeout")
-    } else {
-        String::new()
+    let timed_out = match cut {
+        Some(x) => {
+            let mut s = format!(
+                "{} {} still waiting when the {} timeout ({}) cut {}",
+                x.requests,
+                if x.requests == 1 {
+                    "request was"
+                } else {
+                    "requests were"
+                },
+                x.which,
+                x.limit,
+                if x.requests == 1 { "it" } else { "them" }
+            );
+            s += &match timeouts {
+                0 => " and a retry was answered".to_owned(),
+                n => format!("; {n} operations failed with a timeout"),
+            };
+            s
+        }
+        None => String::new(),
     };
     // C4 (11.1): raised by timeouts alone, it says so: 11.0 printed "0 requests took ≥ 2.00s
     // (…; the slowest 0.00ms)", and counted requests and operations as one number.
     let (cause, text) = if hung.is_empty() {
         (
-            format!("{timed_out}: their requests hung until the timeout cut them."),
             format!(
-                "{timed_out}; no request of the window took ≥ {} (median request {})",
-                fmt_ms(bound as f64 / 1000.0),
+                "Requests hung until the {} timeout ({}) cut them.",
+                cut.map_or("I/O", |x| x.which),
+                cut.map_or_else(String::new, |x| x.limit.to_string())
+            ),
+            format!(
+                "{timed_out} (the median request takes {})",
                 fmt_ms(median_ms)
             ),
         )
@@ -1735,7 +1866,7 @@ fn hung_requests(c: &Ctx, capped: Option<Direction>) -> Option<Finding> {
                 fmt_ms(bound as f64 / 1000.0),
                 fmt_ms(median_ms),
                 fmt_ms(worst_ms),
-                if timeouts > 0 {
+                if cut.is_some() {
                     format!("; {timed_out}")
                 } else {
                     String::new()
@@ -1748,13 +1879,17 @@ fn hung_requests(c: &Ctx, capped: Option<Direction>) -> Option<Finding> {
         ("median_request_ms", median_ms),
         ("timeouts_count", timeouts as f64),
     ];
+    if let Some(x) = cut {
+        vals.push(("cut_requests_count", x.requests as f64));
+        vals.push(("timeout_ms", x.limit.get().as_secs_f64() * 1000.0));
+    }
     if !hung.is_empty() {
         vals.push(("slowest_request_ms", worst_ms));
     }
     Some(Finding {
         code: "hung_requests".into(),
         severity: Severity::Warning,
-        confidence: if hung.len() >= 3 || timeouts > 0 {
+        confidence: if hung.len() >= 3 || cut.is_some_and(|x| x.requests >= 3) {
             Confidence::High
         } else {
             Confidence::Medium
@@ -1777,6 +1912,9 @@ const LINK_STREAM_BYTES_PER_S: f64 = 1024.0 * 1024.0 * 1024.0;
 /// The slope of ln rate on ln streams at or below which streams share one resource: halfway
 /// from a stream that keeps its rate (0) to one that gets the cap over the streams (−1).
 const SHARED_STREAM_SLOPE: f64 = -0.5;
+
+/// The mean wait for a first byte from which a range read is a round trip worth saving.
+const MIN_ROUND_TRIP_MS: f64 = 0.1;
 
 fn small_ranges(c: &Ctx, have_cap: bool) -> Option<Finding> {
     if !c.reads() {
@@ -1813,6 +1951,9 @@ fn small_ranges(c: &Ctx, have_cap: bool) -> Option<Finding> {
         .map(|q| (q.send_us() + q.ttfb_us()) as f64)
         .sum();
     let body: f64 = reads.iter().map(|q| q.body_us() as f64).sum();
+    // A first byte that takes no time leaves nothing to save by asking for fewer ranges or for
+    // several at once (18.1 found this on `memory://`, 17 µs a range: proved, it cost 39 %).
+    let round_trip = ttfb / reads.len() as f64 / 1000.0 >= MIN_ROUND_TRIP_MS;
     let gap_set = c.spec().read.gap.is_some();
     let small_gap = c.spec().read.gap.is_some_and(|g| g.0 < 256 * 1024);
     let concurrent = c.spec().read_concurrent();
@@ -1821,7 +1962,8 @@ fn small_ranges(c: &Ctx, have_cap: bool) -> Option<Finding> {
     // is not shadowed by `read.concurrent = 1`.
     let coalesce_first =
         mean < 64.0 * 1024.0 || small_gap || (concurrent > 1 && mean < 256.0 * 1024.0);
-    if reads.len() >= 50
+    if round_trip
+        && reads.len() >= 50
         && per_op >= 3.0
         && mean < 256.0 * 1024.0
         && ttfb / total >= 0.5
@@ -1854,7 +1996,7 @@ fn small_ranges(c: &Ctx, have_cap: bool) -> Option<Finding> {
     // byte: fetch them concurrently. (Ranges of 64–256 KiB without `read.gap` go here when
     // fetched one at a time and to coalescing above when concurrent: 11.1's third branch for
     // them could never run.)
-    if reads.len() >= 50 && per_op >= 3.0 && ttfb / total >= 0.5 && concurrent <= 1 {
+    if round_trip && reads.len() >= 50 && per_op >= 3.0 && ttfb / total >= 0.5 && concurrent <= 1 {
         return Some(Finding {
             code: "small_ranges".into(),
             severity: Severity::Warning,
@@ -2640,7 +2782,8 @@ pub(crate) fn derive(run: &Run) -> Vec<Finding> {
     };
     let mut out: Vec<Finding> = Vec::new();
     let (thr, random) = throttle_family(&c);
-    out.extend(errors(&c, random));
+    let cuts = client_cuts(&c);
+    out.extend(errors(&c, random, cuts.as_ref()));
     out.extend(thr);
     // The queueing form of `throttling` reads the requests' timing alone: only when nothing
     // was rejected (one finding per code), and never on a run whose CPU set the pace. A lag
@@ -2669,7 +2812,7 @@ pub(crate) fn derive(run: &Run) -> Vec<Finding> {
     let (cap, capped) = bandwidth_cap(&c).unzip();
     let have_cap = cap.is_some();
     out.extend(cap);
-    out.extend(hung_requests(&c, capped));
+    out.extend(hung_requests(&c, capped, cuts.as_ref()));
     out.extend(tail_stragglers(&c));
     out.extend(small_ranges(&c, have_cap));
     out.extend(slow_multipart(&c));
@@ -3759,7 +3902,7 @@ pub(crate) mod tests {
             "{cap:#?}"
         );
         assert!(!f.iter().any(|x| x.code == "hung_requests"), "{f:#?}");
-        // The response bodies are capped: ThrottleLayer (writes only) is no remedy, also
+        // The response bodies are capped: no layer lifts the cap, also
         // when the workload writes beside its reads (9.3.2 offered it then).
         assert_eq!(cap.remedy.path, None, "{cap:#?}");
         let mut mixed = run.clone();
@@ -4447,7 +4590,7 @@ pub(crate) mod tests {
     fn a_bandwidth_cap_on_reads_is_not_a_layer() {
         let reads = remedy("bandwidth_cap", Some("reads"));
         assert!(reads.path.is_none());
-        assert!(reads.text.contains("not a layer"), "{}", reads.text);
+        assert!(reads.text.contains("no layer"), "{}", reads.text);
         let writes = remedy("bandwidth_cap", None);
         assert_eq!(writes.path.as_deref(), Some("layers.throttle.bandwidth"));
         let f = Finding {
@@ -4912,10 +5055,11 @@ pub(crate) mod tests {
             .insert("timeout".into(), 8);
         let f = derive(&run);
         let h = f.iter().find(|x| x.code == "hung_requests").expect("hung");
+        assert!(h.cause.contains("until the I/O timeout"), "{}", h.cause);
+        let text = &h.evidence.text;
         assert!(
-            h.cause.starts_with("8 operations failed with a timeout"),
-            "{}",
-            h.cause
+            text.contains("8 operations failed with a timeout"),
+            "{text}"
         );
         assert!(
             !h.evidence.text.contains("0 requests"),
@@ -4927,6 +5071,96 @@ pub(crate) mod tests {
         run.report.self_stats.client_saturated = true;
         run.report.self_stats.sched_lag_p99_ms = Some(6.0);
         assert!(derive(&run).iter().any(|x| x.code == "hung_requests"));
+    }
+
+    /// `quiet` with `n` requests its I/O timeout of `io` cut, each answered by a retry.
+    fn with_cuts(io: &str, n: u64) -> Run {
+        let mut run = quiet();
+        let spec = &mut run.report.spec.profile.operator;
+        spec.apply_edits(&[
+            ("layers.timeout.io".to_owned(), io.to_owned()),
+            ("layers.timeout.op".to_owned(), "60s".to_owned()),
+        ])
+        .unwrap();
+        let limit = spec.layers.timeout.as_ref().unwrap().io.get().as_micros() as u64;
+        for i in 0..n {
+            let mut q = crate::analysis::outliers::test_req(i as i64 * 100_000, limit + 300);
+            q.status = 0;
+            q.detail = Some(Box::new(crate::trace::ReqDetail {
+                aborted: true,
+                ..Default::default()
+            }));
+            run.reqs.push(q);
+        }
+        run.report.resilience.network_errors = n;
+        run.report.connections.requests += n;
+        run
+    }
+
+    /// 18.2: a request the client's own timeout cut never "lost its connection". A timeout far
+    /// beyond what a request takes cut a hang (`hung_requests`, whose remedy retries sooner);
+    /// one near it cut requests the service was still answering (`errors`, whose remedy raises
+    /// it); never both.
+    #[test]
+    fn a_timeout_that_cut_a_hang_is_told_from_one_too_short() {
+        let hung = derive(&with_cuts("5s", 20));
+        let h = hung
+            .iter()
+            .find(|f| f.code == "hung_requests")
+            .expect("hung");
+        assert_eq!(h.evidence.values["cut_requests_count"], 20.0);
+        assert!(h.evidence.text.contains("a retry was answered"), "{h:#?}");
+        assert!(!hung.iter().any(|f| f.code == "errors"), "{hung:#?}");
+
+        let short = derive(&with_cuts("20ms", 20));
+        let e = short.iter().find(|f| f.code == "errors").expect("errors");
+        assert_eq!(e.remedy.path.as_deref(), Some("layers.timeout.io"));
+        assert!(
+            e.cause.contains("cut by the I/O timeout (20ms)"),
+            "{}",
+            e.cause
+        );
+        assert!(!e.evidence.text.contains("lost their connection"), "{e:#?}");
+        assert!(!short.iter().any(|f| f.code == "hung_requests"));
+
+        // An application that declared nothing: its timeout is read from what it dropped.
+        let mut run = with_cuts("5s", 20);
+        run.report.spec.profile.operator.layers.timeout = None;
+        run.report
+            .resilience
+            .error_classes
+            .insert("timeout".into(), 8);
+        let f = derive(&run);
+        let h = f.iter().find(|f| f.code == "hung_requests").expect("hung");
+        assert_eq!(h.evidence.values["cut_requests_count"], 20.0, "{h:#?}");
+    }
+
+    /// 18.2: ranges answered in microseconds (`memory://`) have no round trip to save.
+    #[test]
+    fn ranges_without_a_round_trip_are_not_small_ranges() {
+        let ranges = |ttfb: u64| {
+            let mut run = quiet();
+            run.reqs.clear();
+            run.report.workload.mix = vec![crate::model::MixEntry {
+                op: "read_range".into(),
+                weight: 1,
+                ..Default::default()
+            }];
+            for o in &mut run.ops {
+                o.verb = std::borrow::Cow::Borrowed("read.range");
+            }
+            for op in run.ops.iter().take(50).cloned().collect::<Vec<_>>() {
+                for k in 0..200 {
+                    let mut q = crate::analysis::outliers::test_req(op.t_us() + k, ttfb + 2);
+                    q.op_id = op.op_id;
+                    (q.ttfb_us, q.body_us, q.bytes_down) = (ttfb, 1, 4096);
+                    run.reqs.push(q);
+                }
+            }
+            derive(&run).iter().any(|f| f.code == "small_ranges")
+        };
+        assert!(ranges(2_000));
+        assert!(!ranges(17));
     }
 
     /// C5 (11.1): a HEAD's share is of the operation's service time, not of the time it

@@ -95,6 +95,20 @@ impl Ctx {
         }
     }
 
+    /// Give the one stored prove the verdict `v`.
+    fn store_verdict(&self, v: &str) {
+        let runs = self.paths().data_dir.join("runs");
+        let file = std::fs::read_dir(runs)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.to_string_lossy().ends_with(".prove.json"))
+            .expect("a stored prove");
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        json["verdict"] = v.into();
+        std::fs::write(&file, serde_json::to_vec(&json).unwrap()).unwrap();
+    }
+
     fn start(&self) -> Headless {
         self.start_in(Locale::EN_US)
     }
@@ -377,7 +391,9 @@ fn operator_toggles_a_layer_and_proves_it_against_the_lab() {
         "{:?}",
         app.screen().texts()
     );
-    assert!(app.shows("The proven diff"));
+    assert!(
+        app.shows("The proven diff") || app.shows("The diff that was tested (not proven better)")
+    );
     app.wait_for("text:/Pair 1/").unwrap();
     // The pairs are drawn as they converge.
     wait_long(&mut app, "id:prove-chart");
@@ -411,6 +427,35 @@ fn proven_change_saves_back_to_op_toml() {
     wait_long(&mut app, "text:layers.retry.jitter = on");
     app.press("id:prove-start").unwrap();
     wait_long(&mut app, "id:prove-result");
+    drop(app);
+    // Jitter changes nothing on `memory://`: the stored verdict is given instead. 18.2: a
+    // change that made things worse is not called proven, and is not offered for saving.
+    cx.store_verdict("worse");
+    cx.launch(Some(id.clone()));
+    let mut app = cx.start();
+    // The app opens on the page it was left on.
+    wait_long(&mut app, "id:prove-result");
+    assert!(app.shows("The diff that was tested (not proven better)"));
+    assert!(!app.shows("The proven diff"));
+    assert!(!has(&app, "id:save-operator"));
+    drop(app);
+    cx.store_verdict("improved");
+    // The change is saved while the run's rows are still being read.
+    let hold = std::sync::Arc::new(AtomicBool::new(true));
+    oprobe::ui::set_launch(oprobe::ui::Launch {
+        paths: Some(cx.paths()),
+        open: Some(id.clone()),
+        hold_rows: Some(hold.clone()),
+        ..Default::default()
+    });
+    let mut app = cx.start();
+    app.press_key("ctrl+1").unwrap();
+    wait_long(&mut app, "id:profile");
+    // What the proof was worth is on the first page.
+    wait_long(&mut app, "text:/^Proved: .*% .*Save the change/");
+    app.press_key("ctrl+2").unwrap();
+    wait_long(&mut app, "id:prove-result");
+    assert!(app.shows("The proven diff"));
     wait_long(&mut app, "id:save-operator");
     app.press("id:save-operator").unwrap();
     wait_long(&mut app, "text:Saved to op.toml.");
@@ -424,6 +469,12 @@ fn proven_change_saves_back_to_op_toml() {
     app.press_key("ctrl+1").unwrap();
     wait_long(&mut app, "id:case-verify");
     assert!(app.shows("Case: saved"), "{:?}", app.screen().texts());
+    // The rows, once they are there, leave the case as it is by then.
+    assert!(has(&app, "id:rows-pending"));
+    hold.store(false, Ordering::Relaxed);
+    app.wait_for_gone("id:rows-pending", LONG).unwrap();
+    assert!(app.shows("Case: saved"), "{:?}", app.screen().texts());
+    assert!(has(&app, "id:case-verify"));
     // Verify (9.10): it runs the saved file on the run's workload, planned first as a file's
     // run is; it then opens beside the run it was proved on.
     app.press("id:case-verify").unwrap();
@@ -1444,6 +1495,59 @@ fn concurrent_limit_toggle_seeds_default_and_stored_proves_reload_and_compare_tr
     app.press("id:compare-prove-trials").unwrap();
     wait_long(&mut app, "id:compare-table");
     wait_long(&mut app, "text:2 runs compared");
+}
+
+/// 18.2: a prove keeps its progress and its Stop while another run is shown, and no second one
+/// starts beside it. 18.1 took it for ended.
+#[test]
+fn a_prove_goes_on_while_another_run_is_shown() {
+    let cx = Ctx::new();
+    let id_a = cx.seed("lab://clean");
+    let id_b = cx.seed("memory://");
+    cx.launch(Some(id_a.clone()));
+    let mut app = cx.start();
+    choose(&mut app, "English");
+    wait_long(&mut app, "id:profile");
+    app.press_key("ctrl+2").unwrap();
+    wait_long(&mut app, "id:operator");
+    app.press("role:switch[layers.retry.jitter]").unwrap();
+    app.press("id:prove-start").unwrap();
+    wait_long(&mut app, "id:prove-progress");
+    app.press(&format!("id:run-{id_b}")).unwrap();
+    app.wait_for_gone("id:prove-progress", LONG).unwrap();
+    wait_long(&mut app, "id:stop");
+    assert!(app.shows("Stop"), "{:?}", app.screen().texts());
+    app.press("id:stop").unwrap();
+    app.wait_for_gone("id:stop", LONG).unwrap();
+}
+
+/// 18.2: the page of a run that cannot be read, or that another process deleted, is not left
+/// showing: 18.1 kept the run shown before, with its buttons.
+#[test]
+fn a_run_that_is_gone_or_unreadable_leaves_no_page() {
+    let cx = Ctx::new();
+    let a = cx.seed("memory://");
+    next_second(&a);
+    let b = cx.seed("memory://");
+    let file = |id: &str| {
+        cx.paths()
+            .data_dir
+            .join("runs")
+            .join(format!("{id}.oprobe"))
+    };
+    cx.launch(Some(b.clone()));
+    let mut app = cx.start();
+    choose(&mut app, "English");
+    wait_long(&mut app, "id:profile");
+    std::fs::write(file(&a), b"not a run").unwrap();
+    app.press(&format!("id:run-{a}")).unwrap();
+    app.wait_for_gone("id:profile", LONG).unwrap();
+    wait_long(&mut app, "id:notice");
+    app.press(&format!("id:run-{b}")).unwrap();
+    wait_long(&mut app, "id:profile");
+    App::new(cx.paths()).rm(&[b.as_str().into()]).unwrap();
+    app.wait_for_gone("id:profile", LONG).unwrap();
+    assert!(app.shows(&format!("{b} was deleted outside the app.")));
 }
 
 #[test]

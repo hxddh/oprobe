@@ -156,6 +156,31 @@ pub(crate) fn headline(r: &Report) -> String {
     }
 }
 
+/// The bandwidth the operator's ThrottleLayer allows, when the run moved about as much and
+/// spent its time in the client: the layer's wait.
+fn own_throttle(r: &Report) -> Option<crate::util::ByteSize> {
+    let t = r.spec.profile.operator.layers.throttle.as_ref()?;
+    (r.stages.bottleneck == crate::analysis::diagnosis::Bottleneck::Client
+        && r.summary.mib_per_s * 1024.0 * 1024.0 >= t.bandwidth.0 as f64 * 0.8)
+        .then_some(t.bandwidth)
+}
+
+/// Whether a run without findings cannot show a limit because its load held steady: the time
+/// is the service's and nothing was rejected, and a limit, if there is one, shows only when
+/// the load changes.
+pub(crate) fn load_not_varied(r: &Report) -> bool {
+    use crate::analysis::diagnosis::Bottleneck::{Download, ServerLatency, Upload};
+    let kind = r.capacity.selected().map(|h| h.kind);
+    r.findings.is_empty()
+        && r.summary.ops > 0
+        && r.resilience.throttled_responses == 0
+        && !r.is_trace()
+        // A replay's load is the recording's: nothing to vary.
+        && r.spec.profile.workload.replay.is_none()
+        && (kind == Some(HypothesisKind::Queueing)
+            || matches!(r.stages.bottleneck, ServerLatency | Download | Upload))
+}
+
 fn what_happened(r: &Report) -> String {
     if let Some(f) = r.findings.first() {
         return f.cause.clone();
@@ -163,27 +188,17 @@ fn what_happened(r: &Report) -> String {
     if r.summary.ops == 0 {
         return "No operations completed in the measurement window.".into();
     }
-    let kind = r.capacity.selected().map(|h| h.kind);
     let found = format!(
-        "No finding: {} dominates (p50 {} · p99 {}).",
-        r.stages.bottleneck.label(),
+        "No finding: {} (p50 {} · p99 {}).",
+        // The wait for the operator's own throttle is the client's time, not its work (18.2).
+        match own_throttle(r) {
+            Some(rate) => format!("the operator's own ThrottleLayer ({rate}/s) sets the pace"),
+            None => format!("{} dominates", r.stages.bottleneck.label()),
+        },
         crate::util::fmt_ms(r.summary.latency.p50),
         crate::util::fmt_ms(r.summary.latency.p99)
     );
-    // The time is the service's and nothing was rejected: a limit, if there is one, shows
-    // only when the load changes, and this run held it steady.
-    let service_bound = matches!(
-        r.stages.bottleneck,
-        crate::analysis::diagnosis::Bottleneck::ServerLatency
-            | crate::analysis::diagnosis::Bottleneck::Download
-            | crate::analysis::diagnosis::Bottleneck::Upload
-    );
-    if r.resilience.throttled_responses == 0
-        && !r.is_trace()
-        // A replay's load is the recording's: nothing to vary.
-        && r.spec.profile.workload.replay.is_none()
-        && (kind == Some(HypothesisKind::Queueing) || service_bound)
-    {
+    if load_not_varied(r) {
         // One next step (9.8 U1: the headline said a ramp, and `next` four times the load).
         match r.ceiling_spec() {
             Some(_) => format!(

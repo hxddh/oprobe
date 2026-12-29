@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use opendal_core::raw::oio::{self, ReadStream as _};
+use opendal_core::raw::oio;
 use opendal_core::raw::*;
 use opendal_core::*;
 
@@ -165,6 +165,20 @@ fn push(
     bytes_down: u64,
     err: Option<&Error>,
 ) {
+    push_for(recorder, api, started, started.elapsed(), bytes_up, bytes_down, err);
+}
+
+/// [`push`], for a call that took `took` since `started` (a stream is also open while the
+/// application is busy with what it got: that time is not the backend's).
+fn push_for(
+    recorder: &Arc<Recorder>,
+    api: Api,
+    started: Instant,
+    took: std::time::Duration,
+    bytes_up: u64,
+    bytes_down: u64,
+    err: Option<&Error>,
+) {
     let op = match api {
         Api::GetObject => "read",
         Api::HeadObject => "stat",
@@ -173,7 +187,7 @@ fn push(
         Api::CopyObject => "copy",
         _ => "write",
     };
-    push_op(recorder, op, api, started, bytes_up, bytes_down, err);
+    push_op_for(recorder, op, api, started, took, bytes_up, bytes_down, err);
 }
 
 fn push_op(
@@ -185,8 +199,23 @@ fn push_op(
     bytes_down: u64,
     err: Option<&Error>,
 ) {
+    let took = started.elapsed();
+    push_op_for(recorder, operation, api, started, took, bytes_up, bytes_down, err);
+}
+
+#[expect(clippy::too_many_arguments)] // what one record holds
+fn push_op_for(
+    recorder: &Arc<Recorder>,
+    operation: &'static str,
+    api: Api,
+    started: Instant,
+    took: std::time::Duration,
+    bytes_up: u64,
+    bytes_down: u64,
+    err: Option<&Error>,
+) {
     let scope = OpScope::current();
-    let total = started.elapsed().as_micros() as u64;
+    let total = took.as_micros() as u64;
     let rec = RequestRecord {
         operation: Some(operation),
         api,
@@ -432,18 +461,23 @@ pub struct ObserveReader {
 impl oio::Read for ObserveReader {
     async fn open(&self, range: BytesRange) -> Result<(RpRead, Box<dyn oio::ReadStreamDyn>)> {
         let t = Instant::now();
-        let (rp, mut stream) = match self.inner.open(range).await {
+        let (rp, stream) = match self.inner.open(range).await {
             Ok(v) => v,
             Err(e) => {
                 push(&self.recorder, Api::GetObject, t, 0, 0, Some(&e));
                 return Err(e);
             }
         };
-        // In-process streams are cheap: drain eagerly so the record covers the whole transfer.
-        let res = stream.read_all().await;
-        let n = res.as_ref().map(|b| b.len() as u64).unwrap_or(0);
-        push(&self.recorder, Api::GetObject, t, 0, n, res.as_ref().err());
-        Ok((rp, Box::new(res?) as Box<dyn oio::ReadStreamDyn>))
+        Ok((
+            rp,
+            Box::new(ObserveStream {
+                inner: stream,
+                recorder: self.recorder.clone(),
+                started: Some(t),
+                took: t.elapsed(),
+                bytes: 0,
+            }) as Box<dyn oio::ReadStreamDyn>,
+        ))
     }
 
     async fn read(&self, range: BytesRange) -> Result<(RpRead, Buffer)> {
@@ -452,6 +486,47 @@ impl oio::Read for ObserveReader {
         let n = r.as_ref().map(|(_, b)| b.len() as u64).unwrap_or(0);
         push(&self.recorder, Api::GetObject, t, 0, n, r.as_ref().err());
         r
+    }
+}
+
+/// The stream of an in-process read, handed on as it is read: its record is made when it ends,
+/// fails or is dropped. (1.6.0 read it to its end before returning it, so a traced `fs`
+/// operator held every file it streamed in memory.)
+struct ObserveStream {
+    inner: Box<dyn oio::ReadStreamDyn>,
+    recorder: Arc<Recorder>,
+    /// Until the record is made.
+    started: Option<Instant>,
+    /// Time inside the backend: opening, and each read.
+    took: std::time::Duration,
+    bytes: u64,
+}
+
+impl ObserveStream {
+    fn record(&mut self, err: Option<&Error>) {
+        if let Some(t) = self.started.take() {
+            push_for(&self.recorder, Api::GetObject, t, self.took, 0, self.bytes, err);
+        }
+    }
+}
+
+impl oio::ReadStream for ObserveStream {
+    async fn read(&mut self) -> Result<Buffer> {
+        let t = Instant::now();
+        let r = self.inner.read_dyn().await;
+        self.took += t.elapsed();
+        match &r {
+            Ok(b) if b.is_empty() => self.record(None),
+            Ok(b) => self.bytes += b.len() as u64,
+            Err(e) => self.record(Some(e)),
+        }
+        r
+    }
+}
+
+impl Drop for ObserveStream {
+    fn drop(&mut self) {
+        self.record(None);
     }
 }
 

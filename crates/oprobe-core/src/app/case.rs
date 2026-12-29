@@ -58,6 +58,9 @@ pub struct Case {
     pub verdict: Option<ProveVerdict>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub objective: Option<ProveObjective>,
+    /// What the newest prove measured: the objective's change (`0.37` is 37 % more).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub change_ratio: Option<f64>,
     #[serde(flatten)]
     pub record: CaseRecord,
 }
@@ -97,7 +100,10 @@ impl Case {
         } else if let Some(sv) = &rec.saved {
             format!("saved to {}: run it on this workload to verify", sv.to)
         } else if let Some(p) = &self.prove_id {
-            format!("prove {p}")
+            match (self.objective, self.change_ratio) {
+                (Some(o), Some(r)) => format!("{} {} (prove {p})", o.label(), pct(r)),
+                _ => format!("prove {p}"),
+            }
         } else {
             "a finding names an operator remedy".to_owned()
         };
@@ -138,14 +144,18 @@ pub(crate) fn state(
     }
 }
 
-/// The newest stored prove of run `id`: its id, verdict and objective.
-fn newest_prove(app: &App, id: &str) -> Option<(String, ProveVerdict, ProveObjective)> {
+/// The newest stored prove of run `id`: its id, verdict, objective and the change it measured.
+fn newest_prove(
+    app: &App,
+    id: &str,
+) -> Option<(String, ProveVerdict, ProveObjective, Option<f64>)> {
     app.store().proves().ok()?.into_iter().find_map(|v| {
         (v["run_id"].as_str()? == id).then_some(())?;
         Some((
             v["prove_id"].as_str()?.to_owned(),
             serde_json::from_value(v["verdict"].clone()).ok()?,
             serde_json::from_value(v["objective"].clone()).ok()?,
+            v["objective_delta"]["estimate"].as_f64(),
         ))
     })
 }
@@ -164,7 +174,8 @@ pub(crate) fn case(app: &App, r: &RunRef) -> Result<Option<Case>> {
         state,
         prove_id: prove.as_ref().map(|p| p.0.clone()),
         verdict: prove.as_ref().map(|p| p.1),
-        objective: prove.map(|p| p.2),
+        objective: prove.as_ref().map(|p| p.2),
+        change_ratio: prove.filter(|p| p.1.proven()).and_then(|p| p.3),
         record: rec,
     }))
 }

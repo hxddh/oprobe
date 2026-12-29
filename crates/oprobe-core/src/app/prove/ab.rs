@@ -490,9 +490,25 @@ pub(super) fn inconclusive_takeaway(
     trial: Duration,
     cap: Duration,
     replay: bool,
+    // The proof stopped because no more pairs could decide it: the change it could still show.
+    futile: Option<f64>,
 ) -> (String, Option<Duration>) {
     if d.low.abs().max(d.high.abs()) <= 0.05 {
         return ("takeaway: the change moves the objective by less than 5 % either way at this load: it neither helps nor hurts here; decide on its cost (the secondary metrics)".to_owned(), None);
+    }
+    if let Some(least) = futile {
+        return (
+            format!(
+                "takeaway: a change of about {:.0} % or more is ruled out, and {max_pairs} pairs cannot show a smaller one{}: keep the current operator, or decide on the change's cost (the secondary metrics)",
+                least * 100.0,
+                if (max_pairs as usize) < MAX_PAIRS {
+                    format!(" (--pairs, at most {MAX_PAIRS}, can)")
+                } else {
+                    String::new()
+                }
+            ),
+            None,
+        );
     }
     if pairs < max_pairs {
         return (
@@ -559,6 +575,8 @@ pub(super) struct Decided {
     pub(super) delta: Interval,
     pub(super) floor: f64,
     pub(super) secondary: Vec<SecondaryMetric>,
+    /// The pairs stopped because more of them could not decide it: the change they could show.
+    pub(super) futile: Option<f64>,
 }
 
 /// Step 4 of a prove: the sequential test's verdict at the look it stopped at, whatever
@@ -582,6 +600,9 @@ pub(super) fn decide(
         AbVerdict::Inconclusive => ProveVerdict::Inconclusive,
     };
     let few = (pairs as usize) < MIN_DECISIVE_PAIRS;
+    let futile = (!few && ab.unjudged.is_none() && ab.decision == AbDecision::Futile)
+        .then(|| ab.test.resolvable_change())
+        .flatten();
     if let Some(why) = ab.unjudged {
         notes.push(why);
         if few {
@@ -651,6 +672,7 @@ pub(super) fn decide(
         ));
     }
     Decided {
+        futile,
         verdict,
         delta,
         floor,

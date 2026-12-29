@@ -181,6 +181,14 @@
     "Case": {
       "description": "A run's case: its state and what it stands on.",
       "properties": {
+        "change_ratio": {
+          "description": "What the newest prove measured: the objective's change (`0.37` is 37 % more).",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
         "objective": {
           "anyOf": [
             {
@@ -1734,7 +1742,7 @@
       "type": "object"
     }
   },
-  "$id": "https://raw.githubusercontent.com/hxddh/oprobe/v18.1.0/schemas/show.json",
+  "$id": "https://raw.githubusercontent.com/hxddh/oprobe/v18.2.0/schemas/show.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "The result of `oprobe show RUN -o json`: the report, where the run is stored, and `--by` / `--since --until` when given",
   "properties": {

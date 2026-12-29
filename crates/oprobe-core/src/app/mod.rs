@@ -608,6 +608,10 @@ impl App {
         cancel: Cancel,
     ) -> Result<RunOutcome> {
         let resolved = self.resolve(&req)?;
+        let _made: Vec<_> = resolved
+            .iter()
+            .map(|r| crate::engine::operator::MadeDirs::of(&r.profile.target()))
+            .collect();
         if req.safety.dry_run {
             let mut plan = self.plan(&req)?;
             // First contact: the requests a run opens with tell whether it can run at all.

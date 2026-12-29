@@ -84,7 +84,8 @@ race on the same workload. Workload: `--preset small-files|large-objects|range-r
   another; they *may* be able to run at once: check in the code whether a read needs the one before it),
   `cold_connections` → `http.keep_alive` / `http.version`, `client_bound` → none (the client is
   the bottleneck); also `errors` (→ `layers.retry.min_delay` + `layers.retry.jitter` when retries
-  recovered the failures, raise `layers.throttle.burst` when ThrottleLayer refused writes larger
+  recovered the failures, `layers.retry` or `layers.retry.max_times` when they did not, a longer `layers.timeout.io` / `.op`
+  when the operator's own timeout cut requests the service was still answering, raise `layers.throttle.burst` when ThrottleLayer refused writes larger
   than it, else none) and `invalid_run`.
 - `prove` (`oprobe.prove/11`): `verdict` (`improved`, `trade_off`, `worse`, `inconclusive`), `objective`,
   `objective_delta` (estimate with interval), `pairs_count`, `secondary[]` (each with its

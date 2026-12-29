@@ -4,6 +4,52 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## v18.2.0 — 2026-12-29
+
+A release of corrections only: what an independent review of 18.1 found. No command, page, flag or finding is new, and files of
+18.x open unchanged. oprobe-trace is 1.6.1. The design notes are `docs/design/v18.md` §8.
+
+### Fixed in `oprobe-trace`
+
+- **A streamed read from the local file system was held in memory whole** and handed over at the end. It streams now, as the
+  untraced operator does.
+- **A file left by a save that was killed stopped every later save** where the process always has the same id, as in a container.
+- **A unit of work whose last call failed after its retries was not counted**, so failures of the slowest units were missing.
+- **Reads of the same bytes through a shared, chunked `Reader` were recorded as one operation.** They are operations of their
+  own, with their own times. The ranges of one `fetch` or one chunked read still count as one read, and so do reads of different
+  ranges at the same time, which look the same to a layer.
+- Two things that should have been hidden were kept: the id of a Google Cloud Storage resumable upload, as a request id, and
+  the rest of a key after an apostrophe, in the text of an error.
+
+### Fixed
+
+- **`prove --save` into an existing file could write another operator than the one that was proved**: what the run had changed
+  with `--set` was left out. It is written too, and said.
+- **The app closes with its terminal.** It stayed, at 100 % of a CPU, and SIGTERM did not stop it.
+- **A change that did not improve anything is no longer called proven in the app**, nor offered for saving.
+- **A prove goes on while another run is shown**: its progress, its Stop and the question before quitting stay, and a second one
+  cannot start beside it.
+- **Requests that a timeout cut are told apart.** A timeout far longer than a request takes cut a hang (`hung_requests`: a
+  shorter one). One about as long cut requests that were still being answered (`errors`: a longer one). Neither "lost
+  its connection", also when a retry was answered. `hung_requests` stands when so many failed that the run cannot be judged.
+- `small_ranges` on a storage without a round trip (`memory://`), where its remedy made things slower.
+- OpenDAL 0.60's ThrottleLayer paces reads too: the texts said it does not. A run that its own throttle paces says so.
+- A proof that stopped because more pairs could not decide it advised more pairs.
+- Two production traces are not called improved without a word when the p99 may be worse.
+- A mistyped `fs://` path left the directories OpenDAL had made for it.
+- The hint for a missing option lost a part of its text.
+- In the app, a change saved while the rows of its run were still being read went back to "proved", without its Verify.
+- In the app: a run stopped by its budget says so and opens; one that cannot be read, or that was deleted elsewhere,
+  leaves no page behind; New Run shows the plan of the form as it is; warnings are not drawn over the terminal.
+
+### Changed
+
+- The result of a proof is on the first page of its run and in `oprobe show`.
+- Before is blue and after is orange in every chart of a proof.
+- Chinese texts that were missing or misleading, among them the note that a steady load cannot show a limit.
+- The documentation says that a save blocks, how reads are counted, and what `--dry-run` sends. The images of version 4 are
+  gone, and there are current ones.
+
 ## v18.1.0 — 2026-12-29
 
 What a proof says when an application has several troubles at once. No command, page, flag or finding is new, and files of 18.0

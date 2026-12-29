@@ -65,6 +65,7 @@ pub(super) fn save_step(
                 delta,
                 floor,
                 secondary,
+                futile,
             },
         pairs,
         max_pairs,
@@ -127,6 +128,7 @@ pub(super) fn save_step(
             trial_window,
             run.report.spec.profile.workload.duration.get(),
             run.report.spec.profile.workload.replay.is_some(),
+            futile,
         );
         notes.push(note);
         longer_trials = longer.map(|t| {
@@ -209,6 +211,20 @@ pub(super) fn save_step(
             .save_operator(dest, base_spec, &run.report.spec.operator_ref, &raw_edits)
         {
             Ok(saved) => {
+                if !saved.also.is_empty() {
+                    let also: Vec<String> = saved
+                        .also
+                        .iter()
+                        .map(|(k, v)| crate::operator::redacted_edit(k, v))
+                        .collect();
+                    let note = format!(
+                        "`{}` also got what the tested operator had and it had not: {}",
+                        saved.to,
+                        also.join(" ")
+                    );
+                    out.add_note(note.clone());
+                    ctx.out.warn(note);
+                }
                 // The next run is of the saved operator itself, not of the change as `--set`
                 // pairs (9.7: `next` still said `--set`).
                 if let Some(op) = saved.operator_ref.clone() {
