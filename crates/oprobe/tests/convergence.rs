@@ -360,7 +360,7 @@ fn a_hot_key_is_a_key_limit() {
     let f = finding(&r, "key_limit").unwrap();
     assert!(f["remedy"]["path"].is_null(), "{f:#}");
     let text = f["remedy"]["text"].as_str().unwrap();
-    assert!(text.contains("no layer lifts the cap"), "{text}");
+    assert!(text.contains("not a layer"), "{text}");
     let id = r["run"]["id"].as_str().unwrap();
     assert_eq!(
         f["remedy"]["next"].as_str().unwrap(),
