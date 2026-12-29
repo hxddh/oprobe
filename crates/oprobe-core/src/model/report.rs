@@ -297,7 +297,10 @@ impl Report {
         }
         if w.mix.iter().any(|m| m.weight > 0 && m.op.needs_dataset()) {
             let ds = w.effective_dataset();
-            if ds.existing_prefix.is_none() {
+            if w.replay.is_some() {
+                // Each has the size it was recorded with.
+                s += &format!(", {} objects", ds.objects);
+            } else if ds.existing_prefix.is_none() {
                 s += &format!(
                     ", {} × {}",
                     ds.objects,

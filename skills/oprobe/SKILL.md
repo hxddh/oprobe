@@ -122,7 +122,8 @@ duration, round trips and share of time with the storage, and comparisons and pr
 `Config::declare("layers.retry.max_times", 5)`, one call per setting (or, for an operator built with `Operator::from_uri`, `Config::declare_uri(uri)` and `oprobe_trace::register(config)` in place of `layer`), says how the operator is built, so a replay
 starts from it. `Config::record_workload(MAX_OPS)` also records what the application asked for: `oprobe run
 OPERATOR --replay prod.oprobe` issues it again on generated objects (give it a bucket for tests,
-not the production one), its `replay.matched` says whether it behaved as recorded, and
+not the production one), its `replay.matched` says whether it did the recorded work (`replay.differs`: in another time, so that
+its numbers and a proof's are the test environment's: say so), and
 `oprobe prove last` proves a remedy on it. Once the saved change is verified and deployed, save a
 new trace and run `oprobe show prod.oprobe AFTER.oprobe -o json`: `comparison.change.verdict` is
 `improved`, `unchanged`, `worse` or `not_comparable` (with `reasons`). Report it as observed, never

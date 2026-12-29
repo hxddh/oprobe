@@ -82,6 +82,11 @@ pub struct ReplaySpec {
     /// Where in it the measured window starts (a prove's pairs each replay their own part).
     #[serde(default, skip_serializing_if = "HumanDuration::is_zero")]
     pub at: HumanDuration,
+    /// The run is a part of a proof, whose operator may be a changed one: that it does less than
+    /// the recording is what the change is for.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub(crate) in_proof: bool,
     #[serde(skip)]
     #[schemars(skip)]
     pub(crate) plan: Loaded,
@@ -839,6 +844,7 @@ pub(crate) fn apply(
         fingerprint: fingerprint(log),
         window: HumanDuration(window),
         undeclared,
+        in_proof: false,
         at: HumanDuration(Duration::ZERO),
         plan: Loaded(None),
     });
@@ -877,6 +883,7 @@ pub(crate) fn apply_log(p: &mut Profile, log: &WorkloadLog, window: Duration) {
         fingerprint: fingerprint(log),
         window: HumanDuration(window),
         undeclared: false,
+        in_proof: false,
         at: HumanDuration(Duration::ZERO),
         plan: Loaded(None),
     });
@@ -907,11 +914,15 @@ fn install(p: &mut Profile, plan: ReplayPlan) {
 pub struct ReplayCheck {
     /// The trace file replayed.
     pub file: String,
-    /// The replay behaved as the recording did: `prove` can stand on it.
+    /// The replay did the recorded work: `prove` can stand on it.
     pub matched: bool,
     /// Why it did not (empty when it did).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reasons: Vec<String>,
+    /// What was otherwise than when recorded, though it did the recorded work: how long that
+    /// took. What is found and proved on it is then this environment's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub differs: Vec<String>,
     pub recorded: ReplayNumbers,
     pub replayed: ReplayNumbers,
     /// The units of the application's work (each call of `oprobe_trace::label`), when enough
@@ -1158,13 +1169,8 @@ pub(crate) fn check(
             ));
         }
         if let Some(u) = &c.units {
-            c.reasons
-                .extend(units_apart(u, &recorded_units, &replayed_units));
-            if !c.reasons.is_empty() && unlinked {
-                c.reasons.push(UNLINKED.into());
-            }
-            c.matched = c.reasons.is_empty();
-            return Some(c);
+            c.differs = units_apart(u, &recorded_units, &replayed_units);
+            return Some(c.settled(unlinked, None, spec.in_proof));
         }
         for (name, q, recorded, replayed) in [
             ("p50", 0.5, c.recorded.p50_ms, c.replayed.p50_ms),
@@ -1191,7 +1197,7 @@ pub(crate) fn check(
                 replayed,
                 (replayed / spread, replayed * spread),
             ) {
-                c.reasons.push(format!(
+                c.differs.push(format!(
                     "{name} {}, {} when recorded",
                     crate::util::fmt_ms(replayed),
                     crate::util::fmt_ms(recorded)
@@ -1200,18 +1206,51 @@ pub(crate) fn check(
         }
     }
     // Judged on operations for want of units: a few slow ones among them decide it.
-    if !c.reasons.is_empty() {
-        c.reasons.extend(plan.too_few_units());
-        c.reasons.extend(unlinked.then(|| UNLINKED.to_owned()));
-    }
-    c.matched = c.reasons.is_empty();
-    Some(c)
+    Some(c.settled(unlinked, plan.too_few_units(), spec.in_proof))
 }
 
 impl ReplayCheck {
+    /// Whether it matched. Another duration alone is another place, not other work; with the
+    /// recording's retries unlinked (`unlinked`) it is that they are made twice.
+    fn settled(mut self, unlinked: bool, few_units: Option<String>, in_proof: bool) -> Self {
+        if unlinked || !self.reasons.is_empty() {
+            self.reasons.append(&mut self.differs);
+        }
+        let apart = !self.reasons.is_empty();
+        let why = if apart {
+            &mut self.reasons
+        } else {
+            &mut self.differs
+        };
+        if !why.is_empty() {
+            why.extend(few_units);
+            why.extend(unlinked.then(|| UNLINKED.to_owned()));
+        }
+        if in_proof {
+            self.differs.append(&mut self.reasons);
+        }
+        self.matched = self.reasons.is_empty();
+        self
+    }
+
+    /// What a proof on it says about its numbers, when they are not production's.
+    pub(crate) fn elsewhere(&self) -> Option<String> {
+        (self.matched && !self.differs.is_empty()).then(|| {
+            format!(
+                "the replay did the recorded work, but took another time than when recorded ({}): what is found and proved here holds for this environment; for production's numbers, replay it as near to production's service, with production's operator options",
+                self.differs.join("; ")
+            )
+        })
+    }
+
     /// The one line a profile shows.
     pub(crate) fn line(&self) -> String {
-        if let (true, Some(u)) = (self.matched, &self.units) {
+        if self.matched && !self.differs.is_empty() {
+            format!(
+                "does the recorded work, but differs: {}",
+                self.differs.join("; ")
+            )
+        } else if let (true, Some(u)) = (self.matched, &self.units) {
             format!(
                 "matches the recording: {} units of work{}, p50 {} ({} recorded), p99 {} ({} recorded)",
                 u.replayed.units_count,

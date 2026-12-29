@@ -2504,6 +2504,13 @@
     "ReplayCheck": {
       "description": "How a replay compares with its recording, over the same part of the log.",
       "properties": {
+        "differs": {
+          "description": "What was otherwise than when recorded, though it did the recorded work: how long that\ntook. What is found and proved on it is then this environment's.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "file": {
           "description": "The trace file replayed.",
           "type": "string"
@@ -2515,7 +2522,7 @@
           "type": "integer"
         },
         "matched": {
-          "description": "The replay behaved as the recording did: `prove` can stand on it.",
+          "description": "The replay did the recorded work: `prove` can stand on it.",
           "type": "boolean"
         },
         "reasons": {
@@ -4579,7 +4586,7 @@
       "type": "object"
     }
   },
-  "$id": "https://raw.githubusercontent.com/hxddh/oprobe/v18.0.0/schemas/report.json",
+  "$id": "https://raw.githubusercontent.com/hxddh/oprobe/v18.1.0/schemas/report.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "The report (oprobe.report/11): the profile of one run, as `show -o json` and `run --detail -o json` carry it (the other schemas refer to it)",
   "properties": {

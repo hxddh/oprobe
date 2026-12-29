@@ -4,6 +4,30 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## v18.1.0 — 2026-12-29
+
+What a proof says when an application has several troubles at once. No command, page, flag or finding is new, and files of 18.0
+open unchanged. The design is `docs/design/v18.md` §7. oprobe-trace stays 1.6.0.
+
+### Fixed
+
+- **`prove RUN` on a replay stopped after the first change it kept.** The changed operator was faster than the recording, which
+  read as another workload, so every other finding was skipped without a word. An application with refusals, failures
+  and slow answers was given a change that saved 27 % where all three save 79 %.
+- **A p99 that could not be told was called unchanged.** One that fell from 2 s to 55 ms was, because its interval held 0. "Unchanged"
+  now takes an interval that rules out a change that matters; otherwise both numbers are given, as not settled.
+- **Rare slow answers were not reported when they set the p99 of a unit of work.** With 0.3 % of the requests slow, the pages'
+  p99 was 17 times their p50 and nothing was said. `tail_stragglers` is judged by the p99 of the units as well.
+- A finding whose change was kept is not tried again: a proof of several changes is minutes shorter.
+- On a replay: a warning about a range size it does not use, an object size its objects do not have, and a rate with 14 decimals.
+
+### Changed
+
+- **A replay on a service farther or nearer than production's can be proved on.** It was refused over 2 ms. When operations
+  and requests are the recorded ones, the run and the proof say that the numbers are this environment's (`replay.differs`). Other work is
+  refused as before.
+- The engine test covers two troubles at once.
+
 ## v18.0.0 — 2026-12-28
 
 Conclusions and proofs that hold on a real engine. 17.0 closed the loop on DataFusion for one kind of trouble;

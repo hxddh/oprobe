@@ -1313,9 +1313,7 @@ pub(super) fn refuse_run(run: &Run, req: &ProveRequest) -> Result<()> {
                 c.line()
             ),
         )
-        .with_hint(
-            "replay it where the recording ran (the same service, region and operator options, a machine as near), or record a longer trace",
-        )
+        .with_hint("replay it with the application's operator options, or record a longer trace")
         .into());
     }
     // The boundary is calibrated for 3 to 12 pairs: a plan outside it is refused, not

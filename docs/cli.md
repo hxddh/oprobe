@@ -89,12 +89,14 @@ operator's warm-up is not part of the comparison when one of its layers forces a
 | `--max-duration DURATION` | stop after this much wall time, e.g. `5m` (exit 4). The first run on real storage (not `lab://`, `memory://` or `fs://`; no run of that target stored) with no budget given, by flag or `[defaults.budgets]`, gets one: twice the plan's ETA, at least the ETA plus a minute, with a warning. Requests and bytes stay uncapped: a closed loop's count grows with the service's speed |
 
 **A replay is compared with its recording** (`replay` in the report): operations, requests, p50 and
-p99, over the same part of the log. It matches when each is within 10 % (a quantile: beyond what
+p99, over the same part of the log. It is as recorded when each is within 10 % (a quantile: beyond what
 its number of operations can tell apart, with 1 ms of slack), at least 100 operations ran, and at most 1 % of the
 recorded ones were left out (renames, and reads of more than 1 024 ranges, are not replayed; a listing
 sends as many pages as it did, of the replay's own objects; an object that was not there is asked for,
 and is not there). With 10 [labelled](embedding.md#labels) units of work or more that hold 80 % of the operations' time, p50, p99 and the mean are the units' (a p99 only as far as that many show one), and inside a unit each operation follows the one it followed
-when recorded. Units the application started one after another are replayed so (`units_follow`), for up to twice the time they took. A URL starts from the layers and options the application [declared](embedding.md#say-how-your-operator-is-built), under `--set`. A replay that does not match says why, and `prove` refuses it (exit 2). Its objects, of more than 10 GiB in all, are
+when recorded. Units the application started one after another are replayed so (`units_follow`), for up to twice the time they took. A URL starts from the layers and options the application [declared](embedding.md#say-how-your-operator-is-built), under `--set`. A replay that did other work (operations or requests) says why, and `prove` refuses it (exit 2). One that did the
+recorded work in another time says so (`replay.differs`): the service is farther or nearer than production's, or a fault of
+production is missing. It can be proved on, and the proof says that its numbers are this environment's. Its objects, of more than 10 GiB in all, are
 only generated when `--max-bytes` allows them. Run it on a bucket for tests, in the region of the
 recorded one, from a machine as near: a replay writes objects and sends the recorded load again.
 

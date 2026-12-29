@@ -20,7 +20,7 @@ With `opendal-core` alone (no `opendal` facade), install an executor before buil
 
 ```toml
 [dependencies]
-oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v18.0.0" }
+oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v18.1.0" }
 ```
 
 `oprobe-trace` is not on crates.io yet: the git dependency above is the one that resolves today
@@ -60,7 +60,7 @@ let op = op.layer(cache_layer).layer(handle.cache_layer());
 oprobe-trace builds against one OpenDAL minor, 0.60 by default. For another, turn the default off:
 
 ```toml
-oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v18.0.0", default-features = false, features = ["opendal-0-59"] }
+oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v18.1.0", default-features = false, features = ["opendal-0-59"] }
 ```
 
 `opendal-0-58`, `opendal-0-59` and `opendal-0-60` are exclusive: with none or two of them the build
@@ -399,8 +399,9 @@ oprobe run s3://test-bucket/x --replay prod.oprobe       # the same operations, 
 oprobe prove last                                        # its remedy, on that workload
 ```
 
-The replay says whether it behaved as the recording did, and `prove` refuses one that did not
-([CLI](cli.md#oprobe-run-operator)).
+The replay says whether it did the recorded work, and `prove` refuses one that did not. The same work in another time, because the
+test service is farther than production's or lacks one of its faults, is proved on, and the result says that its numbers are
+the test environment's ([CLI](cli.md#oprobe-run-operator)).
 
 **Units of work.** Each [labelled](#labels) unit starts when it was recorded to, and inside it an
 operation starts when the one it followed has ended, after the recorded gap: a faster request makes

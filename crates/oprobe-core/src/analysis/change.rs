@@ -26,7 +26,7 @@ use crate::model::Run;
 pub(crate) const MIN_CHANGE: f64 = 0.10;
 /// The change "unchanged" rules out, of p50 and of p99 (a rarer, so a less sure, number): each
 /// direction is tested at 95 %, as an equivalence test does.
-const RULED_OUT: [f64; 2] = [0.20, 0.30];
+pub(crate) const RULED_OUT: [f64; 2] = [0.20, 0.30];
 /// The half width of a one-sided 95 % bound against that of the interval ([`T_9875`]'s), for
 /// any number of blocks (0.68 to 0.71).
 const ONE_SIDED: f64 = 0.72;

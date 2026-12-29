@@ -74,6 +74,11 @@ pub(super) fn save_step(
         mut notes,
         trial_window,
     } = m;
+    if pairs > 0
+        && let Some(why) = run.report.replay.as_ref().and_then(|c| c.elsewhere())
+    {
+        notes.insert(0, format!("{ELSEWHERE}{why}"));
+    }
     let base_spec: &OperatorSpec = &run.report.spec.profile.operator;
     // What the result shows and stores: the operator as its file gives it (a relative
     // `http.ca_cert` stays relative, not this machine's absolute path).

@@ -1317,6 +1317,9 @@ const UNCOUNTED_STALL_MS: f64 = 100.0;
 /// The percentile that still finds the typical request when up to a quarter are stragglers.
 const FREQUENT_STRAGGLERS_PERCENTILE: u8 = 75;
 
+/// The fewest units of work whose p99 is not just the slowest of them.
+const MIN_UNITS_OF_A_P99: u64 = 100;
+
 fn tail_stragglers(c: &Ctx) -> Option<Finding> {
     let run = c.run;
     // The window's requests: the warm-up's are not the run's (11.2).
@@ -1346,9 +1349,21 @@ fn tail_stragglers(c: &Ctx) -> Option<Finding> {
             weighted_quantile_us_ms(&mut lat, 0.99),
         )
     };
-    if p50 <= 0.0 || p99 < 3.0 * p50 {
+    // Work of many operations meets a slow one more often than an operation is one: with five in
+    // a page, the slowest 0.2 % of them make the page's p99 (18.0 saw nothing at 0.3 %, and the
+    // pages' p99 was 17 times their p50).
+    let by_unit = (c.r.units.iter())
+        .filter(|u| u.units_count >= MIN_UNITS_OF_A_P99 && u.p50_ms > 0.0)
+        .filter(|u| u.p99_ms >= 3.0 * u.p50_ms && u.ops_per_unit > 1.0)
+        .max_by(|a, b| (a.p99_ms / a.p50_ms).total_cmp(&(b.p99_ms / b.p50_ms)));
+    let of_ops = p99 >= 3.0 * p50;
+    if p50 <= 0.0 || (!of_ops && by_unit.is_none()) {
         return None;
     }
+    let q = match by_unit {
+        Some(u) if !of_ops => 1.0 - 0.01 / u.ops_per_unit,
+        _ => 0.99,
+    };
     // T4: the requests themselves must wait for the first byte; a tail of retry backoff or
     // queueing has no stragglers to cut (the replay below only counts TTFB-bound requests).
     // Every API with stragglers the tail cut would remove (largest gain first).
@@ -1363,7 +1378,7 @@ fn tail_stragglers(c: &Ctx) -> Option<Finding> {
             simulate::TailCutReplay,
         )> = Vec::new();
         for api in apis {
-            let Some(replay) = simulate::tail_cut(run, api, setup) else {
+            let Some(replay) = simulate::tail_cut(run, api, setup, q) else {
                 continue;
             };
             let Some(deadline) = replay.deadline_us else {
@@ -1458,6 +1473,14 @@ fn tail_stragglers(c: &Ctx) -> Option<Finding> {
         .collect::<Vec<_>>()
         .join("; ");
     text += &format!("; operation p50 {} · p99 {}", fmt_ms(p50), fmt_ms(p99));
+    if let Some(u) = by_unit {
+        text += &format!(
+            "; `{}` p50 {} · p99 {}",
+            u.label,
+            fmt_ms(u.p50_ms),
+            fmt_ms(u.p99_ms)
+        );
+    }
     // What few slow requests do to work that sends many (17.0).
     let held = (c.r.units.iter())
         .filter(|u| u.held_up_ratio > 0.0)
@@ -1524,7 +1547,14 @@ fn tail_stragglers(c: &Ctx) -> Option<Finding> {
                 ("typical_ttfb_ms", typ),
                 ("p50_ms", p50),
                 ("p99_ms", p99),
-                ("replayed_p99_ms", affected[0].3.prediction.predicted),
+                (
+                    "replayed_p99_ms",
+                    if of_ops {
+                        affected[0].3.prediction.predicted
+                    } else {
+                        f64::NAN
+                    },
+                ),
                 ("affected_apis_count", per_api.len() as f64),
                 (COST_KEY, excess / total),
                 (
@@ -3003,6 +3033,40 @@ pub(crate) mod tests {
             t.evidence.text.starts_with(&format!("{waiting} GetObject")),
             "{t:#?}"
         );
+    }
+
+    /// Too few for the operations' p99, but a page of five meets one often enough to set its own
+    /// (18.0 found nothing: 0.3 % of the requests made the pages' p99 17 times their p50).
+    #[test]
+    fn rare_stragglers_that_set_the_p99_of_a_unit_of_work_are_found() {
+        let mut run = base();
+        for (i, o) in run.ops.iter_mut().enumerate().filter(|(i, _)| i % 40 == 7) {
+            if i % 320 != 7 {
+                o.latency_us = 10_000;
+                run.reqs[i].ttfb_us = 9_000;
+            }
+        }
+        run.report.summary.latency = Default::default();
+        let found = |run: &Run| (derive(run).into_iter()).find(|x| x.code == "tail_stragglers");
+        assert!(found(&run).is_none(), "an operation's p99 is a typical one");
+        run.report.units = vec![crate::trace::UnitStats {
+            label: "page".into(),
+            units_count: 200,
+            p50_ms: 20.0,
+            p99_ms: 850.0,
+            mean_ms: 37.0,
+            ops_per_unit: 5.0,
+            ..Default::default()
+        }];
+        let t = found(&run).expect("the pages' p99 is theirs");
+        assert!(
+            t.evidence.text.contains("`page` p50 20.0ms · p99 850ms"),
+            "{}",
+            t.evidence.text
+        );
+        // A few units have no p99 to speak of.
+        run.report.units[0].units_count = 20;
+        assert!(found(&run).is_none());
     }
 
     /// A wait that the client's own stalls could make is a lead; one far beyond them stands.

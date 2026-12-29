@@ -303,6 +303,8 @@ jobs:
             tests: slow_answers_to_queries failing_requests
           - part: a limit
             tests: a_limit_on_requests_in_flight
+          - part: two troubles at once
+            tests: two_troubles_at_once
           - part: writes
             tests: slow_answers_to_a_rewrite
     steps:

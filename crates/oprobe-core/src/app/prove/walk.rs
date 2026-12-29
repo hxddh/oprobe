@@ -241,14 +241,9 @@ impl ProveStep {
             ),
         };
         let (metric, _) = counterpart(self.objective);
-        let label = ProveOutput::metric_label(metric);
-        let cost = self.secondary.iter().find(|m| m.metric == metric).map(|m| {
-            if m.change.low <= 0.0 && m.change.high >= 0.0 {
-                format!(", {label} unchanged")
-            } else {
-                format!(", {label} {} %", pct(m.change.estimate))
-            }
-        });
+        let cost = (self.secondary.iter())
+            .find(|m| m.metric == metric)
+            .map(|m| format!(", {}", output::other_metric(m)));
         let head = match self.verdict {
             ProveVerdict::Improved => format!("{moved}{}", cost.unwrap_or_default()),
             ProveVerdict::TradeOff => format!(
@@ -653,7 +648,8 @@ pub(super) async fn prove_operator(
         steps.push(step);
         let step_sets = m.sets.clone();
         measured.push(m);
-        tried.add(&code, kept(&steps));
+        // A kept change is in the operator: what is left of its finding is not its to change.
+        tried.add(&code, if is_kept { usize::MAX } else { kept(&steps) });
         if is_kept {
             sets = merged(&sets, &step_sets);
             long_warmup |= warm;
