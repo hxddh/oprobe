@@ -360,7 +360,7 @@ fn a_hot_key_is_a_key_limit() {
     let f = finding(&r, "key_limit").unwrap();
     assert!(f["remedy"]["path"].is_null(), "{f:#}");
     let text = f["remedy"]["text"].as_str().unwrap();
-    assert!(text.contains("not a layer"), "{text}");
+    assert!(text.contains("no layer lifts the cap"), "{text}");
     let id = r["run"]["id"].as_str().unwrap();
     assert_eq!(
         f["remedy"]["next"].as_str().unwrap(),
@@ -781,9 +781,9 @@ fn transient_failures_that_reach_the_application_name_the_retry() {
 }
 
 /// Every response stream shares 16 MiB/s: a bandwidth cap, named as such, with the fitted cap
-/// in its evidence. OpenDAL's ThrottleLayer shapes writes only, so on this read workload the
-/// cap is not a layer (K16: 7.0 named `layers.throttle.bandwidth`, which cannot help reads)
-/// and there is nothing to prove.
+/// in its evidence. OpenDAL's ThrottleLayer only spreads the same bytes over time, so on this
+/// read workload no layer lifts the cap (K16: 7.0 named `layers.throttle.bandwidth`) and there
+/// is nothing to prove.
 #[test]
 fn a_shared_bandwidth_cap_on_reads_is_not_a_layer() {
     let env = Env::new();
@@ -793,7 +793,7 @@ fn a_shared_bandwidth_cap_on_reads_is_not_a_layer() {
     let f = finding(&r, "bandwidth_cap").unwrap();
     assert!(f["remedy"]["path"].is_null(), "{f:#}");
     let text = f["remedy"]["text"].as_str().unwrap();
-    assert!(text.contains("not a layer"), "{text}");
+    assert!(text.contains("no layer lifts the cap"), "{text}");
     let id = r["run"]["id"].as_str().unwrap();
     assert_eq!(
         f["remedy"]["next"].as_str().unwrap(),

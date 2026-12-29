@@ -3902,7 +3902,7 @@ pub(crate) mod tests {
             "{cap:#?}"
         );
         assert!(!f.iter().any(|x| x.code == "hung_requests"), "{f:#?}");
-        // The response bodies are capped: ThrottleLayer (writes only) is no remedy, also
+        // The response bodies are capped: no layer lifts the cap, also
         // when the workload writes beside its reads (9.3.2 offered it then).
         assert_eq!(cap.remedy.path, None, "{cap:#?}");
         let mut mixed = run.clone();
