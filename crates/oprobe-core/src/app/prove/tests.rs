@@ -927,6 +927,7 @@ fn a_proof_is_judged_on_its_findings_objective_unless_told() {
             fingerprint: String::new(),
             window: Default::default(),
             undeclared: false,
+            in_proof: false,
             at: Default::default(),
             plan: Default::default(),
         }),
@@ -1016,6 +1017,32 @@ fn pair_trial(kind: TrialKind, pair: u64, goodput: f64, p99: f64, censored: bool
         unit_mean_error_ratio: 0.0,
         logical_bytes: 0,
     }
+}
+
+/// The other metric is "unchanged" only when a change that matters is ruled out: an interval
+/// that holds 0 and everything else says nothing of it (18.0 called a p99 that fell from 2 s to
+/// 55 ms unchanged).
+#[test]
+fn a_metric_that_cannot_be_told_is_not_called_unchanged() {
+    let p99 = |estimate, low, high| {
+        other_metric(&SecondaryMetric {
+            metric: "p99_ms".into(),
+            baseline: 2042.0,
+            candidate: 54.9,
+            change: Interval {
+                estimate,
+                low,
+                high,
+            },
+        })
+    };
+    assert_eq!(
+        p99(-0.969, -0.999, 0.032),
+        "p99 not settled (2.04s → 54.9ms)"
+    );
+    assert_eq!(p99(0.02, -0.34, 0.88), "p99 not settled (2.04s → 54.9ms)");
+    assert_eq!(p99(0.02, -0.12, 0.15), "p99 unchanged");
+    assert_eq!(p99(-0.969, -0.999, -0.7), "p99 -96.9 %");
 }
 
 /// 10.0 P2.4: plain words first. One sentence leads the result: the change, the objective

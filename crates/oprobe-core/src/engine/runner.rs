@@ -442,10 +442,12 @@ impl Session {
             &move |m| p2(Progress::Message(m)),
         )
         .await?;
-        if let Some(OpKind::Read { size: Some(sz) }) = mix
-            .iter()
-            .map(|m| &m.op)
-            .find(|o| matches!(o, OpKind::Read { size: Some(_) }))
+        // A replay's reads are the recorded ones; its mix only names their kinds.
+        if profile.workload.replay.is_none()
+            && let Some(OpKind::Read { size: Some(sz) }) = mix
+                .iter()
+                .map(|m| &m.op)
+                .find(|o| matches!(o, OpKind::Read { size: Some(_) }))
             && let Some(min) = dataset.objects.iter().map(|o| o.size).min()
             && sz.0 > min
         {

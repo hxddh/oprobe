@@ -612,6 +612,13 @@ pub fn build_run(i: ReportInput<'_>) -> Run {
             .push(crate::replay::UNDECLARED.to_owned());
     }
     run.report.replay = crate::replay::check(profile, &run.report, &run.units);
+    let in_proof = (profile.workload.replay.as_ref()).is_some_and(|r| r.in_proof);
+    if let Some(why) = (run.report.replay.as_ref())
+        .filter(|_| !in_proof)
+        .and_then(|c| c.elsewhere())
+    {
+        run.report.warnings.push(why);
+    }
     if let Some(c) = run.report.replay.as_ref().filter(|c| !c.matched) {
         // Nothing found on another workload than the recorded one is proved for it.
         run.report.warnings.push(format!("the replay {}", c.line()));

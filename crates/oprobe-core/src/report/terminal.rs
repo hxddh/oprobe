@@ -469,7 +469,7 @@ fn render_with(
             if r.is_trace() {
                 format!("{} requests", r.connections.requests)
             } else if let Some(rate) = r.workload.rate_per_s {
-                format!("open loop {rate} ops/s")
+                format!("open loop {} ops/s", (rate * 100.0).round() / 100.0)
             } else {
                 format!("{} workers", r.spec.profile.workload.concurrency)
             },

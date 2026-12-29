@@ -51,11 +51,14 @@ pub(crate) async fn measure(ctx: &Ctx, profile: Profile, o: Opts<'_>) -> Result<
 /// out, as it does after Ctrl-C.
 pub(crate) async fn measure_to_breach(
     ctx: &Ctx,
-    profile: Profile,
+    mut profile: Profile,
     o: Opts<'_>,
 ) -> Result<Measured> {
     let total_s = profile.workload.duration.get().as_secs_f64();
     let trial = o.parent_id.is_some();
+    if let Some(r) = &mut profile.workload.replay {
+        r.in_proof = trial;
+    }
     let (progress, line) = if trial {
         (super::run::quiet_progress(), None)
     } else {

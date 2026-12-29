@@ -176,6 +176,39 @@ pub(super) const METHOD_NOTE: &str = "the A/B order of the pairs is";
 /// How the note on what an inconclusive proof means starts.
 const TAKEAWAY: &str = "takeaway: ";
 
+/// How the note starts that says the proof's numbers are not production's.
+pub(super) const ELSEWHERE: &str = "this environment's numbers: ";
+
+/// The other performance metric in words, given its relative change: a figure when it moved,
+/// "unchanged" only when a change that matters is ruled out (as for two traces, `change.rs`),
+/// else both sides, and that this cannot be told (18.0 said "unchanged" of a p99 that fell
+/// from 2 s to 55 ms, and by 98 % in the application, because its interval held 0).
+pub(super) fn other_metric(m: &SecondaryMetric) -> String {
+    use crate::analysis::change::{MIN_CHANGE, RULED_OUT};
+    let label = ProveOutput::metric_label(&m.metric);
+    let c = &m.change;
+    if c.low > 0.0 || c.high < 0.0 {
+        return format!("{label} {} %", pct(c.estimate));
+    }
+    let p99 = m.metric == "p99_ms";
+    let far = RULED_OUT[usize::from(p99)];
+    if c.estimate.abs() < MIN_CHANGE && c.low > -far && c.high < far {
+        return format!("{label} unchanged");
+    }
+    let value = |v: f64| {
+        if p99 {
+            crate::util::fmt_ms(v)
+        } else {
+            format!("{v:.0} ops/s")
+        }
+    };
+    format!(
+        "{label} not settled ({} → {})",
+        value(m.baseline),
+        value(m.candidate)
+    )
+}
+
 pub(super) fn pct(x: f64) -> String {
     format!("{:+.1}", x * 100.0)
 }
@@ -229,19 +262,13 @@ impl ProveOutput {
             Some((a, b)) => format!("{obj} {} → {}", value(a), value(b)),
             None => format!("{obj} {} %", pct(self.objective_delta.estimate)),
         };
-        // The other performance metric: unchanged while its interval holds 0.
         let (other, other_label) = match self.objective {
             ProveObjective::P99 => ("goodput_ops_per_s", "goodput"),
             ProveObjective::Goodput | ProveObjective::UnitMean => ("p99_ms", "p99"),
         };
-        let other = self.secondary.iter().find(|m| m.metric == other).map(|m| {
-            let c = &m.change;
-            if c.low <= 0.0 && c.high >= 0.0 {
-                format!("{other_label} unchanged")
-            } else {
-                format!("{other_label} {} %", pct(c.estimate))
-            }
-        });
+        let other = (self.secondary.iter())
+            .find(|m| m.metric == other)
+            .map(other_metric);
         let d = &self.objective_delta;
         // High: the whole interval is at least half the estimate (the effect is not just
         // beyond chance, it is about the size shown).
@@ -304,6 +331,9 @@ impl ProveOutput {
                 for n in self.notes.iter().filter(|n| n.starts_with(TAKEAWAY)) {
                     o += &dim(&format!("{n}\n"));
                 }
+            }
+            for n in self.notes.iter().filter(|n| n.starts_with(ELSEWHERE)) {
+                o += &dim(&format!("{n}\n"));
             }
             return o + &self.change_text(measured, detail);
         }

@@ -114,11 +114,13 @@ pub(crate) struct TailCutReplay {
 /// re-issued after the retry backoff; the re-issue takes a time drawn from the requests that
 /// finished within the deadline. Each operation saves the largest saving of its cut requests
 /// (conservative when an operation's requests overlap). The rows of the measurement window
-/// only; sampled rows count for the operations they stand for.
+/// only; sampled rows count for the operations they stand for. The effect is read at quantile
+/// `quantile` of the operations.
 pub(crate) fn tail_cut(
     run: &Run,
     api: crate::trace::Api,
     setup: &TailCutSetup,
+    quantile: f64,
 ) -> Option<TailCutReplay> {
     let rows: Vec<&ReqRow> = run
         .reqs
@@ -178,7 +180,7 @@ pub(crate) fn tail_cut(
     let deadline_us = setup.params.deadline(&hist).map(|d| d.as_micros() as u64);
     let before = op_quantile_ms(
         affected.iter().map(|o| (o.latency_us(), weight(o.op_id()))),
-        0.99,
+        quantile,
     );
     let after = op_quantile_ms(
         affected.iter().map(|o| {
@@ -188,7 +190,7 @@ pub(crate) fn tail_cut(
                 weight(o.op_id()),
             )
         }),
-        0.99,
+        quantile,
     );
     let ops_w: f64 = affected.iter().map(|o| weight(o.op_id())).sum();
     let d_ms = deadline_us.map_or(0, |d| d / 1000);
@@ -197,7 +199,10 @@ pub(crate) fn tail_cut(
         prediction: Prediction {
             kind: "tail_cut".into(),
             setting: format!("tail_cut (deadline {d_ms} ms)"),
-            metric: format!("p99_ms of operations issuing {api_label}"),
+            metric: format!(
+                "p{}_ms of operations issuing {api_label}",
+                (quantile * 1e5).round() / 1e3
+            ),
             current: before,
             predicted: after,
             predicted_lo: after,
@@ -435,7 +440,7 @@ pub(crate) mod tests {
         let setup = TailCutSetup::of(&run.report).unwrap();
         // 2.5 % stragglers: the deadline sits at the 50 ms floor, from the layer's first 32
         // samples (OpenDAL 0.59's layer ignored its first 10 s, and cut nothing in this 5 s run).
-        let t = tail_cut(&run, crate::trace::Api::GetObject, &setup).unwrap();
+        let t = tail_cut(&run, crate::trace::Api::GetObject, &setup, 0.99).unwrap();
         assert_eq!(t.deadline_us, Some(50_000));
         let p = &t.prediction;
         assert!(p.current > 800.0, "{p:?}");
@@ -460,7 +465,7 @@ pub(crate) mod tests {
             }
         }
         let setup = TailCutSetup::of(&run.report).unwrap();
-        let t = tail_cut(&run, crate::trace::Api::GetObject, &setup).unwrap();
+        let t = tail_cut(&run, crate::trace::Api::GetObject, &setup, 0.99).unwrap();
         assert!(t.deadline_us.unwrap() > 840_000, "{t:?}");
         assert!(t.cut_count < 10, "{t:?}");
     }
@@ -476,7 +481,10 @@ pub(crate) mod tests {
             q.t_us -= 10_000_000;
         }
         let setup = TailCutSetup::of(&run.report).unwrap();
-        assert_eq!(tail_cut(&run, crate::trace::Api::GetObject, &setup), None);
+        assert_eq!(
+            tail_cut(&run, crate::trace::Api::GetObject, &setup, 0.99),
+            None
+        );
         assert_eq!(cache(&run, 1 << 20), None);
     }
 
@@ -508,7 +516,7 @@ pub(crate) mod tests {
         let ids: HashSet<u64> = run.ops.iter().map(|o| o.op_id).collect();
         run.reqs.retain(|q| ids.contains(&q.op_id));
         let setup = TailCutSetup::of(&run.report).unwrap();
-        let t = tail_cut(&run, crate::trace::Api::GetObject, &setup).unwrap();
+        let t = tail_cut(&run, crate::trace::Api::GetObject, &setup, 0.99).unwrap();
         assert!(t.prediction.current < 50.0, "{t:?}");
     }
 

@@ -31,6 +31,12 @@ fn json(o: &Output) -> Value {
     })
 }
 
+/// The replay `v` did what was recorded, and took as long.
+fn as_recorded(v: &Value) -> bool {
+    let c = &v["runs"][0]["report"]["replay"];
+    c["matched"] == true && c["differs"].is_null()
+}
+
 fn stderr(o: &Output) -> String {
     String::from_utf8_lossy(&o.stderr).into_owned()
 }
@@ -175,14 +181,14 @@ async fn a_recorded_workload_replays_and_proves() {
     // Latencies are compared: a machine busy with the other tests may need another try.
     let mut v = replay();
     for _ in 0..3 {
-        if v["runs"][0]["report"]["replay"]["matched"] == true {
+        if as_recorded(&v) {
             break;
         }
         v = replay();
     }
     let r = &v["runs"][0]["report"];
     let c = &r["replay"];
-    assert_eq!(c["matched"], true, "{c}");
+    assert!(as_recorded(&v), "{c}");
     assert_eq!(c["left_out_count"], 0, "{c}");
     assert_eq!(c["recorded"]["ops_count"], ops.len() as u64);
     assert_eq!(c["replayed"]["ops_count"], ops.len() as u64, "{c}");
@@ -555,7 +561,8 @@ fn a_frozen_client_is_not_a_change_that_failed() {
     );
 }
 
-/// A service that is not the one recorded: the replay says so, and `prove` refuses it.
+/// A service that is not the one recorded (18.1): the same work at another distance can be
+/// proved on, and the result says whose numbers it holds; other work is refused.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_replay_that_differs_from_its_recording_is_not_proved_on() {
     let dir = tempfile::tempdir().unwrap();
@@ -574,10 +581,33 @@ async fn a_replay_that_differs_from_its_recording_is_not_proved_on() {
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     let v = json(&o);
     let r = &v["runs"][0]["report"];
-    assert_eq!(r["replay"]["matched"], false, "{}", r["replay"]);
-    let why = r["replay"]["reasons"].to_string();
+    assert_eq!(r["replay"]["matched"], true, "{}", r["replay"]);
+    let why = r["replay"]["differs"].to_string();
     assert!(why.contains("p50"), "{why}");
+    assert!(
+        r["warnings"].to_string().contains("this environment"),
+        "{}",
+        r["warnings"]
+    );
     assert_ne!(r["verdict"]["level"], "ok", "{}", r["verdict"]);
+    let id = v["runs"][0]["run_id"].as_str().unwrap();
+    let o = oprobe(
+        dir.path(),
+        &["prove", id, "--with", "read.concurrent=2", "--pairs", "3"],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let text = String::from_utf8_lossy(&o.stdout);
+    assert!(text.contains("this environment's numbers"), "{text}");
+
+    // Each read in parts: another number of requests.
+    let set = against(&lab);
+    let more = ["--set", "read.chunk=16KiB", "--detail", "-o", "json"];
+    let o = oprobe(dir.path(), &run_args(file.to_str().unwrap(), &set, &more));
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let v = json(&o);
+    let r = &v["runs"][0]["report"]["replay"];
+    assert_eq!(r["matched"], false, "{r}");
+    assert!(r["reasons"].to_string().contains("requests"), "{r}");
     let id = v["runs"][0]["run_id"].as_str().unwrap();
     let o = oprobe(dir.path(), &["prove", id, "--with", "read.concurrent=2"]);
     assert_eq!(o.status.code(), Some(2));
@@ -777,13 +807,13 @@ async fn a_unit_of_work_is_explained_compared_and_replayed() {
         let o = oprobe(dir.path(), &run_args(f, &set, &["--detail", "-o", "json"]));
         assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
         v = json(&o);
-        if v["runs"][0]["report"]["replay"]["matched"] == true {
+        if as_recorded(&v) {
             break;
         }
     }
     let r = &v["runs"][0]["report"];
     let c = &r["replay"];
-    assert_eq!(c["matched"], true, "{c}");
+    assert!(as_recorded(&v), "{c}");
     let (was, is) = (&c["units"]["recorded"], &c["units"]["replayed"]);
     assert_eq!(was["units_count"], is["units_count"], "{c}");
     let ratio = is["p50_ms"].as_f64().unwrap() / was["p50_ms"].as_f64().unwrap();

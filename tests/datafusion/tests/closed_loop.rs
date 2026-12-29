@@ -1,4 +1,5 @@
-//! The whole loop on a real engine, for five kinds of trouble: what DataFusion does is recorded, the
+//! The whole loop on a real engine, for five kinds of trouble, and on a page server with two at
+//! once: what DataFusion does is recorded, the
 //! recording is replayed and explained, a change is proved on the replay, and the change, given to
 //! DataFusion as OpenDAL's string configuration, gains what was proved.
 
@@ -11,6 +12,7 @@ use std::time::{Duration, Instant};
 use datafusion::common::runtime::{JoinSetTracer, set_join_set_tracer};
 use datafusion::dataframe::DataFrameWriteOptions;
 use datafusion::prelude::*;
+use futures::StreamExt;
 use futures::future::BoxFuture;
 use object_store_opendal::OpendalStore;
 use opendal::Operator;
@@ -53,7 +55,8 @@ impl Drop for Lab {
 }
 
 fn bin() -> PathBuf {
-    let path = std::env::var_os("OPROBE_BIN").expect("OPROBE_BIN: the absolute path of the oprobe binary to test");
+    let path = std::env::var_os("OPROBE_BIN")
+        .expect("OPROBE_BIN: the absolute path of the oprobe binary to test");
     path.into()
 }
 
@@ -140,6 +143,24 @@ async fn load(op: &Operator) {
     }
 }
 
+/// The pages each worker makes in a round, the workers, and how many pages and parts there are:
+/// more than a test asks for, so that none is worth keeping in a cache.
+const PAGES_A_ROUND: u64 = 20;
+const WORKERS: u64 = 8;
+const PAGES: u64 = 4096;
+const PARTS: u64 = 16 * 1024;
+
+/// The objects of [`Work::Pages`].
+async fn load_pages(op: &Operator) {
+    let index = (0..PAGES).map(|i| (format!("index/{i}"), 8 << 10));
+    let parts = (0..PARTS).map(|i| (format!("parts/{i}"), 4 << 10));
+    futures::stream::iter(index.chain(parts))
+        .for_each_concurrent(16, |(path, size)| async move {
+            op.write(&path, vec![1u8; size]).await.unwrap();
+        })
+        .await;
+}
+
 /// What the engine does, each a unit of work.
 #[derive(Clone, Copy, PartialEq)]
 enum Work {
@@ -147,10 +168,24 @@ enum Work {
     Query,
     /// The table written again, as eight files.
     Rewrite,
+    /// Eight workers of a web server: a page is an index and, once it is there, eight parts. A
+    /// worker rests between pages, never as long as the last time.
+    Pages,
+}
+
+async fn page(op: &Operator, n: u64) {
+    op.read(&format!("index/{}", n % PAGES)).await.unwrap();
+    let parts = (0..8).map(|k| {
+        let path = format!("parts/{}", (n * 8 + k) % PARTS);
+        async move { op.read(&path).await }
+    });
+    for part in futures::future::join_all(parts).await {
+        part.unwrap();
+    }
 }
 
 impl Work {
-    /// One round; how long it took, in ms.
+    /// One round; how long it took (of pages: how long one did), in ms.
     async fn round(self, op: &Operator, n: usize) -> f64 {
         let start = Instant::now();
         match self {
@@ -172,9 +207,26 @@ impl Work {
                     ctx.register_parquet("t", "s3://lab/t/", ParquetReadOptions::default())
                         .await?;
                     let all = ctx.sql("select * from t").await?;
-                    all.write_parquet(&to, DataFrameWriteOptions::new(), None).await
+                    all.write_parquet(&to, DataFrameWriteOptions::new(), None)
+                        .await
                 });
                 done.await.unwrap();
+            }
+            Self::Pages => {
+                let workers = (0..WORKERS).map(|w| async move {
+                    let mut ms = 0.0;
+                    for i in 0..PAGES_A_ROUND {
+                        let n = (n as u64 * PAGES_A_ROUND + i) * WORKERS + w;
+                        let start = Instant::now();
+                        oprobe_trace::label("page", page(op, n)).await;
+                        ms += start.elapsed().as_secs_f64() * 1e3;
+                        let rest = n.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 59;
+                        tokio::time::sleep(Duration::from_millis(rest)).await;
+                    }
+                    ms
+                });
+                let ms = futures::future::join_all(workers).await;
+                return ms.iter().sum::<f64>() / (WORKERS * PAGES_A_ROUND) as f64;
             }
         }
         start.elapsed().as_secs_f64() * 1e3
@@ -192,15 +244,17 @@ impl Work {
 }
 
 fn pairs(v: &[(&str, &str)]) -> Vec<(String, String)> {
-    v.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    v.iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
 }
 
 /// One at a time: the trace layer is registered under one name, and they would measure each other.
 static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// The loop on `scenario`: it has to find `finding`, and its remedy to gain in the engine what it
-/// gained on the replay.
-async fn closes(scenario: &str, work: Work, finding: &str) {
+/// The loop on `scenario`: it has to find the first of `findings`, and its remedy to gain in the engine what it
+/// gained on the replay. Several findings are proved as one operator.
+async fn closes(scenario: &str, work: Work, findings: &[&str]) {
     let _one = ONE.lock().await;
     opendal::install_default();
     // The other tests of this process may have set it.
@@ -208,7 +262,10 @@ async fn closes(scenario: &str, work: Work, finding: &str) {
     let dir = tempfile::tempdir().unwrap();
     let lab = lab(scenario).await;
     let plain = pairs(&[("layers", "timeout,retry")]);
-    load(&operator(&lab, &plain)).await;
+    match work {
+        Work::Pages => load_pages(&operator(&lab, &plain)).await,
+        _ => load(&operator(&lab, &plain)).await,
+    }
 
     // Record: the layer is named in the configuration, which also says how the operator is built.
     let layers = pairs(&[("layers", "oprobe_trace,timeout,retry")]);
@@ -218,13 +275,18 @@ async fn closes(scenario: &str, work: Work, finding: &str) {
         .declare_uri(("s3://", options(&lab, &layers)));
     let handle = oprobe_trace::register(cfg);
     let recorded = operator(&lab, &layers);
-    let least = if work == Work::Query { 15 } else { 45 };
+    let least = match work {
+        Work::Query => 15,
+        Work::Rewrite => 45,
+        Work::Pages => 2,
+    };
     work.rounds(&recorded, Duration::from_secs(12), least).await;
     let file = dir.path().join("engine.oprobe");
     handle.save(&file).unwrap();
     for u in &handle.snapshot().units {
         // Its listing, twelve footers and at least one read, in whichever task they ran.
-        assert!(u.units_count >= 15 && u.ops_per_unit >= 14.0, "{u:?}");
+        let ops = if work == Work::Pages { 9.0 } else { 14.0 };
+        assert!(u.units_count >= 15 && u.ops_per_unit >= ops, "{u:?}");
     }
 
     // Replay and explain.
@@ -244,13 +306,35 @@ async fn closes(scenario: &str, work: Work, finding: &str) {
             file.to_str().unwrap(),
         ],
     );
-    let codes: Vec<&str> = (run["runs"][0]["brief"]["findings"].as_array().unwrap().iter())
-        .filter_map(|f| f["code"].as_str())
-        .collect();
-    assert!(codes.contains(&finding), "{scenario}: {codes:?}");
+    let codes: Vec<&str> = (run["runs"][0]["brief"]["findings"]
+        .as_array()
+        .unwrap()
+        .iter())
+    .filter_map(|f| f["code"].as_str())
+    .collect();
+    // Another may be hidden behind it until it is gone.
+    assert!(codes.contains(&findings[0]), "{scenario}: {codes:?}");
 
     // Prove.
-    let proof = oprobe(dir.path(), &["prove", "last", finding]);
+    let proof = match findings {
+        [one] => oprobe(dir.path(), &["prove", "last", one]),
+        _ => oprobe(dir.path(), &["prove", "last"]),
+    };
+    for s in proof["steps"].as_array().into_iter().flatten() {
+        println!(
+            "{scenario}: {} {}: {}",
+            s["finding"], s["outcome"], s["why"]
+        );
+    }
+    if findings.len() > 1 {
+        // The first gain is not the end of it: the others are tried on what it left (18.1).
+        for finding in findings {
+            let step = (proof["steps"].as_array().unwrap().iter())
+                .rfind(|s| s["finding"] == *finding)
+                .unwrap_or_else(|| panic!("{finding} was not tried: {proof:#}"));
+            assert_eq!(step["outcome"], "kept", "{finding}: {step:#}");
+        }
+    }
     assert_eq!(proof["verdict"], "improved", "{scenario}: {proof:#}");
     assert_eq!(proof["objective"], "unit_mean");
     println!("{scenario}: {} {}", proof["lead"], proof["objective_delta"]);
@@ -290,29 +374,35 @@ async fn closes(scenario: &str, work: Work, finding: &str) {
 /// 3 % of the answers are 20 times slower.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn slow_answers_to_queries() {
-    closes("stragglers", Work::Query, "tail_stragglers").await;
+    closes("stragglers", Work::Query, &["tail_stragglers"]).await;
 }
 
 /// More than 8 requests at once are refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_limit_on_requests_in_flight() {
-    closes("throttle", Work::Query, "throttling").await;
+    closes("throttle", Work::Query, &["throttling"]).await;
 }
 
 /// 6 % of the requests fail.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn failing_requests() {
-    closes("flaky", Work::Query, "errors").await;
+    closes("flaky", Work::Query, &["errors"]).await;
 }
 
 /// The refusals, met by writes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_limit_on_requests_in_flight_of_a_rewrite() {
-    closes("throttle", Work::Rewrite, "throttling").await;
+    closes("throttle", Work::Rewrite, &["throttling"]).await;
 }
 
 /// The slow answers, met by writes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn slow_answers_to_a_rewrite() {
-    closes("stragglers", Work::Rewrite, "tail_stragglers").await;
+    closes("stragglers", Work::Rewrite, &["tail_stragglers"]).await;
+}
+
+/// Slow answers, and refusals above 40 requests at once: each hides behind the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_troubles_at_once() {
+    closes("demo", Work::Pages, &["throttling", "tail_stragglers"]).await;
 }
