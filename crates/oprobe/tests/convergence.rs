@@ -613,9 +613,11 @@ fn a_large_single_put_is_split_into_concurrent_parts() {
     improved(&p);
 }
 
-/// Sixteen 16 KiB column chunks in each 32 MiB file, read four at a time: the chunks sit 2 MiB
-/// apart, beyond OpenDAL's default 1 MiB coalescing gap, so each scan sends about sixteen range
-/// requests. `small_ranges` names `read.gap`; prove sizes it and proves it, and says what the
+/// Sixteen 16 KiB column chunks in each 24 MiB file, read two at a time: the chunks sit 1.5 MiB
+/// apart, beyond OpenDAL's default 1 MiB coalescing gap, so each scan sends about fifteen range
+/// requests. (At four at a time and 2 MiB apart the bytes between the chunks took most of the
+/// gain: 15 to 25 %, which a noisy macOS machine could not tell from its 15 % noise floor.)
+/// `small_ranges` names `read.gap`; prove sizes it and proves it, and says what the
 /// fewer requests cost in bytes.
 #[test]
 fn far_apart_small_ranges_are_coalesced() {
@@ -629,11 +631,11 @@ fn far_apart_small_ranges_are_coalesced() {
             "--objects",
             "8",
             "--object-size",
-            "32MiB",
+            "24MiB",
             "--set",
-            "read.concurrent=4",
+            "read.concurrent=2",
             "-c",
-            "4",
+            "2",
             "-d",
             "2s",
         ],
