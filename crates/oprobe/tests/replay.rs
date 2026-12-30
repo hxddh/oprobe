@@ -248,7 +248,20 @@ async fn a_recorded_workload_replays_and_proves() {
 /// `parts` streams at once, on a service that sends each stream 1 MiB/s. One stream takes 1 s and
 /// four 250 ms. The p99 is that of the three slowest reads: at 250 ms a read, a CI machine that
 /// was late by 50 ms made it 21 % higher, and two equal traces were (rightly) too unsure to tell.
+///
+/// Recorded again when this machine stood still meanwhile: such a trace is rightly "not
+/// comparable" (a macOS runner once froze for 0.3 s of 6), and says nothing of what is tested.
 async fn production(file: &Path, lab: &LabHandle, parts: usize) {
+    for _ in 0..5 {
+        if production_once(file, lab, parts).await == 0.0 {
+            return;
+        }
+    }
+    panic!("this machine stood still in each of 5 recordings");
+}
+
+/// How long the client stood still, in ms.
+async fn production_once(file: &Path, lab: &LabHandle, parts: usize) -> f64 {
     let opts = [
         ("bucket", "app-bucket"),
         ("root", "/prod"),
@@ -295,6 +308,7 @@ async fn production(file: &Path, lab: &LabHandle, parts: usize) {
         t.await.unwrap();
     }
     handle.save(file).unwrap();
+    handle.snapshot().client.stalled_ms
 }
 
 /// The whole loop of 13.0, from production back to production: record, replay, prove, save,
@@ -731,7 +745,18 @@ async fn a_replay_needs_a_recording_and_keeps_to_it() {
 
 /// An application whose unit of work, a scan, stats an object and reads it in three ranges:
 /// one after another, or (`at_once`) together. It says how its operator is built.
+/// Recorded again when this machine stood still, as [`production`] is.
 async fn scans(dir: &Path, lab: &LabHandle, name: &str, at_once: bool) -> PathBuf {
+    for _ in 0..5 {
+        let (file, stalled_ms) = scans_once(dir, lab, name, at_once).await;
+        if stalled_ms == 0.0 {
+            return file;
+        }
+    }
+    panic!("this machine stood still in each of 5 recordings");
+}
+
+async fn scans_once(dir: &Path, lab: &LabHandle, name: &str, at_once: bool) -> (PathBuf, f64) {
     let opts = [
         ("bucket", "app-bucket"),
         ("root", "/prod"),
@@ -789,7 +814,7 @@ async fn scans(dir: &Path, lab: &LabHandle, name: &str, at_once: bool) -> PathBu
     }
     let file = dir.join(name);
     handle.save(&file).unwrap();
-    file
+    (file, handle.snapshot().client.stalled_ms)
 }
 
 /// 15.0: what somebody waits for is a unit of work, not an operation. Its waits are pointed
