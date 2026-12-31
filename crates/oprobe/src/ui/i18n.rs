@@ -612,6 +612,14 @@ static EN: &[(&str, &str)] = &[
     ),
     ("headline.clean", "No finding: the run looks healthy."),
     (
+        "headline.unsteady",
+        "No finding explains it, but the run was not steady: from {}s to {}s the median operation took {}, {} in the rest of it.",
+    ),
+    (
+        "headline.rising",
+        "No finding explains it, but operations slowed down all along: the median took {} from {}s on, {} early on.",
+    ),
+    (
         "headline.steady",
         "No finding: the run looks healthy. The load was not varied, so it cannot show a limit: Run Again at a higher concurrency to look for one.",
     ),
@@ -1918,6 +1926,14 @@ static ZH: &[(&str, &str)] = &[
     (
         "headline.steady",
         "没有发现问题：这次运行看起来正常。负载没有变化，因此看不出上限：用更高的并发再运行一次来寻找。",
+    ),
+    (
+        "headline.unsteady",
+        "没有发现能解释它的问题，但这次运行并不平稳：第 {} 秒到第 {} 秒，操作的中位耗时为 {}，其余时间为 {}。",
+    ),
+    (
+        "headline.rising",
+        "没有发现能解释它的问题，但操作一路变慢：中位耗时为 {}（从第 {} 秒起），早先为 {}。",
     ),
     ("runs.gone", "{} 已在应用之外被删除。"),
     ("verdict.ok", "正常"),

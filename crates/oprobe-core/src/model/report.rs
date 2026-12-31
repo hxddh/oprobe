@@ -678,6 +678,10 @@ pub struct Verdict {
     /// critical.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub problems: Vec<String>,
+    /// A run without findings that was not the same from beginning to end: when and how much
+    /// longer its operations took (18.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsteady: Option<crate::analysis::steady::Unsteady>,
 }
 
 /// Where operation time went.

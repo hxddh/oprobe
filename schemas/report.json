@@ -4180,6 +4180,41 @@
       ],
       "type": "object"
     },
+    "Unsteady": {
+      "description": "A run whose operations took far longer in one part of it.",
+      "properties": {
+        "from_s": {
+          "format": "double",
+          "type": "number"
+        },
+        "rest_ms": {
+          "description": "The median operation in the rest of the run (of one that got slower all along, early on).",
+          "format": "double",
+          "type": "number"
+        },
+        "rising": {
+          "description": "It rose over the run to its end, rather than for a while.",
+          "type": "boolean"
+        },
+        "slow_ms": {
+          "description": "The median operation there.",
+          "format": "double",
+          "type": "number"
+        },
+        "to_s": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "from_s",
+        "to_s",
+        "slow_ms",
+        "rest_ms",
+        "rising"
+      ],
+      "type": "object"
+    },
     "VerbBreakdown": {
       "properties": {
         "breakdown": {
@@ -4340,6 +4375,17 @@
             "type": "string"
           },
           "type": "array"
+        },
+        "unsteady": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Unsteady"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "A run without findings that was not the same from beginning to end: when and how much\nlonger its operations took (18.3)."
         }
       },
       "required": [

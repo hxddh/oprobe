@@ -26,7 +26,7 @@ use crate::ui::chart::{TimeLink, chart, linked_chart};
 use crate::ui::data::{self, FindingRow, ProfileModel, RangeModel, VerbRow, Waterfall};
 use crate::ui::fmt;
 use crate::ui::heatmap::{Cell, heatmap};
-use crate::ui::i18n::{finding_title, stage as stage_name, tr, tr_dyn};
+use crate::ui::i18n::{finding_title, stage as stage_name, tr, tr_dyn, trf};
 use crate::ui::kit::{
     self, Col, Kind, Tone, badge, body, btn, caption, empty, meter, mono, prop, section, small,
     stage_token, strong, swatch, tile, tile_row, token,
@@ -321,6 +321,18 @@ fn headline(m: &ProfileModel) -> String {
         return m.headline.clone();
     }
     if m.findings.is_empty() {
+        if let Some(u) = &m.rows.0.report.verdict.unsteady {
+            let s = |v: f64| format!("{v:.1}");
+            let (slow, rest) = (fmt::dur_ms(u.slow_ms), fmt::dur_ms(u.rest_ms));
+            return if u.rising {
+                trf("headline.rising", &[&slow, &s(u.from_s), &rest])
+            } else {
+                trf(
+                    "headline.unsteady",
+                    &[&s(u.from_s), &s(u.to_s), &slow, &rest],
+                )
+            };
+        }
         return if crate::report::view::load_not_varied(&m.rows.0.report) {
             tr("headline.steady").to_owned()
         } else {
