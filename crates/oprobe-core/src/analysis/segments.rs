@@ -52,7 +52,7 @@ pub(crate) fn fine_heatmap(ops: &[OpRow], window_s: f64, max_columns: usize) -> 
     }
     let window = window_s.max(1e-3);
     let width = (window / max_columns.max(1) as f64).max(0.1);
-    let n_t = ((window / width).ceil() as usize).max(1);
+    let n_t = crate::model::normalize::columns(window, width);
     let mut counts = vec![vec![0u64; bounds.len()]; n_t];
     for o in measured() {
         let t = ((o.t_us() as f64 / 1e6) / width) as usize;

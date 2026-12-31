@@ -122,7 +122,11 @@ async fn traced_workload_saved(
         op.stat(&format!("logs/k{i}")).await.unwrap();
     }
     for i in 0..missing {
-        assert!(op.stat(&format!("logs/missing{i}")).await.is_err());
+        assert!(op.read(&format!("logs/missing{i}")).await.is_err());
+        // An answer, not a failure (18.3): twenty of them never make an `errors` finding.
+        for n in 0..20 {
+            assert!(!op.exists(&format!("logs/absent{n}")).await.unwrap());
+        }
     }
     if rows {
         handle.save(path).unwrap();
@@ -355,7 +359,8 @@ fn a_10_1_trace_file_still_opens() {
     assert_eq!(r["run"]["source"], "trace");
     assert_eq!(r["spec"]["operator_ref"], "s3://app-bucket/prod");
     assert_eq!(r["summary"]["ops_count"].as_u64().unwrap(), 73);
-    assert_eq!(r["summary"]["failed_ops_count"].as_u64().unwrap(), 3);
+    // Its three `stat`s of missing keys were answered (18.3; 10.1 called them failed).
+    assert_eq!(r["summary"]["failed_ops_count"].as_u64().unwrap(), 0);
     let verbs: Vec<&str> = r["verbs"]
         .as_array()
         .unwrap()
@@ -385,7 +390,7 @@ fn a_10_1_trace_file_still_opens() {
     assert!(head.starts_with("oprobe-trace 10.1.0 "), "{head}");
 }
 
-/// One 404 in a production trace (an application checking for a key that is not there) is not
+/// One 404 in a production trace (an application reading a key that is not there) is not
 /// an `errors` finding: a trace's failures meet the same minimum share as a run's (K14). Many
 /// of them are.
 #[tokio::test(flavor = "multi_thread")]

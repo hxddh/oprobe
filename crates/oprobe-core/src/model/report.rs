@@ -818,7 +818,7 @@ impl Heatmap {
     pub(crate) fn from_ops(ops: &[super::OpRow], window_s: f64, max_columns: usize) -> Self {
         let window = window_s.max(0.0);
         let width = (window / max_columns.max(1) as f64).ceil().max(1.0);
-        let n_t = ((window / width).ceil() as usize).max(1);
+        let n_t = super::normalize::columns(window, width);
         let bounds = HEATMAP_LATENCY_BOUNDS_MS;
         let mut counts = vec![vec![0u64; bounds.len()]; n_t];
         for o in ops {
@@ -848,7 +848,7 @@ impl Heatmap {
         }
         let window = window_s.max(0.0);
         let width = (window / max_columns.max(1) as f64).ceil().max(1.0);
-        let n_t = ((window / width).ceil() as usize).max(1);
+        let n_t = super::normalize::columns(window, width);
         let bounds = HEATMAP_LATENCY_BOUNDS_MS;
         let mut counts = vec![vec![0u64; bounds.len()]; n_t];
         for p in timeline {

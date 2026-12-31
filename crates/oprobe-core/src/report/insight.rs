@@ -466,7 +466,7 @@ fn stage_timeline(
     let step = readable_step(window);
     // At least a dozen operations to an interval, or it draws noise.
     let step = step.max((window * 12.0 / ops.len() as f64).min(window / 4.0));
-    let n = (window / step - 1e-9).ceil().max(1.0) as usize;
+    let n = crate::model::normalize::columns(window, step);
     let mut sum = vec![[0.0f64; 8]; n];
     for ((o, w), st) in ops.iter().zip(stages) {
         let lat = o.latency_us() as f64;
@@ -477,7 +477,9 @@ fn stage_timeline(
         let b = a + lat / 1e6;
         let first = ((a / step).floor().max(0.0)) as usize;
         for (i, acc) in sum.iter_mut().enumerate().skip(first) {
-            let (lo, hi) = (i as f64 * step, ((i + 1) as f64 * step).min(window));
+            let lo = i as f64 * step;
+            // The last column runs to the end of the window.
+            let hi = if i + 1 == n { window } else { lo + step };
             if lo >= b {
                 break;
             }
@@ -491,7 +493,7 @@ fn stage_timeline(
         .enumerate()
         .map(|(i, s)| {
             let lo = i as f64 * step;
-            let len = (window - lo).min(step);
+            let len = if i + 1 == n { window - lo } else { step };
             StageInterval {
                 t_s: since + lo,
                 len_s: len,
