@@ -773,6 +773,11 @@ impl RunStore {
         Ok(path)
     }
 
+    /// Whether the store holds prove `id` (not a result read from a file elsewhere).
+    pub(crate) fn holds_prove(&self, id: &str) -> bool {
+        RunId::parse(id).is_some() && self.prove_path(id).is_file()
+    }
+
     /// Store the result of prove `id` again (it changed after [`Self::save_prove`]: `--save`).
     pub(crate) fn replace_prove(&self, id: &str, result: &serde_json::Value) -> Result<PathBuf> {
         anyhow::ensure!(RunId::parse(id).is_some(), "invalid prove id `{id}`");

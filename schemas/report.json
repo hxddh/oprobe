@@ -4385,7 +4385,7 @@
               "type": "null"
             }
           ],
-          "description": "A run without findings that was not the same from beginning to end: when and how much\nlonger its operations took (18.3)."
+          "description": "A run that was not the same from beginning to end: when and how much longer its\noperations took. Beside a finding it says when, not that the finding caused it."
         }
       },
       "required": [
@@ -4632,7 +4632,7 @@
       "type": "object"
     }
   },
-  "$id": "https://raw.githubusercontent.com/hxddh/oprobe/v18.3.0/schemas/report.json",
+  "$id": "https://raw.githubusercontent.com/hxddh/oprobe/v18.4.0/schemas/report.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "The report (oprobe.report/11): the profile of one run, as `show -o json` and `run --detail -o json` carry it (the other schemas refer to it)",
   "properties": {

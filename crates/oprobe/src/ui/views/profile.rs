@@ -336,31 +336,38 @@ fn headline(m: &ProfileModel) -> String {
     if current() != Lang::Zh {
         return m.headline.clone();
     }
-    if m.findings.is_empty() {
-        if let Some(u) = &m.rows.0.report.verdict.unsteady {
-            let s = |v: f64| format!("{v:.1}");
-            let (slow, rest) = (fmt::dur_ms(u.slow_ms), fmt::dur_ms(u.rest_ms));
-            return if u.rising {
-                trf("headline.rising", &[&slow, &s(u.from_s), &rest])
-            } else {
-                trf(
-                    "headline.unsteady",
-                    &[&s(u.from_s), &s(u.to_s), &slow, &rest],
-                )
-            };
-        }
-        return if crate::report::view::load_not_varied(&m.rows.0.report) {
-            tr("headline.steady").to_owned()
+    let unsteady = m.rows.0.report.verdict.unsteady.as_ref().map(|u| {
+        let s = |v: f64| format!("{v:.1}");
+        let (slow, rest) = (fmt::dur_ms(u.slow_ms), fmt::dur_ms(u.rest_ms));
+        if u.rising {
+            trf("headline.rising", &[&slow, &s(u.from_s), &rest])
         } else {
-            tr("headline.clean").to_owned()
+            trf(
+                "headline.unsteady",
+                &[&s(u.from_s), &s(u.to_s), &slow, &rest],
+            )
+        }
+    });
+    if m.findings.is_empty() {
+        return match unsteady {
+            Some(u) => trf("headline.unexplained", &[&u]),
+            None if crate::report::view::load_not_varied(&m.rows.0.report) => {
+                tr("headline.steady").to_owned()
+            }
+            None => tr("headline.clean").to_owned(),
         };
     }
-    m.findings
+    let titles = m
+        .findings
         .iter()
         .take(3)
         .map(|f| finding_title(&f.code))
         .collect::<Vec<_>>()
-        .join("；")
+        .join("；");
+    match unsteady {
+        Some(u) => trf("headline.also", &[&titles, &u]),
+        None => titles,
+    }
 }
 
 /// The verdict and its one-line headline (the run's id and operator are the toolbar's title).
@@ -738,7 +745,8 @@ fn numbers_view(n: &Numbers) -> View {
 /// The requests-by-API columns (the total's on a terminal wider, so `261 ms / 1.20 s` fits).
 /// In a page `room` points wide that cannot show them all, those another place says too are left
 /// out: errors and throttled (the status codes count them), then reuse (Connections), and the
-/// total's bar.
+/// total's bar. A terminal has no sideways wheel, so there the bytes, the first byte and at last
+/// the status codes go too, which `oprobe show` prints in any width.
 fn api_cols(room: f32) -> Vec<Col> {
     let mut cols = api_cols_all().to_vec();
     if kit::table_w(&cols) > room {
@@ -748,6 +756,13 @@ fn api_cols(room: f32) -> Vec<Col> {
         && let Some(c) = cols.iter_mut().find(|c| c.heading == API_TOTAL)
     {
         c.width -= kit::CELL_BAR_W;
+    }
+    if kit::in_terminal() {
+        for heading in ["col.bytes", "col.ttfb", "col.status"] {
+            if kit::table_w(&cols) > room {
+                cols.retain(|c| c.heading != heading);
+            }
+        }
     }
     cols
 }
@@ -777,7 +792,7 @@ fn api_cols_all() -> [Col; 9] {
         },
         Col {
             heading: "col.status",
-            width: if term { 176.0 } else { 128.0 },
+            width: if term { 168.0 } else { 128.0 },
             numeric: false,
         },
         Col {
@@ -792,7 +807,7 @@ fn api_cols_all() -> [Col; 9] {
         },
         Col {
             heading: "col.bytes",
-            width: if term { 160.0 } else { 128.0 },
+            width: if term { 152.0 } else { 128.0 },
             numeric: true,
         },
         Col {

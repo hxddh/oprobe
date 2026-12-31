@@ -649,8 +649,8 @@ fn a_saved_proof_names_its_next_step() {
 }
 
 /// 11.1 U3: a proof that is not saved names its next step in the text as the JSON does —
-/// the changed operator on the run's workload — and how to keep it (`--save`): the same
-/// proof again, saving the change. A trade-off is not saved (`--save` writes an improvement).
+/// the changed operator on the run's workload — and how to keep it (`--save`): this very
+/// proof, no trial again (18.4). A trade-off is not saved (`--save` writes an improvement).
 #[test]
 fn an_unsaved_proof_names_its_next_step_and_save() {
     crate::report::style::set(false);
@@ -662,7 +662,7 @@ fn an_unsaved_proof_names_its_next_step_and_save() {
     assert!(text.contains(&format!("next: {}", next[0].cli)), "{text}");
     assert_eq!(
         next[1].cli,
-        "oprobe prove r throttling --objective goodput --save op.toml"
+        format!("oprobe prove {} --save op.toml", o.prove_id)
     );
     assert!(text.contains(&format!("save: {}", next[1].cli)), "{text}");
     assert_eq!(next.last().unwrap().title, "its trials");
@@ -671,13 +671,10 @@ fn an_unsaved_proof_names_its_next_step_and_save() {
     assert!(text.contains("next: oprobe run lab://demo"), "{text}");
     assert!(!text.contains("--save"), "{text}");
     assert!(o.next().iter().all(|n| !n.cli.contains("--save")));
-    // `--with` alone: the change is proved again as given.
+    // The result does not hold a secret's value: nothing to save it from.
     let mut w = output(4, ProveVerdict::Improved);
-    w.finding = None;
-    assert_eq!(
-        w.next()[1].cli,
-        "oprobe prove r --with layers.concurrent_limit.http=24 --save op.toml"
-    );
+    w.change = vec!["options.secret_access_key=<redacted>".into()];
+    assert!(w.next().iter().all(|n| !n.cli.contains("--save")));
 }
 
 /// 11.1 U7: an inconclusive proof at the most pairs leads to the same proof with the longer

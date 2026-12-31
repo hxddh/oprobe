@@ -310,7 +310,7 @@ async fn throttling_is_detected_and_diagnosed() {
         .sum();
     assert!(retry_ms > 0.0 && retry_ms <= r.resilience.retry_backoff_ms + 1.0);
     // The verdict line is the top finding's cause, and its remedy is a layer path.
-    assert_eq!(r.verdict.headline, r.findings[0].cause);
+    assert!(r.verdict.headline.starts_with(&r.findings[0].cause));
     let f = r.findings.iter().find(|f| f.code == "throttling").unwrap();
     assert!(f.remedy.path.is_some(), "{f:?}");
 }

@@ -625,12 +625,17 @@ static EN: &[(&str, &str)] = &[
     ),
     ("headline.clean", "No finding: the run looks healthy."),
     (
+        "headline.unexplained",
+        "No finding explains it, but the run was not steady: {}.",
+    ),
+    ("headline.also", "{}. The run was not steady: {}."),
+    (
         "headline.unsteady",
-        "No finding explains it, but the run was not steady: from {}s to {}s the median operation took {}, {} in the rest of it.",
+        "from {}s to {}s the median operation took {}, {} in the rest of it",
     ),
     (
         "headline.rising",
-        "No finding explains it, but operations slowed down all along: the median took {} from {}s on, {} early on.",
+        "operations slowed down all along: the median took {} from {}s on, {} early on",
     ),
     (
         "headline.steady",
@@ -1984,12 +1989,17 @@ static ZH: &[(&str, &str)] = &[
     ),
     ("headline.clean", "没有发现问题：这次运行看起来正常。"),
     (
+        "headline.unexplained",
+        "没有发现能解释它的问题，但这次运行并不平稳：{}。",
+    ),
+    ("headline.also", "{}。这次运行并不平稳：{}。"),
+    (
         "headline.unsteady",
-        "没有发现能解释它的问题，但这次运行并不平稳：第 {} 秒到第 {} 秒，操作的中位耗时为 {}，其余时间为 {}。",
+        "第 {} 秒到第 {} 秒，操作的中位耗时为 {}，其余时间为 {}",
     ),
     (
         "headline.rising",
-        "没有发现能解释它的问题，但操作一路变慢：中位耗时为 {}（从第 {} 秒起），早先为 {}。",
+        "操作一路变慢，中位耗时为 {}（从第 {} 秒起），早先为 {}",
     ),
     (
         "headline.steady",

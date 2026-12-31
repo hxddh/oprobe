@@ -8,11 +8,11 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
-fn pty() -> (OwnedFd, OwnedFd) {
+fn pty(cols: u16, rows: u16) -> (OwnedFd, OwnedFd) {
     let (mut master, mut slave) = (0, 0);
     let size = libc::winsize {
-        ws_row: 40,
-        ws_col: 120,
+        ws_row: rows,
+        ws_col: cols,
         ws_xpixel: 0,
         ws_ypixel: 0,
     };
@@ -49,10 +49,21 @@ const LIGHT: &[u8] = b"\x1b]10;rgb:0000/0000/0000\x07\x1b]11;rgb:ffff/ffff/ffff\
 impl InTerminal {
     /// Start it; the terminal sends `answer` when asked for its colours (`None`: nothing).
     fn start(answer: Option<&[u8]>) -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let (master, slave) = pty();
+        Self::start_in(tempfile::tempdir().unwrap(), (120, 40), &[], answer)
+    }
+
+    /// Start it with `args` on the data in `dir`, in a terminal of `cols` by `rows`.
+    fn start_in(
+        dir: tempfile::TempDir,
+        (cols, rows): (u16, u16),
+        args: &[&str],
+        answer: Option<&[u8]>,
+    ) -> Self {
+        let (master, slave) = pty(cols, rows);
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_oprobe"));
-        cmd.env("OPROBE_DATA_DIR", dir.path())
+        cmd.args(args)
+            .env("LANG", "en_US.UTF-8")
+            .env("OPROBE_DATA_DIR", dir.path())
             .env("OPROBE_CONFIG", dir.path().join("config.toml"))
             .env("XDG_DATA_HOME", dir.path().join("xdg"))
             .env("TERM", "xterm-256color")
@@ -127,6 +138,26 @@ impl InTerminal {
         self.drawn.windows(what.len()).any(|w| w == what)
     }
 
+    /// The text it drew, without its escape sequences.
+    fn text(&self) -> String {
+        let drawn = String::from_utf8_lossy(&self.drawn);
+        let mut out = String::new();
+        let mut rest = drawn.chars();
+        while let Some(c) = rest.next() {
+            if c != '\u{1b}' {
+                out.push(c);
+            } else if rest.next() == Some('[') {
+                // A control sequence ends at its first letter; one that moves the cursor parts
+                // the text.
+                let end = rest.by_ref().find(|c| ('@'..='~').contains(c));
+                if end != Some('m') {
+                    out.push('\n');
+                }
+            }
+        }
+        out
+    }
+
     /// How it ended, by itself and soon.
     fn ends(&mut self) -> ExitStatus {
         let since = Instant::now();
@@ -190,4 +221,39 @@ fn a_silent_terminal_starts_and_a_late_answer_is_not_typed() {
         app.read();
     }
     assert!(app.ends().success());
+}
+
+/// 18.4: the profile's numbers keep their names whole and its requests table fits the page, in a
+/// narrow terminal and a wide one. 18.3 wrote "Throttled re…" at 140 columns, and hid the
+/// latency of each API past the right edge at 100. (Only a real terminal shows it: a terminal
+/// lays rows out by its own rules.)
+#[test]
+fn the_profiles_names_and_table_fit_the_terminal() {
+    for cols in [100, 140] {
+        let dir = tempfile::tempdir().unwrap();
+        let made = Command::new(env!("CARGO_BIN_EXE_oprobe"))
+            .args(["run", "lab://demo", "-d", "1s", "-q"])
+            .env("OPROBE_DATA_DIR", dir.path())
+            .env("OPROBE_CONFIG", dir.path().join("config.toml"))
+            .output()
+            .unwrap();
+        assert!(
+            made.status.success(),
+            "{}",
+            String::from_utf8_lossy(&made.stderr)
+        );
+        let file = std::fs::read_dir(dir.path().join("runs"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.extension().is_some_and(|e| e == "oprobe"))
+            .unwrap();
+        let app = InTerminal::start_in(dir, (cols, 200), &[file.to_str().unwrap()], Some(DARK));
+        let text = app.text();
+        for name in ["Failed ops", "Throttled reqs", "Total p50 / p99"] {
+            assert!(
+                text.contains(name),
+                "no `{name}` at {cols} columns:\n{text}"
+            );
+        }
+    }
 }

@@ -210,51 +210,9 @@ pub(super) fn save_step(
         orphans.armed = false;
     }
     if let Some(dest) = save_now {
-        match ctx
-            .app()
-            .save_operator(dest, base_spec, &run.report.spec.operator_ref, &raw_edits)
-        {
-            Ok(saved) => {
-                if !saved.also.is_empty() {
-                    let also: Vec<String> = saved
-                        .also
-                        .iter()
-                        .map(|(k, v)| crate::operator::redacted_edit(k, v))
-                        .collect();
-                    let note = format!(
-                        "`{}` also got what the tested operator had and it had not: {}",
-                        saved.to,
-                        also.join(" ")
-                    );
-                    out.add_note(note.clone());
-                    ctx.out.warn(note);
-                }
-                // The next run is of the saved operator itself, not of the change as `--set`
-                // pairs (9.7: `next` still said `--set`).
-                if let Some(op) = saved.operator_ref.clone() {
-                    let mut spec = r.spec.clone();
-                    spec.operator_ref = op;
-                    // The saved operator is what runs: only what it does not say is repeated
-                    // (9.8: the change came again as `--set` pairs after the file holding it).
-                    spec.profile.operator = saved.operator.clone();
-                    out.run_command = Some(crate::model::spec::command_line(
-                        &spec.args_on(&saved.operator),
-                    ));
-                }
-                if let Err(e) = crate::app::case::saved(
-                    ctx.app(),
-                    &run.report.run.id,
-                    &saved.to,
-                    saved.operator_ref.as_deref(),
-                ) {
-                    ctx.out.warn(format!("cannot record the save: {e:#}"));
-                }
-                out.saved_to = Some(saved.to);
-            }
-            Err(e) => {
-                ctx.out.warn(format!("--save `{dest}` failed: {e:#}"));
-                out.add_note(format!("--save `{dest}` failed: {e:#}; the proof is kept"));
-            }
+        if let Err(e) = save_proven(ctx, run, &mut out, dest, &raw_edits) {
+            ctx.out.warn(format!("--save `{dest}` failed: {e:#}"));
+            out.add_note(format!("--save `{dest}` failed: {e:#}; the proof is kept"));
         }
         // Stored now, if not before: the trials belong to it.
         if store_prove(&out, stored)? {
@@ -262,4 +220,96 @@ pub(super) fn save_step(
         }
     }
     Ok(out)
+}
+
+/// Write the proven change of `out` (`edits`, its secret values whole when they are known) to
+/// `dest`, on the operator of `run`, and say in `out` where it went and what to run next.
+fn save_proven(
+    ctx: &Ctx,
+    run: &Run,
+    out: &mut ProveOutput,
+    dest: &str,
+    edits: &[String],
+) -> Result<()> {
+    let spec = &run.report.spec;
+    let saved = ctx
+        .app()
+        .save_operator(dest, &spec.profile.operator, &spec.operator_ref, edits)?;
+    if !saved.also.is_empty() {
+        let also: Vec<String> = saved
+            .also
+            .iter()
+            .map(|(k, v)| crate::operator::redacted_edit(k, v))
+            .collect();
+        let note = format!(
+            "`{}` also got what the tested operator had and it had not: {}",
+            saved.to,
+            also.join(" ")
+        );
+        out.add_note(note.clone());
+        ctx.out.warn(note);
+    }
+    // The next run is of the saved operator itself, not of the change as `--set` pairs (9.7:
+    // `next` still said `--set`).
+    if let Some(op) = saved.operator_ref.clone() {
+        let mut spec = spec.clone();
+        spec.operator_ref = op;
+        // The saved operator is what runs: only what it does not say is repeated (9.8: the
+        // change came again as `--set` pairs after the file holding it).
+        spec.profile.operator = saved.operator.clone();
+        out.run_command = Some(crate::model::spec::command_line(
+            &spec.args_on(&saved.operator),
+        ));
+    }
+    if let Err(e) = ctx.app().record_saved(run.id(), &saved) {
+        ctx.out.warn(format!("cannot record the save: {e:#}"));
+    }
+    out.saved_to = Some(saved.to);
+    Ok(())
+}
+
+/// `prove PROVE_ID --save DEST`: the stored proof's change saved as the proof itself would have
+/// saved it, no trial run again (18.4: the `save:` line repeated the whole proof).
+pub(super) fn save_stored(
+    ctx: &Ctx,
+    mut out: ProveOutput,
+    dest: &str,
+    req: &ProveRequest,
+) -> Result<ProveOutcome> {
+    let id = out.prove_id.clone();
+    if req.finding.is_some() || !req.with.is_empty() || req.safety.dry_run {
+        return Err(OprobeError::new(
+            ErrorCode::UsageInvalidArgument,
+            format!("saving prove {id} takes its own change and runs no trial"),
+        )
+        .with_hint(format!(
+            "pass only `oprobe prove {id} --save FILE|OPERATOR`"
+        ))
+        .into());
+    }
+    if out.verdict != ProveVerdict::Improved {
+        let verdict = out.verdict.label();
+        return Err(OprobeError::new(
+            ErrorCode::UsageInvalidArgument,
+            format!("prove {id} is {verdict}, not improved: nothing to save"),
+        )
+        .with_hint(format!("see what it says with `oprobe show {id}`"))
+        .into());
+    }
+    if out.has_secret() {
+        return Err(OprobeError::new(
+            ErrorCode::UsageInvalidArgument,
+            format!("prove {id} changed a secret value, which its stored result does not hold"),
+        )
+        .with_hint("prove the change again with --save")
+        .into());
+    }
+    let run = ctx.store().load(&out.run_id)?;
+    let edits = out.change.clone();
+    save_proven(ctx, &run, &mut out, dest, &edits)?;
+    if ctx.store().holds_prove(&id) {
+        ctx.store()
+            .replace_prove(&id, &serde_json::to_value(&out)?)?;
+    }
+    Ok(ProveOutcome::Proved(Box::new(out)))
 }

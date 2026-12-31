@@ -610,7 +610,13 @@ fn render_with(
 
     if !view.findings.is_empty() {
         section(&mut out, "FINDINGS");
-        for f in &view.findings {
+        // `--detail` keeps every finding whole.
+        let (findings, client) = if detail {
+            (view.findings.clone(), Vec::new())
+        } else {
+            super::view::client_aside(view.findings.clone())
+        };
+        for f in &findings {
             let _ = writeln!(
                 out,
                 "  {} {} {}",
@@ -649,6 +655,15 @@ fn render_with(
             if let Some(next) = &f.next {
                 let _ = writeln!(out, "    {} {next}", dim("next:"));
             }
+        }
+        for f in &client {
+            let _ = writeln!(
+                out,
+                "  {} {} {}",
+                severity_icon(f.severity),
+                f.cause,
+                dim(&format!("[{}]", f.code))
+            );
         }
         if view
             .findings
@@ -1806,6 +1821,34 @@ mod tests {
             text.contains("0.000–0.001 s of the 10.0 s window"),
             "{text}"
         );
+    }
+
+    /// What the client held back is a caveat on the other findings: one line after them, as in
+    /// what `run` prints. `--detail` keeps it whole.
+    #[test]
+    fn client_bound_takes_one_line_beside_other_findings() {
+        set(false);
+        let mut run = super::super::fixture::run();
+        let finding = |code: &str| crate::model::Finding {
+            code: code.into(),
+            cause: format!("cause of {code}."),
+            evidence: crate::model::Evidence {
+                text: format!("evidence of {code}"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        run.report.findings = ["client_bound", "errors"].map(finding).to_vec();
+        let out = render_run_with(&run, false);
+        assert!(
+            out.contains("cause of client_bound. [client_bound]"),
+            "{out}"
+        );
+        assert!(!out.contains("evidence of client_bound"), "{out}");
+        assert!(out.contains("evidence of errors"), "{out}");
+        assert!(render_run_with(&run, true).contains("evidence of client_bound"));
+        run.report.findings = vec![finding("client_bound")];
+        assert!(render_run_with(&run, false).contains("evidence of client_bound"));
     }
 
     #[test]

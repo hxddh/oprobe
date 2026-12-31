@@ -464,6 +464,11 @@ fn explain_unstored_secrets(e: anyhow::Error, scheme: &str, unstored: &[String])
 
 /// `oprobe prove`.
 pub(crate) async fn prove(ctx: &Ctx, req: ProveRequest, cancel: Cancel) -> Result<ProveOutcome> {
+    if let Some(dest) = &req.save
+        && let Some(p) = ctx.app().show_prove(&super::RunRef(req.run.clone()))?
+    {
+        return save_stored(ctx, p.0, dest, &req);
+    }
     let run = ctx.store().load(&req.run)?;
     let unstored = unstored_secrets(ctx, &run.report.spec);
     let scheme = run.report.spec.profile.operator.scheme();

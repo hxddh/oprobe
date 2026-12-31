@@ -7,7 +7,7 @@ use crate::app::ProveObjective;
 use crate::app::prove::{ArmMeans, ProveStep, StageDelta, StepOutcome};
 use crate::report::view::SizingView;
 use crate::ui::chart::chart;
-use crate::ui::i18n::{finding_title, stage, tr, trf};
+use crate::ui::i18n::{core_text, finding_title, stage, tr, trf};
 use crate::ui::kit::{self, Tone, caption, small, strong};
 use crate::ui::views::insight::metered;
 use crate::ui::{fmt, plots};
@@ -121,7 +121,7 @@ pub fn steps(steps: &[ProveStep], total: Option<(&ArmMeans, &ArmMeans)>) -> Opti
                     } else {
                         "inconclusive"
                     },
-                    s.why.clone(),
+                    core_text(&s.why),
                 )
                 .test_id(&format!("prove-step-{i}"))
             }))

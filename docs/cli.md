@@ -142,7 +142,7 @@ each stage before and after with its interval, and every note (`oprobe show PROV
 layer order and the Cargo features it needs, and TOML; with `--detail` the whole operator as Rust,
 `diff.operator_rust` in the JSON) and `next:`, the changed operator on
 the run's workload (as `next[0]` in the JSON), with, for an `improved` change not saved, `save:`
-the same proof with `--save op.toml`; otherwise `change not proven: …`, no code to paste (the
+`oprobe prove PROVE_ID --save op.toml`, which writes the change without running the proof again; otherwise `change not proven: …`, no code to paste (the
 JSON keeps the diff), and `next:` when another proof is worth running (longer trials, or the
 run's next finding). For agents, the JSON carries the lead as `lead` and the
 change typed as `settings` (`[{"path": "layers.concurrent_limit.http", "value": 8}]`: numbers
@@ -292,7 +292,7 @@ the service at its limit). The objective's change prints with its 95 % interval
 | `--trial DURATION` | measurement window of one trial (default `1s`, lengthened to hold four operations at the run's median latency, with a note; at most the run's own window) |
 | `--pairs N` | A/B pairs at most, 3 to 12 (default 12); a value outside that range is a usage error (exit 2) |
 | `--max-duration DURATION` | wall-time budget of the whole proof, e.g. `5m` |
-| `--save FILE\|OPERATOR` | when the verdict is `improved`, write the proven change to an `op.toml` file or to `[operators.OPERATOR]` in the config file. A new file gets the operator with its `${ENV}` references and without secret values; the run's own `op.toml` (or another of the same service) is patched in place; the config file's path saves to the run's `[operators.NAME]`. Any other existing file is refused before a trial runs. The proof is saved first: a save that fails is a note |
+| `--save FILE\|OPERATOR` | when the verdict is `improved`, write the proven change to an `op.toml` file or to `[operators.OPERATOR]` in the config file. A new file gets the operator with its `${ENV}` references and without secret values; the run's own `op.toml` (or another of the same service) is patched in place; the config file's path saves to the run's `[operators.NAME]`. Any other existing file is refused before a trial runs. The proof is saved first: a save that fails is a note. With a prove id (or `last-prove`) as RUN, the change of that stored proof is saved and no trial runs; one that is not `improved` is refused |
 | `--detail` | after the lead sentence, the statistics: the verdict's interval, the pairs and the noise, the sizing, the secondary metrics, every note, and a change of layers as options of `Operator::from_uri` (`diff.options` in the JSON). "high confidence" in the lead means the whole interval is at least half the estimate; "moderate" that it is beyond chance only |
 | `--dry-run` | print the number of trials and the ETA of the whole proof, and exit (`-o json`: `schemas/prove-plan.json`) |
 | `--read-only` | refuse every write and delete (exit 5) |
@@ -304,6 +304,7 @@ stopped before its result is saved (Ctrl-C) deletes its trials.
 ```bash
 oprobe prove last                                 # the whole operator
 oprobe prove last --save op.toml
+oprobe prove last-prove --save op.toml            # save what is proven already
 oprobe prove last throttling                      # one remedy alone
 oprobe prove last throttling --save op.toml
 oprobe prove last --with layers.tail_cut=on --objective p99
