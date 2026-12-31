@@ -318,6 +318,8 @@ pub fn run(monochrome: bool) -> io::Result<()> {
         return Ok(());
     }
     let mut late = detected.late;
+    let known = options.capabilities.background_color.is_some();
+    crate::ui::kit::FLAT.store(!known, std::sync::atomic::Ordering::Relaxed);
     // A panic of the UI thread restores the terminal first; one of an engine thread goes to
     // the log file instead of over the screen.
     let ui_thread = std::thread::current().id();

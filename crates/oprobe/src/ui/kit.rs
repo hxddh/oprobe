@@ -90,6 +90,10 @@ fn mac() -> bool {
     matches!(os(), Os::MacOs) && !in_terminal()
 }
 
+/// The terminal did not tell its background: its buttons all take the plain look, which reads on
+/// any.
+pub static FLAT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Whether the app draws on a terminal grid (character cells).
 pub fn in_terminal() -> bool {
     nsh_base::terminal::is_terminal()
@@ -261,6 +265,13 @@ pub fn btn(
 ) -> nsh_base::ButtonElement {
     let label = label.into_reactive();
     let a11y = label.clone();
+    // On a terminal of unknown background nsh draws a tone's label in the accent, on the accent.
+    let kind = move || match kind() {
+        Kind::Primary | Kind::Danger if FLAT.load(std::sync::atomic::Ordering::Relaxed) => {
+            Kind::Plain
+        }
+        kind => kind,
+    };
     let bg = move || match kind() {
         Kind::Primary => accent(),
         Kind::Danger => theme().destructive,
