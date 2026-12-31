@@ -1501,7 +1501,7 @@ impl Store {
         self.root.run(|| {
             spawn(async move {
                 loop {
-                    let id = next_notification_press().await;
+                    let id = next_notification_press().await.id;
                     s.focus_window();
                     if let Some(run) = id.strip_prefix("run:") {
                         s.open_run(run);
