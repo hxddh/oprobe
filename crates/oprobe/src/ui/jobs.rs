@@ -82,6 +82,22 @@ pub struct Proved {
 }
 
 impl Proved {
+    /// The catalog's word for the verdict.
+    pub fn verdict_key(&self) -> &'static str {
+        use crate::app::ProveVerdict::*;
+        match self.verdict {
+            Improved => "prove.improved",
+            TradeOff => "prove.trade_off",
+            Worse => "prove.worse",
+            Inconclusive => "prove.inconclusive",
+        }
+    }
+
+    /// Only a change that held is offered for saving, as `prove --save` does.
+    pub fn savable(&self) -> bool {
+        self.verdict == crate::app::ProveVerdict::Improved && !self.change.is_empty()
+    }
+
     /// With A's and B's pooled tails from the store ([`crate::app::App::prove_tails`]).
     pub fn with_tails(mut self, app: &crate::app::App, p: &crate::app::ProveOutput) -> Self {
         self.tails = app.prove_tails(p);
@@ -473,6 +489,16 @@ impl Job {
             Self::finish(&state, &cancel, &scheme, res);
         });
         job
+    }
+}
+
+/// The plan of prove `req` (its dry run: nothing is written). It blocks: off the UI thread.
+pub fn prove_plan(app: &App, mut req: ProveRequest) -> Result<crate::ui::data::PlanView, String> {
+    req.safety.dry_run = true;
+    match runtime().block_on(app.prove(req, EventSink::silent(), Cancel::new())) {
+        Ok(ProveOutcome::Plan(p)) => Ok(crate::ui::data::prove_plan_view(*p)),
+        Ok(ProveOutcome::Proved(_)) => Err("the dry run of a prove ran it".to_owned()),
+        Err(e) => Err(format!("{e:#}")),
     }
 }
 

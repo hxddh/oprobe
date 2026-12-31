@@ -46,13 +46,7 @@ pub fn sidebar(s: Store) -> View {
     keys(s, focused);
     untracked(|| s.list.set(Some(list_ref)));
     view()
-        .w(move || {
-            px(if term {
-                (s.sidebar_w.get() / 8.0).round().clamp(22.0, 48.0) * 8.0
-            } else {
-                s.sidebar_w.get()
-            })
-        })
+        .w(move || px(width(s)))
         .flex_shrink_0()
         .min_h(px(0.0))
         .border_r_1()
@@ -99,6 +93,23 @@ pub fn sidebar(s: Store) -> View {
             ),
         )
         .child(edge(s))
+}
+
+/// The sidebar's width, points.
+pub fn width(s: Store) -> f32 {
+    let w = s.sidebar_w.get();
+    if kit::in_terminal() {
+        term_cols(w, nsh_core::element::window().width.0) * 8.0
+    } else {
+        w
+    }
+}
+
+/// The sidebar's columns in a terminal `window` points wide: the width it was dragged to, and at
+/// most about a third of a narrow terminal, so the page stays readable.
+fn term_cols(dragged: f32, window: f32) -> f32 {
+    let most = (window / 8.0 * 0.35).floor().clamp(16.0, 48.0);
+    (dragged / 8.0).round().max(22.0).min(most)
 }
 
 /// The keys of the list while it has the keyboard focus (never while a field edits).
@@ -255,12 +266,19 @@ fn live(s: Store) -> impl IntoElement {
                                     ),
                             )
                             .child(
-                                small(format!(
-                                    "{} · {}/s · p99 {}",
-                                    tr_dyn(&phase).unwrap_or(tr("phase.measuring")),
-                                    fmt::compact(st.ops_per_s),
-                                    fmt::dur_ms(st.p99_ms)
-                                ))
+                                small({
+                                    let phase = tr_dyn(&phase).unwrap_or(tr("phase.measuring"));
+                                    // No numbers before anything is measured.
+                                    if st.ops_per_s > 0.0 {
+                                        format!(
+                                            "{phase} · {}/s · p99 {}",
+                                            fmt::compact(st.ops_per_s),
+                                            fmt::dur_ms(st.p99_ms)
+                                        )
+                                    } else {
+                                        phase.to_owned()
+                                    }
+                                })
                                 .tabular_nums()
                                 .number_of_lines(1),
                             )
@@ -349,7 +367,7 @@ fn list(
             }
         });
     });
-    let empty = computed(move || s.runs.with(|r| r.is_empty()));
+    let empty = computed(move || s.runs.with(|r| r.is_empty()) && !s.running());
     dynamic(move || {
         if empty.get() {
             return untracked(|| empty_state(s).into_element());
@@ -414,7 +432,7 @@ fn group_header(label: impl Into<SharedString>) -> View {
 
 /// How a selected row looks on this platform: macOS fills it with the accent while the list
 /// has the focus in the key window, and with grey otherwise; Windows and GNOME use a subtle
-/// fill and an accent pill at the leading edge; a terminal reverses it.
+/// fill and an accent pill at the leading edge; in a terminal nsh draws the mark.
 #[derive(Clone, Copy, PartialEq)]
 enum Look {
     Plain,
@@ -460,7 +478,9 @@ fn row(
         if !selected.get() {
             Look::Plain
         } else if term {
-            Look::Accent
+            // nsh marks a selected option there, in colours that read at every depth: a fill of
+            // our own under its mark was blue on blue.
+            Look::Plain
         } else if mac {
             let key = s.window_focused();
             if key && focused.get() {
@@ -483,6 +503,8 @@ fn row(
         })
         .test_id(&format!("run-{}", r.id))
         .element_ref(&me)
+        // The list is one Tab stop: its arrows move between the runs.
+        .focusable(false)
         .flex_row()
         .items_center()
         .gap(px(8.0))
@@ -570,12 +592,36 @@ fn row(
                                 .flex_1()
                                 .min_w(px(0.0)),
                         )
-                        .child(case_key(s, &r).map(|key| {
-                            text(tr(key))
-                                .text_size(px(kit::metrics().small))
+                        .child({
+                            let (id, case) = (r.id.clone(), r.case);
+                            dynamic(move || {
+                                let key = case_key(s, &id, case);
+                                untracked(|| {
+                                    key.map(|key| {
+                                        text(tr(key))
+                                            .text_size(px(kit::metrics().small))
+                                            .number_of_lines(1)
+                                            .opacity(0.85)
+                                            .test_id(&format!("case-{id}"))
+                                    })
+                                })
+                            })
+                        })
+                        // When it ran: a terminal's row has no second line for it (and a very
+                        // narrow one no room).
+                        .child((term && width(s) >= 24.0 * 8.0).then(|| {
+                            let zone = nsh_core::prelude::locale_settings().time_zone;
+                            let at = fmt::brief_time(
+                                &r.started_at,
+                                zone.as_str(),
+                                jiff::Timestamp::now(),
+                            );
+                            text(at)
+                                .tabular_nums()
                                 .number_of_lines(1)
-                                .opacity(0.85)
-                                .test_id(&format!("case-{}", r.id))
+                                .flex_shrink_0()
+                                .opacity(move || secondary_opacity(look()))
+                                .test_id(&format!("time-{}", r.id))
                         })),
                 )
                 .child((!term).then(|| {
@@ -601,12 +647,12 @@ fn row(
 }
 
 /// The i18n key of a run's case state (10.0 P4), *proving* while its prove runs.
-fn case_key(s: Store, r: &RunRow) -> Option<&'static str> {
+fn case_key(s: Store, id: &str, case: Option<crate::app::CaseState>) -> Option<&'static str> {
     use crate::app::CaseState;
-    if s.proving_run(&r.id) {
+    if s.proving_run(id) {
         return Some("case.proving");
     }
-    Some(match r.case? {
+    Some(match case? {
         CaseState::Found => "case.found",
         CaseState::Proved => "case.proved",
         CaseState::NotHolding => "case.not_holding",

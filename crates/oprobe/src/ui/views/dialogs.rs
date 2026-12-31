@@ -9,6 +9,7 @@
 use nsh_base::{SelectItem, select, theme};
 use nsh_core::desktop::WindowKind;
 use nsh_core::element::desktop::window;
+use nsh_core::element::window as window_size;
 use nsh_core::prelude::*;
 
 use super::shell::fill;
@@ -16,7 +17,7 @@ use crate::ui::data::PlanView;
 use crate::ui::i18n::{Lang, tr, tr_dyn};
 use crate::ui::kit::{self, Kind, body, btn, caption, field, mono, panel, segmented, small, title};
 use crate::ui::menus;
-use crate::ui::store::{Dialog, LAB, PRESETS, PlanState, Store};
+use crate::ui::store::{Dialog, LAB, PRESETS, PathFor, PlanState, Store};
 
 pub fn dialogs(s: Store) -> impl IntoElement {
     dynamic(move || {
@@ -28,6 +29,8 @@ pub fn dialogs(s: Store) -> impl IntoElement {
                     Dialog::Find => (tr("find.title"), super::find::find(s)),
                     Dialog::Settings => (tr("settings.title"), preferences(s)),
                     Dialog::About => (tr("menu.about"), about(s)),
+                    Dialog::Prove => (tr("operator.prove"), prove_plan(s)),
+                    Dialog::Path(what) => (path_title(*what), path(s, *what)),
                     Dialog::Delete(ids) => (tr("delete.title"), delete(s, ids.clone())),
                     Dialog::Quitting => (tr("quit.stopping_title"), quitting(s)),
                 };
@@ -238,6 +241,141 @@ fn preset_name(id: &str) -> &'static str {
 pub(super) const POPUP_CLASS: &str = "bg-popover border border-border rounded-md shadow-lg p-1";
 pub(super) const ITEM_CLASS: &str = "px-2 py-1 rounded-sm focus:bg-accent selected:font-semibold";
 
+/// The gap between a dialog's rows: none on a terminal too short for them.
+fn gap() -> f32 {
+    if kit::in_terminal() && window_size().height.0 < 30.0 * 16.0 {
+        0.0
+    } else {
+        16.0
+    }
+}
+
+/// A dialog's content between its title and its buttons: it scrolls (PageUp and PageDown too)
+/// where the window is too low for it, so the buttons are always there.
+fn scrolled(content: View, to: ElementRef) -> impl IntoElement {
+    // The dialog's frame, title and buttons, and some of the window around them.
+    let rest = if kit::in_terminal() {
+        7.0 * 16.0
+    } else {
+        160.0
+    };
+    let shown = signal(0.0_f32);
+    let at = signal(0.0_f32);
+    for (key, by) in [("pagedown", 1.0_f32), ("pageup", -1.0)] {
+        on_key_with(
+            key,
+            KeyOptions {
+                when: nsh_core::keymap::When::Always,
+                repeat: true,
+                ..Default::default()
+            },
+            move |_| {
+                let h = shown.get_untracked();
+                let y = (at.get_untracked() + by * (h - 16.0).max(16.0)).max(0.0);
+                to.scroll_to(nsh_core::geometry::point(px(0.0), px(y)), false);
+            },
+        );
+    }
+    scroll()
+        .element_ref(&to)
+        .test_id("dialog-content")
+        .max_h(move || px((window_size().height.0 - rest - 2.0 * gap()).max(48.0)))
+        .on_scroll(move |e: &ScrollEvent| at.set(e.offset.y.0))
+        .on_layout(move |b: &Bounds<Points>| shown.set(b.size.height.0))
+        .child(content.w_full())
+}
+
+/// A plan before it is carried out: under way, why it failed, or what it says.
+fn plan_view(plan: PlanState) -> AnyElement {
+    match plan {
+        PlanState::Planning => small(tr("plan.planning")).into_element(),
+        PlanState::Failed(e) => body(e)
+            .text_color(move || kit::Tone::Crit.color())
+            .selectable(true)
+            .into_element(),
+        PlanState::Ready(p) => plan_summary(&p).into_element(),
+    }
+}
+
+/// The plan of a prove on a real target, before it starts: the sheet New Run shows.
+fn prove_plan(s: Store) -> View {
+    on_key("enter", move |_| s.confirm_prove());
+    view()
+        .gap(move || px(gap()))
+        .test_id("prove-plan-dialog")
+        .child(title(tr("operator.prove")))
+        .child(scrolled(
+            view().child(dynamic(move || {
+                let plan = s.prove_plan.get();
+                untracked(|| plan.map(plan_view))
+            })),
+            element_ref(),
+        ))
+        .child(buttons(
+            move || s.dialog.set(None),
+            (
+                SharedString::from(tr("operator.prove")),
+                Kind::Primary,
+                Box::new(move || s.confirm_prove()),
+                "prove-confirm",
+            ),
+        ))
+}
+
+fn path_title(what: PathFor) -> &'static str {
+    tr(match what {
+        PathFor::Open => "path.open_title",
+        PathFor::Save => "path.save_title",
+    })
+}
+
+/// The path of a file to open or to save to, on a terminal.
+fn path(s: Store, what: PathFor) -> View {
+    let hint = tr(match what {
+        PathFor::Open => "path.open_hint",
+        PathFor::Save => "path.save_hint",
+    });
+    view()
+        .gap(move || px(gap()))
+        .test_id("path-dialog")
+        .child(title(path_title(what)))
+        .child(form_row(
+            "path.file",
+            field(
+                "path",
+                tr("path.file"),
+                "",
+                move || s.path.get(),
+                move |v| s.path.set(v),
+            )
+            .auto_focus(true)
+            .on_submit(move |_: &str| s.submit_path(what)),
+        ))
+        .child(small(hint))
+        .child(dynamic(move || {
+            let e = s.path_error.get();
+            untracked(|| {
+                e.map(|e| {
+                    body(e)
+                        .text_color(move || kit::Tone::Crit.color())
+                        .test_id("path-error")
+                })
+            })
+        }))
+        .child(buttons(
+            move || s.dialog.set(None),
+            (
+                SharedString::from(tr(match what {
+                    PathFor::Open => "open.button",
+                    PathFor::Save => "case.save",
+                })),
+                Kind::Primary,
+                Box::new(move || s.submit_path(what)),
+                "path-ok",
+            ),
+        ))
+}
+
 fn new_run(s: Store) -> View {
     let f = s.form;
     let scenario = move || {
@@ -249,10 +387,21 @@ fn new_run(s: Store) -> View {
     };
     // Return anywhere in the dialog presses its default button (a field takes its own).
     on_key("enter", move |_| s.submit_new_run());
-    view()
-        .gap(px(16.0))
-        .test_id("new-run-dialog")
-        .child(title(tr("dialog.new_run")))
+    let region = element_ref();
+    // The plan comes last: into view, where the form is longer than the window.
+    effect(move || {
+        if s.plan
+            .with(|p| matches!(p, Some(PlanState::Ready(_) | PlanState::Failed(_))))
+        {
+            untracked(|| {
+                set_timeout(std::time::Duration::from_millis(50), move || {
+                    region.scroll_to_end(false)
+                });
+            });
+        }
+    });
+    let form = view()
+        .gap(move || px(gap()))
         .child(form_row(
             "runs.operator",
             view()
@@ -353,8 +502,13 @@ fn new_run(s: Store) -> View {
                 })
             })
         }))
-        .child(plan_part(s))
         .child(small(tr("runs.several")))
+        .child(plan_part(s));
+    view()
+        .gap(move || px(gap()))
+        .test_id("new-run-dialog")
+        .child(title(tr("dialog.new_run")))
+        .child(scrolled(form, region))
         .child(buttons_reactive(
             move || s.dialog.set(None),
             move || {
@@ -435,12 +589,7 @@ fn plan_part(s: Store) -> impl IntoElement {
                     .test_id("run-plan")
                     .child(match plan {
                         None => small(tr("plan.first")).into_element(),
-                        Some(PlanState::Planning) => small(tr("plan.planning")).into_element(),
-                        Some(PlanState::Failed(e)) => body(e)
-                            .text_color(move || kit::Tone::Crit.color())
-                            .selectable(true)
-                            .into_element(),
-                        Some(PlanState::Ready(p)) => plan_summary(&p).into_element(),
+                        Some(plan) => plan_view(plan),
                     })
                     .into_element(),
             )
@@ -455,9 +604,25 @@ fn plan_summary(p: &PlanView) -> View {
         .test_id("run-plan-ready")
         .child(caption(tr("plan.title")));
     for t in &p.targets {
-        v = v.child(small(t.clone()).number_of_lines(1));
+        v = v.child(small(t.clone()));
     }
-    v = v.child(body(fill("plan.traffic", &[&p.ops, &p.requests, &p.bytes])));
+    if let Some((trials, eta)) = p.proof {
+        v = v.child(
+            body(fill(
+                "plan.proof",
+                &[&trials, &crate::ui::fmt::clock_s(eta)],
+            ))
+            .test_id("plan-proof"),
+        );
+    }
+    v = v.child(body(fill(
+        if p.proof.is_some() {
+            "plan.trial_traffic"
+        } else {
+            "plan.traffic"
+        },
+        &[&p.ops, &p.requests, &p.bytes],
+    )));
     v = v.child(body(if p.read_only {
         tr("plan.read_only").to_owned()
     } else {
@@ -466,13 +631,17 @@ fn plan_summary(p: &PlanView) -> View {
             &[&p.written, &p.prefixes.join(", "), &p.deleted],
         )
     }));
-    v = v.child(body(fill("plan.eta", &[&crate::ui::fmt::clock_s(p.eta_s)])));
+    if p.proof.is_none() {
+        v = v.child(body(fill("plan.eta", &[&crate::ui::fmt::clock_s(p.eta_s)])));
+    }
     v = v.child(body(match &p.budgets {
         Some(b) => fill("plan.budgets", &[b]),
         None => tr("plan.no_budgets").to_owned(),
     }));
     for w in &p.warnings {
-        v = v.child(small(w.clone()).text_color(move || kit::Tone::Warn.color()));
+        v = v.child(
+            small(crate::ui::i18n::core_text(w)).text_color(move || kit::Tone::Warn.color()),
+        );
     }
     v
 }

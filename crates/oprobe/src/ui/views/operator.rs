@@ -12,7 +12,7 @@ use nsh_base::theme;
 use nsh_core::prelude::*;
 
 use super::proved;
-use super::shell::{Pane, fill, idle, page, veiled};
+use super::shell::{Pane, ScrollBy, fill, idle, page, scroll_content, veiled};
 use crate::app::{ProveObjective, ProveVerdict};
 use crate::ui::chart::chart;
 use crate::ui::data::{self, Field, FieldKind, ProfileModel};
@@ -60,22 +60,25 @@ fn content(s: Store, m: Rc<ProfileModel>) -> View {
         .collect();
     let base = m.operator.clone();
     let edited = computed(move || data::apply(&base, &s.edits.get()));
-    let mut v = view().test_id("operator").child(remedy_list(s, &m));
+    // A prove's progress, then its verdict and what to do with it, before everything else: the
+    // page's controls are longer than a screen.
+    let mut v = view()
+        .test_id("operator")
+        .child(prove_outcome(s, &m))
+        .child(remedy_list(s, &m));
+    let id = m.id.clone();
+    effect(move || {
+        if s.proving_run(&id) {
+            untracked(|| scroll_content(ScrollBy::Top));
+        }
+    });
     for (name, fields) in data::sections() {
         v = v.child(section_of(s, name, fields, &m, &remedies, edited));
     }
-    let has_file = m.operator_file.is_some();
     let is_trace = m.rows.0.report.is_trace();
     let has_remedies = !remedies.is_empty();
-    let stored_proves = m.proves.clone();
-    v.child(changes(s, m.clone(), edited)).child(prove(
-        s,
-        has_file,
-        is_trace,
-        has_remedies,
-        edited,
-        stored_proves,
-    ))
+    v.child(changes(s, m.clone(), edited))
+        .child(prove(s, is_trace, has_remedies, edited))
 }
 
 fn remedy_list(s: Store, m: &ProfileModel) -> View {
@@ -360,47 +363,12 @@ fn changes(s: Store, m: Rc<ProfileModel>, edited: Edited) -> View {
     }))
 }
 
-fn prove(
-    s: Store,
-    has_file: bool,
-    is_trace: bool,
-    has_remedies: bool,
-    edited_spec: Edited,
-    stored_proves: Vec<crate::ui::jobs::Proved>,
-) -> View {
+fn prove(s: Store, is_trace: bool, has_remedies: bool, edited_spec: Edited) -> View {
     let can_prove = move || {
         !is_trace
             && edited_spec.with(|(_, bad)| bad.is_none())
             && (has_remedies || s.edits.with(|e| !e.is_empty()))
     };
-    let history =
-        (stored_proves.len() > 1).then(|| {
-            let count = stored_proves.len();
-            view()
-                .gap_1()
-                .test_id("stored-proves")
-                .child(caption(fill("operator.stored_proves", &[&count])))
-                .child(view().flex_row().flex_wrap().gap_2().children(
-                    stored_proves.into_iter().map(move |p| {
-                        let label = format!(
-                            "{} · {}",
-                            p.prove_id.rsplit('-').next().unwrap_or(&p.prove_id),
-                            p.change.first().map(String::as_str).unwrap_or("prove")
-                        );
-                        let p_clone = p.clone();
-                        btn(
-                            label,
-                            || Kind::Plain,
-                            move || {
-                                s.prove_state.set(Some(crate::ui::jobs::State {
-                                    outcome: Some(Outcome::Proved(Box::new(p_clone.clone()))),
-                                    ..Default::default()
-                                }));
-                            },
-                        )
-                    }),
-                ))
-        });
     // A trace has nothing to prove a change on: Reproduce takes Prove's controls' place (9.9
     // L2); a prove result opened with it still shows below.
     let reproduce = is_trace.then(|| {
@@ -421,7 +389,6 @@ fn prove(
         } else {
             "operator.prove_hint"
         })))
-        .child(history)
         .child(reproduce)
         .child((!is_trace).then(|| {
             dynamic(move || {
@@ -540,24 +507,143 @@ fn prove(
                     .test_id("prove-start"),
                 )
         }))
-        .child(dynamic(move || {
-            let st = s.prove_state.get();
-            let live = s.objective.get();
-            untracked(|| {
-                st.map(|st| {
-                    // A replay's trials say when they are judged on units of work, whatever
-                    // was chosen.
-                    let units = st.trials.iter().any(|t| t.unit_mean_ms.is_some());
-                    let obj = match (&st.outcome, &st.step) {
-                        (Some(Outcome::Proved(p)), _) => p.objective,
-                        (_, Some(step)) => step.2,
-                        _ if units && live != ProveObjective::P99 => ProveObjective::UnitMean,
-                        _ => live,
-                    };
-                    prove_state(s, st, obj, has_file)
-                })
+}
+
+/// The prove under way, else the result of the last one (or of the stored one chosen).
+fn prove_outcome(s: Store, m: &ProfileModel) -> impl IntoElement {
+    let has_file = m.operator_file.is_some();
+    let stored = m.proves.clone();
+    dynamic(move || {
+        let st = s.prove_state.get();
+        let live = s.objective.get();
+        let stored = stored.clone();
+        untracked(|| {
+            st.map(|st| {
+                // A replay's trials say when they are judged on units of work, whatever
+                // was chosen.
+                let units = st.trials.iter().any(|t| t.unit_mean_ms.is_some());
+                let obj = match (&st.outcome, &st.step) {
+                    (Some(Outcome::Proved(p)), _) => p.objective,
+                    (_, Some(step)) => step.2,
+                    _ if units && live != ProveObjective::P99 => ProveObjective::UnitMean,
+                    _ => live,
+                };
+                let running = st.outcome.is_none();
+                kit::section_first(tr(if running {
+                    "operator.proving"
+                } else {
+                    "operator.proof"
+                }))
+                .test_id("prove-outcome")
+                .child(prove_state(s, st, obj, has_file))
+                .child(if running { None } else { history(s, stored) })
             })
-        }))
+        })
+    })
+}
+
+/// The run's stored proves, when it has several: a press shows one.
+fn history(s: Store, stored_proves: Vec<crate::ui::jobs::Proved>) -> Option<View> {
+    (stored_proves.len() > 1).then(|| {
+        let count = stored_proves.len();
+        view()
+            .gap_1()
+            .test_id("stored-proves")
+            .child(caption(fill("operator.stored_proves", &[&count])))
+            .child(
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap_2()
+                    .children(stored_proves.into_iter().map(move |p| {
+                        let label = format!(
+                            "{} · {}",
+                            p.prove_id.rsplit('-').next().unwrap_or(&p.prove_id),
+                            p.change.first().map(String::as_str).unwrap_or("prove")
+                        );
+                        let p_clone = p.clone();
+                        btn(
+                            label,
+                            || Kind::Plain,
+                            move || {
+                                s.prove_state.set(Some(crate::ui::jobs::State {
+                                    outcome: Some(Outcome::Proved(Box::new(p_clone.clone()))),
+                                    ..Default::default()
+                                }));
+                            },
+                        )
+                    })),
+            )
+    })
+}
+
+/// A prove's verdict, the change of its objective with its interval, and how many pairs say so.
+fn verdict(p: &crate::ui::jobs::Proved, obj: ProveObjective) -> View {
+    let tone = match p.verdict {
+        ProveVerdict::Improved => Tone::Ok,
+        ProveVerdict::TradeOff => Tone::Warn,
+        ProveVerdict::Worse => Tone::Crit,
+        ProveVerdict::Inconclusive => Tone::Inconclusive,
+    };
+    let (e, lo, hi) = p.delta;
+    view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap_2()
+        .test_id("prove-verdict")
+        .child(badge(tr(p.verdict_key()), move || tone))
+        .child(strong(format!(
+            "{} {} [{}, {}]",
+            tr(proved::objective_key(obj)),
+            fmt::delta(e),
+            fmt::delta(lo),
+            fmt::delta(hi)
+        )))
+        .child(small(fill("operator.pairs_count", &[&p.pairs])))
+}
+
+/// What to do with a prove's result: save the change that held, compare its last trials.
+fn next_steps(s: Store, p: &crate::ui::jobs::Proved, has_file: bool) -> Option<View> {
+    let save = p.savable().then(|| {
+        let p = p.clone();
+        btn(
+            tr(if has_file {
+                "operator.save_toml"
+            } else {
+                "operator.save_as_toml"
+            }),
+            || Kind::Primary,
+            move || s.save_proven(&p),
+        )
+        .accessibility_hint(Some(SharedString::from(tr("operator.save_toml_hint"))))
+        .test_id(if has_file {
+            "save-operator"
+        } else {
+            "save-operator-as"
+        })
+    });
+    let trials = p
+        .trial_ids
+        .clone()
+        .filter(|(a, b)| s.run_file(a).is_file() && s.run_file(b).is_file())
+        .map(|(a, b)| {
+            btn(
+                tr("operator.compare_trials"),
+                || Kind::Plain,
+                move || s.show_selection(vec![a.clone(), b.clone()]),
+            )
+            .test_id("compare-prove-trials")
+        });
+    (save.is_some() || trials.is_some()).then(|| {
+        view()
+            .flex_row()
+            .flex_wrap()
+            .gap_2()
+            .py(px(if kit::in_terminal() { 0.0 } else { 4.0 }))
+            .child(save)
+            .child(trials)
+    })
 }
 
 fn prove_state(s: Store, st: crate::ui::jobs::State, obj: ProveObjective, has_file: bool) -> View {
@@ -572,9 +658,23 @@ fn prove_state(s: Store, st: crate::ui::jobs::State, obj: ProveObjective, has_fi
     let mut v = view().gap_1();
     if st.outcome.is_none() {
         v = v.child(
-            small(st.prove_progress())
-                .tabular_nums()
-                .test_id("prove-progress"),
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_3()
+                .child(
+                    small(st.prove_progress())
+                        .tabular_nums()
+                        .test_id("prove-progress"),
+                )
+                .child(
+                    btn(tr("runs.stop"), || Kind::Danger, move || s.stop_prove())
+                        .accessibility_hint(Some(SharedString::from(tr(
+                            "operator.prove_stop_hint",
+                        ))))
+                        .test_id("prove-stop"),
+                ),
         );
         if let Some((n, finding, _)) = &st.step {
             v = v.child(
@@ -585,6 +685,9 @@ fn prove_state(s: Store, st: crate::ui::jobs::State, obj: ProveObjective, has_fi
                 .test_id("prove-step"),
             );
         }
+    }
+    if let Some(Outcome::Proved(p)) = &st.outcome {
+        v = v.child(verdict(p, obj)).child(next_steps(s, p, has_file));
     }
     // The pairs as the prove recorded them once it ends, else as they stream in.
     // The interval is the one of the prove's plan (its sequential boundary).
@@ -629,33 +732,8 @@ fn prove_state(s: Store, st: crate::ui::jobs::State, obj: ProveObjective, has_fi
     }));
     match st.outcome {
         Some(Outcome::Proved(p)) => {
-            let (tone, key) = match p.verdict {
-                ProveVerdict::Improved => (Tone::Ok, "prove.improved"),
-                ProveVerdict::TradeOff => (Tone::Warn, "prove.trade_off"),
-                ProveVerdict::Worse => (Tone::Crit, "prove.worse"),
-                ProveVerdict::Inconclusive => (Tone::Inconclusive, "prove.inconclusive"),
-            };
-            // Only a change that held is offered for saving, as `prove --save` does.
             let held = p.verdict == ProveVerdict::Improved;
-            let (e, lo, hi) = p.delta;
             v.test_id("prove-result")
-                .child(
-                    view()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .pt_2()
-                        .child(badge(tr(key), move || tone))
-                        .child(strong(format!(
-                            "{} {} [{}, {}]",
-                            tr(proved::objective_key(obj)),
-                            fmt::delta(e),
-                            fmt::delta(lo),
-                            fmt::delta(hi)
-                        )))
-                        .child(small(fill("operator.pairs_count", &[&p.pairs]))),
-                )
                 // C1: every metric with its interval; the line where there is none.
                 .child(match p.forest.clone().filter(|f| f.rows.len() > 1) {
                     Some(f) => crate::ui::forest::forest(f),
@@ -724,7 +802,7 @@ fn prove_state(s: Store, st: crate::ui::jobs::State, obj: ProveObjective, has_fi
                 .child((!p.toml.is_empty()).then(|| code(p.toml.clone())))
                 .child({
                     let options = p.options.clone();
-                    let mut actions = copy_row(s, p.rust.clone(), p.toml.clone())
+                    copy_row(s, p.rust.clone(), p.toml.clone())
                         .child((!options.is_empty()).then(|| {
                             btn(
                                 tr("operator.copy_options"),
@@ -737,50 +815,7 @@ fn prove_state(s: Store, st: crate::ui::jobs::State, obj: ProveObjective, has_fi
                             .test_id("copy-options")
                         }))
                         .flex_wrap()
-                        .items_center();
-                    if held && has_file && !p.change.is_empty() {
-                        let change = p.change.clone();
-                        let run_id = p.run_id.clone();
-                        actions = actions.child(
-                            btn(
-                                tr("operator.save_toml"),
-                                || Kind::Plain,
-                                move || s.save_proven_to_file(&run_id, &change),
-                            )
-                            .accessibility_hint(Some(SharedString::from(tr(
-                                "operator.save_toml_hint",
-                            ))))
-                            .test_id("save-operator"),
-                        );
-                    } else if held && !has_file && !p.change.is_empty() && !kit::in_terminal() {
-                        let change = p.change.clone();
-                        let run_id = p.run_id.clone();
-                        actions = actions.child(
-                            btn(
-                                tr("operator.save_as_toml"),
-                                || Kind::Plain,
-                                move || s.save_operator_as(&run_id, change.clone()),
-                            )
-                            .accessibility_hint(Some(SharedString::from(tr(
-                                "operator.save_toml_hint",
-                            ))))
-                            .test_id("save-operator-as"),
-                        );
-                    }
-                    if let Some((a, b)) = p.trial_ids.clone()
-                        && s.run_file(&a).is_file()
-                        && s.run_file(&b).is_file()
-                    {
-                        actions = actions.child(
-                            btn(
-                                tr("operator.compare_trials"),
-                                || Kind::Plain,
-                                move || s.show_selection(vec![a.clone(), b.clone()]),
-                            )
-                            .test_id("compare-prove-trials"),
-                        );
-                    }
-                    actions
+                        .items_center()
                 })
         }
         Some(Outcome::Stopped) => v.child(small(tr("operator.stopped"))),

@@ -105,7 +105,8 @@ The shortcuts use the platform's modifier (`mod`: ⌘ on macOS, Ctrl elsewhere).
 - **New Run** is a dialog: the operator field (focused when it opens) with a **Choose** pop-up
   (the lab's scenarios, the config file's `[operators.NAME]`, recent `op.toml` files, Choose
   op.toml…), the workload as a pop-up (`nsh_base::select`), and the duration and concurrency.
-  Return anywhere presses the default button and Escape cancels. A real target plans first
+  Return anywhere presses the default button and Escape cancels. A real target plans first, and so
+  does a prove on one (`App::prove` as a dry run)
   (`App::plan`): the dialog shows what the run writes, reads and deletes, under which prefix, its
   ETA and its budgets, and only then offers Run.
 - **Find** (mod+K, also in the menus) is `nsh_base::command` in a dialog: the findings of the run shown,
@@ -149,6 +150,8 @@ The shortcuts use the platform's modifier (`mod`: ⌘ on macOS, Ctrl elsewhere).
   toolbar buttons are borderless icons with tooltips. Switches only for on/off settings; for a layer
   in the stack, a checkbox-style switch is fine.
 - **Icons**: one small set (Lucide, ISC), 16 pt, tinted with the text color.
+- **Time charts**: all those of one page share their left and right margins, so one moment is at one
+  place in each; an axis label that would run into its neighbour is left out, and none is cut.
 - **Motion**: none beyond the platform's own (sheets, popovers); respect reduced motion.
 
 ## Terminal
@@ -160,6 +163,19 @@ Shift+Space, Home/End, and j/k (three rows), wherever the focus is (Up/Down stay
 Tab reaches the content too. Bars are at least one row high (a thinner bar rounds to nothing on
 the grid), a quantile from too few operations is dotted, chart labels never share a cell row, and
 property names wrap rather than being cut.
+
+- **Colours**: the background and foreground are asked for with OSC 10/11, before the event reader
+  starts and ended by a device-attributes request that nearly every terminal answers. The wait is
+  at most 500 ms, and an answer that comes later is taken out of the input. Without one,
+  `COLORFGBG` says light or dark, and surfaces are drawn with reverse video, never with a colour
+  that may not show. The depth comes from `COLORTERM` and `TERM`; `NO_COLOR` means none.
+- **Keys**: a terminal sends no Ctrl with a digit, a punctuation mark or Shift. Those shortcuts have
+  an Alt form (Alt+1, Alt+2, Alt+S, Alt+P, Alt+C, Alt+. and Alt+,), and its menu shows only
+  what it can send.
+- **Files**: no system dialog, so Open Run File and Save As ask for a path in a dialog.
+- **Small terminals**: a dialog's content scrolls and its buttons stay in view (80×24, 50×18); the
+  sidebar takes at most about a third of the columns; a job's status gives way to the toolbar's
+  buttons.
 
 ## Not in scope
 

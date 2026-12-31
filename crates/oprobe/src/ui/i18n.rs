@@ -120,6 +120,14 @@ pub fn tr(key: &'static str) -> &'static str {
     tr_dyn(key).unwrap_or(key)
 }
 
+/// One of core's sentences (advice, a warning, a difference) in the app's language.
+pub fn core_text(text: &str) -> String {
+    match current() {
+        Lang::Zh => super::core_zh::zh(text),
+        Lang::En => text.to_owned(),
+    }
+}
+
 /// A key made at run time (`verdict.ok`, `finding.throttling`): `None` when the catalog has
 /// no entry in either language.
 pub fn tr_dyn(key: &str) -> Option<&'static str> {
@@ -643,6 +651,8 @@ static EN: &[(&str, &str)] = &[
         "profile.none_hint",
         "Select a run in the sidebar, or start one.",
     ),
+    ("profile.measuring", "Measuring"),
+    ("profile.measuring_hint", "The run opens here when it ends."),
     ("profile.to_operator", "Open in Operator"),
     ("profile.time", "Where the time went"),
     ("profile.findings", "Findings · {}"),
@@ -793,9 +803,41 @@ static EN: &[(&str, &str)] = &[
     ("case.verified", "verified"),
     ("case.observed", "improved in production"),
     ("case.label", "Case: {}"),
+    ("path.open_title", "Open Run File"),
+    ("path.save_title", "Save Operator"),
+    ("path.file", "File"),
+    (
+        "path.open_hint",
+        "A run or a trace (.oprobe), a prove (.prove.json) or an operator (op.toml).",
+    ),
+    (
+        "path.save_hint",
+        "A new file, or the op.toml of the same service, whose other settings stay.",
+    ),
+    ("path.empty", "Enter the file's path."),
+    ("path.no_file", "There is no file {}."),
+    (
+        "plan.proof",
+        "At most {} trials, the run's operator and the changed one in turn, {} in all at most.",
+    ),
+    (
+        "plan.trial_traffic",
+        "Each trial: about {} operations, {} requests, {} moved.",
+    ),
+    (
+        "case.trace_line",
+        "{} names an operator remedy: reproduce this trace's workload, then prove it on that run.",
+    ),
+    ("case.prove", "Prove"),
+    ("case.save", "Save"),
+    ("case.show_proof", "Show Proof"),
+    ("operator.proving", "Proving"),
+    ("operator.proof", "Proof"),
+    ("notify.show", "Show Result"),
+    ("notify.prove_result", "Prove of {} ended: {} · {} {}"),
     (
         "case.found_line",
-        "{} names an operator remedy: prove it on the Operator page.",
+        "{} names an operator remedy: prove what it brings.",
     ),
     (
         "case.proved_line",
@@ -1941,6 +1983,8 @@ static ZH: &[(&str, &str)] = &[
     ("req.client", "客户端"),
     ("profile.none", "没有打开的运行"),
     ("profile.none_hint", "在边栏中选择一次运行，或新建一次。"),
+    ("profile.measuring", "正在测量"),
+    ("profile.measuring_hint", "运行结束后会在这里打开。"),
     ("profile.to_operator", "在 Operator 中打开"),
     ("profile.time", "时间花在哪里"),
     ("profile.findings", "发现 · {}"),
@@ -2075,9 +2119,41 @@ static ZH: &[(&str, &str)] = &[
     ("case.verified", "已验证"),
     ("case.observed", "上线后变好"),
     ("case.label", "案例：{}"),
+    ("path.open_title", "打开运行文件"),
+    ("path.save_title", "保存 Operator"),
+    ("path.file", "文件"),
+    (
+        "path.open_hint",
+        "运行或 trace（.oprobe）、证明（.prove.json）或 Operator 文件（op.toml）。",
+    ),
+    (
+        "path.save_hint",
+        "新文件，或同一服务的 op.toml：其中其他设置保持不变。",
+    ),
+    ("path.empty", "请输入文件路径。"),
+    ("path.no_file", "没有文件 {}。"),
+    (
+        "plan.proof",
+        "最多 {} 次试验，原 Operator 与改动后的交替进行，总共最长 {}。",
+    ),
+    (
+        "plan.trial_traffic",
+        "每次试验：约 {} 次操作，{} 次请求，传输 {}。",
+    ),
+    (
+        "case.trace_line",
+        "发现项「{}」给出了一个 Operator 改法：先复现这份 trace 的负载，再在那次运行上证明它。",
+    ),
+    ("case.prove", "证明"),
+    ("case.save", "保存"),
+    ("case.show_proof", "查看证明"),
+    ("operator.proving", "正在证明"),
+    ("operator.proof", "证明结果"),
+    ("notify.show", "查看结果"),
+    ("notify.prove_result", "运行 {} 的证明结束：{} · {} {}"),
     (
         "case.found_line",
-        "发现项「{}」给出了一个 Operator 改法：在 Operator 页证明它。",
+        "发现项「{}」给出了一个 Operator 改法：证明它的收益。",
     ),
     ("case.proved_line", "已证明：保存这项改动，然后验证它。"),
     (
@@ -2395,7 +2471,10 @@ static ZH: &[(&str, &str)] = &[
         "交替运行基线与改动的试验，直到差异明确",
     ),
     ("operator.prove_stop_hint", "停止证明并删除其试验数据"),
-    ("operator.save_toml_hint", "把已证明的改动写入Operator文件"),
+    (
+        "operator.save_toml_hint",
+        "把已证明的改动写入 Operator 文件",
+    ),
     ("runs.start_hint", "对实验室开始运行"),
     ("runs.plan_hint", "开始前先显示这次运行将写入什么"),
     ("app.copy_failed", "未能复制：剪贴板拒绝了写入。"),
@@ -2435,7 +2514,7 @@ static ZH: &[(&str, &str)] = &[
     ("about.version", "版本 {}"),
     (
         "about.tagline",
-        "OpenDAL Operator 的性能分析器：分析、解释、证明。",
+        "OpenDAL Operator 的性能剖析器：剖析、解释、证明。",
     ),
     ("about.website", "网站"),
     ("about.license", "Apache License 2.0"),

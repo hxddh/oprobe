@@ -8,6 +8,7 @@
 //! shows, built from the models), `views`.
 
 mod chart;
+mod core_zh;
 pub mod data;
 mod fmt;
 mod forest;
