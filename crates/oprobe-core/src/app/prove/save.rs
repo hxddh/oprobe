@@ -276,32 +276,33 @@ pub(super) fn save_stored(
     dest: &str,
     req: &ProveRequest,
 ) -> Result<ProveOutcome> {
-    let refuse = |msg: String, hint: String| {
-        Err(OprobeError::new(ErrorCode::UsageInvalidArgument, msg)
-            .with_hint(hint)
-            .into())
-    };
     let id = out.prove_id.clone();
     if req.finding.is_some() || !req.with.is_empty() || req.safety.dry_run {
-        return refuse(
+        return Err(OprobeError::new(
+            ErrorCode::UsageInvalidArgument,
             format!("saving prove {id} takes its own change and runs no trial"),
-            format!("pass only `oprobe prove {id} --save FILE|OPERATOR`"),
-        );
+        )
+        .with_hint(format!(
+            "pass only `oprobe prove {id} --save FILE|OPERATOR`"
+        ))
+        .into());
     }
     if out.verdict != ProveVerdict::Improved {
-        return refuse(
-            format!(
-                "prove {id} is {}, not improved: nothing to save",
-                out.verdict.label()
-            ),
-            format!("see what it says with `oprobe show {id}`"),
-        );
+        let verdict = out.verdict.label();
+        return Err(OprobeError::new(
+            ErrorCode::UsageInvalidArgument,
+            format!("prove {id} is {verdict}, not improved: nothing to save"),
+        )
+        .with_hint(format!("see what it says with `oprobe show {id}`"))
+        .into());
     }
     if out.has_secret() {
-        return refuse(
+        return Err(OprobeError::new(
+            ErrorCode::UsageInvalidArgument,
             format!("prove {id} changed a secret value, which its stored result does not hold"),
-            "prove the change again with --save".into(),
-        );
+        )
+        .with_hint("prove the change again with --save")
+        .into());
     }
     let run = ctx.store().load(&out.run_id)?;
     let edits = out.change.clone();
