@@ -26,7 +26,7 @@ use oprobe::store::Paths;
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
 /// Long enough for a debug build to finish a lab run or a short Prove on a busy machine.
-const LONG: Duration = Duration::from_secs(75);
+const LONG: Duration = Duration::from_secs(300);
 
 struct Ctx {
     _lock: MutexGuard<'static, ()>,

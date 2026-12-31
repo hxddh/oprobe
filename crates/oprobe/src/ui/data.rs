@@ -985,10 +985,7 @@ pub struct PlanView {
 /// The plan of a prove in the app's terms.
 pub fn prove_plan_view(p: crate::app::PlanOutput) -> PlanView {
     PlanView {
-        proof: p
-            .proof
-            .as_ref()
-            .map(|e| (e.trials_max_count as u64, e.eta_max_s)),
+        proof: p.proof.as_ref().map(|e| (e.trials_max_count, e.eta_max_s)),
         ..plan_view(&crate::app::RunPlan {
             plans: vec![p.plan],
         })
