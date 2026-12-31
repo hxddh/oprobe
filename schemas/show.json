@@ -750,7 +750,7 @@
       "description": "What more requests in flight bought.",
       "properties": {
         "knee_count": {
-          "description": "The fewest requests in flight that served within 5 % of the most any level did; absent\nwhile throughput still rose at the highest level held.",
+          "description": "The fewest requests in flight that served within 10 % of the most any level did, when the\nrequests sent past it took that much longer; absent otherwise.",
           "format": "uint64",
           "minimum": 0,
           "type": [
@@ -763,6 +763,10 @@
             "$ref": "#/$defs/InflightPoint"
           },
           "type": "array"
+        },
+        "still_rising": {
+          "description": "Throughput still rose at the most in flight. Neither this nor a knee: the run cannot\ntell (it held too few levels, or its requests took too different times).",
+          "type": "boolean"
         }
       },
       "required": [

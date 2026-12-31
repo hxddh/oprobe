@@ -1239,14 +1239,7 @@ pub(crate) fn insight_section(i: &super::insight::Insight) -> String {
             &rows,
             2,
         ));
-        let _ = writeln!(
-            out,
-            "  {}",
-            dim(&match c.knee_count {
-                Some(k) => format!("nothing more is served past {k} in flight"),
-                None => "throughput still rises at the most in flight".to_owned(),
-            })
-        );
+        let _ = writeln!(out, "  {}", dim(&c.sentence()));
     }
 
     if !i.sizes.is_empty() {

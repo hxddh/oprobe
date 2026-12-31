@@ -467,6 +467,8 @@ pub fn build_run(i: ReportInput<'_>) -> Run {
         super::spec::RunSpec::new(profile, target_ref)
     });
     ensure_slowest(&snapshot, &mut trace);
+    super::normalize::answered(&mut snapshot, &mut trace);
+    super::normalize::fold_sliver(&mut snapshot.timeline, snapshot.elapsed_s);
     let sampled = trace.sampled();
     exact_latency(&mut snapshot, &trace.ops, sampled);
     let t = &profile.target();
@@ -478,8 +480,6 @@ pub fn build_run(i: ReportInput<'_>) -> Run {
     let interrupted = snapshot.interrupted;
     let workload = workload_info(profile);
     let mut warnings = warnings;
-    super::normalize::answered(&mut snapshot, &mut trace);
-    super::normalize::fold_sliver(&mut snapshot.timeline, snapshot.elapsed_s);
     let chunked_writes = workload
         .mix
         .iter()
