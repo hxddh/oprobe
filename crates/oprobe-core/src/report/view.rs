@@ -2954,7 +2954,7 @@ pub(crate) fn served_by_inflight(run: &Run) -> Vec<(u64, f64, f64)> {
             let sent = slots.get(&n)?;
             let ok = sent.iter().filter(|x| x.1).count();
             let us: f64 = sent.iter().map(|x| x.0).sum();
-            (us > 0.0).then(|| (n, n as f64 * ok as f64 / (us / 1e6), s))
+            (us > 0.0).then_some((n, n as f64 * ok as f64 / (us / 1e6), s))
         })
         .collect()
 }

@@ -605,7 +605,7 @@ fn waiting(few: &Slots, many: &Slots) -> Option<(f64, f64)> {
     let more = (many.level / few.level).ln();
     let half = SLOTS_Z * few.error.hypot(many.error);
     let grew = many.ln_us - few.ln_us;
-    (more > 0.2).then(|| ((grew - half) / more, (grew + half) / more))
+    (more > 0.2).then_some(((grew - half) / more, (grew + half) / more))
 }
 
 /// Past `knee` in flight an answer takes longer by at least half of what the added requests
