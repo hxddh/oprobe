@@ -1114,10 +1114,18 @@ fn prove_judges_a_change_and_hides_its_trials() {
     let list = json(&o);
     validate("run-list", &list);
     assert_eq!(list["total_count"], 1);
-    assert_eq!(list["hidden_trials_count"], 6);
+    // With those measured again because this machine paused in them, as the prove says.
+    let again = v["notes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|n| n.as_str())
+        .find(|n| n.contains("measured again because the client itself stood still"))
+        .map_or(0, |n| n.split(' ').next().unwrap().parse::<u64>().unwrap());
+    assert_eq!(list["hidden_trials_count"], 6 + again, "{:#}", v["notes"]);
     assert_eq!(list["proves"][0]["prove_id"], v["prove_id"]);
     let all = json(&env.run(&["show", "--list", "--all", "-o", "json"]));
-    assert_eq!(all["total_count"], 7);
+    assert_eq!(all["total_count"], 7 + again);
     let trial = json(&env.run(&["show", trials[0]["run_id"].as_str().unwrap(), "-o", "json"]));
     assert_eq!(trial["report"]["run"]["parent_id"], v["prove_id"]);
     let last = json(&env.run(&["show", "last", "-o", "json"]));
