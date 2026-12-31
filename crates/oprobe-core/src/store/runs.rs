@@ -656,6 +656,26 @@ impl RunStore {
         if p.is_file() {
             return Ok(p.to_path_buf());
         }
+        // A proof where a run is asked for (`prove last-prove`): its run is what can be proved
+        // again.
+        if let Ok(Some(path)) = self.resolve_prove(r) {
+            let run = std::fs::read(&path)
+                .ok()
+                .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+                .and_then(|v| Some(v.get("run_id")?.as_str()?.to_owned()));
+            return Err(OprobeError::new(
+                ErrorCode::UsageUnknownRun,
+                match &run {
+                    Some(run) => format!("`{r}` is a proof of the run {run}, not a run"),
+                    None => format!("`{r}` is a proof, not a run"),
+                },
+            )
+            .with_hint(match run {
+                Some(run) => format!("name the run: `{run}`; see the proof with `oprobe show {r}`"),
+                None => format!("see the proof with `oprobe show {r}`"),
+            })
+            .into());
+        }
         Err(unknown(format!("no run matches `{r}`")))
     }
 

@@ -378,7 +378,7 @@
           "type": "string"
         },
         "rust": {
-          "description": "The changed layers and options as Rust (`+` added, `~` changed, `-` removed).",
+          "description": "The changed layers and options as Rust (`+` added, `~` changed, `-` removed). Of a\nreplayed trace, the retry layer carries `.with_notify(handle.retry_notify())`.",
           "type": "string"
         },
         "toml": {

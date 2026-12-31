@@ -212,7 +212,7 @@ async fn sweep_pending(
         }
         let prefix = s.marker.run_prefix.clone();
         progress(crate::engine::Progress::Message(format!(
-            "deleting the test data a stopped run left under {prefix}"
+            "checking {prefix}, which an earlier run may have left uncleaned"
         )));
         let c = super::cleanup::delete_prefix(admin, &prefix).await;
         if c.verified {
@@ -275,6 +275,17 @@ pub(crate) fn spec_of(profile: &Profile, target_name: Option<&str>) -> RunSpec {
         .map(str::to_owned)
         .unwrap_or_else(|| profile.operator.url.clone());
     RunSpec::new(profile, operator_ref)
+}
+
+/// The error of a run whose data directory cannot be written: found when the run reserves its
+/// id, before anything is sent (18.2 said so after the dataset upload).
+fn unwritable(dir: &std::path::Path, e: &std::io::Error) -> anyhow::Error {
+    crate::errors::OprobeError::new(
+        crate::errors::ErrorCode::ConfigInvalid,
+        format!("cannot write to the data directory {}: {e}", dir.display()),
+    )
+    .with_hint("set OPROBE_DATA_DIR to a directory oprobe can write to")
+    .into()
 }
 
 /// The error of a run whose file cannot be written.
@@ -397,8 +408,7 @@ pub async fn measure(req: Request) -> Result<Measured> {
             Some(s) => match s.reserve(&id) {
                 Ok(r) => Some(r),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                // The run file's own creation reports what is wrong with the store.
-                Err(_) => None,
+                Err(e) => return Err(unwritable(s.dir(), &e)),
             },
             None => None,
         };
@@ -858,15 +868,15 @@ mod tests {
         let mut p = lab.profile("bkt");
         p.workload = quick("memory://").workload;
         let dir = tempfile::tempdir().unwrap();
-        // The store's directory cannot be made: a file is in its way.
+        // The store's directory can be written when the run starts (one that cannot ends it
+        // there) and not once the dataset is uploaded: a file is in its way.
         let blocked = dir.path().join("data");
-        std::fs::write(&blocked, b"not a directory").unwrap();
         let pending = dir.path().join("pending");
         let rails = Rails::new(&p, false, None, Budgets::default()).unwrap();
         let prefix = rails.run_prefix.clone();
         let own = rails.run_id.to_string();
         let uploaded = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let (seen, target) = (uploaded.clone(), lab.clone());
+        let (seen, target, block) = (uploaded.clone(), lab.clone(), blocked.clone());
         // The dataset is on the target when the run file is created: the upload reports it.
         let progress: ProgressFn = Arc::new(move |p| {
             if matches!(&p, crate::engine::Progress::Message(m) if m.starts_with("dataset ready")) {
@@ -874,6 +884,8 @@ mod tests {
                     target.stored_object_count(),
                     std::sync::atomic::Ordering::SeqCst,
                 );
+                std::fs::remove_dir_all(&block).unwrap();
+                std::fs::write(&block, b"not a directory").unwrap();
             }
         });
         let mut req = Request::new(p, rails, Cancel::new(), progress);

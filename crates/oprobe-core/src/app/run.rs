@@ -102,6 +102,10 @@ pub struct RunBrief {
     pub numbers: BriefNumbers,
     /// Every finding, most important first.
     pub findings: Vec<BriefFinding>,
+    /// A replay (`--replay`): whether it did the recorded work (`matched`), and in another time
+    /// (`differs`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replay: Option<crate::replay::ReplayCheck>,
 }
 
 #[derive(Clone, Debug, Serialize, JsonSchema)]
@@ -197,6 +201,7 @@ impl RunBrief {
                     },
                 })
                 .collect(),
+            replay: r.replay.clone(),
         }
     }
 }

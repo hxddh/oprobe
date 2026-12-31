@@ -696,6 +696,51 @@ fn an_inconclusive_proof_leads_to_longer_trials() {
     );
 }
 
+/// 18.3: the printed change is ready to paste: its imports, the layer order and the crates it
+/// needs; after a replay, the layers keep telling the application's trace of retries and hits.
+/// The whole operator is `--detail`'s.
+#[test]
+fn a_proven_change_is_ready_to_paste() {
+    crate::report::style::set(false);
+    let a = OperatorSpec::from_url("s3://b/x");
+    let mut b = a.clone();
+    for (k, v) in [
+        ("layers.cache", "on"),
+        ("layers.tail_cut", "on"),
+        ("layers.retry.jitter", "on"),
+    ] {
+        b.set(k, v).unwrap();
+    }
+    let mut o = output(4, ProveVerdict::Improved);
+    o.diff = crate::operator::diff::diff(&a, &b);
+    let brief = o.render(false);
+    for said in [
+        "use foyer::HybridCacheBuilder;\n",
+        "use opendal::layers::{CacheLayer, RetryLayer, TailCutLayer};\n",
+        "in this order: TimeoutLayer, TailCutLayer, RetryLayer, CacheLayer\n",
+        "Cargo.toml: opendal features \"layers-cache\", \"services-foyer\", \"layers-tail-cut\"; foyer",
+    ] {
+        assert!(brief.contains(said), "no `{said}` in\n{brief}");
+    }
+    assert!(!brief.contains("handle."), "{brief}");
+    assert!(!brief.contains("fn build_operator"), "{brief}");
+    assert!(o.render(true).contains("async fn build_operator"));
+    o.diff = o.diff.traced();
+    let brief = o.render(false);
+    for said in [
+        "RetryLayer::new().with_jitter().with_notify(handle.retry_notify())\n",
+        "// then .layer(handle.cache_layer())",
+        "in this order: oprobe-trace's layer first, then TimeoutLayer",
+    ] {
+        assert!(brief.contains(said), "no `{said}` in\n{brief}");
+    }
+    let whole = o.render(true);
+    assert!(
+        whole.contains("// With oprobe-trace: RetryLayer::"),
+        "{whole}"
+    );
+}
+
 fn output(pairs: u64, verdict: ProveVerdict) -> ProveOutput {
     let a = OperatorSpec::from_url("s3://b/x");
     let mut b = a.clone();

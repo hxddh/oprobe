@@ -1186,8 +1186,8 @@ pub(super) fn proof_budget(
     Ok(b.max_duration_s.map(Duration::from_secs_f64))
 }
 
-/// The hint of a refusal to prove a production trace: the run to make instead, on the service
-/// the trace recorded (`oprobe run s3://bucket/root`), when the file names it.
+/// The hint of a refusal to prove a production trace: the run to make instead, on a bucket for
+/// tests (never the one recorded).
 pub(super) fn trace_hint(r: &crate::model::Report) -> String {
     if r.recorded_workload.is_some() {
         return format!(
@@ -1196,16 +1196,11 @@ pub(super) fn trace_hint(r: &crate::model::Report) -> String {
             crate::model::trace_file::replay_command(r.run.label.as_deref().unwrap_or("FILE"))
         );
     }
-    match crate::model::trace_file::run_command(r) {
-        // With its endpoint when the trace's requests went to a custom one (K8).
-        Some(cmd) => format!(
-            "prove needs a run oprobe drove: profile the same service with `{cmd}`, then \
-             prove that run"
-        ),
-        None => "prove needs a run oprobe drove: profile the operator with `oprobe run URL`, \
-                 then prove that run"
-            .to_owned(),
-    }
+    format!(
+        "prove needs a run oprobe drove: run a workload like it on a bucket for tests of the same \
+         service with `{}`, then prove that run",
+        crate::model::trace_file::run_command(r)
+    )
 }
 
 /// A run that cannot be judged on performance (invalid, or partial and too short: its

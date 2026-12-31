@@ -243,9 +243,9 @@ async fn show_opens_a_production_trace_and_prove_refuses_it() {
                 .contains(&f["code"].as_str().unwrap())
         })
         .unwrap_or_else(|| panic!("a finding for the 503s: {findings:#?}"));
-    // The concrete run of the traced service, with the lab's endpoint (K8: 7.0 printed
-    // `oprobe run OPERATOR` literally).
-    let run_cmd = "oprobe run s3://app-bucket/prod --set options.endpoint=http://127.0.0.1:";
+    // The workload on an operator the user names, never the traced bucket or its endpoint
+    // (18.2 named both, and a pasted command wrote its load to production).
+    let run_cmd = "oprobe run OPERATOR -c ";
     assert!(
         thr["remedy"]["next"].as_str().unwrap().starts_with(run_cmd),
         "{thr:#}"
@@ -270,6 +270,17 @@ async fn show_opens_a_production_trace_and_prove_refuses_it() {
     let text = String::from_utf8_lossy(&o.stdout);
     assert!(text.contains("production trace"), "{text}");
     assert!(!text.contains("small-files"), "{text}");
+    assert!(text.contains("OPERATOR: a test bucket"), "{text}");
+    for said in [&text, &v.to_string().into()] {
+        assert!(!said.contains("oprobe run s3://"), "{said}");
+    }
+    // The first step after a trace, for a person and for an agent.
+    let next = &v["next"][0];
+    assert!(next["cli"].as_str().unwrap().starts_with(run_cmd), "{next}");
+    assert!(
+        next["title"].as_str().unwrap().contains("a test bucket"),
+        "{next}"
+    );
 
     // Prove needs a run oprobe drove.
     let o = oprobe(dir.path(), &["prove", f, "-o", "json"]);

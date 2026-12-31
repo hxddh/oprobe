@@ -453,21 +453,30 @@ impl HttpOptions {
 mod layer {
     use super::*;
 
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Raw<T> {
-        Flag(bool),
-        Params(T),
+    /// Not an untagged enum: that one answers a typo in the table with "data did not match any
+    /// variant of untagged enum Raw", where the table's own error names the key (18.2).
+    struct Raw<T>(std::marker::PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de> + Default> serde::de::Visitor<'de> for Raw<T> {
+        type Value = Option<T>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("true, false or a table of the layer's settings")
+        }
+
+        fn visit_bool<E: serde::de::Error>(self, on: bool) -> Result<Self::Value, E> {
+            Ok(on.then(T::default))
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Some)
+        }
     }
 
     fn de<'de, D: Deserializer<'de>, T: Deserialize<'de> + Default>(
         d: D,
     ) -> Result<Option<T>, D::Error> {
-        Ok(match Raw::<T>::deserialize(d)? {
-            Raw::Flag(false) => None,
-            Raw::Flag(true) => Some(T::default()),
-            Raw::Params(t) => Some(t),
-        })
+        d.deserialize_any(Raw(std::marker::PhantomData))
     }
 
     pub(crate) fn de_on<'de, D: Deserializer<'de>, T: Deserialize<'de> + Default>(
@@ -534,13 +543,15 @@ impl OperatorSpec {
     /// Parse an `op.toml` document (validated).
     pub fn parse(toml_text: &str) -> Result<Self, OprobeError> {
         let s: Self = toml::from_str(toml_text).map_err(|e| {
-            OprobeError::new(
+            let mut o = OprobeError::new(
                 ErrorCode::ConfigInvalid,
                 format!(
                     "invalid operator: {}",
                     crate::errors::toml_error(toml_text, e.message(), e.span())
                 ),
-            )
+            );
+            o.hint = crate::errors::closest_field(e.message());
+            o
         })?;
         s.validate()?;
         Ok(s)
@@ -1200,6 +1211,23 @@ pub(crate) fn patch_toml_table(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A typo in a layer's table is answered with the key and the closest one (18.2: "data did
+    /// not match any variant of untagged enum Raw").
+    #[test]
+    fn a_typo_in_a_layer_table_names_the_closest_key() {
+        let parse = |t: &str| OperatorSpec::parse(&format!("url = \"s3://b/x\"\n[layers]\n{t}\n"));
+        let e = parse("retry = { max_time = 4 }").unwrap_err();
+        assert!(e.message.contains("unknown field `max_time`"), "{e:?}");
+        assert_eq!(e.hint.as_deref(), Some("did you mean `max_times`?"));
+        let e = parse("retry = 4").unwrap_err();
+        assert!(e.message.contains("true, false or a table"), "{e:?}");
+        // The three spellings still read.
+        assert!(parse("retry = false").unwrap().layers.retry.is_none());
+        assert!(parse("tail_cut = true").unwrap().layers.tail_cut.is_some());
+        let s = parse("retry = { max_times = 4 }").unwrap();
+        assert_eq!(s.layers.retry.unwrap().max_times, 4);
+    }
 
     /// W10 (11.0): a service with no HTTP client refuses the HTTP paths: 10.1 planned
     /// `--with http.version=h1` on `memory://` without complaint and once "proved" a cap of

@@ -45,7 +45,8 @@ pub struct Change {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct OperatorDiff {
     pub changes: Vec<Change>,
-    /// The changed layers and options as Rust (`+` added, `~` changed, `-` removed).
+    /// The changed layers and options as Rust (`+` added, `~` changed, `-` removed). Of a
+    /// replayed trace, the retry layer carries `.with_notify(handle.retry_notify())`.
     pub rust: String,
     /// The changed parts of `b` as `op.toml` lines.
     pub toml: String,
@@ -60,7 +61,161 @@ pub struct OperatorDiff {
     pub operator_rust: String,
 }
 
+/// The names a printed line may use, and where each comes from.
+const RUST_NAMES: &[(&str, &[&str])] = &[
+    ("std::time", &["Duration"]),
+    ("foyer", &["HybridCacheBuilder"]),
+    (
+        "opendal::layers",
+        &[
+            "AimdLayer",
+            "CacheLayer",
+            "ConcurrentLimitLayer",
+            "RetryLayer",
+            "TailCutLayer",
+            "ThrottleLayer",
+            "TimeoutLayer",
+        ],
+    ),
+    ("opendal::services", &["Foyer", "FoyerKey", "FoyerValue"]),
+    (
+        "opendal",
+        &["HttpTransporter", "OperationContext", "Operator"],
+    ),
+    ("opendal_http_transport_reqwest", &["ReqwestTransport"]),
+];
+
+/// The `opendal` features of the layers a default `opendal` dependency does not have.
+const LAYER_FEATURES: &[(&str, &str)] = &[
+    ("AimdLayer", "layers-aimd"),
+    ("CacheLayer", "layers-cache"),
+    ("Foyer", "services-foyer"),
+    ("TailCutLayer", "layers-tail-cut"),
+    ("ThrottleLayer", "layers-throttle"),
+];
+
+/// The crates printed lines name beside `opendal`: a name in the code, the `Cargo.toml` line.
+const RUST_CRATES: &[(&str, &str)] = &[
+    ("HybridCacheBuilder", "foyer = \"0.22\""),
+    ("reqwest", "reqwest = \"0.13\""),
+    (
+        "ReqwestTransport",
+        "opendal-http-transport-reqwest = \"0.60\"",
+    ),
+];
+
+/// Whether `code` uses the identifier `name`.
+fn names(code: &str, name: &str) -> bool {
+    code.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|w| w == name)
+}
+
+fn import(module: &str, names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => format!("use {module}::{one};\n"),
+        _ => format!("use {module}::{{{}}};\n", names.join(", ")),
+    }
+}
+
 impl OperatorDiff {
+    /// The lines of `rust` that are code to add (`+`, `~`), without their marks.
+    pub fn rust_added(&self) -> impl Iterator<Item = &str> {
+        self.rust
+            .lines()
+            .filter_map(|l| l.strip_prefix("+ ").or_else(|| l.strip_prefix("~ ")))
+    }
+
+    /// The `use` lines the added code needs.
+    pub fn rust_uses(&self) -> String {
+        let code: Vec<&str> = self.rust_added().collect();
+        let code = code.join("\n");
+        RUST_NAMES
+            .iter()
+            .map(|(module, all)| {
+                let used: Vec<&str> = all.iter().copied().filter(|n| names(&code, n)).collect();
+                import(module, &used)
+            })
+            .collect()
+    }
+
+    /// What `Cargo.toml` needs for the added code beside a default `opendal`: features, then
+    /// crates; `None` when it needs nothing.
+    pub fn rust_needs(&self) -> Option<String> {
+        let code: Vec<&str> = self.rust_added().collect();
+        let code = code.join("\n");
+        let pick = |all: &[(&str, &'static str)]| -> Vec<&'static str> {
+            all.iter()
+                .filter(|(n, _)| names(&code, n))
+                .map(|(_, v)| *v)
+                .collect()
+        };
+        let features = pick(LAYER_FEATURES);
+        let mut out = Vec::new();
+        if !features.is_empty() {
+            out.push(format!(
+                "opendal features {}",
+                features
+                    .iter()
+                    .map(|f| format!("{f:?}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        out.extend(pick(RUST_CRATES).into_iter().map(str::to_owned));
+        (!out.is_empty()).then(|| out.join("; "))
+    }
+
+    /// The changed operator's layers in the order they are added, when the change adds one to
+    /// others: `TimeoutLayer, TailCutLayer, RetryLayer` (each wraps the ones before it).
+    pub(crate) fn layer_order(&self) -> Option<String> {
+        let adds = self.rust.lines().any(|l| {
+            l.strip_prefix("+ ")
+                .is_some_and(|l| l.split("::").next().is_some_and(|t| t.ends_with("Layer")))
+        });
+        let stack: Vec<&str> = self
+            .operator_rust
+            .lines()
+            .filter_map(|l| l.trim_start().strip_prefix(".layer(")?.split("::").next())
+            .collect();
+        (adds && stack.len() > 1).then(|| stack.join(", "))
+    }
+
+    /// The change for an application that records traces (`handle` is what
+    /// `oprobe_trace::layer` returned): its retry layer keeps telling the trace of each retry,
+    /// and its cache layer of each hit. A pasted `RetryLayer` without the notifier unlinked the
+    /// next trace's retries (18.2).
+    pub fn traced(mut self) -> Self {
+        const NOTIFY: &str = ".with_notify(handle.retry_notify())";
+        const CACHE: &str = "then .layer(handle.cache_layer()), so that the trace has its hits";
+        let mut rust = String::new();
+        for l in self.rust.lines() {
+            rust += l;
+            if !l.starts_with('-') && l.contains("RetryLayer::new()") {
+                rust += NOTIFY;
+            } else if !l.starts_with('-') && l.contains("CacheLayer::new(") {
+                let _ = write!(rust, " // {CACHE}");
+            }
+            rust.push('\n');
+        }
+        self.rust = rust;
+        let mut whole = String::new();
+        for l in self.operator_rust.lines() {
+            let code = l.trim_start();
+            let indent = &l[..l.len() - code.len()];
+            if code.starts_with(".layer(RetryLayer") {
+                let _ = writeln!(whole, "{indent}// With oprobe-trace: RetryLayer::…{NOTIFY}");
+            }
+            whole += l;
+            whole.push('\n');
+            if code.starts_with(".layer(CacheLayer") {
+                let _ = writeln!(whole, "{indent}// With oprobe-trace: {CACHE}");
+            }
+        }
+        self.operator_rust = whole;
+        self
+    }
+
     #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.changes.is_empty()
@@ -828,11 +983,6 @@ pub fn to_rust(s: &OperatorSpec) -> String {
         .copied()
         .collect();
     layer_types.sort_unstable();
-    let import = |module: &str, names: &[&str]| match names {
-        [] => String::new(),
-        [one] => format!("use {module}::{one};\n"),
-        _ => format!("use {module}::{{{}}};\n", names.join(", ")),
-    };
     out += &import("opendal::layers", &layer_types);
     if cache {
         // The cache's store, and its weighter's key and value types.

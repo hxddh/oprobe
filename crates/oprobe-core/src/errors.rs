@@ -259,6 +259,23 @@ fn debug_field<'a>(s: &'a str, name: &str) -> Option<&'a str> {
     Some(s[i..j].trim()).filter(|v| !v.is_empty())
 }
 
+/// What S3 answers a request that went to, or was signed for, another region than the bucket's.
+const WRONG_REGION: [&str; 3] = [
+    "PermanentRedirect",
+    "AuthorizationHeaderMalformed",
+    "IllegalLocationConstraintException",
+];
+
+/// The code of a mistake in the operator that the provider names and OpenDAL's kinds do not: the
+/// wrong region (`unexpected` there), a bucket that does not exist (`config invalid`).
+pub(crate) fn provider_code(chain: &str) -> Option<ErrorCode> {
+    match xml_value(chain, "Code").or_else(|| debug_field(chain, "code"))? {
+        "NoSuchBucket" | "ContainerNotFound" => Some(ErrorCode::StorageNotFound),
+        c if WRONG_REGION.contains(&c) => Some(ErrorCode::ConfigInvalid),
+        _ => None,
+    }
+}
+
 /// The provider's error code and message in an error chain (S3 and Azure XML bodies, OpenDAL's
 /// debug-printed service errors), as a short lead: what happened, then the code and message.
 /// `None` when the chain carries no provider code.
@@ -290,6 +307,7 @@ pub(crate) fn provider_parts(chain: &str, code: ErrorCode) -> Option<(&'static s
             "access denied"
         }
         "NoSuchBucket" | "ContainerNotFound" => "bucket not found",
+        p if WRONG_REGION.contains(&p) => "wrong region",
         "SlowDown" | "ServerBusy" | "TooManyRequests" | "RequestLimitExceeded" => "throttled",
         _ => match code {
             ErrorCode::AuthDenied => "access denied",
@@ -343,9 +361,14 @@ pub fn classify(err: &anyhow::Error, scheme: &str) -> ErrorBody {
     }
     let code = typed_code(err).unwrap_or(ErrorCode::Internal);
     let mut body = ErrorBody::new(code, chain_message(err)).lead_with_provider();
-    body.hint = hint_text().or_else(|| (code == ErrorCode::ConfigInvalid && local_io(err)).then(|| {
-        "point OPROBE_DATA_DIR (runs) or OPROBE_CONFIG (the config file) at a place you can write".to_owned()
-    }));
+    // A local file first: its "permission denied" is not the storage's.
+    body.hint = (code == ErrorCode::ConfigInvalid && local_io(err))
+        .then(|| {
+            "point OPROBE_DATA_DIR (runs) or OPROBE_CONFIG (the config file) at a place you can \
+             write"
+                .to_owned()
+        })
+        .or_else(hint_text);
     body
 }
 
@@ -511,6 +534,15 @@ pub(crate) fn toml_error(src: &str, message: &str, span: Option<std::ops::Range<
     } else {
         format!("line {line_no}, column {column}: {message}")
     }
+}
+
+/// serde's "unknown field `max_time`, expected one of `max_times`, `jitter`" as a hint naming
+/// the closest key; `None` when none is close, or for another error.
+pub(crate) fn closest_field(message: &str) -> Option<String> {
+    let (_, rest) = message.split_once("unknown field `")?;
+    let (field, rest) = rest.split_once('`')?;
+    let fields = rest.split('`').skip(1).step_by(2);
+    crate::input::suggest(field, fields).map(|k| format!("did you mean `{k}`?"))
 }
 
 /// serde's type errors without the value they quote (`invalid type: integer `123456`, expected

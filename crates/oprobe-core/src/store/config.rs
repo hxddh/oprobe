@@ -159,7 +159,9 @@ impl ConfigFile {
                     crate::errors::toml_error(&raw, e.message(), e.span())
                 ),
             )
-            .with_hint(CONFIG_HINT)
+            .with_hint(
+                crate::errors::closest_field(e.message()).unwrap_or_else(|| CONFIG_HINT.to_owned()),
+            )
         })?;
         cfg.defaults.validate().map_err(|e| {
             let mut o = OprobeError::new(
