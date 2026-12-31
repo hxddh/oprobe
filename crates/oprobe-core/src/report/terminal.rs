@@ -644,6 +644,15 @@ fn render_with(
                 let _ = writeln!(out, "    {} {next}", dim("next:"));
             }
         }
+        if view
+            .findings
+            .iter()
+            .any(|f| f.next.as_deref().is_some_and(|n| n.contains(" OPERATOR ")))
+        {
+            for l in wrap_text(crate::model::trace_file::TEST_OPERATOR, WIDTH - 2) {
+                let _ = writeln!(out, "  {}", dim(&l));
+            }
+        }
     }
 
     if !r.units.is_empty() {

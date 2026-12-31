@@ -43,12 +43,15 @@ pub(crate) fn prove(run: &str) -> NextStep {
     )
 }
 
-/// The steps after a finished run: the proof of its operator (`oprobe prove RUN`) when a
+/// The steps after a finished run, or a trace (its workload on a test bucket): the proof of its operator (`oprobe prove RUN`) when a
 /// finding has a remedy to prove, the profile by stage, the details.
 pub(crate) fn after_run(report: &crate::model::Report) -> Vec<NextStep> {
     let id = report.show_ref();
     let mut v = Vec::new();
-    if !crate::analysis::findings::proof_candidates(&report.findings).is_empty() {
+    if report.is_trace() {
+        // Nothing is proved on a trace: its workload first, on an operator for tests.
+        v.push(crate::model::trace_file::next_step(report));
+    } else if !crate::analysis::findings::proof_candidates(&report.findings).is_empty() {
         v.push(prove(id));
     }
     v.push(by_stage(id));

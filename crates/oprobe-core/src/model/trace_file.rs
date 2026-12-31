@@ -152,14 +152,13 @@ pub(crate) fn custom_endpoint(r: &Report) -> Option<String> {
     Some(format!("{}://{a}", if tls { "https" } else { "http" }))
 }
 
-/// The run that profiles the service a trace recorded, to prove a remedy on (`oprobe run
-/// s3://bucket/root`, with `--set options.endpoint=…` when the requests went to a custom
-/// endpoint, then [`reproduction`]'s settings: `--preset`, `-c`, `--object-size`, `--objects`
-/// and the other keys as `--set`); `None` when the file does not name the service.
-pub(crate) fn run_command(r: &Report) -> Option<String> {
-    let (url, sets) = reproduction(r)?;
-    let mut c = format!("oprobe run {}", super::spec::shell_quote(&url));
-    for (key, value) in sets {
+/// The run to prove a remedy on, for a trace that did not record its workload: `oprobe run
+/// OPERATOR` with [`workload_settings`] (`--preset`, `-c`, `--object-size`, `--objects` and the
+/// other keys as `--set`). OPERATOR is the user's to name, as in [`replay_command`]: 18.2 named
+/// the traced bucket and its endpoint, and a pasted command wrote its load to production.
+pub(crate) fn run_command(r: &Report) -> String {
+    let mut c = "oprobe run OPERATOR".to_owned();
+    for (key, value) in workload_settings(r) {
         match key {
             "preset" => c += &format!(" --preset {value}"),
             "concurrency" => c += &format!(" -c {value}"),
@@ -173,7 +172,23 @@ pub(crate) fn run_command(r: &Report) -> Option<String> {
             }
         }
     }
-    Some(c)
+    c
+}
+
+/// What `OPERATOR` stands for in a command a trace suggests.
+pub(crate) const TEST_OPERATOR: &str =
+    "OPERATOR: a test bucket of the same service, not the one recorded (the run writes to it)";
+
+/// The step after a trace: its workload on an operator for tests, to prove a remedy on.
+pub(crate) fn next_step(r: &Report) -> crate::output::NextStep {
+    let (what, command) = match r.recorded_workload {
+        Some(_) => ("replay the recorded workload", replay_command(r.show_ref())),
+        None => ("run a workload like the recorded one", run_command(r)),
+    };
+    crate::output::NextStep::new(
+        format!("{what} on OPERATOR, a test bucket of the same service, then prove that run"),
+        command,
+    )
 }
 
 /// The service a trace recorded and the `--set` settings, in order, of the run that reproduces
@@ -181,14 +196,7 @@ pub(crate) fn run_command(r: &Report) -> Option<String> {
 /// replay (a trace has none to replay).
 ///
 /// - `options.endpoint` when the requests went to a custom endpoint;
-/// - `preset` for the dataset's shape, when the operations match a non-default one;
-/// - `concurrency`: the operations the application kept in flight;
-/// - `object_size`: what it read or wrote whole;
-/// - `mix`: its operations by count, a range read at the size it read and a write at the size
-///   it wrote (9.4–9.8 kept only the preset's mix: a 90/10 read/write application ran 60/30/10,
-///   and its range sizes were lost);
-/// - `objects` and `access` (`hotset:F/P`), when a hot key was found (`key_limit`,
-///   `repeated_reads`): the keys it read, and the share its hottest took.
+/// - then [`workload_settings`].
 ///
 /// `None` when the file does not name the service.
 pub(crate) fn reproduction(r: &Report) -> Option<(String, Vec<(&'static str, String)>)> {
@@ -209,6 +217,21 @@ pub(crate) fn reproduction(r: &Report) -> Option<(String, Vec<(&'static str, Str
             sets.push(("options.enable_virtual_host_style", v.clone()));
         }
     }
+    sets.extend(workload_settings(r));
+    Some((url.clone(), sets))
+}
+
+/// The settings of a workload like the one a trace recorded, on whatever operator:
+/// - `preset` for the dataset's shape, when the operations match a non-default one;
+/// - `concurrency`: the operations the application kept in flight;
+/// - `object_size`: what it read or wrote whole;
+/// - `mix`: its operations by count, a range read at the size it read and a write at the size
+///   it wrote (9.4–9.8 kept only the preset's mix: a 90/10 read/write application ran 60/30/10,
+///   and its range sizes were lost);
+/// - `objects` and `access` (`hotset:F/P`), when a hot key was found (`key_limit`,
+///   `repeated_reads`): the keys it read, and the share its hottest took.
+fn workload_settings(r: &Report) -> Vec<(&'static str, String)> {
+    let mut sets: Vec<(&'static str, String)> = Vec::new();
     let preset = inferred_preset(r);
     if let Some(preset) = preset {
         sets.push(("preset", preset.to_owned()));
@@ -247,7 +270,7 @@ pub(crate) fn reproduction(r: &Report) -> Option<(String, Vec<(&'static str, Str
         sets.push(("objects", objects.to_string()));
         sets.push(("access", access));
     }
-    Some((url.clone(), sets))
+    sets
 }
 
 /// The operations of a trace as a workload mix: each verb a workload can issue, weighted by its
@@ -744,11 +767,11 @@ pub(crate) fn trace_run(
     });
     let file_ref = super::spec::shell_quote(&path.display().to_string());
     let run_cmd = match run.report.recorded_workload {
-        Some(_) => Some(replay_command(&path.display().to_string())),
+        Some(_) => replay_command(&path.display().to_string()),
         None => run_command(&run.report),
     };
     for f in &mut findings {
-        f.remedy.next = Some(next_command(&file_ref, run_cmd.as_deref(), f));
+        f.remedy.next = Some(next_command(&file_ref, &run_cmd, f));
     }
     run.report.findings = findings;
     super::build::finish(&mut run);
@@ -782,13 +805,12 @@ pub(crate) fn replay_command(file: &str) -> String {
 }
 
 /// The next command of a finding of a trace: a remedy is proven on a run oprobe drives
-/// (`run`, the service's concrete [`run_command`], then `oprobe prove`), never on the trace.
-fn next_command(file: &str, run: Option<&str>, f: &Finding) -> String {
+/// (`run`: [`replay_command`] or [`run_command`], then `oprobe prove`), never on the trace.
+fn next_command(file: &str, run: &str, f: &Finding) -> String {
     match f.code.as_str() {
         "errors" if f.remedy.path.is_none() => format!("oprobe show {file} --by api"),
         "invalid_run" | "serial_reads" => format!("oprobe show {file} --detail"),
-        // A file that does not name its service: the user names the operator to drive.
-        _ => run.map_or_else(|| "oprobe run URL".to_owned(), str::to_owned),
+        _ => run.to_owned(),
     }
 }
 
@@ -879,16 +901,28 @@ mod tests {
         ];
         // 9.9 L1: and its mix, 89 % reads and 11 % stats.
         assert_eq!(
-            run_command(&r).unwrap(),
-            r#"oprobe run s3://bkt/data -c 13 --object-size 2MiB --set 'mix=[{"weight":89,"op":"read"},{"weight":11,"op":"stat"}]'"#
+            run_command(&r),
+            r#"oprobe run OPERATOR -c 13 --object-size 2MiB --set 'mix=[{"weight":89,"op":"read"},{"weight":11,"op":"stat"}]'"#
         );
         r.verbs[0].bytes_per_op = 60_000.0;
-        assert!(run_command(&r).unwrap().contains("--object-size 59KiB"));
+        assert!(run_command(&r).contains("--object-size 59KiB"));
+        // Never the traced bucket, nor the endpoint its requests went to.
+        r.spec
+            .profile
+            .operator
+            .set("options.endpoint", "https://prod.example.com")
+            .unwrap();
+        let said = format!("{:?}", next_step(&r));
+        assert!(
+            !said.contains("bkt") && !said.contains("prod.example"),
+            "{said}"
+        );
+        assert!(said.contains("a test bucket"), "{said}");
         // Range reads: what moved is the range, not the object; the run reads ranges of it.
         r.verbs = vec![verb("read.range", 900, 90.0, 10.0, 8192.0)];
         assert_eq!(
-            run_command(&r).unwrap(),
-            r#"oprobe run s3://bkt/data --preset range-reads -c 1 --set 'mix=[{"weight":100,"op":"read","size":"8KiB"}]'"#
+            run_command(&r),
+            r#"oprobe run OPERATOR --preset range-reads -c 1 --set 'mix=[{"weight":100,"op":"read","size":"8KiB"}]'"#
         );
     }
 
