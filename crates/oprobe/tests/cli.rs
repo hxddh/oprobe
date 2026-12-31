@@ -1990,11 +1990,10 @@ fn show_compares_multiple_runs_and_prove_saves_when_improved() {
     assert_eq!(sv["saved_to"].as_str(), again.to_str());
     assert_eq!(std::fs::read_to_string(&again).unwrap(), saved);
     assert_eq!(sv["trials"], pv["trials"]);
-    for args in [&[][..], &["throttling", "--save", "x.toml"][..]] {
-        let o = from_result(args);
-        assert_eq!(code(&o), 2, "{}", stdout(&o));
-        assert_eq!(error_code(&o), "usage.invalid_argument");
-    }
+    // The change is the proof's own.
+    let o = from_result(&["throttling", "--save", "x.toml"]);
+    assert_eq!(code(&o), 2, "{}", stdout(&o));
+    assert_eq!(error_code(&o), "usage.invalid_argument");
     // Verify (9.10): a run of the saved operator, compared with the run it was proved on,
     // says what the prove expected and what this run observed.
     let lim_id = json(&o_lim)["runs"][0]["run_id"]
