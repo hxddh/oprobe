@@ -103,13 +103,11 @@ fn partial_warning(
 
 /// Apply the run's validity to its findings, warnings, headline and verdict (after the
 /// findings are derived, and again when [`mark_partial`] learns more).
-pub(super) fn finish(run: &mut Run) {
+pub(crate) fn finish(run: &mut Run) {
     let breached = !run.report.verdict.problems.is_empty();
     let findings = std::mem::take(&mut run.report.findings);
     let (findings, validity) = crate::analysis::findings::validity(&run.report, findings);
-    let unsteady = (findings.is_empty())
-        .then(|| crate::analysis::steady::unsteady(run))
-        .flatten();
+    let unsteady = crate::analysis::steady::unsteady(run);
     let r = &mut run.report;
     r.findings = findings;
     r.warnings.retain(|w| !w.starts_with("partial run: "));
@@ -118,12 +116,23 @@ pub(super) fn finish(run: &mut Run) {
         r.warnings.push(w);
     }
     r.verdict.headline = headline(r);
-    let unsteady = unsteady.filter(|_| r.findings.is_empty() && r.summary.ops > 0);
+    // Beside a finding it is a sentence of its own, after it: the finding leads. An open loop
+    // that stalled already said that its latencies grew.
+    let stalled = StalledOpenLoop::of(r.open_loop.as_ref(), r.summary.latency.p99).is_some();
+    let unsteady = unsteady.filter(|_| r.summary.ops > 0 && (r.findings.is_empty() || !stalled));
     if let Some(u) = &unsteady {
-        r.verdict.headline = format!(
-            "No finding explains it, but the run was not steady: {}.",
-            u.sentence()
-        );
+        r.verdict.headline = if r.findings.is_empty() {
+            format!(
+                "No finding explains it, but the run was not steady: {}.",
+                u.sentence()
+            )
+        } else {
+            format!(
+                "{}. The run was not steady: {}.",
+                r.verdict.headline.trim_end_matches('.'),
+                u.sentence()
+            )
+        };
     }
     r.verdict.unsteady = unsteady;
     if let Some(why) = &validity.invalid {

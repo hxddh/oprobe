@@ -320,6 +320,18 @@ impl FindingView {
     }
 }
 
+/// `findings` with what the client itself held back apart, when there are others: a caveat on
+/// them, not a change to make beside them, so it takes one line after them.
+pub(crate) fn client_aside(findings: Vec<FindingView>) -> (Vec<FindingView>, Vec<FindingView>) {
+    let (client, others): (Vec<_>, Vec<_>) =
+        findings.into_iter().partition(|f| f.code == "client_bound");
+    if others.is_empty() {
+        (client, others)
+    } else {
+        (others, client)
+    }
+}
+
 /// The text of a finding's card ([`FindingView::card`]).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FindingCard {

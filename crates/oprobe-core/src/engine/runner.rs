@@ -1424,8 +1424,18 @@ enum Job {
 
 /// Wait `left` (under [`PRECISE_WAIT`]) on the system's timer: the runtime's wakes on whole
 /// milliseconds, up to one late, a lateness the recorded application did not have.
+///
+/// macOS puts a sleeping thread off: waits of 1 to 2 ms ended 3 to 6 ms late (the median). The runtime's timer ends about one late there, so a wait that sleeps until
+/// one before is nearly due when it wakes, and the rest of it is spent yielding.
 async fn precise_sleep(left: Duration) {
-    let _ = tokio::task::spawn_blocking(move || std::thread::sleep(left)).await;
+    if cfg!(target_os = "macos") {
+        let due = Instant::now() + left;
+        while Instant::now() < due {
+            tokio::task::yield_now().await;
+        }
+    } else {
+        let _ = tokio::task::spawn_blocking(move || std::thread::sleep(left)).await;
+    }
 }
 
 /// Wait until `due`; a wait shorter than a thread's wake-up is none.
@@ -1599,7 +1609,7 @@ impl Source {
 
 /// How long before an arrival of a replay its wait moves from the runtime's timer to the
 /// system's.
-const PRECISE_WAIT: Duration = Duration::from_millis(2);
+const PRECISE_WAIT: Duration = Duration::from_millis(if cfg!(target_os = "macos") { 1 } else { 2 });
 
 /// Arrivals that fell behind a constant pace go out at most this many at once.
 const CATCH_UP_BURST: u32 = 4;
@@ -1647,6 +1657,28 @@ impl Pacer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A replay keeps the recorded pauses, also those shorter than the runtime's tick (macOS
+    /// ended them 3 to 6 ms late).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_short_wait_ends_when_it_is_due() {
+        let mut late = Vec::new();
+        for i in 0..100u64 {
+            let due =
+                Instant::now() + Duration::from_micros([300, 1000, 1900, 3500][i as usize % 4]);
+            wait_until(due).await;
+            late.push(Instant::now().saturating_duration_since(due));
+        }
+        late.sort();
+        // Windows steps its clock by 16 ms.
+        let bound = Duration::from_millis(if cfg!(windows) { 20 } else { 2 });
+        assert!(
+            late[50] < bound,
+            "median {:?}, p90 {:?}",
+            late[50],
+            late[90]
+        );
+    }
 
     #[test]
     fn a_paced_backlog_leaves_in_a_small_burst_then_at_the_pace() {

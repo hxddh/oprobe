@@ -9,7 +9,7 @@
 
 use super::Report;
 use super::style::*;
-use super::view::{FindingView, NumbersView, VerdictView};
+use super::view::{NumbersView, VerdictView};
 use crate::util::fmt_ms;
 
 /// Render the brief result of a run, for this terminal.
@@ -48,16 +48,7 @@ pub(crate) fn numbers_line(n: &NumbersView) -> String {
 pub(crate) fn render_width(r: &Report, width: usize) -> String {
     let width = width.max(40);
     let v = VerdictView::of(r);
-    // What the client itself held back is a caveat on the others, not a change to make beside
-    // them: one line after them.
-    let (client, findings): (Vec<FindingView>, Vec<FindingView>) = super::view::findings(r)
-        .into_iter()
-        .partition(|f| f.code == "client_bound");
-    let (client, findings) = if findings.is_empty() {
-        (findings, client)
-    } else {
-        (client, findings)
-    };
+    let (findings, client) = super::view::client_aside(super::view::findings(r));
     let mut lines: Vec<String> = Vec::new();
     let prose = |lines: &mut Vec<String>,
                  text: &str,

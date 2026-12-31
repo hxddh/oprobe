@@ -598,11 +598,15 @@ pub fn tile(
         ((metrics().body + 6.0) * 0.62, metrics().small * 0.6)
     };
     let need = (fmt::columns(&value) as f32 * body).max(fmt::columns(label_text) as f32 * small);
-    view()
-        .flex_1()
-        // Its number and name whole: the row takes another line before it cuts one.
-        .min_w(px((need + 24.0).max(if term { 104.0 } else { 96.0 })))
-        .h(px(if term { 48.0 } else { 56.0 }))
+    // Its number and name whole: the row takes another line before it cuts one. A terminal shares
+    // a row evenly among what grows, whatever each asks for, so there a tile keeps its own width.
+    let w = px((need + 24.0).max(if term { 104.0 } else { 96.0 }));
+    let tile = if term {
+        view().flex_none().w(w)
+    } else {
+        view().flex_1().min_w(w)
+    };
+    tile.h(px(if term { 48.0 } else { 56.0 }))
         .justify_center()
         .gap(px(2.0))
         .px(px(12.0))

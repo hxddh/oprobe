@@ -336,31 +336,38 @@ fn headline(m: &ProfileModel) -> String {
     if current() != Lang::Zh {
         return m.headline.clone();
     }
-    if m.findings.is_empty() {
-        if let Some(u) = &m.rows.0.report.verdict.unsteady {
-            let s = |v: f64| format!("{v:.1}");
-            let (slow, rest) = (fmt::dur_ms(u.slow_ms), fmt::dur_ms(u.rest_ms));
-            return if u.rising {
-                trf("headline.rising", &[&slow, &s(u.from_s), &rest])
-            } else {
-                trf(
-                    "headline.unsteady",
-                    &[&s(u.from_s), &s(u.to_s), &slow, &rest],
-                )
-            };
-        }
-        return if crate::report::view::load_not_varied(&m.rows.0.report) {
-            tr("headline.steady").to_owned()
+    let unsteady = m.rows.0.report.verdict.unsteady.as_ref().map(|u| {
+        let s = |v: f64| format!("{v:.1}");
+        let (slow, rest) = (fmt::dur_ms(u.slow_ms), fmt::dur_ms(u.rest_ms));
+        if u.rising {
+            trf("headline.rising", &[&slow, &s(u.from_s), &rest])
         } else {
-            tr("headline.clean").to_owned()
+            trf(
+                "headline.unsteady",
+                &[&s(u.from_s), &s(u.to_s), &slow, &rest],
+            )
+        }
+    });
+    if m.findings.is_empty() {
+        return match unsteady {
+            Some(u) => trf("headline.unexplained", &[&u]),
+            None if crate::report::view::load_not_varied(&m.rows.0.report) => {
+                tr("headline.steady").to_owned()
+            }
+            None => tr("headline.clean").to_owned(),
         };
     }
-    m.findings
+    let titles = m
+        .findings
         .iter()
         .take(3)
         .map(|f| finding_title(&f.code))
         .collect::<Vec<_>>()
-        .join("；")
+        .join("；");
+    match unsteady {
+        Some(u) => trf("headline.also", &[&titles, &u]),
+        None => titles,
+    }
 }
 
 /// The verdict and its one-line headline (the run's id and operator are the toolbar's title).

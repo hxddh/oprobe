@@ -1,4 +1,4 @@
-//! Whether a run without a finding was the same from beginning to end (18.3).
+//! Whether a run was the same from beginning to end (18.3).
 //!
 //! 18.2 said "No finding" of a run whose service took 600 ms for a second and a half, and of
 //! one whose latency grew twentyfold: the percentiles of the whole window hide when. This reads
@@ -292,6 +292,31 @@ mod tests {
         // Already slow when the window opened.
         let late = closed(8, 8.0, 3, |t, n| (90.0 + 20.0 * t) * n.around(0.1));
         assert!(unsteady(&late).is_some_and(|u| u.rising));
+    }
+
+    /// 18.3 said it only when nothing else was found.
+    #[test]
+    fn beside_a_finding_it_is_said_after_it() {
+        let mut run = closed(8, 10.0, 1, |t, _| {
+            if (6.0..7.5).contains(&t) { 600.0 } else { 10.0 }
+        });
+        run.report.findings = vec![crate::model::Finding {
+            code: "repeated_reads".into(),
+            cause: "The same bytes are read again.".into(),
+            ..Default::default()
+        }];
+        run.report.open_loop = None;
+        run.report.run.partial = None;
+        crate::model::build::finish(&mut run);
+        let v = &run.report.verdict;
+        assert_eq!(run.report.findings.len(), 1);
+        assert!(v.unsteady.is_some());
+        assert!(
+            v.headline
+                .starts_with("The same bytes are read again. The run was not steady: from 6."),
+            "{}",
+            v.headline
+        );
     }
 
     /// Healthy runs, short and long, quiet and noisy, with a tail, cold at the start.
