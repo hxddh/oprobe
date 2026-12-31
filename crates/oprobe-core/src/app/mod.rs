@@ -635,11 +635,10 @@ impl App {
                         write_delete: c.write_delete,
                         error: None,
                     },
-                    Err(e) => crate::guard::Access {
-                        list: false,
-                        write_delete: None,
-                        error: Some(crate::errors::classify(&e, &r.profile.operator.scheme())),
-                    },
+                    Err(e) => crate::guard::Access::refused(crate::errors::classify(
+                        &e,
+                        &r.profile.operator.scheme(),
+                    )),
                 });
             }
             return Ok(RunOutcome::Plan(Box::new(plan)));

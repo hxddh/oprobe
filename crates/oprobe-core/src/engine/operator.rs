@@ -77,6 +77,11 @@ pub fn base_operator(target: &TargetSpec) -> Result<Operator> {
         );
         if e.kind() == opendal::ErrorKind::ConfigInvalid {
             err = err.with_hint(backend_config_hint(&target.scheme, &opts));
+        } else if target.scheme == "fs" {
+            // Never the storage credentials' hint that "permission denied" gets elsewhere.
+            err = err.with_hint(
+                "name a directory that exists, or one that the user that runs oprobe may create",
+            );
         }
         anyhow::Error::new(err)
     })
@@ -849,29 +854,56 @@ pub(crate) fn explain_preflight(err: anyhow::Error, target: &TargetSpec) -> anyh
         .endpoint()
         .map(|ep| host_port(&ep).unwrap_or(ep))
         .unwrap_or_else(|| target.display());
+    let network = target.is_network();
     let creds = match credential_source(target) {
+        _ if !network => String::new(),
         Some(s) if s == UNSIGNED => format!(" ({s})"),
         Some(s) => format!(" (credentials from {s})"),
         None => " (credentials from OpenDAL's default chain)".to_owned(),
     };
     let parts = crate::errors::provider_parts(&e.message, e.code);
+    let call = crate::guard::refused_call(&e.message);
+    // Credentials that were accepted lack one permission: which call was refused says which.
+    let lacks = e.code == ErrorCode::AuthDenied
+        && parts
+            .as_ref()
+            .is_none_or(|(what, _)| *what == "access denied");
+    let to = call
+        .filter(|_| lacks)
+        .map(|c| format!("may not {c}: "))
+        .unwrap_or_default();
     let message = match (e.code, parts) {
         (ErrorCode::AuthDenied | ErrorCode::AuthNoCredentials, Some((what, rest))) => {
-            format!("{what} by {at}{creds}: {rest}")
+            format!("{to}{what} by {at}{creds}: {rest}")
         }
-        (ErrorCode::AuthDenied, None) => format!("access denied by {at}{creds}"),
+        (ErrorCode::AuthDenied, None) => format!("{to}access denied by {at}{creds}"),
         (ErrorCode::AuthNoCredentials, None) => format!("no credentials found for {at}"),
         (_, Some((what, rest))) => format!("{what} at {at}: {rest}"),
         (_, None) => return err,
     };
-    let hint = match e.code {
-        ErrorCode::AuthNoCredentials => credentials_hint(&target.scheme).to_owned(),
-        _ => e.hint.clone().unwrap_or_default(),
+    let hint = match (e.code, call) {
+        (ErrorCode::AuthNoCredentials, _) => Some(credentials_hint(&target.scheme)),
+        (ErrorCode::AuthDenied, _) if !network => {
+            Some("give the user that runs oprobe read and write permission on the directory")
+        }
+        (ErrorCode::AuthDenied, Some(crate::guard::WRITE)) if lacks => Some(
+            "allow writes under the target (oprobe writes only under oprobe-run-*/), or measure \
+             the data that is there with `--existing PREFIX`, which writes nothing",
+        ),
+        (ErrorCode::AuthDenied, Some(crate::guard::DELETE)) if lacks => Some(
+            "allow deletes under the target: oprobe removes the test data it writes (under \
+             oprobe-run-*/)",
+        ),
+        (ErrorCode::AuthDenied, Some(crate::guard::LIST)) if lacks => Some(
+            "allow listing the target (`s3:ListBucket` on S3), and check the bucket name: a \
+             bucket of another account answers the same",
+        ),
+        _ => None,
     };
-    OprobeError::new(e.code, message)
-        .with_hint(hint)
-        .with_detail(e.message.clone())
-        .into()
+    let mut out = OprobeError::new(e.code, message).with_detail(e.message.clone());
+    // Otherwise what the service answered says what to do (`analysis::hints`).
+    out.hint = hint.map(str::to_owned).or_else(|| e.hint.clone());
+    out.into()
 }
 
 /// With `http.version = "h2"`, check the target speaks HTTP/2 before anything else (design v5 §3, M6):
@@ -1228,6 +1260,23 @@ mod tests {
              provided does not exist in our records."
         );
         assert_eq!(b.detail.as_deref(), Some(dump));
+        // A directory has no credentials (18.2: "credentials from OpenDAL's default chain").
+        let fs = TargetSpec::from_url("fs:///srv/data").unwrap();
+        let e = anyhow::Error::new(OprobeError::new(
+            ErrorCode::AuthDenied,
+            "preflight: cannot write a test object: PermissionDenied (persistent) at write => \
+             permission denied",
+        ));
+        let b = crate::errors::classify(&explain_preflight(e, &fs), "fs");
+        assert!(
+            b.message
+                .starts_with("may not write a test object: access denied by"),
+            "{}",
+            b.message
+        );
+        let said = format!("{} {}", b.message, b.hint.unwrap());
+        assert!(!said.contains("credential"), "{said}");
+        assert!(said.contains("permission on the directory"), "{said}");
         // No credentials at all: where to put them, per service.
         let mut g = TargetSpec::from_url("gs://b").unwrap();
         g.options
