@@ -304,6 +304,8 @@ static EN: &[(&str, &str)] = &[
     ("ev.server_errors_count", "Server errors"),
     ("ev.network_errors_count", "Network errors"),
     ("ev.failed_ops_count", "Failed operations"),
+    ("ev.failed_attempts_count", "Failed attempts"),
+    ("ev.failed_attempt_ratio", "Failed attempts"),
     ("ev.hung_requests_count", "Hung requests"),
     ("ev.timeouts_count", "Timeouts"),
     ("ev.cut_requests_count", "Requests the timeout cut"),
@@ -598,7 +600,7 @@ static EN: &[(&str, &str)] = &[
     ),
     (
         "meaning.client_bound",
-        "The load generator's CPU or scheduler set the pace, or an open loop fell behind: its numbers understate the service.",
+        "The client may have set the pace: its CPU was busy, its scheduler lagged, or an open loop fell behind. The evidence says which.",
     ),
     (
         "meaning.errors",
@@ -1641,6 +1643,8 @@ static ZH: &[(&str, &str)] = &[
     ("ev.single_put_mib_mean", "平均单次 PUT 大小（MiB）"),
     ("ev.stat_reads_count", "先 stat 再读的次数"),
     ("ev.stat_time_ratio", "stat 占用的时间"),
+    ("ev.failed_attempts_count", "失败的尝试"),
+    ("ev.failed_attempt_ratio", "失败的尝试"),
     ("ev.throttled_responses_count", "被限流的响应"),
     ("ev.rate_limited_failures_count", "因速率限制失败"),
     ("ev.missed_arrivals_count", "错过的到达"),
@@ -1900,7 +1904,7 @@ static ZH: &[(&str, &str)] = &[
     ),
     (
         "meaning.client_bound",
-        "压测端的 CPU 已饱和、其调度滞后超过本次请求中位数的十分之一，或开环调度落后：延迟和吞吐低估了服务。只读计时的发现须远超滞后才保留，计数类发现始终保留；CPU 空闲时的调度滞后只作为其他发现下方的提醒。",
+        "节奏可能由压测端决定：它的 CPU 繁忙、其调度滞后超过本次请求中位数的十分之一，或开环调度落后，是哪一种以证据为准；此时延迟和吞吐可能低估服务。只读计时的发现须远超滞后才保留，计数类发现始终保留；CPU 空闲时的调度滞后只作为其他发现下方的提醒。",
     ),
     (
         "meaning.errors",

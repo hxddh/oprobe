@@ -1012,6 +1012,7 @@ pub(crate) fn evidence_label(key: &str, v: f64) -> (String, String) {
         "timeouts_count" => Some("Timeouts"),
         "throttled_responses_count" => Some("Throttled responses"),
         "rate_limited_failures_count" => Some("Failures from the rate limit"),
+        "failed_attempts_count" | "failed_attempt_ratio" => Some("Failed attempts"),
         "missed_arrivals_count" => Some("Missed arrivals"),
         "window_s" => Some("Window"),
         _ => None,

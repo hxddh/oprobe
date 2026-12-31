@@ -225,6 +225,33 @@ fn capitalize(s: &str) -> String {
 /// The most operations a run may fail before the run itself is a problem (1 %).
 pub(crate) const MAX_ERROR_RATIO: f64 = 0.01;
 
+/// Whether an attempt that failed as `class` may have been sent again: OpenDAL's RetryLayer
+/// retries what is temporary, and a request it or a TailCutLayer dropped shows as cancelled.
+/// A `rate_limited` that no 429/503 of the service explains is the client's own refusal.
+pub(crate) fn may_be_retried(class: &str, r: &crate::trace::ResilienceStats) -> bool {
+    match class {
+        "server_error" | "network" | "connect" | "timeout" | "tail_cut" | "cancelled" => true,
+        "rate_limited" => r.throttled_responses > 0,
+        _ => false,
+    }
+}
+
+/// Failed operations that may be attempts a retry recovered: those of a trace that did not link
+/// its retries (each attempt is an operation of its own there), from an application that
+/// retries, by what they failed with. 18.2 called them failed operations.
+pub(crate) fn unsettled(
+    r: &crate::trace::ResilienceStats,
+    operator: &crate::operator::OperatorSpec,
+) -> u64 {
+    if r.retry_linking != crate::trace::RetryLinking::Unlinked || operator.layers.retry.is_none() {
+        return 0;
+    }
+    (r.error_classes.iter())
+        .filter(|(k, _)| may_be_retried(k, r))
+        .map(|(_, n)| n)
+        .sum()
+}
+
 /// The run's own problems, one line each: corrupted data, more than [`MAX_ERROR_RATIO`] of the
 /// operations failed, no operation completed, or a stalled open loop. Any problem makes the
 /// verdict critical. They are fixed checks, not objectives a user sets (oprobe 10 has no SLA).
@@ -232,7 +259,7 @@ pub(crate) const MAX_ERROR_RATIO: f64 = 0.01;
 /// A stalled open loop needs no limit to be judged ([`StalledOpenLoop`]): when more than 1 %
 /// of the scheduled arrivals never completed, the p99 of the arrivals has no upper bound,
 /// however fast the operations that did complete were.
-pub(crate) fn run_problems(s: &Snapshot) -> Vec<String> {
+pub(crate) fn run_problems(s: &Snapshot, operator: &crate::operator::OperatorSpec) -> Vec<String> {
     let mut problems = Vec::new();
     if s.integrity.corrupted > 0 {
         problems.push(format!(
@@ -240,11 +267,12 @@ pub(crate) fn run_problems(s: &Snapshot) -> Vec<String> {
             s.integrity.corrupted
         ));
     }
-    if s.summary.ops > 0 && s.summary.error_rate > MAX_ERROR_RATIO {
+    let failed = (s.summary.failed_ops).saturating_sub(unsettled(&s.resilience, operator));
+    let error_ratio = failed as f64 / s.summary.ops.max(1) as f64;
+    if error_ratio > MAX_ERROR_RATIO {
         problems.push(format!(
-            "{:.2}% of operations failed ({} of {}), limit {}%",
-            s.summary.error_rate * 100.0,
-            s.summary.failed_ops,
+            "{:.2}% of operations failed ({failed} of {}), limit {}%",
+            error_ratio * 100.0,
             s.summary.ops,
             MAX_ERROR_RATIO * 100.0
         ));
@@ -263,6 +291,10 @@ mod problem_tests {
     use super::*;
     use crate::trace::{Quantiles, Summary, VerbStats};
 
+    fn problems(s: &Snapshot) -> Vec<String> {
+        run_problems(s, &crate::operator::OperatorSpec::from_url("s3://b"))
+    }
+
     fn snap(ops: u64, failed: u64) -> Snapshot {
         Snapshot {
             summary: Summary {
@@ -277,13 +309,13 @@ mod problem_tests {
 
     #[test]
     fn errors_above_one_percent_and_any_corruption_are_problems() {
-        assert!(run_problems(&snap(1000, 10)).is_empty(), "1% is allowed");
-        let v = run_problems(&snap(1000, 11));
+        assert!(problems(&snap(1000, 10)).is_empty(), "1% is allowed");
+        let v = problems(&snap(1000, 11));
         assert_eq!(v.len(), 1);
         assert!(v[0].contains("failed"), "{v:?}");
         let mut s = snap(1000, 0);
         s.integrity.corrupted = 1;
-        assert!(!run_problems(&s).is_empty());
+        assert!(!problems(&s).is_empty());
         // Throttling absorbed by retries is a finding, never a problem of the run.
         let mut s = snap(100, 0);
         s.verbs = vec![VerbStats {
@@ -298,11 +330,8 @@ mod problem_tests {
         }];
         s.resilience.throttled_responses = 50;
         s.connections.requests = 400;
-        assert!(run_problems(&s).is_empty());
-        assert!(
-            !run_problems(&snap(0, 0)).is_empty(),
-            "no operation completed"
-        );
+        assert!(problems(&s).is_empty());
+        assert!(!problems(&snap(0, 0)).is_empty(), "no operation completed");
     }
 
     /// 12.0: a headline never rounds a stage's share up to all of the time.
@@ -349,7 +378,7 @@ mod problem_tests {
             });
             s
         };
-        let v = run_problems(&stalled(800));
+        let v = problems(&stalled(800));
         assert_eq!(v.len(), 1, "{v:?}");
         let b = &v[0];
         assert!(
@@ -360,11 +389,11 @@ mod problem_tests {
         assert!(b.contains("the p99 is at least 7.90"), "{b}");
         assert!(b.ends_with("has no upper bound"), "{b}");
         // 1 % of the arrivals cut off at the window's end still bounds the p99: no breach.
-        assert!(run_problems(&stalled(2)).is_empty());
+        assert!(problems(&stalled(2)).is_empty());
         // Every arrival completed, or a closed loop: nothing to say.
-        assert!(run_problems(&stalled(0)).is_empty());
+        assert!(problems(&stalled(0)).is_empty());
         let mut closed = stalled(800);
         closed.open_loop = None;
-        assert!(run_problems(&closed).is_empty());
+        assert!(problems(&closed).is_empty());
     }
 }

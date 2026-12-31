@@ -461,7 +461,7 @@ pub fn build_run(i: ReportInput<'_>) -> Run {
     let t = &profile.target();
     let endpoint = t.endpoint();
     let diagnosis = diagnose(&snapshot, t.is_network());
-    let problems = run_problems(&snapshot);
+    let problems = run_problems(&snapshot, &profile.operator);
     let mut options = crate::util::redact_options(&t.options);
     options.remove("ca_cert_pem");
     let interrupted = snapshot.interrupted;

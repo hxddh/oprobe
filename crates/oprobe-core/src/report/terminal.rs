@@ -549,11 +549,17 @@ fn render_with(
         &mut out,
         "errors",
         &format!(
-            "{} failed ops ({}) · {}",
+            "{} {} ({}) · {}",
             if sm.failed_ops > 0 {
                 red(&sm.failed_ops.to_string())
             } else {
                 "0".into()
+            },
+            // Of retries that are not linked, each attempt is an operation of its own.
+            if crate::analysis::findings::unsettled(r) > 0 {
+                "failed attempts"
+            } else {
+                "failed ops"
             },
             percent(sm.error_rate, 2),
             if r.resilience.throttled_responses > 0 {
