@@ -37,6 +37,7 @@ app = [
   "dep:ratatui-crossterm",
   "dep:crossterm",
   "dep:jiff",
+  "dep:libc",
 ]
 # Native windows for the app (AppKit / Win32 / GTK 4; Linux builds need libgtk-4-dev). Only a
 # window draws the icons' SVG (a terminal shows glyphs), so the SVG renderer (resvg and its
@@ -81,6 +82,10 @@ nsh-platform-macos = { version = "0.12", default-features = false, optional = tr
 
 [target.'cfg(target_os = "windows")'.dependencies]
 nsh-platform-windows = { version = "0.12", default-features = false, optional = true }
+
+# The terminal is asked for its colours, with a time limit on the read.
+[target."cfg(unix)".dependencies]
+libc = { workspace = true, optional = true }
 
 [target."cfg(windows)".dependencies]
 windows-sys.workspace = true
