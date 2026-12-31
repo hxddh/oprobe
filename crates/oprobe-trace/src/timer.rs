@@ -100,9 +100,9 @@ fn wake_at(due: Instant, waker: Arc<Mutex<Waker>>) {
         }
         return;
     }
+    // With the usual stack: a wake runs its runtime's code, and may drop the last of a task.
     s.running = std::thread::Builder::new()
         .name("oprobe-timer".into())
-        .stack_size(64 * 1024)
         .spawn(run)
         .is_ok();
     if !s.running {
@@ -163,5 +163,23 @@ mod tests {
             std::thread::sleep(IDLE + ms(500));
             sleep(ms(5)).await;
         });
+    }
+
+    /// A wake runs whatever its runtime does, down to dropping a task and all it holds: on
+    /// Windows that overflowed a stack of 64 KiB, and the process with it.
+    #[test]
+    fn a_wake_has_a_whole_stack() {
+        struct Deep(std::sync::mpsc::Sender<u8>);
+        impl std::task::Wake for Deep {
+            fn wake(self: Arc<Self>) {
+                let used = std::hint::black_box([1u8; 512 * 1024]);
+                let _ = self.0.send(used[used.len() / 2]);
+            }
+        }
+        let (woken, wait) = std::sync::mpsc::channel();
+        let waker = Waker::from(Arc::new(Deep(woken)));
+        let mut asleep = std::pin::pin!(sleep(Duration::from_millis(5)));
+        let _ = asleep.as_mut().poll(&mut Context::from_waker(&waker));
+        assert_eq!(wait.recv_timeout(Duration::from_secs(10)), Ok(1));
     }
 }

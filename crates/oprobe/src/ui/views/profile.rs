@@ -605,6 +605,8 @@ struct Numbers {
     counts: String,
     /// The percentiles are lower bounds (a range with arrivals that never started).
     at_least: bool,
+    /// Its failures are attempts of retries the trace does not link.
+    attempts: bool,
 }
 
 fn tiles(m: &ProfileModel, cx: Ctx) -> View {
@@ -625,6 +627,7 @@ fn tiles(m: &ProfileModel, cx: Ctx) -> View {
             ],
         ),
         at_least: false,
+        attempts: crate::report::view::RetryView::of(&m.rows.0.report).attempts,
     };
     let whole = Rc::new(whole);
     view().test_id("tiles").child(dynamic(move || {
@@ -658,6 +661,7 @@ fn tiles(m: &ProfileModel, cx: Ctx) -> View {
                         }
                     },
                     at_least: v.latency_at_least,
+                    attempts: whole.attempts,
                 })
             }
             None => whole.clone(),
@@ -702,7 +706,11 @@ fn numbers_view(n: &Numbers) -> View {
                 .child(t("metric.p99", pct(n.p99), Tone::Neutral))
                 .child(t("metric.p999", pct(n.p999), Tone::Neutral))
                 .child(t(
-                    "metric.errors_of_ops",
+                    if n.attempts {
+                        "metric.errors_of_attempts"
+                    } else {
+                        "metric.errors_of_ops"
+                    },
                     fmt::ratio(n.errors),
                     if n.errors > 0.0 {
                         Tone::Crit
@@ -1096,7 +1104,14 @@ fn retries(m: &ProfileModel, cx: Ctx) -> View {
                 ],
             ),
         ))
-        .child(prop(tr("retry.failed"), n(r.failed_ops_count)))
+        .child(prop(
+            tr(if r.attempts {
+                "ev.failed_attempts_count"
+            } else {
+                "retry.failed"
+            }),
+            n(r.failed_ops_count),
+        ))
         .child((!r.classes.is_empty()).then(|| {
             prop(
                 tr("retry.classes"),

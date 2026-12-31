@@ -3280,6 +3280,8 @@ pub struct RetryView {
     /// The trace's retries were not linked (an embedded layer without
     /// `Handle::retry_notify()`): its retry count is not a count of retries.
     pub unlinked: bool,
+    /// The failures counted are attempts a retry may have recovered, not operations.
+    pub attempts: bool,
 }
 
 impl RetryView {
@@ -3304,6 +3306,7 @@ impl RetryView {
             failed_ops_count: x.failed_ops,
             classes,
             unlinked: x.retry_linking == crate::trace::RetryLinking::Unlinked,
+            attempts: crate::analysis::findings::unsettled(r) > 0,
         }
     }
 
@@ -3374,10 +3377,11 @@ impl RetryView {
             self.client_errors_count,
             self.network_errors_count,
             self.failed_ops_count,
-            if self.failed_ops_count == 1 {
-                "op"
-            } else {
-                "ops"
+            match (self.attempts, self.failed_ops_count) {
+                (true, 1) => "attempt",
+                (true, _) => "attempts",
+                (false, 1) => "op",
+                (false, _) => "ops",
             },
         );
         if !self.classes.is_empty() {
@@ -4584,6 +4588,11 @@ mod tests {
         ] {
             assert!(l.contains(s), "{s}: {l}");
         }
+        // Without linked retries a failure is an attempt's.
+        r.resilience.retry_linking = crate::trace::RetryLinking::Unlinked;
+        r.spec.profile.operator.layers.retry = Some(Default::default());
+        let l = RetryView::of(&r).line();
+        assert!(l.contains("1 failed attempt ·"), "{l}");
     }
 
     #[test]

@@ -377,7 +377,14 @@ impl RunStore {
         if RunId::parse(id).is_none() {
             return Err(std::io::Error::other(format!("invalid run id `{id}`")));
         }
-        super::create_private_dir_all(&self.dir)?;
+        super::create_private_dir_all(&self.dir).map_err(|e| match e.kind() {
+            // A file is in the directory's way (on Windows, anywhere on its path): not a run
+            // that has this id, which another id gets past.
+            std::io::ErrorKind::AlreadyExists => {
+                std::io::Error::new(std::io::ErrorKind::NotADirectory, e)
+            }
+            _ => e,
+        })?;
         if self.run_path(id).exists() || self.prove_path(id).exists() {
             return Err(std::io::ErrorKind::AlreadyExists.into());
         }

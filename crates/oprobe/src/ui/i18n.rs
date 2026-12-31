@@ -336,6 +336,7 @@ static EN: &[(&str, &str)] = &[
     ("app.dismiss", "Dismiss"),
     ("metric.p999", "p99.9"),
     ("metric.errors_of_ops", "Failed ops"),
+    ("metric.errors_of_attempts", "Failed attempts"),
     ("metric.throttled_of_requests", "Throttled reqs"),
     (
         "metric.counts",
@@ -1380,6 +1381,10 @@ static EN: &[(&str, &str)] = &[
         "The share of operations that returned an error after every retry.",
     ),
     (
+        "term.metric.errors_of_attempts",
+        "The share of attempts that failed. This trace does not link its retries, so it cannot tell which of them a retry recovered.",
+    ),
+    (
         "term.metric.throttled_of_requests",
         "The share of requests answered 429 or 503: the service refuses load. Retries often hide them from your code.",
     ),
@@ -1710,6 +1715,7 @@ static ZH: &[(&str, &str)] = &[
     ("app.dismiss", "关闭"),
     ("metric.p999", "p99.9"),
     ("metric.errors_of_ops", "失败操作"),
+    ("metric.errors_of_attempts", "失败的尝试"),
     ("metric.throttled_of_requests", "被限流请求"),
     (
         "metric.counts",
@@ -2611,6 +2617,10 @@ static ZH: &[(&str, &str)] = &[
     (
         "term.metric.errors_of_ops",
         "重试之后仍然返回错误的操作所占的比例。",
+    ),
+    (
+        "term.metric.errors_of_attempts",
+        "失败的尝试所占的比例。这份录制没有关联重试，无法知道其中哪些已被重试挽回。",
     ),
     (
         "term.metric.throttled_of_requests",

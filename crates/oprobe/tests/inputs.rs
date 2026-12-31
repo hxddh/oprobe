@@ -377,28 +377,30 @@ fn an_unwritable_data_directory_is_found_before_anything_is_sent() {
     // A file where the directory should be: refused for every user, root included.
     let file = dir.path().join("file");
     std::fs::write(&file, "").unwrap();
-    let data = file.join("data");
-    let (url, seen) = s3_mistakes();
-    let o = cmd(dir.path())
-        .env("OPROBE_DATA_DIR", &data)
-        .args(["run", "s3://b/x", "-d", "1s", "-o", "json", "--set"])
-        .arg(format!("options.endpoint={url}"))
-        .args(["--set", "options.region=us-east-1"])
-        .args(["--set", "options.access_key_id=k"])
-        .args(["--set", "options.secret_access_key=s"])
-        .output()
-        .unwrap();
-    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
-    let e = &v["error"];
-    assert_eq!(e["code"], "config.invalid", "{v}");
-    assert_eq!(o.status.code(), Some(2), "{v}");
-    let message = e["message"].as_str().unwrap();
-    assert!(message.contains(data.to_str().unwrap()), "{e}");
-    assert!(
-        e["hint"].as_str().unwrap().contains("OPROBE_DATA_DIR"),
-        "{e}"
-    );
-    assert_eq!(seen.load(std::sync::atomic::Ordering::Relaxed), 0, "{e}");
+    // In the way of it, or in its place.
+    for data in [file.join("data"), file.clone()] {
+        let (url, seen) = s3_mistakes();
+        let o = cmd(dir.path())
+            .env("OPROBE_DATA_DIR", &data)
+            .args(["run", "s3://b/x", "-d", "1s", "-o", "json", "--set"])
+            .arg(format!("options.endpoint={url}"))
+            .args(["--set", "options.region=us-east-1"])
+            .args(["--set", "options.access_key_id=k"])
+            .args(["--set", "options.secret_access_key=s"])
+            .output()
+            .unwrap();
+        let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+        let e = &v["error"];
+        assert_eq!(e["code"], "config.invalid", "{v}");
+        assert_eq!(o.status.code(), Some(2), "{v}");
+        let message = e["message"].as_str().unwrap();
+        assert!(message.contains(data.to_str().unwrap()), "{e}");
+        assert!(
+            e["hint"].as_str().unwrap().contains("OPROBE_DATA_DIR"),
+            "{e}"
+        );
+        assert_eq!(seen.load(std::sync::atomic::Ordering::Relaxed), 0, "{e}");
+    }
 }
 
 /// A directory that cannot be made says so (18.2: a permission error on one asked for AWS keys).
