@@ -76,11 +76,12 @@ fn unit_note(obj: ProveObjective, trials: &[ProveTrial]) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod trials;
 mod walk;
 
 pub use self::ab::{Converged, ab_pairs, convergence};
+pub(crate) use self::ab::{failures, failures_rose};
 pub use self::output::ProveOutput;
 pub use self::plan::ProofEstimate;
 pub use self::walk::{ArmMeans, ProveStep, StageDelta, StepOutcome};
@@ -276,6 +277,9 @@ pub struct ProveTrial {
     /// A lower bound ("≥") when `censored_ops_count` > 0.
     pub p99_ms: f64,
     pub ops_count: u64,
+    /// The median operation (18.3; absent in earlier results).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p50_ms: Option<f64>,
     /// Operations still in flight when the trial's window ended: cut there, their latencies
     /// are censored at the window's end (lower bounds) and counted in `p99_ms`.
     #[serde(default, skip_serializing_if = "is_zero_u64")]

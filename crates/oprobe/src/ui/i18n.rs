@@ -304,6 +304,8 @@ static EN: &[(&str, &str)] = &[
     ("ev.server_errors_count", "Server errors"),
     ("ev.network_errors_count", "Network errors"),
     ("ev.failed_ops_count", "Failed operations"),
+    ("ev.failed_attempts_count", "Failed attempts"),
+    ("ev.failed_attempt_ratio", "Failed attempts"),
     ("ev.hung_requests_count", "Hung requests"),
     ("ev.timeouts_count", "Timeouts"),
     ("ev.cut_requests_count", "Requests the timeout cut"),
@@ -598,7 +600,7 @@ static EN: &[(&str, &str)] = &[
     ),
     (
         "meaning.client_bound",
-        "The load generator's CPU or scheduler set the pace, or an open loop fell behind: its numbers understate the service.",
+        "The client may have set the pace: its CPU was busy, its scheduler lagged, or an open loop fell behind. The evidence says which.",
     ),
     (
         "meaning.errors",
@@ -609,6 +611,14 @@ static EN: &[(&str, &str)] = &[
         "The run cannot be judged: performance findings are suppressed.",
     ),
     ("headline.clean", "No finding: the run looks healthy."),
+    (
+        "headline.unsteady",
+        "No finding explains it, but the run was not steady: from {}s to {}s the median operation took {}, {} in the rest of it.",
+    ),
+    (
+        "headline.rising",
+        "No finding explains it, but operations slowed down all along: the median took {} from {}s on, {} early on.",
+    ),
     (
         "headline.steady",
         "No finding: the run looks healthy. The load was not varied, so it cannot show a limit: Run Again at a higher concurrency to look for one.",
@@ -1127,6 +1137,10 @@ static EN: &[(&str, &str)] = &[
         "chart.fact_no_knee",
         "throughput still rises at the most in flight",
     ),
+    (
+        "chart.fact_knee_unknown",
+        "this run cannot tell where throughput stops rising: vary the load to see",
+    ),
     ("chart.fact_conns", "{} connections, busy {} of their time"),
     ("prove.steps", "Step by step"),
     ("prove.step_run", "This run's operator"),
@@ -1629,6 +1643,8 @@ static ZH: &[(&str, &str)] = &[
     ("ev.server_errors_count", "服务端错误"),
     ("ev.network_errors_count", "网络错误"),
     ("ev.failed_ops_count", "失败操作"),
+    ("ev.failed_attempts_count", "失败的尝试"),
+    ("ev.failed_attempt_ratio", "失败的尝试"),
     ("ev.hung_requests_count", "挂起的请求"),
     ("ev.timeouts_count", "超时"),
     ("ev.cut_requests_count", "被超时切断的请求"),
@@ -1900,7 +1916,7 @@ static ZH: &[(&str, &str)] = &[
     ),
     (
         "meaning.client_bound",
-        "压测端的 CPU 已饱和、其调度滞后超过本次请求中位数的十分之一，或开环调度落后：延迟和吞吐低估了服务。只读计时的发现须远超滞后才保留，计数类发现始终保留；CPU 空闲时的调度滞后只作为其他发现下方的提醒。",
+        "节奏可能由压测端决定：它的 CPU 繁忙、其调度滞后超过本次请求中位数的十分之一，或开环调度落后，是哪一种以证据为准；此时延迟和吞吐可能低估服务。只读计时的发现须远超滞后才保留，计数类发现始终保留；CPU 空闲时的调度滞后只作为其他发现下方的提醒。",
     ),
     (
         "meaning.errors",
@@ -1911,6 +1927,14 @@ static ZH: &[(&str, &str)] = &[
         "没有操作完成、失败超过 1%，或窗口短于预热：性能类发现被抑制，只保留限流与错误。",
     ),
     ("headline.clean", "没有发现问题：这次运行看起来正常。"),
+    (
+        "headline.unsteady",
+        "没有发现能解释它的问题，但这次运行并不平稳：第 {} 秒到第 {} 秒，操作的中位耗时为 {}，其余时间为 {}。",
+    ),
+    (
+        "headline.rising",
+        "没有发现能解释它的问题，但操作一路变慢：中位耗时为 {}（从第 {} 秒起），早先为 {}。",
+    ),
     (
         "headline.steady",
         "没有发现问题：这次运行看起来正常。负载没有变化，因此看不出上限：用更高的并发再运行一次来寻找。",
@@ -2350,6 +2374,10 @@ static ZH: &[(&str, &str)] = &[
     ("chart.fact_stage", "多数时间在{}（{}）"),
     ("chart.fact_knee", "在途超过 {} 个后不再多完成"),
     ("chart.fact_no_knee", "在途最多时吞吐仍在上升"),
+    (
+        "chart.fact_knee_unknown",
+        "这次运行看不出吞吐在哪里停止上升：改变负载再看",
+    ),
     ("chart.fact_conns", "{} 条连接，{} 的时间在忙"),
     ("prove.steps", "逐步改进"),
     ("prove.step_run", "本次运行的 Operator"),

@@ -2069,7 +2069,10 @@ mod tests {
         // Most arrivals never ran, and their latency is only known to be at least their wait:
         // the run fails its checks with no limit set (9.1 looked at the completed operations
         // alone and passed).
-        let problems = crate::analysis::diagnosis::run_problems(&snap);
+        let problems = crate::analysis::diagnosis::run_problems(
+            &snap,
+            &crate::operator::OperatorSpec::from_url("memory://"),
+        );
         let stalled: Vec<_> = problems
             .iter()
             .filter(|p| p.contains("scheduled arrivals never completed"))

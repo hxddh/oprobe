@@ -128,10 +128,7 @@ pub fn inflight(c: &InflightCurve) -> Option<View> {
         view()
             .gap_2()
             .test_id("inflight-curve")
-            .child(small(match c.knee_count {
-                Some(k) => trf("chart.fact_knee", &[&k]),
-                None => tr("chart.fact_no_knee").to_owned(),
-            }))
+            .child(small(plots::inflight_fact(c)))
             .child(chart(tr("insight.served"), 120.0, move || {
                 Some(served.clone())
             }))

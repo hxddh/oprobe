@@ -81,6 +81,8 @@ pub(super) fn pair_orders(trials: &[ProveTrial], pairs: u64) -> Vec<bool> {
 /// alike was turned inconclusive by chance alone (10.0: `lab://noisy` in CI); z > 3 is one
 /// in 700, and a change that causes its throttling stands far beyond it.
 pub(super) const GATE_Z: f64 = 3.0;
+/// The chance of a normal deviate past [`GATE_Z`].
+const GATE_CHANCE: f64 = 0.001_35;
 
 /// Whether a share of the changed operator's (`kb` events in `nb`) is the change's own doing:
 /// over `limit`, more than the current operator's (`ka` in `na`) by more than `limit` allows,
@@ -222,26 +224,99 @@ pub(super) fn trade_off_gate(
     (ProveVerdict::TradeOff, Some(note))
 }
 
+/// The operations of `trials` that failed for reasons other than throttling, and all of them.
+pub(crate) fn failures(trials: &[&ProveTrial]) -> (f64, f64) {
+    let ops: u64 = trials.iter().map(|t| t.ops_count).sum();
+    let failed: f64 = trials
+        .iter()
+        .map(|t| (t.error_ratio * t.ops_count as f64).round())
+        .sum();
+    (failed, ops as f64)
+}
+
+/// The share of operations each side failed, when the changed operator failed more beyond
+/// chance, however few: what is gained is then a trade-off, never plain `improved` (18.2: a
+/// shorter backoff "improved" the mean while operations failed that the longer one had saved).
+///
+/// Beyond chance is as far as [`GATE_Z`] (one in 700), counted exactly: that many of all the
+/// failures would fall on the changed operator's share of the operations. Of a handful of
+/// failures the normal test says too much, the more so when the sides differ in size.
+pub(crate) fn failures_rose((ka, na): (f64, f64), (kb, nb): (f64, f64)) -> Option<(f64, f64)> {
+    if na <= 0.0 || nb <= 0.0 || kb / nb <= ka / na {
+        return None;
+    }
+    let (k, p) = (ka + kb, nb / (na + nb));
+    // P(X >= kb), X binomial(k, p), from the logarithm of its first term up.
+    let ln_choose: f64 = (1..=ka as u64)
+        .map(|i| ((kb + i as f64) / i as f64).ln())
+        .sum();
+    let mut term = (ln_choose + kb * p.ln() + ka * (1.0 - p).ln()).exp();
+    let (mut tail, mut x) = (0.0, kb);
+    while x <= k && term > 0.0 {
+        tail += term;
+        term *= (k - x) / (x + 1.0) * p / (1.0 - p);
+        x += 1.0;
+    }
+    (tail < GATE_CHANCE).then_some((ka / na, kb / nb))
+}
+
+/// `0.39 % of its operations fail (0.00 % did)`.
+pub(super) fn failures_text((a, b): (f64, f64)) -> String {
+    format!(
+        "{:.2} % of its operations fail ({:.2} % did)",
+        b * 100.0,
+        a * 100.0
+    )
+}
+
+/// How the note of a trade-off on failures starts.
+pub(super) const FAILS_MORE: &str = "trade-off: with the change, ";
+
+/// The median unit of work (or operation) of each side, when the changed operator's is longer
+/// in the judged pairs by more than they vary (Student, one-sided 97.5 %) and by the minimum
+/// effect: a mean or a p99 improves while the typical one gets slower (18.2 led with "time per
+/// unit 443 → 61.6 ms" of one whose p50 went from 31 to 61.6 ms).
+pub(super) fn typical_slower(trials: &[ProveTrial], pairs: u64) -> Option<(f64, f64)> {
+    let p50 = |t: &ProveTrial| {
+        let v = if t.units_count.is_some() {
+            t.unit_p50_ms
+        } else {
+            t.p50_ms
+        };
+        v.filter(|v| *v > 0.0)
+    };
+    let of = |kind| {
+        (paired(trials, kind, pairs).into_iter())
+            .map(p50)
+            .collect::<Option<Vec<f64>>>()
+    };
+    let (a, b) = (of(TrialKind::Baseline)?, of(TrialKind::Candidate)?);
+    if a.len() < MIN_DECISIVE_PAIRS || a.len() != b.len() {
+        return None;
+    }
+    let logs: Vec<f64> = a.iter().zip(&b).map(|(a, b)| (b / a).ln()).collect();
+    let n = logs.len() as f64;
+    let mean = logs.iter().sum::<f64>() / n;
+    let sd = (logs.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0)).sqrt();
+    let half = crate::analysis::verdict::t975(n - 1.0) * sd / n.sqrt();
+    (mean - half > 0.0 && mean > (1.0 + MIN_EFFECT).ln())
+        .then(|| (a.iter().sum::<f64>() / n, b.iter().sum::<f64>() / n))
+}
+
 /// The same gate on failures (K3-1): a candidate whose operations fail (for reasons other than
 /// throttling) beyond the error ratio the run allows, and more than the current operator's,
 /// proves no gain on any objective ([`gated`]). Operations that fail fast lower a p99 — 9.2 called
 /// `layers.timeout.io=200ms` "improved" on p99 for cutting the slow operations off — and what
 /// a goodput keeps is not the workload the run measured.
+///
+/// A rise the gate lets pass is still a cost ([`failures_rose`]).
 pub(super) fn error_gate(
     verdict: ProveVerdict,
     a_trials: &[&ProveTrial],
     b_trials: &[&ProveTrial],
     max_error: f64,
 ) -> (ProveVerdict, Option<String>) {
-    let counts = |ts: &[&ProveTrial]| {
-        let ops: u64 = ts.iter().map(|t| t.ops_count).sum();
-        let failed: f64 = ts
-            .iter()
-            .map(|t| (t.error_ratio * t.ops_count as f64).round())
-            .sum();
-        (failed, ops as f64)
-    };
-    let Some((a, b)) = share_gate(counts(a_trials), counts(b_trials), max_error) else {
+    let Some((a, b)) = share_gate(failures(a_trials), failures(b_trials), max_error) else {
         return (verdict, None);
     };
     let note = format!(
@@ -662,8 +737,17 @@ pub(super) fn decide(
         &pair_orders(trials, pairs),
         max_pairs,
     );
-    let (verdict, trade_off_note) = trade_off_gate(verdict, obj, &secondary);
+    let (mut verdict, trade_off_note) = trade_off_gate(verdict, obj, &secondary);
     notes.extend(trade_off_note);
+    if verdict.proven()
+        && let Some(rose) = failures_rose(failures(&a_ran), failures(&b_ran))
+    {
+        verdict = ProveVerdict::TradeOff;
+        notes.push(format!(
+            "{FAILS_MORE}{}, beyond chance: choose it for the objective, or keep the current operator",
+            failures_text(rose)
+        ));
+    }
     if ab.ran_on {
         let (what, _) = counterpart(obj);
         notes.push(format!(

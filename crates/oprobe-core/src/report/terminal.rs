@@ -549,11 +549,17 @@ fn render_with(
         &mut out,
         "errors",
         &format!(
-            "{} failed ops ({}) · {}",
+            "{} {} ({}) · {}",
             if sm.failed_ops > 0 {
                 red(&sm.failed_ops.to_string())
             } else {
                 "0".into()
+            },
+            // Of retries that are not linked, each attempt is an operation of its own.
+            if crate::analysis::findings::unsettled(r) > 0 {
+                "failed attempts"
+            } else {
+                "failed ops"
             },
             percent(sm.error_rate, 2),
             if r.resilience.throttled_responses > 0 {
@@ -1237,14 +1243,7 @@ pub(crate) fn insight_section(i: &super::insight::Insight) -> String {
             &rows,
             2,
         ));
-        let _ = writeln!(
-            out,
-            "  {}",
-            dim(&match c.knee_count {
-                Some(k) => format!("nothing more is served past {k} in flight"),
-                None => "throughput still rises at the most in flight".to_owned(),
-            })
-        );
+        let _ = writeln!(out, "  {}", dim(&c.sentence()));
     }
 
     if !i.sizes.is_empty() {

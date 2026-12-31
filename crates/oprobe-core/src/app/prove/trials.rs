@@ -502,6 +502,7 @@ impl Trials<'_> {
             run_id: m.run.id().to_owned(),
             goodput_ops_per_s: r.good_ops_per_s(),
             p99_ms: units.map_or(r.summary.latency.p99, |u| u.p99_ms),
+            p50_ms: Some(r.summary.latency.p50),
             ops_count: ops,
             censored_ops_count: r.summary.censored_ops,
             requests_count: requests,

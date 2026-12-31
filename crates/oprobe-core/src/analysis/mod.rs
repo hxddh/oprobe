@@ -16,4 +16,5 @@ pub(crate) mod segments;
 pub(crate) mod simulate;
 pub mod slice;
 pub(crate) mod stats;
+pub mod steady;
 pub(crate) mod verdict;

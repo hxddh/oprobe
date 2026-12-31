@@ -2947,6 +2947,24 @@ impl ConcurrencyView {
 /// just under a steady one as twice as fast: several answers ending together pass through them.
 /// The wait for a permit is not in flight.
 pub(crate) fn served_by_inflight(run: &Run) -> Vec<(u64, f64, f64)> {
+    let (held, slots) = slots_by_inflight(run);
+    held.into_iter()
+        .filter(|(_, s)| *s >= 0.05)
+        .filter_map(|(n, s)| {
+            let sent = slots.get(&n)?;
+            let ok = sent.iter().filter(|x| x.1).count();
+            let us: f64 = sent.iter().map(|x| x.0).sum();
+            (us > 0.0).then(|| (n, n as f64 * ok as f64 / (us / 1e6), s))
+        })
+        .collect()
+}
+
+/// By the number of requests in flight.
+type ByLevel<T> = std::collections::BTreeMap<u64, T>;
+
+/// The seconds each number of requests in flight was held, and the requests sent at it
+/// (themselves counted): how long each took of a slot (µs), and whether it was answered.
+pub(crate) fn slots_by_inflight(run: &Run) -> (ByLevel<f64>, ByLevel<Vec<(f64, bool)>>) {
     // (time, end before start, the request)
     let mut events: Vec<(i64, bool, usize)> = Vec::with_capacity(run.reqs.len() * 2);
     for (i, q) in run.reqs.iter().enumerate().filter(|(_, q)| q.t_us() >= 0) {
@@ -2957,9 +2975,8 @@ pub(crate) fn served_by_inflight(run: &Run) -> Vec<(u64, f64, f64)> {
     }
     // Ends before starts at one instant: a request that ends as another starts frees its slot.
     events.sort_unstable();
-    let mut held: std::collections::BTreeMap<u64, f64> = Default::default();
-    // (answered, µs of a slot) of the requests sent at each level, themselves counted.
-    let mut sent: std::collections::BTreeMap<u64, (u64, f64)> = Default::default();
+    let mut held: ByLevel<f64> = Default::default();
+    let mut sent: ByLevel<Vec<(f64, bool)>> = Default::default();
     let (mut level, mut last) = (0u64, None::<i64>);
     for (t, start, i) in events {
         if let Some(prev) = last
@@ -2975,17 +2992,12 @@ pub(crate) fn served_by_inflight(run: &Run) -> Vec<(u64, f64, f64)> {
         }
         level += 1;
         let q = &run.reqs[i];
-        let e = sent.entry(level).or_default();
-        e.0 += u64::from(q.status() > 0 && q.status() < 400 && !q.is_throttle());
-        e.1 += q.total_us().saturating_sub(q.queue_us()) as f64;
+        sent.entry(level).or_default().push((
+            q.total_us().saturating_sub(q.queue_us()) as f64,
+            q.status() > 0 && q.status() < 400 && !q.is_throttle(),
+        ));
     }
-    held.into_iter()
-        .filter(|(_, s)| *s >= 0.05)
-        .filter_map(|(n, s)| {
-            let (ok, us) = sent.get(&n).copied().filter(|x| x.1 > 0.0)?;
-            Some((n, n as f64 * ok as f64 / (us / 1e6), s))
-        })
-        .collect()
+    (held, sent)
 }
 
 /// The chart that shows a finding's evidence (the renderer draws it beside the finding).

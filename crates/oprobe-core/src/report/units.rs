@@ -166,14 +166,15 @@ impl UnitPace {
             crate::replay::follows(&spans).is_some()
         });
         let step = super::insight::readable_step(window);
-        let n = (window / step - 1e-9).ceil().max(1.0) as usize;
+        let n = crate::model::normalize::columns(window, step);
         let mut sum = vec![[0.0f64; 3]; n];
         for (at, us, parts) in &units {
             let from = *at as f64 / 1e6 - since;
             let to = from + *us as f64 / 1e6;
             let first = (from / step).floor().max(0.0) as usize;
             for (i, acc) in sum.iter_mut().enumerate().skip(first) {
-                let (lo, hi) = (i as f64 * step, ((i + 1) as f64 * step).min(window));
+                let lo = i as f64 * step;
+                let hi = if i + 1 == n { window } else { lo + step };
                 if lo >= to {
                     break;
                 }
@@ -194,7 +195,7 @@ impl UnitPace {
         let intervals = (sum.iter().enumerate())
             .map(|(i, s)| {
                 let lo = i as f64 * step;
-                let len = (window - lo).min(step);
+                let len = if i + 1 == n { window - lo } else { step };
                 PaceInterval {
                     t_s: since + lo,
                     len_s: len,
