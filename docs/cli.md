@@ -88,7 +88,7 @@ operator's warm-up is not part of the comparison when one of its layers forces a
 | `--max-bytes SIZE` | transfer at most this many body bytes, up and down, e.g. `10GiB`; a request body that does not fit is not sent, a download is cut where it crosses the budget, and a dataset larger than the budget is refused before it is uploaded (exit 4) |
 | `--max-duration DURATION` | stop after this much wall time, e.g. `5m` (exit 4). The first run on real storage (not `lab://`, `memory://` or `fs://`; no run of that target stored) with no budget given, by flag or `[defaults.budgets]`, gets one: twice the plan's ETA, at least the ETA plus a minute, with a warning. Requests and bytes stay uncapped: a closed loop's count grows with the service's speed |
 
-**A replay is compared with its recording** (`replay` in the report): operations, requests, p50 and
+**A replay is compared with its recording** (the `replay:` line; `runs[].brief.replay` and the report's `replay` in the JSON): operations, requests, p50 and
 p99, over the same part of the log. It is as recorded when each is within 10 % (a quantile: beyond what
 its number of operations can tell apart, with 1 ms of slack), at least 100 operations ran, and at most 1 % of the
 recorded ones were left out (renames, and reads of more than 1 024 ranges, are not replayed; a listing
@@ -138,7 +138,9 @@ unchanged, high confidence."), or why the operator stays as it is. `--detail` ad
 after it: the verdict with its 95 % interval, the pairs and the noise, the sizing, every metric's
 change as a forest row (`├──●──┤` over its interval, `┊` no change, `░` the noise), the time of
 each stage before and after with its interval, and every note (`oprobe show PROVE_ID` prints them too). Then, when the change is proven
-(`improved`, `trade_off`), the layer diff (Rust and TOML) and `next:`, the changed operator on
+(`improved`, `trade_off`), the layer diff ([Rust](operator.md#the-diff), with the imports, the
+layer order and the Cargo features it needs, and TOML; with `--detail` the whole operator as Rust,
+`diff.operator_rust` in the JSON) and `next:`, the changed operator on
 the run's workload (as `next[0]` in the JSON), with, for an `improved` change not saved, `save:`
 the same proof with `--save op.toml`; otherwise `change not proven: …`, no code to paste (the
 JSON keeps the diff), and `next:` when another proof is worth running (longer trials, or the
@@ -270,7 +272,7 @@ part-way, it still prints and saves the partial result (`budget_exceeded: true`,
 
 `RUN` is a run id, an id prefix, `last`, `last~N` or a run's `.oprobe` file. `prove` refuses a production trace, and prints the `oprobe run` command to prove on instead:
 `--replay` of the trace when it [recorded its workload](embedding.md#recording-the-workload),
-else a similar workload on the service it recorded. A replay does the work that was recorded and no more, so goodput says nothing of it: a proof on one is judged on the time a unit of work takes on average
+else a similar workload. OPERATOR in it is yours to name: a bucket for tests of the same service, never the one recorded. A replay does the work that was recorded and no more, so goodput says nothing of it: a proof on one is judged on the time a unit of work takes on average
 (`unit_mean`) when the trace has 10 of them or more, and on p99 when it has not or `--objective p99` asks for it. Its trials
 are as long as it takes to tell that average (up to 200 units each), each A/B pair replays the next part of the log, and
 when the recording is too short to decide, the takeaway says how long a one would. `FINDING` is a finding code (`throttling`, `tail_stragglers`, …); a finding whose
@@ -333,7 +335,8 @@ A trace from `oprobe-trace` is recognised by its content, whatever its name. Its
 operations are the application's OpenDAL calls (keys hashed), and the findings a trace supports
 are derived: errors, throttling, hung requests, stragglers, cold connections, small ranges, slow
 multipart, repeated reads and, in [labelled](embedding.md#labels) work, reads that wait for one another (not bandwidth cap or client bound). `prove` refuses a trace
-(exit 2): it needs a run oprobe drove, such as `run --replay` of that trace.
+(exit 2): it needs a run oprobe drove, such as `run --replay` of that trace, which is the first
+step in its `next`.
 
 | Flag | Meaning |
 |---|---|

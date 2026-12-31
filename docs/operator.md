@@ -251,7 +251,13 @@ retry = { max_times = 4, jitter = true }
 ```
 
 `+` adds a layer, `~` changes one, `-` removes one. The lines are in the order of the stack,
-innermost first, and each expression is the one oprobe built the measured layer from.
+innermost first, and each expression is the one oprobe built the measured layer from. `prove`
+prints with them the `use` lines, the `opendal` features and crates they need, and the order of
+the whole stack; `prove --detail` (and `diff.operator_rust` in the JSON) gives the whole operator
+as Rust that compiles as written. After a replay of a production trace, the retry layer comes with
+`.with_notify(handle.retry_notify())` and the cache layer with `handle.cache_layer()`, so that the
+[next trace](embedding.md#where-the-layer-goes) still counts retries and cache hits (`handle` is
+what `oprobe_trace::layer` returned).
 
 Secrets are never part of the code. A credential option given as a value shows as
 `"<redacted>"` in the TOML and, in the Rust, as a line that names the option without a value:
