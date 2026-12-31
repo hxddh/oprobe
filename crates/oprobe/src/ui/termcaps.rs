@@ -10,6 +10,7 @@ use nsh_platform_tui::{ColorDepth, TerminalCapabilities};
 
 /// How long a terminal has to answer. Nearly all answer the device attributes asked for last,
 /// so this is only waited out by one that answers nothing, or by a slow connection.
+#[cfg(unix)]
 const PATIENCE: Duration = Duration::from_millis(500);
 
 type Rgb = [u8; 3];
@@ -53,6 +54,7 @@ struct Answer {
 }
 
 /// `rgb:R/G/B` (one to four hexadecimal digits each) or `rgba:R/G/B/A`.
+#[cfg(any(unix, test))]
 fn rgb(v: &str) -> Option<Rgb> {
     let v = v.strip_prefix("rgb:").or_else(|| v.strip_prefix("rgba:"))?;
     let mut out = [0; 3];
@@ -67,6 +69,7 @@ fn rgb(v: &str) -> Option<Rgb> {
 }
 
 /// The answers in `b`, what a terminal sent so far.
+#[cfg(any(unix, test))]
 fn answers(b: &[u8]) -> Answer {
     let mut a = Answer {
         interrupted: b.contains(&3),

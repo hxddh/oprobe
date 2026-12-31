@@ -62,7 +62,7 @@ impl Recorder {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 impl Recorder {
     pub(crate) fn watches_client(&self) -> bool {
         self.watching.0.load(Ordering::Acquire)
