@@ -60,7 +60,8 @@ mod tests {
     }
 
     /// A sleep that ends late reads as a stall of the client (macOS: half of them by 15 to 65 ms,
-    /// where a thread waited for them).
+    /// where a thread waited for them). Windows counts time in steps of 16 ms, and ends one up to
+    /// a step late.
     #[test]
     fn a_sleep_ends_when_it_is_due() {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -74,7 +75,8 @@ mod tests {
             })
             .collect();
         late.sort();
-        assert!(late[late.len() / 2] < Duration::from_millis(10), "{late:?}");
+        let most = Duration::from_millis(if cfg!(windows) { 20 } else { 10 });
+        assert!(late[late.len() / 2] < most, "{late:?}");
     }
 
     /// A wake runs whatever its runtime does, down to dropping a task and all it holds: on
