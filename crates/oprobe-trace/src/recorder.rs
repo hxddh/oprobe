@@ -640,6 +640,8 @@ struct Agg {
     tls: Histogram<u64>,
     conn: ConnInfo,
     requests: u64,
+    /// Of `requests`, those of the service's signer ([`RequestRecord::is_signer`]).
+    signer_requests: u64,
     reused_requests: u64,
     h1_requests: u64,
     h2_requests: u64,
@@ -682,6 +684,7 @@ impl Agg {
             tls: hist(),
             conn: ConnInfo::default(),
             requests: 0,
+            signer_requests: 0,
             reused_requests: 0,
             h1_requests: 0,
             h2_requests: 0,
@@ -780,8 +783,12 @@ impl Agg {
                 Protocol::InProcess => {}
             }
         }
-        self.bytes.backend_down += r.bytes_down;
-        self.bytes.backend_up += r.bytes_up;
+        if r.is_signer() {
+            self.signer_requests += 1;
+        } else {
+            self.bytes.backend_down += r.bytes_down;
+            self.bytes.backend_up += r.bytes_up;
+        }
         match r.status {
             0 if !is_cut => self.res.network_errors += 1,
             0 => {}
@@ -914,7 +921,8 @@ pub trait Budget: Send + Sync {
 
 /// The exporter hook: called for every recorded request and operation, in every phase
 /// (OpenTelemetry metrics with the `otel` feature, logs, your own sink). Keep it cheap: it
-/// runs on the request path.
+/// runs on the request path. No lock of the layer is held during a call: a hook may use the
+/// [`crate::Handle`].
 pub trait Exporter: Send + Sync {
     fn on_request(&self, r: &RequestRecord);
     /// An HTTP request is in flight (9.5): it entered the transport and, when
@@ -1250,7 +1258,8 @@ impl Recorder {
 
     /// Note where requests are addressed, from the transport that sends them (the URL's own
     /// scheme: 9.10 guessed it from a TLS handshake the request may not have made, and recorded
-    /// `https://h:9000` as `http://`, 9.11 A3). The first request's wins.
+    /// `https://h:9000` as `http://`, 9.11 A3). The first storage
+    /// request's wins: a signer's went to a token service.
     pub(crate) fn note_endpoint(&self, https: bool, host: &str, port: u16) {
         if self.endpoint.get().is_some() {
             return;
@@ -1568,10 +1577,13 @@ impl Recorder {
     }
 
     /// Hand a request of an operation in progress to the exporter, as it is captured.
-    pub fn export_request(&self, r: &RequestRecord) {
-        if let Some(e) = self.exporter.get() {
-            e.on_request(r);
-        }
+    /// Returns whether there is an exporter. Never call it with a lock held.
+    pub fn export_request(&self, r: &RequestRecord) -> bool {
+        let Some(e) = self.exporter.get() else {
+            return false;
+        };
+        e.on_request(r);
+        true
     }
 
     /// Request issued outside any operation scope (rare: background OpenDAL work).
@@ -1613,6 +1625,12 @@ impl Recorder {
 
     pub fn record_unscoped_request(&self, r: &RequestRecord) {
         crate::scope::note_backend_request();
+        self.record_unscoped(r, false);
+    }
+
+    /// [`Recorder::record_unscoped_request`] of a request already counted by the cache probe;
+    /// `exported` when the exporter has seen it.
+    pub(crate) fn record_unscoped(&self, r: &RequestRecord, exported: bool) {
         // The capture boundary: an error text never keeps a URL's credentials, nor a key (its
         // paths and URLs hidden, as an operation's are: 9.11 A5, the in-process backend's
         // `context: { path: … }` reached the file).
@@ -1635,8 +1653,8 @@ impl Recorder {
         if let Some(g) = self.guard.get() {
             g.add(1, r.bytes_up + r.bytes_down);
         }
-        if let Some(e) = self.exporter.get() {
-            e.on_request(r);
+        if !exported {
+            self.export_request(r);
         }
         if self.is_measuring() {
             let now_us;
@@ -2520,7 +2538,8 @@ impl Recorder {
         bytes.overread_ratio = crate::util::ratio(bytes.backend_down as f64, uncached as f64);
         bytes.write_amplification =
             crate::util::ratio(bytes.backend_up as f64, bytes.logical_write as f64);
-        bytes.request_amplification = crate::util::ratio(a.requests as f64, a.ops as f64);
+        let storage_requests = a.requests - a.signer_requests;
+        bytes.request_amplification = crate::util::ratio(storage_requests as f64, a.ops as f64);
 
         let cache = CacheStats {
             enabled: self.cache_enabled.load(Ordering::Relaxed),

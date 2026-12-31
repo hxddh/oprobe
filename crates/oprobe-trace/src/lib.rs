@@ -162,6 +162,7 @@ internal_mods!(
 
 #[cfg(feature = "opendal-0-60")]
 internal_mods!(declared);
+mod timer;
 
 #[cfg(feature = "otel")]
 pub mod otel;
@@ -472,7 +473,8 @@ impl opendal_core::raw::Layer for TraceLayer {
     fn apply_service(&self, srv: opendal_core::raw::Servicer) -> opendal_core::raw::Servicer {
         use opendal_core::raw::*;
         let info = srv.info();
-        self.service.get_or_init(|| {
+        let mut first = false;
+        let s = self.service.get_or_init(|| {
             // The client settings describe the instrumented client: with the operator's own
             // transport kept, that client does not exist.
             let installed = self.context.as_ref().is_some_and(|c| c.keeps_installed());
@@ -487,11 +489,12 @@ impl opendal_core::raw::Layer for TraceLayer {
                 endpoint: None,
                 declared: self.declared.to_vec(),
             };
-            if let Some(e) = self.recorder.exporter() {
-                e.on_service(&s.scheme, &s.name, &s.root);
-            }
+            first = true;
             s
         });
+        if first && let Some(e) = self.recorder.exporter() {
+            e.on_service(&s.scheme, &s.name, &s.root);
+        }
         // In-process services: one request per backend call, beneath the operation.
         let srv = if in_process(info.scheme()) {
             InProcessObserveLayer::new(self.recorder.clone()).apply_service(srv)

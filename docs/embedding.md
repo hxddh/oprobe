@@ -150,14 +150,19 @@ What was not observed is not reported as a number. With `keep_http_transport(tru
 Every OpenDAL call is one **operation**, linked to the backend requests it issued, as in a run
 oprobe drives: `stat`, `read.full` / `read.range` (one `open` until its stream ends, or one ranged
 read), `write` / `write.multipart` (the writer's life), `list`, `delete` (a batch), `copy`,
-`rename`, `create_dir`. The ranges of one `fetch`, or of one chunked read, count as one read, as long as
-they come one after another in the object or at once without overlapping; separate reads through a shared `Reader`
-count each on their own when they ask for bytes another one asked for. (Reads of different ranges at the same time look like the
-parts of one: give each task its own `Reader` to tell them apart.) So a trace has verbs, operation latency and where its time went (queue,
-backend, retry, client), the slowest operations with their requests, hot keys and prefixes, size
-buckets, cold and warm reads, and over-read. A call your code drops (a timeout, a cancelled
-future) is recorded as `cancelled`; one dropped while it waits to be retried is counted when its
-labelled unit of work ends, or else not at all. Keys are recorded hashed: see [The file](#the-file).
+`compose`, `rename`, `restore`, `create_dir`. The ranges of one `fetch`, or of one chunked read,
+count as one read, as long as they come one after another in the object or at once without
+overlapping. A read of an earlier part of the object once the last one returned (an index after its
+footer) is a read of its own, and so is one through a shared `Reader` that asks for bytes another
+one asked for. (Reads of different ranges at the same time look like the parts of one: give each
+task its own `Reader` to tell them apart.) So a trace has verbs, operation latency and where its
+time went (queue, backend, retry, client), the slowest operations with their requests, hot keys and
+prefixes, size buckets, cold and warm reads, and over-read. A call your code drops (a timeout, a
+cancelled future) is recorded as `cancelled`; one dropped while it waits to be retried is counted
+when its labelled unit of work ends, or else not at all. The requests of the service's own signer
+(tokens from ECS, IMDS, STS, OAuth) are `Control` requests of no operation: they count in no
+operation's requests or bytes, and what waited for them shows it as backend time. Keys are recorded
+hashed: see [The file](#the-file).
 
 - **`handle.snapshot()`**: a `Snapshot` with the aggregates so far: per storage API and stage
   (queue, connect, send, TTFB, body, stall; count, mean, p50/p90/p99/p99.9/max), per verb,
@@ -204,7 +209,8 @@ labelled unit of work ends, or else not at all. Keys are recorded hashed: see [T
   warning in the profile, and the stall on the timeline. Latencies measured across one are the
   client's, not the service's. The layer's own HTTP client is what watches: not `memory`, `fs`, an
   operator that keeps its own transport, or `keep_alive(false)`.
-- **`Exporter`**: called for every request as it completes, on the request path (keep it cheap).
+- **`Exporter`**: called for every request as it completes, on the request path (keep it cheap). A
+  hook may use the `Handle`: the layer holds no lock while it runs.
 
 ```rust
 struct Slow;

@@ -23,7 +23,7 @@ pub enum Api {
     DeleteObject,
     DeleteObjects,
     CopyObject,
-    /// Auth/token/control-plane calls (e.g. B2 authorize, GCS resumable session init).
+    /// Auth/token/control-plane calls (e.g. B2 authorize, a signer's credential refresh).
     Control,
     Other,
 }
@@ -150,7 +150,7 @@ impl Api {
             | "UploadResumableChunk"
             | "UploadPartCopy"
             | "PutBlockFromUrl" => Api::UploadPart,
-            "CompleteMultipartUpload" | "PutBlockList" | "ComposeObject" | "FinishLargeFile" => {
+            "CompleteMultipartUpload" | "PutBlockList" | "FinishLargeFile" => {
                 Api::CompleteMultipart
             }
             "AbortMultipartUpload" | "CancelResumableUpload" | "CancelLargeFile" => {
@@ -165,7 +165,9 @@ impl Api {
             | "BatchDeleteObjects"
             | "BatchDeleteBlobs"
             | "DeleteMultipleObjects" => Api::DeleteObjects,
-            "CopyObject" | "Copy" | "CopyBlob" | "CopyFile" | "RewriteObject" | "Move" => {
+            "CopyObject" | "Copy" | "CopyBlob" | "CopyFile" | "RewriteObject" | "Move"
+            // Whole objects joined into one: a copy by the service, no multipart upload's end.
+            | "ComposeObject" => {
                 Api::CopyObject
             }
             "AuthorizeAccount"
@@ -295,6 +297,12 @@ pub struct RequestRecord {
 }
 
 impl RequestRecord {
+    /// A credential request of the service's signer (ECS, IMDS, STS, OAuth tokens), sent through
+    /// the operator's transport: [`Api::Control`], and no OpenDAL call names it.
+    pub(crate) fn is_signer(&self) -> bool {
+        self.api == Api::Control && self.service_op.is_none() && self.operation.is_none()
+    }
+
     /// Remove URL credentials from the error text
     /// ([`crate::util::strip_url_credentials`]). Every record passes here as it is captured
     /// (`OpScope::push_request`, `Recorder::record_unscoped_request`), whatever transport or
@@ -410,10 +418,10 @@ pub fn classify_http(method: &http::Method, path: &str, query: Option<&str>) -> 
                 Api::PutObject
             };
         }
-        if path_l.ends_with("/compose") {
-            return Api::CompleteMultipart;
-        }
-        if path_l.contains("/copyto/") || path_l.contains("/rewriteto/") {
+        if path_l.ends_with("/compose")
+            || path_l.contains("/copyto/")
+            || path_l.contains("/rewriteto/")
+        {
             return Api::CopyObject;
         }
         return match *method {
@@ -897,6 +905,7 @@ mod tests {
             ("ListObjectsV2", Api::ListObjects),
             ("ListBlobs", Api::ListObjects),
             ("PutBlockList", Api::CompleteMultipart),
+            ("ComposeObject", Api::CopyObject),
             ("InsertObject", Api::PutObject),
             ("GetBlobProperties", Api::HeadObject),
             ("BatchDeleteBlobs", Api::DeleteObjects),

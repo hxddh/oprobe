@@ -62,10 +62,6 @@ impl HttpTransport for WrappedTransport {
             };
             (Arc::from(host), uri.port_u16().unwrap_or(default_port))
         });
-        if let Some((host, port)) = &server {
-            self.recorder
-                .note_endpoint(uri.scheme_str() == Some("https"), host, *port);
-        }
         let Entered {
             t_start,
             scope,
@@ -81,6 +77,10 @@ impl HttpTransport for WrappedTransport {
             bytes_up,
             &recorder,
         );
+        if let Some((host, port)) = record.server.as_ref().filter(|_| !record.is_signer()) {
+            self.recorder
+                .note_endpoint(uri.scheme_str() == Some("https"), host, *port);
+        }
         let span = record.service_op.unwrap_or_else(|| record.api.label());
 
         let permit = match &self.limiter {

@@ -15,6 +15,13 @@ use crate::record::RequestRecord;
 tokio::task_local! {
     static CURRENT: Arc<OpScope>;
     static CACHE_PROBE: Arc<AtomicU64>;
+    static SPAWNED_AT: Instant;
+}
+
+/// When OpenDAL started the current task, if it is one of its own (a chunk of a concurrent
+/// read): the call it works for was made by then, however late the task runs.
+pub(crate) fn spawned_at() -> Option<Instant> {
+    SPAWNED_AT.try_with(|t| *t).ok()
 }
 
 /// Run `fut` with an isolated per-lookup backend request counter (`0` if answered from cache).
@@ -227,6 +234,9 @@ pub struct OpScopeData {
     pub cache_hit_bytes: u64,
     pub cache_lookup_us: u64,
     pub retries: u64,
+    /// The status of a credential request that was refused (401, 403) and that no storage
+    /// request followed: what the operation failed with.
+    pub signer_refused: Option<u16>,
     pub retry_backoff_us: u64,
     /// Backoff sleeps between retry attempts, as `[start, end)` offsets (µs) from the
     /// operation's start (at most [`MAX_RETRY_WAITS_PER_OP`]; `retry_backoff_us` is exact).
@@ -341,16 +351,30 @@ impl OpScope {
     pub fn push_request(&self, mut rec: RequestRecord) {
         note_backend_request();
         self.clean(&mut rec);
+        if let Some(r) = &self.late
+            && rec.is_signer()
+        {
+            // The service's signer refreshing its credentials: not the operation's storage
+            // traffic, but time it waited on the network.
+            self.with(|d| {
+                d.signer_refused = Some(rec.status).filter(|s| matches!(s, 401 | 403));
+                if !d.closed {
+                    d.note_overflow_span(&rec);
+                }
+            });
+            r.record_unscoped(&rec, false);
+            return;
+        }
+        // The exporter sees each request as it is captured, not when its operation completes (a
+        // failed call may wait for a retry that never comes). Without the lock: the hook may
+        // call `Handle::snapshot`, which takes the locks of reads in progress first.
+        let exported = self.late.as_ref().is_some_and(|r| r.export_request(&rec));
         let late = self.with(|d| {
             if d.closed {
                 return Some((rec, true));
             }
-            // The exporter sees each request as it is captured, not when its operation
-            // completes (a failed call may wait for a retry that never comes).
-            if let Some(r) = &self.late {
-                r.export_request(&rec);
-                d.exported_requests += 1;
-            }
+            d.exported_requests += usize::from(exported);
+            d.signer_refused = None;
             if rec.is_throttle() {
                 d.throttled = true;
             }
@@ -373,7 +397,7 @@ impl OpScope {
             None
         });
         match (late, &self.late, self.measured) {
-            (Some((rec, true)), Some(r), true) => r.record_unscoped_request(&rec),
+            (Some((rec, true)), Some(r), true) => r.record_unscoped(&rec, exported),
             (Some((rec, false)), Some(r), measured) => r.record_overflow_request(&rec, measured),
             _ => {}
         }
@@ -501,9 +525,10 @@ impl ScopePropagatingExecutor {
 impl ScopePropagatingExecutor {
     /// The task, carrying the spawning task's scope and cache probe.
     fn scoped(&self, f: BoxedStaticFuture<()>) -> BoxedStaticFuture<()> {
+        let f = SPAWNED_AT.scope(Instant::now(), f);
         let fut: BoxedStaticFuture<()> = match CACHE_PROBE.try_with(|p| p.clone()).ok() {
             Some(p) => Box::pin(async move { CACHE_PROBE.scope(p, f).await }),
-            None => f,
+            None => Box::pin(f),
         };
         let Some(scope) = OpScope::current() else {
             return fut;

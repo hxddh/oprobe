@@ -6,8 +6,8 @@
 //! it was late. The task starts with the first request of the layer's own HTTP client, holds the recorder
 //! weakly and ends with it (or with its runtime; the next request starts another).
 //!
-//! Not with an operation of any service: a runtime without timers would panic on the tick, and an
-//! application that only uses `memory` or `fs` may have one. A pooling HTTP client needs them.
+//! Not with an operation of any service: an application that only uses `memory` or `fs` measures
+//! no service. The tick is [`crate::timer`]'s: the runtime may have no timers.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,7 +36,7 @@ impl Drop for Running {
 
 impl Recorder {
     /// Watch this process for stalls while the recorder lives. Cheap when it already does; does
-    /// nothing outside a Tokio runtime. The runtime must have its timers enabled.
+    /// nothing outside a Tokio runtime.
     pub fn watch_client(self: &Arc<Self>) {
         let flag = &self.watching.0;
         if flag.load(Ordering::Relaxed) || flag.swap(true, Ordering::AcqRel) {
@@ -51,7 +51,7 @@ impl Recorder {
             let _running = running;
             loop {
                 let before = Instant::now();
-                tokio::time::sleep(TICK).await;
+                crate::timer::sleep(TICK).await;
                 let Some(rec) = rec.upgrade() else { return };
                 let late = before.elapsed().saturating_sub(TICK);
                 if late >= MIN_STALL {
@@ -59,6 +59,13 @@ impl Recorder {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+impl Recorder {
+    pub(crate) fn watches_client(&self) -> bool {
+        self.watching.0.load(Ordering::Acquire)
     }
 }
 
@@ -92,7 +99,6 @@ mod tests {
         assert!(!r.watching.0.load(Ordering::Acquire), "no runtime, no watch");
         for _ in 0..2 {
             let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_time()
                 .build()
                 .unwrap();
             rt.block_on(async { r.watch_client() });
