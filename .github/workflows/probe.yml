@@ -1,0 +1,20 @@
+# Temporary: measures how late timers fire on macOS. Removed before this branch is merged.
+name: timer probe
+on:
+  push:
+    branches: [claude/optimistic-mendel-cdkl93]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2, 3]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: sysctl -n hw.ncpu vm.loadavg; cargo run --manifest-path .github/probe/Cargo.toml; cargo run --manifest-path .github/probe/Cargo.toml; sysctl -n vm.loadavg
