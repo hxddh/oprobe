@@ -122,6 +122,8 @@ fn printed_changes_are_the_compiled_fixture() {
             out += &if code.starts_with("op.") {
                 format!("        let _ = {code}.await?;\n")
             } else if let Some((_, install)) = note.split_once("install with ") {
+                // What follows says how a traced application keeps the client.
+                let install = install.split("; ").next().unwrap_or_default();
                 format!(
                     "        let client = {code};\n        let op = op.with_context({install});\n"
                 )
