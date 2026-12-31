@@ -4,6 +4,26 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## v18.4.0 — 2026-12-31
+
+What 18.3 left open. No command, page, flag or finding is new, and files of 18.x open unchanged. oprobe-trace stays 1.6.2. The design
+notes are `docs/design/v18.md` §10.
+
+### Changed
+
+- **A proof is saved without running it again**: `oprobe prove PROVE_ID --save op.toml` (or `last-prove`) writes the change of a stored
+  proof that is `improved`. The `save:` line that ends a proof is that command; it repeated the whole proof.
+- **A slow stretch is said beside a finding too**: "The run was not steady: from 6.0s to 7.5s …" follows what the finding says. 18.3 said it
+  only of a run without findings.
+- `oprobe show` gives what the client itself held back one line after the other findings, as `run` does; `--detail` keeps it whole.
+
+### Fixed
+
+- **A replay on macOS keeps the recorded pauses shorter than 2 ms**: they ended 3 to 6 ms late, up to 9.
+- **The notes of a proof and why each step was kept or dropped read in Chinese** in the app.
+- In a terminal the numbers keep their whole names ("Throttled re…"), and the requests table fits the page: a narrow one leaves out the
+  bytes, the first byte and at last the status codes, instead of hiding the latency past its edge.
+
 ## v18.3.0 — 2026-12-31
 
 What oprobe says is what happened: corrections from a second full review, from the positions of a new user, the owner of a

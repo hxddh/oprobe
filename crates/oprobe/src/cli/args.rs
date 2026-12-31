@@ -236,7 +236,7 @@ pub enum ObjectiveArg {
 
 #[derive(Args, Debug)]
 pub struct ProveArgs {
-    /// The run whose operator to change (id, id prefix, `last`, `last~N`, or a .oprobe file)
+    /// The run whose operator to change (id, id prefix, `last`, `last~N`, or a .oprobe file); with --save, also a prove id
     #[arg(value_name = "RUN")]
     pub run: String,
     /// Prove this finding's remedy alone (default: every remedy in turn, then the whole operator)

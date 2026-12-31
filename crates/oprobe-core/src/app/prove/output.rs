@@ -540,30 +540,17 @@ impl ProveOutput {
         o
     }
 
-    /// The same proof again, writing the change to `op.toml` (`--save`), for an improvement
-    /// that was not saved (11.1 U3): `oprobe prove RUN FINDING`, or the change as `--with`
-    /// pairs when no finding named it, with its objective when it is not the default one.
+    /// Write the change of this proof to `op.toml` (`--save`), for an improvement that was not
+    /// saved (11.1 U3). The stored result is enough: no trial runs again.
     pub(crate) fn save_command(&self) -> Option<String> {
-        if self.verdict != ProveVerdict::Improved || self.saved_to.is_some() {
-            return None;
-        }
-        let q = crate::model::spec::shell_quote;
-        let mut c = format!("oprobe prove {}", q(&self.run_id));
-        match &self.finding {
-            Some(f) => c += &format!(" {}", q(f)),
-            None => {
-                for ch in &self.change {
-                    c += &format!(" --with {}", shell_edit(ch));
-                }
-            }
-        }
-        // A replay's units are judged without being asked for.
-        if self.objective != ProveObjective::UnitMean
-            && self.objective != ProveObjective::of_finding(self.finding.as_deref().unwrap_or(""))
-        {
-            c += &format!(" --objective {}", self.objective.label());
-        }
-        Some(c + " --save op.toml")
+        (self.verdict == ProveVerdict::Improved && self.saved_to.is_none() && !self.has_secret())
+            .then(|| format!("oprobe prove {} --save op.toml", self.prove_id))
+    }
+
+    /// Whether the change sets a secret, whose value the result does not hold.
+    pub(super) fn has_secret(&self) -> bool {
+        let hidden = |c: &String| c.ends_with(&format!("={}", crate::model::spec::REDACTED));
+        self.change.iter().any(hidden)
     }
 }
 
@@ -631,7 +618,7 @@ impl CommandOutput for ProveOutput {
             command,
         )];
         if let Some(save) = self.save_command() {
-            v.push(NextStep::new("prove it again and save it to op.toml", save));
+            v.push(NextStep::new("save it to op.toml", save));
         }
         v.push(NextStep::new("its trials", "oprobe show --list --all"));
         v

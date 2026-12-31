@@ -17,7 +17,7 @@ use crate::app::{ProveObjective, ProveVerdict};
 use crate::ui::chart::chart;
 use crate::ui::data::{self, Field, FieldKind, ProfileModel};
 use crate::ui::fmt;
-use crate::ui::i18n::{finding_title, tr, tr_dyn};
+use crate::ui::i18n::{core_text, finding_title, tr, tr_dyn};
 use crate::ui::jobs::Outcome;
 use crate::ui::kit::{
     self, Kind, Tone, badge, body, btn, caption, empty, field, mono, section, segmented, small,
@@ -788,7 +788,7 @@ fn prove_state(s: Store, st: crate::ui::jobs::State, obj: ProveObjective, has_fi
                         .gap_1()
                         .test_id("prove-notes")
                         .child(caption(tr("operator.prove_notes")))
-                        .children(p.notes.iter().map(|n| small(n.clone()).selectable(true)))
+                        .children(p.notes.iter().map(|n| small(core_text(n)).selectable(true)))
                         .child((!p.environment.is_empty()).then(|| {
                             kit::prop(tr("operator.prove_environment"), p.environment.clone())
                         }))

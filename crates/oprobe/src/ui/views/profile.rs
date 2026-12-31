@@ -745,7 +745,8 @@ fn numbers_view(n: &Numbers) -> View {
 /// The requests-by-API columns (the total's on a terminal wider, so `261 ms / 1.20 s` fits).
 /// In a page `room` points wide that cannot show them all, those another place says too are left
 /// out: errors and throttled (the status codes count them), then reuse (Connections), and the
-/// total's bar.
+/// total's bar. A terminal has no sideways wheel, so there the bytes, the first byte and at last
+/// the status codes go too, which `oprobe show` prints in any width.
 fn api_cols(room: f32) -> Vec<Col> {
     let mut cols = api_cols_all().to_vec();
     if kit::table_w(&cols) > room {
@@ -755,6 +756,13 @@ fn api_cols(room: f32) -> Vec<Col> {
         && let Some(c) = cols.iter_mut().find(|c| c.heading == API_TOTAL)
     {
         c.width -= kit::CELL_BAR_W;
+    }
+    if kit::in_terminal() {
+        for heading in ["col.bytes", "col.ttfb", "col.status"] {
+            if kit::table_w(&cols) > room {
+                cols.retain(|c| c.heading != heading);
+            }
+        }
     }
     cols
 }
@@ -784,7 +792,7 @@ fn api_cols_all() -> [Col; 9] {
         },
         Col {
             heading: "col.status",
-            width: if term { 176.0 } else { 128.0 },
+            width: if term { 168.0 } else { 128.0 },
             numeric: false,
         },
         Col {
@@ -799,7 +807,7 @@ fn api_cols_all() -> [Col; 9] {
         },
         Col {
             heading: "col.bytes",
-            width: if term { 160.0 } else { 128.0 },
+            width: if term { 152.0 } else { 128.0 },
             numeric: true,
         },
         Col {

@@ -417,6 +417,303 @@ const SENTENCES: &[(&str, &str)] = &[
         "测量窗口（{} s）短于预热（{} s）",
     ),
     ("not recorded on its case: {}", "未记录到它的案例：{}"),
+    // What a proof notes (`app/prove`), then why a step of it was kept or dropped
+    // (`ProveStep::explain`): a result of several parts, each a sentence of its own.
+    ("{}: the verdict is inconclusive", "{}：因此无法定论"),
+    (
+        "a replay does the work that was recorded, no more: judged on how long it takes, not on goodput",
+        "回放只做录制到的工作，不会更多：按耗时判断，而不是按有效吞吐",
+    ),
+    (
+        "the recording holds {} units of work: it takes at least {} to be judged on how long one takes, so this is judged on the operations; record for {} to have them",
+        "录制中有 {} 次业务：至少要 {} 次才能按单次业务的耗时判断，因此这里按操作判断；录制 {} 就能达到",
+    ),
+    (
+        "the application did not say how its operator is built: remedies are shown against OpenDAL's defaults, not against its own layers and options (say so with oprobe-trace's `Config::declare`)",
+        "应用没有说明它的 Operator 是如何构建的：改法对照的是 OpenDAL 的默认值，而不是它自己的 layer 和选项（用 oprobe-trace 的 `Config::declare` 说明）",
+    ),
+    (
+        "a budget stopped the prove after {} pair of trials ({}): the verdict reads what was measured",
+        "预算在 {} 对试验后停止了证明（{}）：结论依据已测得的数据",
+    ),
+    (
+        "a budget stopped the prove after {} pairs of trials ({}): the verdict reads what was measured",
+        "预算在 {} 对试验后停止了证明（{}）：结论依据已测得的数据",
+    ),
+    (
+        "the budget ran out before one pair of trials could run",
+        "还没跑完一对试验，预算就用完了",
+    ),
+    (
+        "{} trial ended throttled: the prove cooled down before the next one ({} in all), so no trial started against a limit the one before it had drained",
+        "{} 次试验结束时被限流：证明先冷却再开始下一次（共 {}），因此没有试验在上一次耗尽的限额上开始",
+    ),
+    (
+        "{} trials ended throttled: the prove cooled down before the next one ({} in all), so no trial started against a limit the one before it had drained",
+        "{} 次试验结束时被限流：证明先冷却再开始下一次（共 {}），因此没有试验在上一次耗尽的限额上开始",
+    ),
+    (
+        "{} trial measured again because the client itself stood still, whichever operator ran",
+        "{} 次试验因客户端自身停顿而重新测量，与当时运行的 Operator 无关",
+    ),
+    (
+        "{} trials measured again because the client itself stood still, whichever operator ran",
+        "{} 次试验因客户端自身停顿而重新测量，与当时运行的 Operator 无关",
+    ),
+    (
+        "the client itself stood still in {} trial that count: the interval is wider for it",
+        "计入的试验中有 {} 次客户端自身停顿：区间因此更宽",
+    ),
+    (
+        "the client itself stood still in {} trials that count: the interval is wider for it",
+        "计入的试验中有 {} 次客户端自身停顿：区间因此更宽",
+    ),
+    (
+        "the time judged and the p99 are those of a unit of work the application labels, not of an operation; a unit's p50 {} → {}",
+        "所判断的耗时和 p99 都是应用标记的单次业务的，而不是单个操作的；单次业务的 p50 {} → {}",
+    ),
+    (
+        "p99 is that of a unit of work the application labels, not of an operation; a unit's p50 {} → {}",
+        "p99 是应用标记的单次业务的，而不是单个操作的；单次业务的 p50 {} → {}",
+    ),
+    (
+        "only {} pair of trials could be judged: at least {} are needed to decide",
+        "只有 {} 对试验可以判断：至少需要 {} 对才能定论",
+    ),
+    (
+        "only {} pairs of trials could be judged: at least {} are needed to decide",
+        "只有 {} 对试验可以判断：至少需要 {} 对才能定论",
+    ),
+    (
+        "the budget allowed only {} pair of trials: at least {} are needed to decide",
+        "预算只够 {} 对试验：至少需要 {} 对才能定论",
+    ),
+    (
+        "the budget allowed only {} pairs of trials: at least {} are needed to decide",
+        "预算只够 {} 对试验：至少需要 {} 对才能定论",
+    ),
+    (
+        "the proof stopped after {} of at most {} pairs: at the noise it measured (±{} % a pair), {} pairs could not show a change smaller than about {} %, and the pairs so far rule out one that large",
+        "证明在 {} 对后停止（最多 {} 对）：按测得的噪声（每对 ±{} %），{} 对也看不出小于约 {} % 的变化，而已有的数据排除了这么大的变化",
+    ),
+    (
+        "the sequential test did not decide within {} pairs: the interval still includes no change",
+        "序贯检验在 {} 对内没有定论：区间仍包含“没有变化”",
+    ),
+    (
+        "pair {} was not judged: the {} operator's trial has no {} to compare (it measured {}); the proof stops at the pairs before it",
+        "第 {} 对没有判断：{} Operator 的试验没有可比较的 {}（测得 {}）；证明只采用它之前的各对",
+    ),
+    (
+        "trade-off: with the change, {}, beyond chance: choose it for the objective, or keep the current operator",
+        "有得有失：改动后，{}，超出偶然：为了目标可以选它，否则保留当前的 Operator",
+    ),
+    (
+        "{} % of its operations fail ({} % did)",
+        "{} % 的操作失败（之前是 {} %）",
+    ),
+    (
+        "the objective decided before {}: the proof ran on to {} pairs so that a cost to it could show",
+        "目标先于 {} 有了定论：证明继续到 {} 对，以便看出它的代价",
+    ),
+    ("the p99", "p99"),
+    ("goodput", "有效吞吐"),
+    ("current", "当前"),
+    ("changed", "改动后的"),
+    (
+        "the changed operator throttled {} % of its requests (the current one {} %), over --max-throttle {} %",
+        "改动后的 Operator 有 {} % 的请求被限流（当前的为 {} %），超过 --max-throttle {} %",
+    ),
+    (
+        "the changed operator failed {} % of its operations (the current one {} %), over the {} % of errors the run allows",
+        "改动后的 Operator 有 {} % 的操作失败（当前的为 {} %），超过运行允许的 {} % 错误",
+    ),
+    (
+        "trade-off: the objective improved at the cost of {} {} % [{} %, {} %]: choose it for the objective, or keep the current operator",
+        "有得有失：目标改善了，代价是 {} {} % [{} %, {} %]：为了目标可以选它，否则保留当前的 Operator",
+    ),
+    (
+        "the A trials run the run's own operator, but the run's slowest operations took up to {} and a trial ends at {}: {}; a longer --trial shows them, at the cost of slower trials",
+        "A 组试验用的就是这次运行的 Operator，但运行中最慢的操作长达 {}，而一次试验在 {} 时结束：{}；用更长的 --trial 可以看到它们，代价是试验更慢",
+    ),
+    (
+        "its p99 ({}) shows there only as ≥ {}",
+        "它的 p99（{}）在试验中只显示为 ≥ {}",
+    ),
+    (
+        "its errors ({} %, {} of them when their retries ran out) came after operations a trial cuts first, so the A trials show {} %",
+        "它的错误（{} %，其中 {} 个是重试用尽）出现在试验先截断的操作之后，因此 A 组试验显示 {} %",
+    ),
+    (
+        "its errors ({} %) came after operations a trial cuts first, so the A trials show {} %",
+        "它的错误（{} %）出现在试验先截断的操作之后，因此 A 组试验显示 {} %",
+    ),
+    (
+        "p99 sits on a cliff: lengthen the trial (--trial). In {} of {} trials the latencies around the p99 differ by more than {}× (up to {}×), so the p99 of a trial is one side or the other by chance",
+        "p99 正好落在断崖上：请延长试验（--trial）。{} / {} 次试验中，p99 附近的延迟相差超过 {} 倍（最多 {} 倍），因此一次试验的 p99 落在哪一侧全凭偶然",
+    ),
+    (
+        "the A/B order of the pairs is balanced in blocks of two (one AB, one BA), the order within a block drawn from the run's seed ({}); the interval is the sequential, order-adjusted 95 % interval of a prove of at most {} pairs, and the verdict is whether it excludes no change; the changed operator's TailCutLayer keeps its warmed state from one of its trials to the next, as a long-lived operator's does",
+        "各对的 A/B 顺序按每两对平衡（一个 AB、一个 BA），块内顺序由运行的种子（{}）决定；区间是最多 {} 对的证明的序贯、按顺序修正的 95 % 区间，结论取决于它是否排除“没有变化”；改动后 Operator 的 TailCutLayer 在各次试验之间保留已预热的状态，与长期运行的 Operator 一样",
+    ),
+    (
+        "the A/B order of the pairs is balanced in blocks of two (one AB, one BA), the order within a block drawn from the run's seed ({}); the interval is the sequential, order-adjusted 95 % interval of a prove of at most {} pairs, and the verdict is whether it excludes no change",
+        "各对的 A/B 顺序按每两对平衡（一个 AB、一个 BA），块内顺序由运行的种子（{}）决定；区间是最多 {} 对的证明的序贯、按顺序修正的 95 % 区间，结论取决于它是否排除“没有变化”",
+    ),
+    (
+        "takeaway: the change moves the objective by less than 5 % either way at this load: it neither helps nor hurts here; decide on its cost (the secondary metrics)",
+        "结论：在此负载下，这个改动对目标的影响不到 5 %：在这里既无益也无害；请按它的代价（次要指标）决定",
+    ),
+    (
+        "takeaway: a change of about {} % or more is ruled out, and {} pairs cannot show a smaller one (--pairs, at most {}, can): keep the current operator, or decide on the change's cost (the secondary metrics)",
+        "结论：已排除约 {} % 或更大的变化，而 {} 对看不出更小的变化（用 --pairs，最多 {}，可以）：保留当前的 Operator，或按改动的代价（次要指标）决定",
+    ),
+    (
+        "takeaway: a change of about {} % or more is ruled out, and {} pairs cannot show a smaller one: keep the current operator, or decide on the change's cost (the secondary metrics)",
+        "结论：已排除约 {} % 或更大的变化，而 {} 对看不出更小的变化：保留当前的 Operator，或按改动的代价（次要指标）决定",
+    ),
+    (
+        "takeaway: the prove stopped before it could decide: more pairs (--pairs) can decide it",
+        "结论：证明在能定论之前就停止了：更多的对数（--pairs）可以定论",
+    ),
+    (
+        "takeaway: {} pairs could not tell the change from noise (the interval spans {} points): trials of {} (--trial {}) or more pairs (--pairs, at most {}) can decide it, if the change is as large as its estimate ({} %)",
+        "结论：{} 对无法把变化与噪声分开（区间跨 {} 个百分点）：若变化与估计一样大，每次 {} 的试验（--trial {}）或更多的对数（--pairs，最多 {}）可以定论（估计为 {} %）",
+    ),
+    (
+        "takeaway: {} pairs could not tell the change from noise (the interval spans {} points): trials of {} (--trial {}) can decide it, if the change is as large as its estimate ({} %)",
+        "结论：{} 对无法把变化与噪声分开（区间跨 {} 个百分点）：若变化与估计一样大，每次 {} 的试验（--trial {}）可以定论（估计为 {} %）",
+    ),
+    (
+        "takeaway: too little data to tell: {} pairs of {} trials could not tell the change from noise (the interval spans {} points), and the {} holds only {}; {}",
+        "结论：数据太少，无法判断：{} 对、每次 {} 的试验无法把变化与噪声分开（区间跨 {} 个百分点），而{}只有 {}；{}",
+    ),
+    ("recording", "录制"),
+    ("run", "运行"),
+    (
+        "{} or more pairs (--pairs, at most {})",
+        "{}，或用更多的对数（--pairs，最多 {}）",
+    ),
+    (
+        "a recording of about {}, replayed whole, can decide it",
+        "约 {} 的录制，完整回放，可以定论",
+    ),
+    (
+        "a run of about {} (-d {}) can decide it",
+        "约 {} 的运行（-d {}）可以定论",
+    ),
+    (
+        "a change this small is not worth measuring here: decide on its cost",
+        "这么小的变化不值得在这里测量：请按它的代价决定",
+    ),
+    ("this environment's numbers: {}", "这是本环境的数字：{}"),
+    (
+        "the replay did the recorded work, but took another time than when recorded ({}): what is found and proved here holds for this environment; for production's numbers, replay it as near to production's service, with production's operator options",
+        "回放完成了录制的工作，但耗时与录制时不同（{}）：这里的发现和证明只对本环境成立；要得到生产环境的数字，请在同样靠近生产服务的位置，用生产环境的 Operator 选项回放",
+    ),
+    ("{}, {} when recorded", "{}，录制时为 {}"),
+    (
+        "--save `{}` skipped: verdict is {}, not improved",
+        "已跳过 --save `{}`：结论是 {}，不是改善",
+    ),
+    (
+        "--save `{}` failed: {}; the proof is kept",
+        "--save `{}` 失败：{}；证明已保留",
+    ),
+    (
+        "`{}` also got what the tested operator had and it had not: {}",
+        "`{}` 还补上了被测 Operator 有而它没有的设置：{}",
+    ),
+    (
+        "no value of {} tried merged requests within --max-throttle: the last resort is tested",
+        "试过的 {} 取值中，没有一个能在 --max-throttle 之内合并请求：测试的是最后的备选值",
+    ),
+    (
+        "no value met --max-throttle {} % under the fitted rate limit ({} requests/s): the least throttled one is tested",
+        "没有取值满足 --max-throttle {} %（拟合出的速率上限为每秒 {} 个请求）：测试的是限流最少的一个",
+    ),
+    (
+        "no value met --max-throttle {} %: the least throttled one is tested",
+        "没有取值满足 --max-throttle {} %：测试的是限流最少的一个",
+    ),
+    (
+        "no sizing trial ran (the trial limit or the budget came first): the start value is tested",
+        "没有进行取值试验（先到了试验次数上限或预算）：测试的是起始值",
+    ),
+    (
+        "each trial lasts {}, not the default {}: the run's operations took {} at the median, and a shorter trial finishes too few of them to compare (--trial sets it)",
+        "每次试验持续 {}，而不是默认的 {}：运行中操作的中位耗时为 {}，更短的试验完成得太少，无法比较（可用 --trial 设置）",
+    ),
+    (
+        "each trial lasts {}, not the default {}: {} (--trial sets it)",
+        "每次试验持续 {}，而不是默认的 {}：{}（可用 --trial 设置）",
+    ),
+    (
+        "twice the longest hang, so that a trial without the timeout pays it in full",
+        "取最长挂起时间的两倍，让没有超时设置的试验完整承受它",
+    ),
+    (
+        "TailCutLayer re-issues through RetryLayer: its first backoff is shortened so a cut request is retried at once; trials warm up 2 s so the layer has its first samples",
+        "TailCutLayer 通过 RetryLayer 重发：缩短了首次退避，让被截断的请求立即重试；试验预热 2 s，让该 layer 先有样本",
+    ),
+    ("stopped after {} changes", "尝试 {} 项改动后停止"),
+    ("{} was not tried: {}", "没有尝试 {}：{}"),
+    (
+        "no further change was tried on the changed operator: {}",
+        "没有在改动后的 Operator 上继续尝试其他改动：{}",
+    ),
+    (
+        "run {} cannot be judged on performance: {}",
+        "运行 {} 不能用来判断性能：{}",
+    ),
+    (
+        "the budget ended the proof before every remedy was tried",
+        "还没试完所有改法，预算就结束了证明",
+    ),
+    (
+        "the final operator was not proven as a whole: this is step {} alone, proven on the run's operator",
+        "最终的 Operator 没有作为整体得到证明：这里只是第 {} 步，在运行的 Operator 上证明",
+    ),
+    (
+        "no pair of its trials could be judged",
+        "它的试验没有一对可以判断",
+    ),
+    ("{}; {} per operation", "{}；每个操作 {}"),
+    ("{}, but {}: a trade-off, {}", "{}，但{}：有得有失，{}"),
+    ("{}: a trade-off, {}", "{}：有得有失，{}"),
+    (
+        "kept so that what follows is measured without the refusals",
+        "予以保留，使后面的测量不受拒绝影响",
+    ),
+    ("yours to choose", "由你选择"),
+    ("{}: worse", "{}：变差"),
+    ("{}: within the noise", "{}：在噪声范围内"),
+    ("p99 {} → {}, goodput {}", "p99 {} → {}，有效吞吐 {}"),
+    (
+        "goodput {} → {} ops/s, p99 {}",
+        "有效吞吐 {} → {} ops/s，p99 {}",
+    ),
+    ("goodput {} → {} ops/s", "有效吞吐 {} → {} ops/s"),
+    (
+        "time per unit of work {} → {}, p99 {}",
+        "单次业务耗时 {} → {}，p99 {}",
+    ),
+    ("time per unit of work {} → {}", "单次业务耗时 {} → {}"),
+    ("unchanged", "不变"),
+    ("not settled ({} → {})", "未定（{} → {}）"),
+    ("{} −{}, {} +{}", "{} −{}，{} +{}"),
+    ("{} −{}", "{} −{}"),
+    ("{} +{}", "{} +{}"),
+    ("queue", "排队"),
+    ("cache", "缓存"),
+    ("connect", "建连"),
+    ("upload", "上传"),
+    ("server", "服务端"),
+    ("download", "下载"),
+    ("retry", "重试退避"),
+    ("client", "客户端"),
+    // Two sentences joined (last: any other that has a semicolon of its own is above).
+    ("{}; {}", "{}；{}"),
 ];
 
 #[cfg(test)]
@@ -468,6 +765,142 @@ mod tests {
         assert!(sentences.len() > 30, "{}", sentences.len());
         for s in sentences {
             assert_ne!(zh(s), s, "no Chinese for: {s}");
+        }
+    }
+
+    /// The string literals of Rust source outside its comments and tests, each with what comes
+    /// before it on its line and the line above.
+    fn literals(src: &str) -> Vec<(String, String)> {
+        let src = src.split("#[cfg(test)]").next().unwrap_or_default();
+        let lines: Vec<&str> = (src.lines())
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect();
+        let mut out = Vec::new();
+        for (i, l) in lines.iter().enumerate() {
+            let mut rest = *l;
+            while let Some((before, after)) = rest.split_once('"') {
+                let Some((text, after)) = after.split_once('"') else {
+                    break;
+                };
+                let above = lines[i.saturating_sub(2)..i].join(" ");
+                out.push((format!("{above} {before}"), text.to_owned()));
+                rest = after;
+            }
+        }
+        out
+    }
+
+    /// Whether what the format string `s` makes has Chinese: a value that ends a word is its
+    /// plural (or none), one right after another may be empty, any other is a number.
+    fn has_chinese(s: &str) -> bool {
+        let mut made = vec![String::new()];
+        let mut rest = s;
+        while let Some((before, after)) = rest.split_once('{') {
+            let after = after.split_once('}').map_or("", |(_, a)| a);
+            let ends = before.chars().last().is_none_or(char::is_alphabetic);
+            let of: &[&str] = if ends && !made[0].is_empty() | !before.is_empty() {
+                &["", "s"]
+            } else {
+                &["1"]
+            };
+            made = (made.iter())
+                .flat_map(|m| of.iter().map(move |v| format!("{m}{before}{v}")))
+                .collect();
+            rest = after;
+        }
+        made.iter().any(|m| {
+            let m = format!("{m}{rest}");
+            zh(&m) != m
+        })
+    }
+
+    /// Everything a proof says beside its numbers reads in Chinese: the sentences of core's
+    /// `app/prove` that are not errors (said in English everywhere) or the terminal's own.
+    #[test]
+    fn every_note_and_reason_of_a_proof_is_translated() {
+        let core = concat!(env!("CARGO_MANIFEST_DIR"), "/../oprobe-core/src/");
+        // Parts of a sentence, and what is the same in Chinese.
+        let parts = [
+            "trade-off: with the change, ",
+            "the time judged and the p99 are those",
+            "the verdict is inconclusive",
+            "p99 {} → {}",
+            r"{mark} {}: {}\n             {}\n",
+            "a dry run plans",
+        ];
+        let mut seen = 0;
+        let mut missing = Vec::new();
+        for file in ["ab", "mod", "plan", "save", "size", "trials", "walk"] {
+            let src = std::fs::read_to_string(format!("{core}app/prove/{file}.rs")).unwrap();
+            for (before, text) in literals(&src) {
+                let elsewhere = [
+                    "OprobeError",
+                    "ErrorCode",
+                    "hint",
+                    "context",
+                    "info(",
+                    "warn(",
+                    "fail!",
+                    "start_why",
+                    "doc",
+                    "assert",
+                    "expect(",
+                    "#[",
+                    "dim(",
+                    "bold(",
+                ];
+                if text.split(' ').count() < 4
+                    || !text.starts_with(|c: char| {
+                        c.is_alphabetic() || c == '{' || c == '-' || c == '`'
+                    })
+                    || elsewhere.iter().any(|w| before.contains(w))
+                    || parts.contains(&text.as_str())
+                {
+                    continue;
+                }
+                let text = text
+                    .replace("{FAILS_MORE}", "trade-off: with the change, ")
+                    .replace("{METHOD_NOTE}", "the A/B order of the pairs is")
+                    .replace("{ELSEWHERE}", "this environment's numbers: ")
+                    // What only some proofs add: with it, a sentence of its own.
+                    .replace("{retries}", "")
+                    .replace("{more_pairs}", "");
+                seen += 1;
+                if !has_chinese(&text) {
+                    missing.push(format!("{file}.rs: {text}"));
+                }
+            }
+        }
+        assert!(seen > 45, "{seen}");
+        assert!(
+            missing.is_empty(),
+            "no Chinese for:\n{}",
+            missing.join("\n")
+        );
+    }
+
+    /// Whole, as a proof writes them: every part of a compound one is in Chinese.
+    #[test]
+    fn a_compound_reason_is_translated_in_each_part() {
+        for (en, want) in [
+            (
+                "p99 997 ms → 146 ms, goodput unchanged; retry −420 ms, server +2 ms per operation",
+                "p99 997 ms → 146 ms，有效吞吐 不变；每个操作 重试退避 −420 ms，服务端 +2 ms",
+            ),
+            (
+                "time per unit of work 80 ms → 60 ms, p99 not settled (1 s → 2 s), but 1.20 % of its operations fail (0.10 % did): a trade-off, yours to choose",
+                "单次业务耗时 80 ms → 60 ms，p99 未定（1 s → 2 s），但1.20 % 的操作失败（之前是 0.10 %）：有得有失，由你选择",
+            ),
+            (
+                "goodput 900 → 905 ops/s, p99 +1.0 %: within the noise",
+                "有效吞吐 900 → 905 ops/s，p99 +1.0 %：在噪声范围内",
+            ),
+            (
+                "the A trials run the run's own operator, but the run's slowest operations took up to 9 s and a trial ends at 3 s: its p99 (5 s) shows there only as ≥ 3 s; its errors (1.00 %, 4 of them when their retries ran out) came after operations a trial cuts first, so the A trials show 0.00 %; a longer --trial shows them, at the cost of slower trials",
+                "A 组试验用的就是这次运行的 Operator，但运行中最慢的操作长达 9 s，而一次试验在 3 s 时结束：它的 p99（5 s）在试验中只显示为 ≥ 3 s；它的错误（1.00 %，其中 4 个是重试用尽）出现在试验先截断的操作之后，因此 A 组试验显示 0.00 %；用更长的 --trial 可以看到它们，代价是试验更慢",
+            ),
+        ] {
+            assert_eq!(zh(en), want);
         }
     }
 }

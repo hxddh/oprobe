@@ -58,16 +58,14 @@ impl Trials<'_> {
         let mut parts = Vec::new();
         if again > 0 {
             parts.push(format!(
-                "{again} trial{} measured again because the client itself stood still in {}, whichever operator ran",
-                s(again),
-                if again == 1 { "it" } else { "them" }
+                "{again} trial{} measured again because the client itself stood still, whichever operator ran",
+                s(again)
             ));
         }
         if kept > 0 {
             parts.push(format!(
-                "{kept} kept trial{} include{} time the client itself stood still: the interval is wider for it",
-                s(kept),
-                if kept == 1 { "s" } else { "" }
+                "the client itself stood still in {kept} trial{} that count: the interval is wider for it",
+                s(kept)
             ));
         }
         (!parts.is_empty()).then(|| parts.join("; "))
