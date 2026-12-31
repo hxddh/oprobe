@@ -554,7 +554,7 @@ fn a_context_menu_compares_and_deletes_runs() {
     app.choose_menu_item("Compare With Selected").unwrap();
     wait_long(&mut app, "id:compare-table");
     wait_long(&mut app, "text:2 runs compared");
-    assert!(app.shows("Operator vs first"));
+    assert!(app.shows("Operator diff"));
     wait_long(&mut app, "id:compare-charts");
     wait_long(&mut app, "id:compare-note");
     assert!(app.shows("Goodput over time") && app.shows("Latency distribution"));

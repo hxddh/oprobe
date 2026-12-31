@@ -493,7 +493,11 @@ fn row(
         }
     };
     let tone = Tone::of_verdict(r.verdict);
-    let short = r.id.rsplit('-').next().unwrap_or(&r.id).to_owned();
+    // A file opened from outside the store is known by its name, a run by its id's last part.
+    let short = match std::path::Path::new(&r.id).file_name() {
+        Some(name) if name.len() < r.id.len() => name.to_string_lossy().into_owned(),
+        _ => r.id.rsplit('-').next().unwrap_or(&r.id).to_owned(),
+    };
     view()
         .role(AccessibilityRole::Option)
         .label(a11y)
