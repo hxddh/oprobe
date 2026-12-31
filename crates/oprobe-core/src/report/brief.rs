@@ -48,7 +48,16 @@ pub(crate) fn numbers_line(n: &NumbersView) -> String {
 pub(crate) fn render_width(r: &Report, width: usize) -> String {
     let width = width.max(40);
     let v = VerdictView::of(r);
-    let findings: Vec<FindingView> = super::view::findings(r);
+    // What the client itself held back is a caveat on the others, not a change to make beside
+    // them: one line after them.
+    let (client, findings): (Vec<FindingView>, Vec<FindingView>) = super::view::findings(r)
+        .into_iter()
+        .partition(|f| f.code == "client_bound");
+    let (client, findings) = if findings.is_empty() {
+        (findings, client)
+    } else {
+        (client, findings)
+    };
     let mut lines: Vec<String> = Vec::new();
     let prose = |lines: &mut Vec<String>,
                  text: &str,
@@ -135,6 +144,15 @@ pub(crate) fn render_width(r: &Report, width: usize) -> String {
             lines.push(format!("      {} {c}", dim("next:")));
         }
     }
+    for f in &client {
+        prose(
+            &mut lines,
+            &format!("{}: {}", f.code, f.cause),
+            &format!("  {} ", super::terminal::severity_icon(f.severity)),
+            "      ",
+            |s| s.to_owned(),
+        );
+    }
     // One command for all of them; a finding's own proves it alone.
     if findings
         .iter()
@@ -175,6 +193,16 @@ pub(crate) fn render_width(r: &Report, width: usize) -> String {
         "  ",
         |s| s.to_owned(),
     );
+    // Whether a replay did the recorded work (18.2 said it only in the full profile).
+    if let Some(c) = &r.replay {
+        prose(
+            &mut lines,
+            &format!("replay: {}", c.line()),
+            "  ",
+            "    ",
+            if c.matched { |s| s.to_owned() } else { yellow },
+        );
+    }
     if !v.problems.is_empty() {
         prose(
             &mut lines,
@@ -198,6 +226,56 @@ pub(crate) fn render_width(r: &Report, width: usize) -> String {
 mod tests {
     use super::*;
     use crate::model::Finding;
+
+    /// A replay says whether it did the recorded work where its result is read, in the text
+    /// and in `run -o json` (18.2: only `--detail` and `show` did, whatever the README said).
+    #[test]
+    fn a_replay_says_whether_it_matched() {
+        set(false);
+        let mut r = crate::report::fixture::report();
+        assert!(!render_width(&r, 100).contains("replay:"));
+        r.replay = Some(crate::replay::ReplayCheck {
+            matched: false,
+            reasons: vec!["90 of 100 operations".into()],
+            ..Default::default()
+        });
+        let out = render_width(&r, 100);
+        assert!(
+            out.contains("  replay: does not match the recording: 90 of 100 operations"),
+            "{out}"
+        );
+        let brief = serde_json::to_value(crate::app::RunBrief::of(&r)).unwrap();
+        assert_eq!(brief["replay"]["matched"], false, "{brief}");
+    }
+
+    /// `client_bound` beside other findings is one line, and takes none of the three places.
+    #[test]
+    fn client_bound_takes_one_line_beside_other_findings() {
+        set(false);
+        let mut r = crate::report::fixture::report();
+        let finding = |code: &str| Finding {
+            code: code.into(),
+            cause: format!("cause of {code}."),
+            evidence: crate::model::Evidence {
+                text: format!("evidence of {code}"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        r.findings = ["client_bound", "errors", "tail_stragglers", "small_ranges"]
+            .map(finding)
+            .to_vec();
+        let out = render_width(&r, 100);
+        assert!(
+            out.contains("client_bound: cause of client_bound."),
+            "{out}"
+        );
+        assert!(!out.contains("evidence of client_bound"), "{out}");
+        assert!(out.contains("3 small_ranges"), "{out}");
+        // Alone, it is the finding.
+        r.findings = vec![finding("client_bound")];
+        assert!(render_width(&r, 100).contains("evidence of client_bound"));
+    }
 
     /// A clean run says there is nothing to add at this load and names one next step: the
     /// same run at four times the concurrency, or twice the rate of an open loop (9.4: it
