@@ -1106,10 +1106,23 @@ pub(super) fn choose_change(run: &Run, req: &ProveRequest) -> Result<Change> {
                     ErrorCode::UsageInvalidArgument,
                     format!("run {} has no finding with an operator remedy", run.id()),
                 )
-                .with_hint("pass the change to test with --with PATH=VALUE, e.g. --with layers.concurrent_limit.http=16")
+                .with_hint(nothing_to_prove(findings))
             })?,
     };
     remedy_change(run, f)
+}
+
+/// What to do about a run none of whose findings names an operator change: what its first one
+/// says. (18.2 suggested a cap on the requests in flight whatever the run had found, on a run
+/// its own client had slowed for one.)
+fn nothing_to_prove(findings: &[Finding]) -> String {
+    match findings.first() {
+        None => "pass the change to test with --with PATH=VALUE, e.g. --with layers.concurrent_limit.http=16".to_owned(),
+        Some(f) => format!(
+            "see to `{}` first: {} (or pass a change to test with --with PATH=VALUE)",
+            f.code, f.remedy.text
+        ),
+    }
 }
 
 /// Wall time a trial adds to its plan's ETA: opening the session, saving the trial run.

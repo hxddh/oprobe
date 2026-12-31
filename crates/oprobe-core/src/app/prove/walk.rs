@@ -247,8 +247,11 @@ impl ProveStep {
         let head = match self.verdict {
             ProveVerdict::Improved => format!("{moved}{}", cost.unwrap_or_default()),
             ProveVerdict::TradeOff => format!(
-                "{moved}{}: a trade-off, {}",
+                "{moved}{}{}: a trade-off, {}",
                 cost.unwrap_or_default(),
+                (self.notes.iter())
+                    .find_map(|n| n.strip_prefix(FAILS_MORE)?.split_once(", beyond"))
+                    .map_or_else(String::new, |(s, _)| format!(", but {s}")),
                 if self.kept() {
                     "kept so that what follows is measured without the refusals"
                 } else {

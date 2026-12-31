@@ -594,6 +594,14 @@
           "minimum": 0,
           "type": "integer"
         },
+        "p50_ms": {
+          "description": "The median operation (18.3; absent in earlier results).",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
         "p99_ms": {
           "description": "A lower bound (\"≥\") when `censored_ops_count` > 0.",
           "format": "double",

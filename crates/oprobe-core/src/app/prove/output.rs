@@ -278,15 +278,43 @@ impl ProveOutput {
         } else {
             "moderate"
         };
+        let arm = |k| ab::failures(&ab::paired(&self.trials, k, u64::MAX));
+        let fails = ab::failures_rose(arm(TrialKind::Baseline), arm(TrialKind::Candidate))
+            .map(ab::failures_text);
+        // The typical one may pay for the mean or the tail.
+        let slower = ab::typical_slower(&self.trials, self.pairs_count).map(|(a, b)| {
+            let ms = crate::util::fmt_ms;
+            format!("the p50 got worse ({} → {})", ms(a), ms(b))
+        });
+        // Said whatever was decided on the objective.
+        let moved = match (&fails, self.verdict) {
+            (Some(f), ProveVerdict::Worse | ProveVerdict::Inconclusive) => {
+                format!("{moved}, {f}")
+            }
+            _ => moved,
+        };
         match self.verdict {
-            ProveVerdict::Improved => match other {
-                Some(other) => format!("Set {change}: {moved}, {other}, {sure} confidence."),
-                None => format!("Set {change}: {moved}, {sure} confidence."),
-            },
-            ProveVerdict::TradeOff => format!(
-                "Set {change} if {obj} matters more: {moved}, but {}.",
-                other.unwrap_or_else(|| format!("{other_label} worse"))
-            ),
+            ProveVerdict::Improved => {
+                let also: String = (other.into_iter())
+                    .chain(slower.map(|s| format!("but {s}")))
+                    .map(|s| format!(", {s}"))
+                    .collect();
+                format!("Set {change}: {moved}{also}, {sure} confidence.")
+            }
+            ProveVerdict::TradeOff => {
+                let mut costs: Vec<String> = match (other, &fails) {
+                    (Some(other), _) => vec![other],
+                    (None, None) => vec![format!("{other_label} worse")],
+                    (None, Some(_)) => Vec::new(),
+                };
+                // What it costs leads; the other metric follows when it is no cost.
+                costs.splice(0..0, fails);
+                costs.extend(slower);
+                format!(
+                    "Set {change} if {obj} matters more: {moved}, but {}.",
+                    costs.join(", ")
+                )
+            }
             ProveVerdict::Worse => {
                 format!("Keep the current operator: {change} makes {obj} worse ({moved}).")
             }
