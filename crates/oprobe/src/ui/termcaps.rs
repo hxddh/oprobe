@@ -272,6 +272,7 @@ mod tests {
     use super::*;
     use crossterm::event::KeyEvent;
 
+    #[cfg(not(windows))]
     fn env<'a>(vars: &'a [(&str, &str)]) -> impl Fn(&str) -> Option<String> + 'a {
         move |k| vars.iter().find(|v| v.0 == k).map(|v| v.1.to_owned())
     }
