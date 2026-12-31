@@ -11,7 +11,9 @@ use nsh_core::TouchEvent;
 use nsh_core::element::TouchClaim;
 use nsh_core::prelude::*;
 
-use crate::ui::chart::{Gesture, TimeLink, Unit, axes, frame_for, on_brush, paint_time_overlay};
+use crate::ui::chart::{
+    Frame, Gesture, TimeLink, Unit, axes, frame_for, on_brush, paint_time_overlay,
+};
 use crate::ui::data::Heat;
 use crate::ui::fmt::{self, Scale};
 use crate::ui::i18n::trf;
@@ -128,15 +130,20 @@ fn heat_rects(h: &Heat, area: (f32, f32, f32, f32), term: bool) -> Vec<[f32; 5]>
         .collect()
 }
 
-fn area(h: &Heat, w: f32, hh: f32) -> (f32, f32, f32, f32) {
+/// The frame, with the margins of the time charts it is linked with.
+fn frame(h: &Heat, link: Option<TimeLink>, hh: f32) -> Frame {
     let f = frame_for(&y_scale(h), Unit::Ms.f(), hh);
+    link.map_or(f, |l| l.shared(f))
+}
+
+fn area(h: &Heat, link: Option<TimeLink>, w: f32, hh: f32) -> (f32, f32, f32, f32) {
+    let f = frame(h, link, hh);
     (f.left, f.x1(w), f.y0(hh), f.top)
 }
 
-fn paint_heat(h: &Heat, w: f32, hh: f32) -> Painter {
+fn paint_heat(h: &Heat, f: Frame, w: f32, hh: f32) -> Painter {
     let x = x_scale(h);
     let y = y_scale(h);
-    let f = frame_for(&y, Unit::Ms.f(), hh);
     let (x0, x1, y0, y1) = (f.left, f.x1(w), f.y0(hh), f.top);
     let (base, bg) = (paint("series-a"), paint("background"));
     let mut p = Painter::new()
@@ -154,8 +161,8 @@ fn paint_heat(h: &Heat, w: f32, hh: f32) -> Painter {
 }
 
 /// The cell under canvas point `at`.
-fn cell_at(h: &Heat, w: f32, hh: f32, at: (f32, f32)) -> Option<Cell> {
-    cell_in(h, area(h, w, hh), at)
+fn cell_at(h: &Heat, link: Option<TimeLink>, w: f32, hh: f32, at: (f32, f32)) -> Option<Cell> {
+    cell_in(h, area(h, link, w, hh), at)
 }
 
 /// The cell under `at` of a heatmap drawn over the plot area `(x0, x1, y0, y1)`.
@@ -318,6 +325,13 @@ pub fn heatmap(
         h.clone(),
     );
     let cursor = link.map(|l| l.cursor);
+    if let Some(l) = link {
+        let h = h.clone();
+        l.reserve("heatmap", move || {
+            let (w, hh) = size.get();
+            (w > 0.0).then(|| frame(&h, None, hh))
+        });
+    }
     let gesture = Gesture::new();
     let label = trf(
         "heat.a11y",
@@ -330,7 +344,13 @@ pub fn heatmap(
         if w <= 0.0 {
             return Painter::new();
         }
-        paint_time_overlay(Painter::new(), &x_scale(&h3), area(&h3, w, hh), c, band)
+        paint_time_overlay(
+            Painter::new(),
+            &x_scale(&h3),
+            area(&h3, link, w, hh),
+            c,
+            band,
+        )
     })
     .absolute()
     .top(px(0.0))
@@ -345,7 +365,7 @@ pub fn heatmap(
         hover.set(Some(at));
         if let Some(c) = cursor {
             let (w, hh) = size.get_untracked();
-            let (x0, x1, _, _) = area(&h4, w, hh);
+            let (x0, x1, _, _) = area(&h4, link, w, hh);
             let t = (at.0 >= x0 && at.0 <= x1)
                 .then(|| x_scale(&h4).value(((at.0 - x0) / (x1 - x0)) as f64));
             c.set(t);
@@ -375,14 +395,16 @@ pub fn heatmap(
                 .claim_touches(TouchClaim::on_start())
                 .on_touch(move |e: &TouchEvent| {
                     let (w, hh) = size.get_untracked();
-                    let (x0, x1, _, _) = area(&h5, w, hh);
+                    let (x0, x1, _, _) = area(&h5, Some(link), w, hh);
                     let xs = x_scale(&h5);
                     let to_t = |hx: f32| {
                         (hx >= x0 - 1.0 && hx <= x1 + 1.0)
                             .then(|| xs.value(((hx - x0) / (x1 - x0)).clamp(0.0, 1.0) as f64))
                     };
                     let tap = |x: f32, y: f32| {
-                        if let (Some(f), Some(c)) = (&on_cell, cell_at(&h5, w, hh, (x, y))) {
+                        if let (Some(f), Some(c)) =
+                            (&on_cell, cell_at(&h5, Some(link), w, hh, (x, y)))
+                        {
                             f(c);
                         }
                     };
@@ -409,7 +431,7 @@ pub fn heatmap(
                         SharedString::from(
                             hover
                                 .get()
-                                .and_then(|at| cell_at(&h1, w, hh, at))
+                                .and_then(|at| cell_at(&h1, link, w, hh, at))
                                 .or_else(|| kb.get().and_then(|(c, r)| cell_at_index(&h1, c, r)))
                                 .map(|c| describe(&c))
                                 .unwrap_or_default(),
@@ -430,7 +452,7 @@ pub fn heatmap(
                         let (w, hh) = size.get();
                         let _ = theme();
                         if w > 0.0 {
-                            paint_heat(&h2, w, hh)
+                            paint_heat(&h2, frame(&h2, link, hh), w, hh)
                         } else {
                             Painter::new()
                         }
