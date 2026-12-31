@@ -826,7 +826,7 @@
           "type": "string"
         },
         "rust": {
-          "description": "The changed layers and options as Rust (`+` added, `~` changed, `-` removed).",
+          "description": "The changed layers and options as Rust (`+` added, `~` changed, `-` removed). Of a\nreplayed trace, the retry layer carries `.with_notify(handle.retry_notify())`.",
           "type": "string"
         },
         "toml": {
@@ -1994,6 +1994,49 @@
           "type": "string"
         }
       ]
+    },
+    "UnitNumbers": {
+      "description": "How long the units of one side took.",
+      "properties": {
+        "mean_error_ratio": {
+          "default": 0.0,
+          "format": "double",
+          "type": "number"
+        },
+        "mean_ms": {
+          "default": 0.0,
+          "description": "How long one took on average, and the standard error of that mean as a share of it.",
+          "format": "double",
+          "type": "number"
+        },
+        "p50_ms": {
+          "format": "double",
+          "type": "number"
+        },
+        "p99_ms": {
+          "format": "double",
+          "type": "number"
+        },
+        "p99_spread_ratio": {
+          "description": "How far apart the latencies at the ends of the p99's 95 % rank interval are, as their\nlog-ratio's standard deviation.",
+          "format": "double",
+          "type": "number"
+        },
+        "units_count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "units_count",
+        "p50_ms",
+        "p99_ms",
+        "mean_ms",
+        "mean_error_ratio",
+        "p99_spread_ratio"
+      ],
+      "type": "object"
     },
     "VerdictLevel": {
       "description": "Overall judgement.",

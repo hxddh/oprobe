@@ -96,7 +96,11 @@ pub(super) fn save_step(
     changed
         .apply_edits(&sets)
         .context("apply the proven change")?;
-    let diff = crate::operator::diff::diff(&shown_base, &changed);
+    let mut diff = crate::operator::diff::diff(&shown_base, &changed);
+    // Its application records traces: the pasted layers keep telling them.
+    if run.report.spec.profile.workload.replay.is_some() {
+        diff = diff.traced();
+    }
     let r = &run.report;
     let environment = if r.spec.operator_ref.starts_with("lab://") {
         format!("{} (local lab)", r.spec.operator_ref)

@@ -457,9 +457,26 @@ impl ProveOutput {
             }
             return o;
         }
+        let uses = self.diff.rust_uses();
+        if !uses.is_empty() {
+            o += &dim(&uses);
+        }
         o += &self.diff.rust;
         if !self.diff.rust.ends_with('\n') {
             o.push('\n');
+        }
+        if let Some(order) = self.diff.layer_order() {
+            let first = if self.diff.rust.contains("(handle.") {
+                "oprobe-trace's layer first, then "
+            } else {
+                ""
+            };
+            o += &dim(&format!(
+                "each in .layer(…), in this order: {first}{order}\n"
+            ));
+        }
+        if let Some(needs) = self.diff.rust_needs() {
+            o += &dim(&format!("Cargo.toml: {needs}\n"));
         }
         if !self.diff.toml.is_empty() {
             o += &format!("{}\n{}", dim("op.toml:"), self.diff.toml);
@@ -467,6 +484,10 @@ impl ProveOutput {
         if detail && !self.diff.options.is_empty() {
             let title = "or as options of Operator::from_uri (OpenDAL 0.60):";
             o += &format!("{}\n{}", dim(title), self.diff.options);
+        }
+        if detail && !self.diff.operator_rust.is_empty() {
+            let title = "the whole operator, as Rust that compiles:";
+            o += &format!("{}\n{}", dim(title), self.diff.operator_rust);
         }
         if let Some(dest) = &self.saved_to {
             o += &format!("{} {dest}\n", green("saved"));
