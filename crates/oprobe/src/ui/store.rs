@@ -1671,7 +1671,8 @@ impl Store {
     /// Run the selected run again, as it ran: its operator and its whole workload
     /// (`App::replaying` of its spec). Local `lab://` targets start at once; real
     /// storage targets open New Run with their plan so writes are reviewed first. A production
-    /// trace has no workload to repeat: New Run opens on its operator.
+    /// trace has no workload to repeat: New Run opens on one like it
+    /// (`reproduce`).
     pub fn run_again(&self) {
         self.verify_origin.replace(None);
         let Some(cur) = self.current.get_untracked() else {
@@ -1716,9 +1717,8 @@ impl Store {
     }
 
     /// Reproduce the workload of the selected production trace (9.9 L2): New Run opens on the
-    /// run `App::reproducing` names (its service, mix, range sizes, hot keys, concurrency),
-    /// planned first on a real target, as every run of one is. A trace that does not name its
-    /// service opens New Run on what it has.
+    /// workload `App::reproducing` names (its mix, range sizes, hot keys, concurrency), with
+    /// the operator left to the user: the run writes, and what was traced is production.
     pub fn reproduce(&self) {
         let Some(cur) = self.current.get_untracked() else {
             return;
@@ -1740,12 +1740,7 @@ impl Store {
                     .and_then(|s| s.duration.clone())
                     .unwrap_or_default(),
             );
-            f.operator.set(
-                shown
-                    .as_ref()
-                    .and_then(|s| s.operators.first().cloned())
-                    .unwrap_or_else(|| cur.operator_ref.clone()),
-            );
+            f.operator.set(String::new());
             let preset = shown.as_ref().and_then(|s| s.preset.clone());
             if let Some(p) = PRESETS.iter().find(|p| Some(**p) == preset.as_deref()) {
                 f.preset.set(p);
@@ -1759,11 +1754,15 @@ impl Store {
             );
             f.existing.set(String::new());
         });
-        self.replay.replace(request);
+        self.plan.set(None);
+        self.replay.replace(Some(request.unwrap_or_default()));
         self.dialog.set(Some(Dialog::NewRun));
-        if !untracked(|| self.form_is_lab()) {
-            self.plan_run();
-        }
+    }
+
+    /// Whether New Run holds a trace's workload, for an operator the user still names.
+    pub fn reproduces(&self) -> bool {
+        self.replay
+            .with(|r| r.as_ref().is_some_and(|r| r.operators.is_empty()))
     }
 
     /// Ask for run, prove or operator files with the system's open dialog and open them.

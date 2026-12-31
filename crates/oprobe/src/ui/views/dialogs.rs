@@ -423,6 +423,12 @@ fn new_run(s: Store) -> View {
                 )
                 .child(operator_choices(s)),
         ))
+        .children(s.reproduces().then(|| {
+            form_row(
+                "runs.blank",
+                small(tr("runs.reproduce_on")).test_id("reproduce-on"),
+            )
+        }))
         .child(dynamic(move || {
             let sc = scenario();
             untracked(|| {

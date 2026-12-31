@@ -493,6 +493,10 @@ static EN: &[(&str, &str)] = &[
         "runs.operator_hint",
         "s3://bucket/prefix, op.toml, a configured name, or lab://demo",
     ),
+    (
+        "runs.reproduce_on",
+        "Name a test bucket of the same service, not the one recorded: the run writes to it.",
+    ),
     ("runs.start", "Run"),
     ("runs.stop", "Stop"),
     ("runs.lab", "Lab"),
@@ -792,7 +796,7 @@ static EN: &[(&str, &str)] = &[
     ("wf.cold", "cold"),
     (
         "operator.reproduce_hint",
-        "A production trace has no workload of its own to prove a change on. Reproduce runs one like it against the same service (its operation mix, range sizes, hot keys and concurrency), planned first; prove a change on that run.",
+        "A production trace has no workload of its own to prove a change on. Reproduce runs one like it (its operation mix, range sizes, hot keys and concurrency) on a test bucket you name, planned first; prove a change on that run.",
     ),
     ("operator.prove_planning", "Planning the proof…"),
     ("case.found", "found"),
@@ -1839,6 +1843,10 @@ static ZH: &[(&str, &str)] = &[
         "runs.operator_hint",
         "s3://bucket/prefix、op.toml、配置中的名称，或 lab://demo",
     ),
+    (
+        "runs.reproduce_on",
+        "请填同一服务的测试 bucket，不要填 trace 记录的那个：这次运行会写入它。",
+    ),
     ("runs.start", "运行"),
     ("runs.stop", "停止"),
     ("runs.lab", "实验室"),
@@ -2108,7 +2116,7 @@ static ZH: &[(&str, &str)] = &[
     ("wf.cold", "新建"),
     (
         "operator.reproduce_hint",
-        "生产 trace 本身没有可用来证明改动的负载。「复现此负载」会对同一服务运行一个与它相似的负载（操作比例、range 大小、热点 key 和并发），先给出计划；再在那次运行上证明改动。",
+        "生产 trace 本身没有可用来证明改动的负载。「复现此负载」会在你指定的测试 bucket 上运行一个与它相似的负载（操作比例、range 大小、热点 key 和并发），先给出计划；再在那次运行上证明改动。",
     ),
     ("operator.prove_planning", "正在规划证明…"),
     ("case.found", "已发现"),

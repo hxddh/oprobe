@@ -302,11 +302,10 @@ Compare says what the prove expected and what this run observed. A change that n
 trials.
 
 On a **production trace** without a recorded workload there is nothing to run trials on, and **Reproduce This
-Workload** takes Prove's place. It opens New Run on a run like the trace's against the same
-service: its operation mix, the sizes it read in ranges and wrote, its hot keys (as
+Workload** takes Prove's place. It opens New Run on a run like the trace's: its operation mix, the sizes it read in ranges and wrote, its hot keys (as
 `hotset:F/P`, when the trace showed a hot key), its concurrency and object size, the command
-the trace's finding names (`oprobe show FILE`). A real target is planned first, as any run of
-one. When that run ends it opens beside the trace in Compare, which marks each of the trace's findings as reproduced or not
+the trace's finding names (`oprobe show FILE`). The operator is empty: the run writes, so name a test bucket of the same
+service, not the one recorded. A real target is planned first, as any run of one. When that run ends it opens beside the trace in Compare, which marks each of the trace's findings as reproduced or not
 (✓ / ✗), and says what to raise when one is missing. Prove on the run once it reproduces the
 trace's problem.
 

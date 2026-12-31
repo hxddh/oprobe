@@ -2101,6 +2101,13 @@ fn a_trace_reproduces_its_workload_from_operator() {
     // The Prove shortcut on a trace reproduces it too (9.10 B5: it reached core's refusal).
     app.press_key("ctrl+shift+p").unwrap();
     wait_long(&mut app, "id:new-run-dialog");
+    // The run writes, and what was traced is production: the form names no operator, says
+    // which to name, and does not go on without one.
+    wait_long(&mut app, "id:reproduce-on");
+    app.press("id:run-start").unwrap();
+    wait_long(&mut app, "text:/^Enter an operator first/");
+    assert!(!has(&app, "id:run-plan-ready"));
+    app.type_text("id:run-operator", "memory://").unwrap();
     wait_long(&mut app, "text:/^oprobe run memory:\\/\\/ .*mix=/");
     app.clear("id:run-duration").unwrap();
     app.type_text("id:run-duration", "300ms").unwrap();
