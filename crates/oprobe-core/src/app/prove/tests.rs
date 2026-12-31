@@ -739,6 +739,11 @@ fn a_proven_change_is_ready_to_paste() {
         whole.contains("// With oprobe-trace: RetryLayer::"),
         "{whole}"
     );
+    // The trace layer would replace a client installed before it.
+    let mut b = a.clone();
+    b.set("http.version", "h2").unwrap();
+    let client = crate::operator::diff::diff(&a, &b).traced().rust;
+    assert!(client.contains("keep_http_transport(true)"), "{client}");
 }
 
 fn output(pairs: u64, verdict: ProveVerdict) -> ProveOutput {

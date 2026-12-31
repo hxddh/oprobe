@@ -187,6 +187,9 @@ impl OperatorDiff {
     /// next trace's retries (18.2).
     pub fn traced(mut self) -> Self {
         const NOTIFY: &str = ".with_notify(handle.retry_notify())";
+        // The trace layer brings its own client and replaces this one (docs/embedding.md).
+        const CLIENT: &str = "with oprobe-trace: Config::keep_http_transport(true), or the same \
+                              setting on its Config";
         const CACHE: &str = "then .layer(handle.cache_layer()), so that the trace has its hits";
         let mut rust = String::new();
         for l in self.rust.lines() {
@@ -195,6 +198,8 @@ impl OperatorDiff {
                 rust += NOTIFY;
             } else if !l.starts_with('-') && l.contains("CacheLayer::new(") {
                 let _ = write!(rust, " // {CACHE}");
+            } else if !l.starts_with('-') && l.contains("reqwest::Client::builder()") {
+                let _ = write!(rust, "; {CLIENT}");
             }
             rust.push('\n');
         }
