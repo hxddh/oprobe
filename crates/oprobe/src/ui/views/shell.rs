@@ -131,10 +131,11 @@ fn toolbar(s: Store) -> View {
         .label(tr("app.toolbar"))
         .flex_row()
         .items_center()
-        .gap_2()
+        .gap(px(if term { 0.0 } else { 8.0 }))
         .h(move || px(bar_h()))
         .flex_shrink_0()
-        .px(px(if term { 1.0 } else { 12.0 }))
+        .pl(px(if term { 8.0 } else { 12.0 }))
+        .pr(px(if term { 0.0 } else { 12.0 }))
         .border_b_1()
         .border_color(move || theme().border)
         .window_drag(true)
@@ -160,7 +161,8 @@ fn toolbar(s: Store) -> View {
         }))
         .child(heading_of(s))
         .child(view().flex_1().min_w(px(8.0)))
-        .child(dynamic(move || {
+        // The page switch and the buttons keep their size: the title gives way.
+        .child(view().flex_shrink_0().child(dynamic(move || {
             let one = s.selection.with(|v| v.len() <= 1) && s.current.with(|c| c.is_some());
             untracked(|| {
                 one.then(|| {
@@ -174,7 +176,7 @@ fn toolbar(s: Store) -> View {
                     )
                 })
             })
-        }))
+        })))
         .child(job_status(s))
         .child(
             tool_btn(Icon::Plus, tr("menu.new_run"), move || {
@@ -229,10 +231,20 @@ fn toolbar(s: Store) -> View {
         }))
 }
 
+/// A terminal of fewer than `columns` beside its sidebar, short of room for the page switch and
+/// the buttons: what the sidebar shows too (the run, its progress) is not repeated in the toolbar.
+fn cramped(s: Store, columns: f32) -> bool {
+    kit::in_terminal() && s.sidebar.get() && nsh_core::element::window().width.0 < columns * 8.0
+}
+
 /// The title and subtitle: the run (or how many are compared) and its operator. Not
-/// selectable: the bar is the window's drag region (a double press zooms).
+/// selectable: the bar is the window's drag region (a double press zooms). A terminal too
+/// narrow for it beside the buttons leaves it to the sidebar's selected row.
 fn heading_of(s: Store) -> impl IntoElement {
     dynamic(move || {
+        if cramped(s, 64.0) {
+            return None;
+        }
         let n = s.selection.with(|v| v.len());
         let cur = s.current.get();
         untracked(|| {
@@ -251,14 +263,17 @@ fn heading_of(s: Store) -> impl IntoElement {
             } else {
                 ("oprobe".to_owned(), String::new())
             };
-            view()
-                .min_w(px(0.0))
-                .flex_shrink(1.0)
-                .child(title(t).number_of_lines(1))
-                .child(
-                    (!sub.is_empty() && !kit::in_terminal()).then(|| small(sub).number_of_lines(1)),
-                )
-                .into_element()
+            Some(
+                view()
+                    .min_w(px(0.0))
+                    .flex_shrink(1.0)
+                    .child(title(t).number_of_lines(1))
+                    .child(
+                        (!sub.is_empty() && !kit::in_terminal())
+                            .then(|| small(sub).number_of_lines(1)),
+                    )
+                    .into_element(),
+            )
         })
     })
 }
@@ -268,6 +283,9 @@ fn job_status(s: Store) -> impl IntoElement {
     dynamic(move || {
         let run = s.run_state.get().filter(|st| st.outcome.is_none());
         let prove = s.proving_state.get();
+        if cramped(s, 96.0) {
+            return None;
+        }
         untracked(|| {
             let (what, frac) = match (&run, &prove) {
                 (Some(st), _) => (
@@ -299,13 +317,18 @@ fn job_status(s: Store) -> impl IntoElement {
                     ..Default::default()
                 }));
             if kit::in_terminal() {
+                // As wide as it needs, and it gives way before the buttons beside it do.
                 return Some(
-                    view().test_id("job-status").child(
-                        bar.flex_row()
-                            .items_center()
-                            .w(px(96.0))
-                            .child(small(what).tabular_nums().number_of_lines(1)),
-                    ),
+                    view()
+                        .test_id("job-status")
+                        .flex_shrink(1.0)
+                        .min_w(px(0.0))
+                        .child(
+                            bar.flex_row()
+                                .items_center()
+                                .min_w(px(0.0))
+                                .child(small(what).tabular_nums().number_of_lines(1)),
+                        ),
                 );
             }
             Some(
@@ -345,6 +368,7 @@ fn notice(s: Store) -> impl IntoElement {
         let n = s.notice.get();
         let undo = s.trashed.with(|t| t.is_some());
         let verify = s.saved_offer.with(|o| o.is_some());
+        let proof = s.proved_offer.get();
         untracked(|| {
             n.map(|(msg, tone)| {
                 view()
@@ -377,6 +401,14 @@ fn notice(s: Store) -> impl IntoElement {
                             move || s.verify_saved(),
                         )
                         .test_id("notice-verify")
+                    }))
+                    .child(proof.map(|run| {
+                        btn(
+                            tr("notify.show"),
+                            || Kind::Plain,
+                            move || s.show_proof(&run),
+                        )
+                        .test_id("notice-proof")
                     }))
                     .child(btn(tr("app.dismiss"), || Kind::Ghost, move || s.dismiss()))
             })
@@ -549,6 +581,8 @@ fn chrome() -> WindowAttributes {
 }
 
 /// On a terminal there is no OS menu bar: bind the full application shortcut set directly.
+/// A terminal without the kitty keyboard protocol sends neither Ctrl+digit, Ctrl+punctuation nor
+/// Ctrl+Shift+letter: those have an Alt form, which is the one shown ([`menus::Action::shortcut`]).
 fn install_terminal_keys(s: Store) {
     let opts = KeyOptions::default();
     let not_editing = KeyOptions {
@@ -566,45 +600,74 @@ fn install_terminal_keys(s: Store) {
             s.run_again()
         }
     });
-    on_key_with("ctrl+.", opts, move |_| {
-        s.stop_run();
-        s.stop_prove();
-    });
-    on_key_with("ctrl+shift+s", opts, move |_| {
+    on_key_with("ctrl+k", opts, move |_| {
         if free() {
-            s.sidebar.update(|v| *v = !*v)
+            s.dialog.set(Some(Dialog::Find))
         }
     });
-    on_key_with("ctrl+shift+p", opts, move |_| {
-        if free()
-            && s.selection.with_untracked(|v| v.len() == 1)
-            && s.current.with_untracked(|c| c.is_some())
-        {
-            s.page.set(Page::Operator);
-            s.start_prove();
-        }
-    });
-    on_key_with("ctrl+shift+c", not_editing, move |_| {
+    on_key_with("ctrl+o", opts, move |_| {
         if free() {
-            let ids = s.selection.get_untracked();
-            if !ids.is_empty() {
-                s.copy(ids.join(" "));
-            }
+            s.pick_run_file()
         }
     });
-    on_key_with("ctrl+1", opts, move |_| s.page.set(Page::Profile));
-    on_key_with("ctrl+2", opts, move |_| s.page.set(Page::Operator));
-    // A legacy terminal sends no Ctrl+digit: Alt+digit there (in a window, Alt+digit types
-    // characters on some layouts).
-    if kit::in_terminal() {
-        on_key_with("alt+1", opts, move |_| s.page.set(Page::Profile));
-        on_key_with("alt+2", opts, move |_| s.page.set(Page::Operator));
+    on_key_with("ctrl+z", not_editing, move |_| {
+        if free() {
+            s.undo_delete()
+        }
+    });
+    for k in ["ctrl+.", "alt+."] {
+        on_key_with(k, opts, move |_| {
+            s.stop_run();
+            s.stop_prove();
+        });
     }
-    on_key_with("ctrl+,", opts, move |_| {
-        if free() {
-            s.open_settings()
-        }
-    });
+    for k in ["ctrl+shift+s", "alt+s"] {
+        on_key_with(k, opts, move |_| {
+            if free() {
+                s.sidebar.update(|v| *v = !*v)
+            }
+        });
+    }
+    for k in ["ctrl+shift+p", "alt+p"] {
+        on_key_with(k, opts, move |_| {
+            if free()
+                && s.selection.with_untracked(|v| v.len() == 1)
+                && s.current.with_untracked(|c| c.is_some())
+            {
+                s.page.set(Page::Operator);
+                s.start_prove();
+            }
+        });
+    }
+    for k in ["ctrl+shift+c", "alt+c"] {
+        on_key_with(k, not_editing, move |_| {
+            if free() {
+                let ids = s.selection.get_untracked();
+                if !ids.is_empty() {
+                    s.copy(ids.join(" "));
+                }
+            }
+        });
+    }
+    for (k, page) in [
+        ("ctrl+1", Page::Profile),
+        ("alt+1", Page::Profile),
+        ("ctrl+2", Page::Operator),
+        ("alt+2", Page::Operator),
+    ] {
+        on_key_with(k, opts, move |_| {
+            if free() {
+                s.page.set(page)
+            }
+        });
+    }
+    for k in ["ctrl+,", "alt+,"] {
+        on_key_with(k, opts, move |_| {
+            if free() {
+                s.open_settings()
+            }
+        });
+    }
     on_key_with("f10", opts, move |_| menus::show_primary(s, None));
     // The content pages from the keyboard wherever the focus is (the sidebar's list keeps
     // Up/Down; Space presses a focused control first).
@@ -628,6 +691,23 @@ fn install_terminal_keys(s: Store) {
             }
         });
     }
+}
+
+/// The room a page's content has, points wide.
+pub fn page_w() -> f32 {
+    let s = crate::ui::store::store();
+    let window = nsh_core::element::window().width.0;
+    let side = if s.sidebar.get() {
+        super::sidebar::width(s)
+    } else {
+        0.0
+    };
+    let (most, inset) = if kit::in_terminal() {
+        (1600.0, 2.0)
+    } else {
+        (1100.0, 40.0)
+    };
+    (window - side).min(most) - inset
 }
 
 /// The frame of the detail's content: scrolling and inset, its width capped and centred on

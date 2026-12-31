@@ -549,11 +549,17 @@ fn render_with(
         &mut out,
         "errors",
         &format!(
-            "{} failed ops ({}) · {}",
+            "{} {} ({}) · {}",
             if sm.failed_ops > 0 {
                 red(&sm.failed_ops.to_string())
             } else {
                 "0".into()
+            },
+            // Of retries that are not linked, each attempt is an operation of its own.
+            if crate::analysis::findings::unsettled(r) > 0 {
+                "failed attempts"
+            } else {
+                "failed ops"
             },
             percent(sm.error_rate, 2),
             if r.resilience.throttled_responses > 0 {
@@ -642,6 +648,15 @@ fn render_with(
             }
             if let Some(next) = &f.next {
                 let _ = writeln!(out, "    {} {next}", dim("next:"));
+            }
+        }
+        if view
+            .findings
+            .iter()
+            .any(|f| f.next.as_deref().is_some_and(|n| n.contains(" OPERATOR ")))
+        {
+            for l in wrap_text(crate::model::trace_file::TEST_OPERATOR, WIDTH - 2) {
+                let _ = writeln!(out, "  {}", dim(&l));
             }
         }
     }
@@ -1048,21 +1063,16 @@ pub(crate) fn units_section(units: &[crate::trace::UnitStats], detail: bool) -> 
         "held up",
     ];
     out.push_str(&table(&head, &rows, 2));
-    let _ = writeln!(
-        out,
-        "  {}",
-        dim("in a row: operations one after another; waited: reads sent only after another")
-    );
-    let _ = writeln!(
-        out,
-        "  {}",
-        dim("read ended; storage: share of the unit with an operation running; held up: units one")
-    );
-    let _ = writeln!(
-        out,
-        "  {}",
-        dim("operation held up, 3 times as long as a typical one and a third of the unit")
-    );
+    // One paragraph, wrapped here: 18.2 broke it by hand at 84 columns, and the page broke it
+    // again.
+    for l in wrap_text(
+        "in a row: operations one after another; waited: reads sent only after another read \
+         ended; storage: share of the unit with an operation running; held up: units one \
+         operation held up, 3 times as long as a typical one and a third of the unit",
+        WIDTH - 2,
+    ) {
+        let _ = writeln!(out, "  {}", dim(&l));
+    }
     for u in units.iter().filter(|u| u.held_up_ratio >= 0.05) {
         let _ = writeln!(
             out,
@@ -1233,14 +1243,7 @@ pub(crate) fn insight_section(i: &super::insight::Insight) -> String {
             &rows,
             2,
         ));
-        let _ = writeln!(
-            out,
-            "  {}",
-            dim(&match c.knee_count {
-                Some(k) => format!("nothing more is served past {k} in flight"),
-                None => "throughput still rises at the most in flight".to_owned(),
-            })
-        );
+        let _ = writeln!(out, "  {}", dim(&c.sentence()));
     }
 
     if !i.sizes.is_empty() {
@@ -1764,6 +1767,26 @@ mod tests {
     }
 
     use super::*;
+
+    /// The legend of the units is one paragraph within the page (18.2 cut it into short lines).
+    #[test]
+    fn the_units_legend_wraps_once() {
+        crate::report::style::set(false);
+        let text = units_section(&[], false);
+        let legend: Vec<&str> = text
+            .lines()
+            .skip_while(|l| !l.trim_start().starts_with("in a row:"))
+            .collect();
+        assert!(legend.iter().all(|l| display_width(l) <= WIDTH), "{text}");
+        // Every line but the last is filled: the next word would not have fitted.
+        for w in legend.windows(2) {
+            let next = w[1].split_whitespace().next().unwrap();
+            assert!(
+                display_width(w[0]) + 1 + display_width(next) > WIDTH,
+                "{text}"
+            );
+        }
+    }
 
     /// `show --until 1ms` printed "0.0–0.0 s of the 10.0 s window": a short range reads
     /// with the digits it needs.

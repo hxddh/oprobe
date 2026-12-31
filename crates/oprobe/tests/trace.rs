@@ -122,7 +122,11 @@ async fn traced_workload_saved(
         op.stat(&format!("logs/k{i}")).await.unwrap();
     }
     for i in 0..missing {
-        assert!(op.stat(&format!("logs/missing{i}")).await.is_err());
+        assert!(op.read(&format!("logs/missing{i}")).await.is_err());
+        // An answer, not a failure (18.3): twenty of them never make an `errors` finding.
+        for n in 0..20 {
+            assert!(!op.exists(&format!("logs/absent{n}")).await.unwrap());
+        }
     }
     if rows {
         handle.save(path).unwrap();
@@ -243,9 +247,9 @@ async fn show_opens_a_production_trace_and_prove_refuses_it() {
                 .contains(&f["code"].as_str().unwrap())
         })
         .unwrap_or_else(|| panic!("a finding for the 503s: {findings:#?}"));
-    // The concrete run of the traced service, with the lab's endpoint (K8: 7.0 printed
-    // `oprobe run OPERATOR` literally).
-    let run_cmd = "oprobe run s3://app-bucket/prod --set options.endpoint=http://127.0.0.1:";
+    // The workload on an operator the user names, never the traced bucket or its endpoint
+    // (18.2 named both, and a pasted command wrote its load to production).
+    let run_cmd = "oprobe run OPERATOR -c ";
     assert!(
         thr["remedy"]["next"].as_str().unwrap().starts_with(run_cmd),
         "{thr:#}"
@@ -270,6 +274,17 @@ async fn show_opens_a_production_trace_and_prove_refuses_it() {
     let text = String::from_utf8_lossy(&o.stdout);
     assert!(text.contains("production trace"), "{text}");
     assert!(!text.contains("small-files"), "{text}");
+    assert!(text.contains("OPERATOR: a test bucket"), "{text}");
+    for said in [&text, &v.to_string().into()] {
+        assert!(!said.contains("oprobe run s3://"), "{said}");
+    }
+    // The first step after a trace, for a person and for an agent.
+    let next = &v["next"][0];
+    assert!(next["cli"].as_str().unwrap().starts_with(run_cmd), "{next}");
+    assert!(
+        next["title"].as_str().unwrap().contains("a test bucket"),
+        "{next}"
+    );
 
     // Prove needs a run oprobe drove.
     let o = oprobe(dir.path(), &["prove", f, "-o", "json"]);
@@ -355,7 +370,8 @@ fn a_10_1_trace_file_still_opens() {
     assert_eq!(r["run"]["source"], "trace");
     assert_eq!(r["spec"]["operator_ref"], "s3://app-bucket/prod");
     assert_eq!(r["summary"]["ops_count"].as_u64().unwrap(), 73);
-    assert_eq!(r["summary"]["failed_ops_count"].as_u64().unwrap(), 3);
+    // Its three `stat`s of missing keys were answered (18.3; 10.1 called them failed).
+    assert_eq!(r["summary"]["failed_ops_count"].as_u64().unwrap(), 0);
     let verbs: Vec<&str> = r["verbs"]
         .as_array()
         .unwrap()
@@ -385,7 +401,7 @@ fn a_10_1_trace_file_still_opens() {
     assert!(head.starts_with("oprobe-trace 10.1.0 "), "{head}");
 }
 
-/// One 404 in a production trace (an application checking for a key that is not there) is not
+/// One 404 in a production trace (an application reading a key that is not there) is not
 /// an `errors` finding: a trace's failures meet the same minimum share as a run's (K14). Many
 /// of them are.
 #[tokio::test(flavor = "multi_thread")]

@@ -107,6 +107,9 @@ pub(super) fn finish(run: &mut Run) {
     let breached = !run.report.verdict.problems.is_empty();
     let findings = std::mem::take(&mut run.report.findings);
     let (findings, validity) = crate::analysis::findings::validity(&run.report, findings);
+    let unsteady = (findings.is_empty())
+        .then(|| crate::analysis::steady::unsteady(run))
+        .flatten();
     let r = &mut run.report;
     r.findings = findings;
     r.warnings.retain(|w| !w.starts_with("partial run: "));
@@ -115,6 +118,14 @@ pub(super) fn finish(run: &mut Run) {
         r.warnings.push(w);
     }
     r.verdict.headline = headline(r);
+    let unsteady = unsteady.filter(|_| r.findings.is_empty() && r.summary.ops > 0);
+    if let Some(u) = &unsteady {
+        r.verdict.headline = format!(
+            "No finding explains it, but the run was not steady: {}.",
+            u.sentence()
+        );
+    }
+    r.verdict.unsteady = unsteady;
     if let Some(why) = &validity.invalid {
         r.verdict.headline = format!("Run invalid: {why}.");
     } else if let (Some(p), true) = (&r.run.partial, validity.suppress) {
@@ -133,7 +144,7 @@ pub(super) fn finish(run: &mut Run) {
         VerdictLevel::Critical
     } else if worst == Severity::Warning {
         VerdictLevel::Attention
-    } else if !r.warnings.is_empty() {
+    } else if !r.warnings.is_empty() || unsteady.is_some() {
         VerdictLevel::Review
     } else {
         VerdictLevel::Ok
@@ -456,12 +467,14 @@ pub fn build_run(i: ReportInput<'_>) -> Run {
         super::spec::RunSpec::new(profile, target_ref)
     });
     ensure_slowest(&snapshot, &mut trace);
+    super::normalize::answered(&mut snapshot, &mut trace);
+    super::normalize::fold_sliver(&mut snapshot.timeline, snapshot.elapsed_s);
     let sampled = trace.sampled();
     exact_latency(&mut snapshot, &trace.ops, sampled);
     let t = &profile.target();
     let endpoint = t.endpoint();
     let diagnosis = diagnose(&snapshot, t.is_network());
-    let problems = run_problems(&snapshot);
+    let problems = run_problems(&snapshot, &profile.operator);
     let mut options = crate::util::redact_options(&t.options);
     options.remove("ca_cert_pem");
     let interrupted = snapshot.interrupted;
@@ -583,6 +596,7 @@ pub fn build_run(i: ReportInput<'_>) -> Run {
             exit_code,
             bottleneck: diagnosis.bottleneck,
             problems,
+            unsteady: None,
         },
         summary: snapshot.summary.clone(),
         stages,

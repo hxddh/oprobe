@@ -278,15 +278,43 @@ impl ProveOutput {
         } else {
             "moderate"
         };
+        let arm = |k| ab::failures(&ab::paired(&self.trials, k, u64::MAX));
+        let fails = ab::failures_rose(arm(TrialKind::Baseline), arm(TrialKind::Candidate))
+            .map(ab::failures_text);
+        // The typical one may pay for the mean or the tail.
+        let slower = ab::typical_slower(&self.trials, self.pairs_count).map(|(a, b)| {
+            let ms = crate::util::fmt_ms;
+            format!("the p50 got worse ({} → {})", ms(a), ms(b))
+        });
+        // Said whatever was decided on the objective.
+        let moved = match (&fails, self.verdict) {
+            (Some(f), ProveVerdict::Worse | ProveVerdict::Inconclusive) => {
+                format!("{moved}, {f}")
+            }
+            _ => moved,
+        };
         match self.verdict {
-            ProveVerdict::Improved => match other {
-                Some(other) => format!("Set {change}: {moved}, {other}, {sure} confidence."),
-                None => format!("Set {change}: {moved}, {sure} confidence."),
-            },
-            ProveVerdict::TradeOff => format!(
-                "Set {change} if {obj} matters more: {moved}, but {}.",
-                other.unwrap_or_else(|| format!("{other_label} worse"))
-            ),
+            ProveVerdict::Improved => {
+                let also: String = (other.into_iter())
+                    .chain(slower.map(|s| format!("but {s}")))
+                    .map(|s| format!(", {s}"))
+                    .collect();
+                format!("Set {change}: {moved}{also}, {sure} confidence.")
+            }
+            ProveVerdict::TradeOff => {
+                let mut costs: Vec<String> = match (other, &fails) {
+                    (Some(other), _) => vec![other],
+                    (None, None) => vec![format!("{other_label} worse")],
+                    (None, Some(_)) => Vec::new(),
+                };
+                // What it costs leads; the other metric follows when it is no cost.
+                costs.splice(0..0, fails);
+                costs.extend(slower);
+                format!(
+                    "Set {change} if {obj} matters more: {moved}, but {}.",
+                    costs.join(", ")
+                )
+            }
             ProveVerdict::Worse => {
                 format!("Keep the current operator: {change} makes {obj} worse ({moved}).")
             }
@@ -457,9 +485,26 @@ impl ProveOutput {
             }
             return o;
         }
+        let uses = self.diff.rust_uses();
+        if !uses.is_empty() {
+            o += &dim(&uses);
+        }
         o += &self.diff.rust;
         if !self.diff.rust.ends_with('\n') {
             o.push('\n');
+        }
+        if let Some(order) = self.diff.layer_order() {
+            let first = if self.diff.rust.contains("(handle.") {
+                "oprobe-trace's layer first, then "
+            } else {
+                ""
+            };
+            o += &dim(&format!(
+                "each in .layer(…), in this order: {first}{order}\n"
+            ));
+        }
+        if let Some(needs) = self.diff.rust_needs() {
+            o += &dim(&format!("Cargo.toml: {needs}\n"));
         }
         if !self.diff.toml.is_empty() {
             o += &format!("{}\n{}", dim("op.toml:"), self.diff.toml);
@@ -467,6 +512,10 @@ impl ProveOutput {
         if detail && !self.diff.options.is_empty() {
             let title = "or as options of Operator::from_uri (OpenDAL 0.60):";
             o += &format!("{}\n{}", dim(title), self.diff.options);
+        }
+        if detail && !self.diff.operator_rust.is_empty() {
+            let title = "the whole operator, as Rust that compiles:";
+            o += &format!("{}\n{}", dim(title), self.diff.operator_rust);
         }
         if let Some(dest) = &self.saved_to {
             o += &format!("{} {dest}\n", green("saved"));

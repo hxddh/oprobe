@@ -137,7 +137,7 @@ The window works like other professional tools on your platform (design:
   prove asks the system for leave to notify. When a job ends while the window is in the
   background, a notification says so, the Dock icon or taskbar button asks for attention, and
   the app's badge counts the jobs that ended unseen until the window comes back to the front.
-  Click the notification to open its run.
+  Click the notification, or its **Show** button, to open the result: the run, or the proof.
 - **Loading**: a run or a comparison that takes longer than 150 ms to read keeps the page you
   were on, dimmed, with a progress indicator; a quick one just shows.
 - **Accessibility**: messages in the notice bar are read out by screen readers; sections are
@@ -279,7 +279,8 @@ the operations in each stage over time and where each latency band's time goes; 
 load and larger requests buy**, throughput and TTFB against the requests in flight, and wait and
 transfer by request size; and under Connections, the busiest connections as lanes. They work on production traces too, and follow a selected time range.
 
-**Operator.** The run's layer stack beside each finding's remedy, with what each layer did in the
+**Operator.** At the top, the prove under way (its step, its pairs and **Stop**) or the last one's
+verdict with its interval, the button that saves the change, and the evidence. Then the run's layer stack beside each finding's remedy, with what each layer did in the
 run. **Prove** with nothing chosen proves the whole operator, as `oprobe prove RUN` does: it shows
 the step it is at, then a step-by-step chart of goodput and p99 with what was kept or dropped and
 why, each stage's time before and after, and each step's sizing curves (the objective, and what it
@@ -288,7 +289,7 @@ cost the other metric). A finding's **Prove** (and
 sizes the remedy from the run (a limit from the fitted throttling limit, say) and then proves
 it. Toggle a layer or change a value (a limit, a chunk size) yourself and **Prove** proves your
 change with the values you set. The trials stream in live and their A/B pairs are drawn as they
-converge: each pair's change as a dot, the running estimate with its 95 % interval narrowing,
+converge at the top of the page: each pair's change as a dot, the running estimate with its 95 % interval narrowing,
 and the noise floor around no change, until the sequential test decides: **improved**,
 **trade-off** (improved at a cost the notes name), **worse** or **inconclusive**. Below, A's and B's latency tails, each pooled over all its
 trials, on one chart. **Copy** puts the winning diff (Rust or TOML) on the clipboard; when
@@ -301,11 +302,10 @@ Compare says what the prove expected and what this run observed. A change that n
 trials.
 
 On a **production trace** without a recorded workload there is nothing to run trials on, and **Reproduce This
-Workload** takes Prove's place. It opens New Run on a run like the trace's against the same
-service: its operation mix, the sizes it read in ranges and wrote, its hot keys (as
+Workload** takes Prove's place. It opens New Run on a run like the trace's: its operation mix, the sizes it read in ranges and wrote, its hot keys (as
 `hotset:F/P`, when the trace showed a hot key), its concurrency and object size, the command
-the trace's finding names (`oprobe show FILE`). A real target is planned first, as any run of
-one. When that run ends it opens beside the trace in Compare, which marks each of the trace's findings as reproduced or not
+the trace's finding names (`oprobe show FILE`). The operator is empty: the run writes, so name a test bucket of the same
+service, not the one recorded. A real target is planned first, as any run of one. When that run ends it opens beside the trace in Compare, which marks each of the trace's findings as reproduced or not
 (✓ / ✗), and says what to raise when one is missing. Prove on the run once it reproduces the
 trace's problem.
 
@@ -322,10 +322,13 @@ single run, and its difference includes run-to-run noise. To measure a change, p
 A finding is the unit of work. Its run's **case** goes *found → proved → saved → verified*, and
 on to *improved in production*; *not holding* when the prove found no gain, the verifying run
 fell short of the proof, or production did not get better with the change. The sidebar shows each run's state, and a line at the top of Profile
-says what it stands on, with the next step:
+says what it stands on, with the button of the next step (**Prove**, **Save**, **Run With Saved
+Operator**, or **Reproduce** for a production trace). While a prove goes on, both say so, and
+**Show Proof** goes to it:
 
-- **Prove** a finding on the Operator page. The prove sheet shows core's plan first (trials at
-  most and the ETA, as `oprobe prove --dry-run`), then the A/B pairs as they finish.
+- **Prove** a finding on the Operator page. A `lab://` prove starts at once; on a real target a
+  sheet shows core's plan first, as New Run's does (trials at most and the ETA, what they write and
+  read, as `oprobe prove --dry-run`), and **Prove** in it starts the trials.
 - **Save** the proven change to its `op.toml` (or Save As…): the case is *saved*.
 - **Run With Saved Operator** stays on the case for as long as the change is saved: it runs the
   saved file on the run's workload and opens the two runs side by side. Its result is stored on
@@ -353,7 +356,8 @@ measured). The CLI, the JSON output and the run files are English only.
 
 ## Keys
 
-`mod` is ⌘ on macOS and Ctrl elsewhere (and in a terminal).
+`mod` is ⌘ on macOS and Ctrl elsewhere (and in a terminal). Most terminals cannot send Ctrl with a
+digit, a punctuation mark or Shift: those keys have an Alt form there, which its menu shows.
 
 | Keys | Does |
 |---|---|
@@ -364,7 +368,10 @@ measured). The CLI, the JSON output and the run files are English only.
 | mod+. | Stop the running job |
 | mod+shift+P | Prove (your change, else the chosen or top finding's remedy) |
 | mod+1, mod+2 | Profile, Operator |
-| Alt+1, Alt+2 (terminal) | Profile, Operator (a terminal that sends no Ctrl+digit) |
+| Alt+1, Alt+2 (terminal) | Profile, Operator |
+| Alt+S, Alt+P, Alt+C (terminal) | The sidebar, Prove, Copy the run IDs |
+| Alt+. , Alt+, (terminal) | Stop, Settings |
+| ← →, Shift+← →, Return (time chart focused) | Move the time cursor; select a range |
 | ← → ↑ ↓, Return (heatmap focused) | Move between cells; open the cell's operations |
 | ctrl+⌘+S (macOS), mod+shift+S | Show or hide the sidebar |
 | mod+shift+C | Copy the selected run IDs |
@@ -382,6 +389,10 @@ measured). The CLI, the JSON output and the run files are English only.
 
 ## Without a display
 
-Over SSH or in a container the app opens in the terminal. Where neither works (no terminal, a
+Over SSH or in a container the app opens in the terminal. It draws in the terminal's own colours: it
+asks the terminal for its background (a terminal that does not answer costs half a second at the
+start, and gets reversed video for what is selected), takes the number of colours from `COLORTERM` and
+`TERM`, and shows none with `NO_COLOR`. A terminal has no file dialog: Open Run File and Save As ask
+for a path. Where neither works (no terminal, a
 pipe), use the CLI: `oprobe run`, `oprobe show`, `oprobe prove` print the same profile as text or
 JSON.

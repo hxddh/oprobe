@@ -48,14 +48,14 @@ The workspace has three crates. Front ends call only `oprobe_core::app::App`.
 | `crates/oprobe-core/src/operator/` | `OperatorSpec` (`op.toml`, `oprobe.operator/6`). `build.rs` builds the layer stack; `diff.rs` renders a diff as Rust and TOML; `resolve.rs` resolves the OPERATOR argument. |
 | `crates/oprobe-core/src/app/` | The service layer: `plan`, `run` (1..n operators), `prove` (`prove/walk.rs`: the whole operator), `show`, `list`, `rm`, `lab`. |
 | `crates/oprobe-core/src/engine/` | Sessions, datasets, the runner and its schedule, the six workload presets, cleanup. |
-| `crates/oprobe-core/src/analysis/` | Findings, each with a `remedy` (`findings.rs`); limit fitting (`limits.rs`); statistics and intervals (`stats.rs`); two production traces compared (`change.rs`); the finding catalog (`catalog.rs`). |
+| `crates/oprobe-core/src/analysis/` | Findings, each with a `remedy` (`findings.rs`); limit fitting (`limits.rs`); whether a run was steady (`steady.rs`); statistics and intervals (`stats.rs`); two production traces compared (`change.rs`); the finding catalog (`catalog.rs`). |
 | `crates/oprobe-core/src/model/` | Run ids, the report (`oprobe.report/11`), the run spec, the report builder. |
 | `crates/oprobe-core/src/report/` | `view.rs` (the one presentation model used by the CLI and the app), `insight.rs` (the numbers of the explaining charts), `evidence.rs` (the rows behind a number: one `Query` for a finding, an API, a cell or a range), `units.rs` (the order inside a unit of work) and the terminal renderer. |
 | `crates/oprobe-core/src/store/` | The config file, the run store (`runfile.rs`: `oprobe.run/11`), prove results (`oprobe.prove/11`) and their child trials. |
 | `crates/oprobe-core/src/{guard,errors,events,output}.rs` | Safety rails; error classification (`ErrorCode`, exit codes); the event bus; output formats (`text`, `json`). |
 | `crates/oprobe-core/src/lab/` | The in-process S3-compatible fault-injection server. |
 | `crates/oprobe/src/cli/` | The clap tree (`args.rs`), presentation (`commands.rs`) and the schema registry (`schema.rs`). |
-| `crates/oprobe/src/launch.rs`, `src/ui/` | Bare `oprobe` opens the nsh app: a sidebar of runs, a toolbar in the title bar, menus (`ui/menus.rs`), and Profile, Operator or Compare for the selection (design: `docs/design/app-native.md`). Its zh/en catalog is `ui/i18n.rs`, and `ui/data.rs` is its one adapter onto core. |
+| `crates/oprobe/src/launch.rs`, `src/ui/` | Bare `oprobe` opens the nsh app: a sidebar of runs, a toolbar in the title bar, menus (`ui/menus.rs`), and Profile, Operator or Compare for the selection (design: `docs/design/app-native.md`). Its zh/en catalog is `ui/i18n.rs` (core's own sentences in Chinese: `ui/core_zh.rs`), and `ui/data.rs` is its one adapter onto core. |
 | `crates/oprobe/tests/` | Integration tests (they spawn the binary); `ui.rs` runs nsh headless. |
 | `tests/datafusion/` | The whole loop on a real engine, outside the workspace (DataFusion is slow to build): `OPROBE_BIN=$PWD/target/debug/oprobe cargo test --manifest-path tests/datafusion/Cargo.toml` (five kinds of trouble and two at once, 3 to 10 min each after the build; CI's `engine` jobs). |
 | `schemas/` | Generated JSON Schemas, one per result type (11; v6.md §8 lists them). Do not edit them by hand. |
@@ -78,7 +78,8 @@ The workspace has three crates. Front ends call only `oprobe_core::app::App`.
 - **Safety first.** Anything that writes to a target goes through the guard: budgets, read-only,
   the run prefix `oprobe-run-<id>/`, cleanup.
 - **The app has no logic of its own.** It calls `App` and reads `report/view.rs`. User-facing app
-  strings live in both languages in `ui/i18n.rs`.
+  strings live in both languages in `ui/i18n.rs`; a new sentence of core's that the app shows needs
+  its Chinese in `ui/core_zh.rs`.
 - **Docs.** `docs/cli.md` must name every command and flag (checked by a test). Hints never mention
   commands that do not exist.
 - **Prose style.** Errors are lowercase, with no trailing period. Hints are imperative.

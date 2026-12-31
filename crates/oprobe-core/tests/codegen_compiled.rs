@@ -53,6 +53,12 @@ fixtures! {
     write_options,
 }
 
+/// The code `prove` prints for each remedy.
+#[allow(dead_code)]
+mod printed {
+    include!("codegen/printed/mod.rs");
+}
+
 /// Write an object through `op` and read it back.
 async fn round_trip(op: &Operator) {
     let data = vec![7u8; 64 * 1024];

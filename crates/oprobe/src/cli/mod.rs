@@ -186,13 +186,30 @@ pub fn launch_file(args: &[std::ffi::OsString]) -> Option<std::path::PathBuf> {
 pub fn parse_cli(args: Vec<std::ffi::OsString>) -> std::result::Result<Cli, ExitCode> {
     use clap::Parser;
     use clap::error::ErrorKind;
-    let e = match Cli::try_parse_from(&args) {
+    let mut e = match Cli::try_parse_from(&args) {
         Ok(cli) => return Ok(cli),
         Err(e) => e,
     };
     let machine = machine_output(&args);
+    // A service option given as a flag: clap's own tip for `--region` is `--version`.
+    let option = service_option(&e);
+    if option.is_some() {
+        e.remove(clap::error::ContextKind::SuggestedArg);
+        // Its usage line names the suggested flag too.
+        e.remove(clap::error::ContextKind::Usage);
+    }
+    // A value rejected by one of `crate::input`'s parsers keeps its code and hint.
+    let typed = std::error::Error::source(&e).and_then(|c| c.downcast_ref::<OprobeError>());
+    let own_hint = typed
+        .and_then(|t| t.hint.clone())
+        .or_else(|| option.map(|k| format!("set the service's option: --set options.{k}=…")));
     if matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion) || !machine {
         let _ = e.print();
+        // Only the JSON said it (18.2: `--preset smal-files` did not list the presets).
+        if let Some(h) = &own_hint {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "{} {h}", yellow(&bold("hint:")));
+        }
         return Err(ExitCode::from(e.exit_code().clamp(0, 255) as u8));
     }
     let rendered = e.render().to_string();
@@ -218,16 +235,28 @@ pub fn parse_cli(args: Vec<std::ffi::OsString>) -> std::result::Result<Cli, Exit
         Some(u) => format!("usage: {u} (see `--help`)"),
         None => "see `oprobe --help`".to_owned(),
     };
-    // A value rejected by one of `crate::input`'s parsers keeps its code and hint.
-    let typed = std::error::Error::source(&e).and_then(|c| c.downcast_ref::<OprobeError>());
-    let (code, hint) = match typed {
-        Some(t) => (t.code, t.hint.clone().unwrap_or(hint)),
-        None => (ErrorCode::UsageInvalidArgument, hint),
-    };
+    let code = typed.map_or(ErrorCode::UsageInvalidArgument, |t| t.code);
+    let hint = own_hint.unwrap_or(hint);
     let err: anyhow::Error = OprobeError::new(code, message).with_hint(hint).into();
     let body = crate::errors::classify(&err, "s3");
     let out = Output::new(OutputFormat::Json, true, true);
     Err(ExitCode::from(out.error(&body)))
+}
+
+/// The service option an unknown flag names (`--region`, `--endpoint`): it goes in the
+/// operator's options, not on the command line. No secret is among them.
+fn service_option(e: &clap::Error) -> Option<&'static str> {
+    use clap::error::{ContextKind, ContextValue, ErrorKind};
+    if e.kind() != ErrorKind::UnknownArgument {
+        return None;
+    }
+    let Some(ContextValue::String(flag)) = e.get(ContextKind::InvalidArg) else {
+        return None;
+    };
+    let flag = flag.trim_start_matches('-').split('=').next()?;
+    ["region", "endpoint", "account_name"]
+        .into_iter()
+        .find(|k| flag.replace('-', "_") == *k)
 }
 
 /// Whether `-o json` is on the raw command line (else `OPROBE_OUTPUT=json`).

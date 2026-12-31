@@ -160,6 +160,28 @@ pub fn clock_s(s: f64) -> String {
     }
 }
 
+/// How wide `s` is in columns: an East Asian wide character takes two.
+pub fn columns(s: &str) -> usize {
+    s.chars()
+        .map(|c| if matches!(c as u32, 0x1100..=0x115f | 0x2e80..=0xa4cf | 0xac00..=0xd7a3 | 0xf900..=0xfaff | 0xfe30..=0xfe6f | 0xff00..=0xff60 | 0xffe0..=0xffe6) { 2 } else { 1 })
+        .sum()
+}
+
+/// A run's start in five columns, for a terminal's row: its minute when it is today's, else its
+/// month and day.
+pub fn brief_time(rfc3339: &str, zone: &str, now: jiff::Timestamp) -> String {
+    let Ok(ts) = rfc3339.parse::<jiff::Timestamp>() else {
+        return String::new();
+    };
+    let tz = jiff::tz::TimeZone::get(zone).unwrap_or(jiff::tz::TimeZone::UTC);
+    let (t, now) = (ts.to_zoned_datetime(tz.clone()), now.to_zoned_datetime(tz));
+    if t.date() == now.date() {
+        format!("{:02}:{:02}", t.hour(), t.minute())
+    } else {
+        format!("{:02}-{:02}", t.month(), t.day())
+    }
+}
+
 /// The month, day and minute of an RFC 3339 time (`2026-11-20T14:30:05Z` → `11-20 14:30`).
 pub fn short_time(rfc3339: &str) -> String {
     let (date, time) = rfc3339.split_once('T').unwrap_or((rfc3339, ""));
@@ -527,5 +549,15 @@ mod tests {
             c.min <= -0.07 && c.min > -0.2 && c.max >= 0.23 && c.max <= 0.3 + 1e-9,
             "{c:?}"
         );
+    }
+
+    #[test]
+    fn a_narrow_row_says_when_in_five_columns() {
+        let now: jiff::Timestamp = "2026-12-16T23:00:00Z".parse().unwrap();
+        assert_eq!(brief_time("2026-12-16T09:05:00Z", "UTC", now), "09:05");
+        assert_eq!(brief_time("2026-12-15T09:05:00Z", "UTC", now), "12-15");
+        assert_eq!(brief_time("then", "UTC", now), "");
+        assert_eq!(columns("p99.9"), 5);
+        assert_eq!(columns("有效吞吐"), 8);
     }
 }

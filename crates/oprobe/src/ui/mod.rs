@@ -8,6 +8,7 @@
 //! shows, built from the models), `views`.
 
 mod chart;
+mod core_zh;
 pub mod data;
 mod fmt;
 mod forest;
@@ -25,6 +26,7 @@ pub mod stop;
 #[allow(clippy::let_underscore_future)]
 pub mod store;
 mod term;
+mod termcaps;
 // A clipboard write answers once done; nothing waits for it.
 #[allow(clippy::let_underscore_future)]
 mod views;
@@ -38,6 +40,9 @@ use nsh_core::prelude::*;
 pub(crate) fn ui_sets() -> Vec<nsh_core::element::Registry> {
     vec![nsh_base::registry(), crate::registry()]
 }
+
+/// The app's id: where its settings are, in a window and on a terminal alike.
+pub(crate) const APP_ID: &str = "io.github.hxddh.oprobe";
 
 /// Run the app full-screen in the current terminal.
 pub fn run_tui(monochrome: bool) -> std::io::Result<()> {
@@ -72,7 +77,7 @@ pub fn run_gui() -> std::process::ExitCode {
     #[cfg_attr(target_os = "macos", allow(unused_mut))]
     let mut options = platform::AppOptions {
         title: "oprobe".to_owned(),
-        app_id: "io.github.hxddh.oprobe".to_owned(),
+        app_id: APP_ID.to_owned(),
         size: (1280, 860),
         ..Default::default()
     };

@@ -26,8 +26,8 @@ repository's `schemas/` (`run`, `plan`, `report`, `prove`, `prove-plan`, `show`,
    is the wall-time budget of the whole proof. Without one, a first run on a target gets only
    a time budget (twice the plan's ETA).
 4. **Parse JSON, not text**: `-o json`. Branch on exit codes and `error.code`, never on prose.
-   A run prints `runs[].brief`: `verdict`, `numbers`, and `findings[]` with `remedy.path` and
-   `next.argv` (run it as is). `--detail` adds the full `report`.
+   A run prints `runs[].brief`: `verdict`, `numbers`, `findings[]` with `remedy.path` and
+   `next.argv` (run it as is), and for a replay `replay`. `--detail` adds the full `report`.
 5. Never pass credentials in arguments: they come from the environment (`AWS_*`,
    `GOOGLE_APPLICATION_CREDENTIALS`, `AZURE_STORAGE_*`) or from `[options]` in an operator file
    that references `${ENV_VARS}`.
@@ -47,7 +47,7 @@ oprobe run s3://bucket/prefix --existing data/ -c 16 -d 15s \
 oprobe show last --by stage -o json                   # where the time went, per stage
 oprobe show last --since 3s --until 8s -o json        # one time range (`range`), from the rows
 oprobe prove last --max-duration 5m -o json   # every remedy in turn, then the whole operator
-oprobe prove last throttling --objective p99 --max-duration 5m -o json   # one: findings[].remedy.next
+oprobe prove last throttling --objective p99 --max-duration 5m -o json   # one: runs[].brief.findings[].next.argv
 oprobe prove last --with layers.tail_cut=on --objective p99 -o json   # a change of your own
 oprobe run lab://throttle --prove -o json              # run, then prove its remedy: `prove` beside `runs`
 oprobe show --list -o json                            # history (prove trials hidden)
@@ -67,11 +67,12 @@ race on the same workload. Workload: `--preset small-files|large-objects|range-r
 
 ## Reading results
 
-- `run` / `show` (`oprobe.report/11`): `verdict.level` (`ok`, `review`, `attention`,
+- `show` (and `run --detail`, as `runs[].report`) prints `report` (`oprobe.report/11`): `verdict.level` (`ok`, `review`, `attention`,
   `critical`) and `verdict.headline`; `findings[]` with `code`, `severity`, `cause`, `evidence`
   (numbers, operation ids, time windows) and `remedy`: `remedy.path` (the `op.toml` path it
   changes; absent when it is not a layer), `remedy.with` (paths changed with it), `remedy.text`
-  and `remedy.next` (the command to run next, usually the `prove` that tests it).
+  and `remedy.next` (the command to run next, usually the `prove` that tests it). A command of a
+  production trace says `OPERATOR`: put a **test bucket** there, never the traced one.
 - Finding codes and their remedy: `throttling` → `layers.concurrent_limit.http` (+
   `layers.retry.jitter`; advice only, with no `prove`, when the service queues without a
   429/503), `rate_limit` → `layers.concurrent_limit.http`, `key_limit` → key layout
@@ -92,7 +93,8 @@ race on the same workload. Workload: `--preset small-files|large-objects|range-r
   `interval`; shown, never decisive), `lead` (the result in one sentence), `settings` (the change typed:
   `[{path, value}]`) `steps` (each change tried,
   its `outcome` and `why`), `stages` (time per stage before and after) and `diff` with every kept
-  change as `rust` and `toml`. Every result's `next[]`
+  change as `rust` (the changed lines), `toml`, and `operator_rust`: the whole operator with its
+  imports, Rust that compiles as written. Every result's `next[]`
   gives each step as `cli` and as `argv`. Hand the user the diff only when
   `verdict` is `improved`: otherwise the change is not proven (the text says so, and the JSON
   keeps the diff for reference). `--objective` defaults to the finding's own (p99 for
@@ -123,7 +125,7 @@ duration, round trips and share of time with the storage, and comparisons and pr
 `Config::declare("layers.retry.max_times", 5)`, one call per setting (or, for an operator built with `Operator::from_uri`, `Config::declare_uri(uri)` and `oprobe_trace::register(config)` in place of `layer`), says how the operator is built, so a replay
 starts from it. `Config::record_workload(MAX_OPS)` also records what the application asked for: `oprobe run
 OPERATOR --replay prod.oprobe` issues it again on generated objects (give it a bucket for tests,
-not the production one), its `replay.matched` says whether it did the recorded work (`replay.differs`: in another time, so that
+not the production one), its `runs[].brief.replay.matched` (`report.replay` in `show`) says whether it did the recorded work (`replay.differs`: in another time, so that
 its numbers and a proof's are the test environment's: say so), and
 `oprobe prove last` proves a remedy on it. Once the saved change is verified and deployed, save a
 new trace and run `oprobe show prod.oprobe AFTER.oprobe -o json`: `comparison.change.verdict` is

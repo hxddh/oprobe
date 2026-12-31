@@ -26,7 +26,7 @@ The app's Profile view shows the same sections with charts ([app](app.md)).
         peers, after a short retry backoff (TailCutLayer + RetryLayer::with_min_delay)
       next: oprobe prove 20261123-135409-4b57 tail_stragglers
   1733.6 ops/s · 97.6 MiB/s · p50 9.65ms · p99 261ms · errors 0.00%
-  full profile: oprobe show 20261123-135409-4b57 --detail · terms: https://github.com/hxddh/oprobe/blob/v18.2.0/docs/concepts.md#glossary
+  full profile: oprobe show 20261123-135409-4b57 --detail · terms: https://github.com/hxddh/oprobe/blob/v18.3.0/docs/concepts.md#glossary
 ```
 
 (`oprobe demo`; your numbers differ from run to run.)
@@ -94,7 +94,7 @@ not observed is left out, never 0.
 |---|---|
 | where each latency band's time goes | what the slow operations wait for that the fast ones do not: the mean operation of each band (up to p50, p50–p90, p90–p99, p99–p99.9, beyond), split into stages that add up to it |
 | operations in each stage | how the time changed over the run: the average number of operations in each stage per interval; the stages add up to the operations in flight |
-| what more requests in flight buy | requests served per second and the median TTFB at each number of requests in flight that the run held. The knee is the fewest that give 90 % of the best rate; when the rate still rises at the most, it says so |
+| what more requests in flight buy | requests served per second and the median TTFB at each number of requests in flight that the run held. The knee is the fewest that give 90 % of the best rate, when an answer takes longer past it; when the rate still rises at the most, it says so; and when the run cannot tell (too few levels, or requests of too different times), it says that |
 | wait and transfer by request size | the median wait and transfer time per request size, and the rate of one stream: long waits and short transfers favour larger or concurrent ranges |
 | efficiency and headroom | operations that succeeded at the first attempt, requests and bytes that were wasted (retried, thrown away, re-read), CPU per GiB; requests in flight against the fitted ceiling; the share of the time the slowest 1 % take, and its main stage |
 | connections | the busiest connections as lanes over time (app), and how much of their time they carried a request |

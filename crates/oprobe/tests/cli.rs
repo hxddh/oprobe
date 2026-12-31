@@ -1114,10 +1114,18 @@ fn prove_judges_a_change_and_hides_its_trials() {
     let list = json(&o);
     validate("run-list", &list);
     assert_eq!(list["total_count"], 1);
-    assert_eq!(list["hidden_trials_count"], 6);
+    // With those measured again because this machine paused in them, as the prove says.
+    let again = v["notes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|n| n.as_str())
+        .find(|n| n.contains("measured again because the client itself stood still"))
+        .map_or(0, |n| n.split(' ').next().unwrap().parse::<u64>().unwrap());
+    assert_eq!(list["hidden_trials_count"], 6 + again, "{:#}", v["notes"]);
     assert_eq!(list["proves"][0]["prove_id"], v["prove_id"]);
     let all = json(&env.run(&["show", "--list", "--all", "-o", "json"]));
-    assert_eq!(all["total_count"], 7);
+    assert_eq!(all["total_count"], 7 + again);
     let trial = json(&env.run(&["show", trials[0]["run_id"].as_str().unwrap(), "-o", "json"]));
     assert_eq!(trial["report"]["run"]["parent_id"], v["prove_id"]);
     let last = json(&env.run(&["show", "last", "-o", "json"]));
@@ -2568,4 +2576,47 @@ fn verification_past_the_byte_budget_leaves_the_run_whole() {
     let run = &v["runs"][0]["brief"];
     assert!(run["partial"].is_null(), "{v:#}");
     assert_eq!(run["numbers"]["ops_count"], 80, "{v:#}");
+}
+
+/// A refused argument says in text what the JSON says: the presets, and where a service option
+/// goes (18.2: `--preset smal-files` listed none, and `--region` was answered `--version`).
+#[test]
+fn a_refused_argument_hints_in_text_too() {
+    let env = Env::new();
+    let o = env.run(&["run", "memory://", "--preset", "smal-files"]);
+    assert_eq!(code(&o), 2);
+    let said = stderr(&o);
+    assert!(said.contains("did you mean `small-files`?"), "{said}");
+    assert!(said.contains("range-reads"), "{said}");
+    let args = ["run", "s3://b/x", "--region", "eu-west-1"];
+    let o = env.run(&args);
+    assert_eq!(code(&o), 2);
+    let said = stderr(&o);
+    assert!(said.contains("--set options.region="), "{said}");
+    assert!(!said.contains("--version"), "{said}");
+    let o = env.cmd().args(args).args(["-o", "json"]).output().unwrap();
+    let hint = json(&o)["error"]["hint"].to_string();
+    assert!(hint.contains("--set options.region="), "{hint}");
+}
+
+/// `prove last-prove`: a proof is not a run, and the error names the run it proved.
+#[test]
+fn proving_a_proof_names_its_run() {
+    let env = Env::new();
+    let runs = env.data().join("runs");
+    std::fs::create_dir_all(&runs).unwrap();
+    std::fs::write(
+        runs.join("20260101-000000-0000.prove.json"),
+        r#"{"prove_id":"20260101-000000-0000","run_id":"20260101-000000-1111","verdict":"improved"}"#,
+    )
+    .unwrap();
+    let o = env.run(&["prove", "last-prove", "-o", "json"]);
+    assert_eq!(code(&o), 2);
+    let e = json(&o)["error"].clone();
+    assert_eq!(e["code"], "usage.unknown_run");
+    assert!(e["message"].as_str().unwrap().contains("is a proof"), "{e}");
+    assert!(
+        e["hint"].as_str().unwrap().contains("20260101-000000-1111"),
+        "{e}"
+    );
 }

@@ -58,11 +58,24 @@ pub enum Dialog {
     Settings,
     /// About oprobe (macOS shows the system's About panel instead).
     About,
+    /// The plan of a prove on a real target ([`Store::prove_plan`]), before it starts.
+    Prove,
+    /// A terminal has no file dialog: the path of a file to open or to save to.
+    Path(PathFor),
     /// Asks before deleting these runs (on a terminal; a window asks with the system's alert).
     Delete(Vec<String>),
     /// Quitting waits for the jobs it stopped ([`Store::quitting`]): it closes when the app
     /// quits.
     Quitting,
+}
+
+/// What the path asked for on a terminal is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathFor {
+    /// A run, prove or operator file to open.
+    Open,
+    /// The operator file the proven change ([`Store::save_ask`]) is saved to.
+    Save,
 }
 
 /// Quitting waits for the jobs it stopped: how long it has, what it still waits for, and
@@ -235,6 +248,15 @@ pub struct Store {
     pub prove_finding: Signal<Option<String>>,
     /// The New Run form's plan (real targets plan before they run).
     pub plan: Signal<Option<PlanState>>,
+    /// The plan of the prove asked for ([`Dialog::Prove`]), and the prove it is of.
+    pub prove_plan: Signal<Option<PlanState>>,
+    prove_ask: Stored<Option<(ProveRequest, crate::operator::OperatorSpec)>>,
+    prove_ask_seq: Stored<u64>,
+    /// The path typed on a terminal ([`Dialog::Path`]), why it did not do, and the change to
+    /// save there: the run it was proved on and its values.
+    pub path: Signal<String>,
+    pub path_error: Signal<Option<String>>,
+    save_ask: Stored<Option<(String, Vec<String>)>>,
     /// The form's values [`Store::plan`] was made for.
     plan_for: Stored<Option<[String; 5]>>,
     /// Operator files used before (newest first), and the operators the config file names.
@@ -259,7 +281,11 @@ pub struct Store {
     root: Owner,
     run_job: Stored<Option<Job>>,
     prove_job: Stored<Option<Job>>,
-    prove_run_id: Stored<Option<String>>,
+    /// The run the running prove is of.
+    prove_run_id: Signal<Option<String>>,
+    /// The run whose prove just ended while something else was on screen: the notice offers to
+    /// show its result.
+    pub proved_offer: Signal<Option<String>>,
     /// The run store's files when [`Self::watch_store`] last looked.
     store_print: Stored<Option<u64>>,
     /// The run a verifying run (`verify_saved`) is compared with when it ends.
@@ -410,6 +436,12 @@ impl Store {
             saved_offer: signal(None),
             prove_finding: signal(None),
             plan: signal(None),
+            prove_plan: signal(None),
+            prove_ask: stored(None),
+            prove_ask_seq: stored(0),
+            path: signal(String::new()),
+            path_error: signal(None),
+            save_ask: stored(None),
             plan_for: stored(None),
             recent: signal(settings.recent),
             configured: signal(configured),
@@ -425,7 +457,8 @@ impl Store {
             root: Owner::current(),
             run_job: stored(None),
             prove_job: stored(None),
-            prove_run_id: stored(None),
+            prove_run_id: signal(None),
+            proved_offer: signal(None),
             store_print: stored(None),
             verify_origin: stored(None),
             run_origin: stored(None),
@@ -717,6 +750,7 @@ impl Store {
         let msg = msg.into();
         self.let_trash_go();
         self.saved_offer.set(None);
+        self.proved_offer.set(None);
         announce_for_accessibility(msg.clone());
         self.notice.set(Some((msg, tone)));
     }
@@ -725,6 +759,7 @@ impl Store {
     pub fn dismiss(&self) {
         self.let_trash_go();
         self.saved_offer.set(None);
+        self.proved_offer.set(None);
         self.notice.set(None);
     }
 
@@ -1444,7 +1479,7 @@ impl Store {
                 .with(|j| j.clone())
                 .filter(|_| {
                     s.prove_run_id
-                        .with(|rid| rid.as_deref() == Some(m.id.as_str()))
+                        .with_untracked(|rid| rid.as_deref() == Some(m.id.as_str()))
                 })
                 .map(|j| j.peek());
             let chosen_prove = preferred_prove
@@ -1455,7 +1490,10 @@ impl Store {
                 });
             // The objective follows the run's top finding, as `show`'s `next` does
             // (9.10 B6: it kept the last prove's), unless a prove of it is running.
-            if !s.prove_run_id.with(|r| r.as_deref() == Some(m.id.as_str())) {
+            if !s
+                .prove_run_id
+                .with_untracked(|r| r.as_deref() == Some(m.id.as_str()))
+            {
                 s.objective.set(
                     m.rows
                         .0
@@ -1501,19 +1539,31 @@ impl Store {
         self.root.run(|| {
             spawn(async move {
                 loop {
-                    let id = next_notification_press().await;
+                    let id = next_notification_press().await.id;
                     s.focus_window();
                     if let Some(run) = id.strip_prefix("run:") {
                         s.open_run(run);
                     } else if let Some(runs) = id.strip_prefix("runs:") {
                         s.show_selection(runs.split(' ').map(str::to_owned).collect());
                     } else if let Some(run) = id.strip_prefix("prove:") {
-                        s.page.set(Page::Operator);
-                        s.open_run(run);
+                        s.show_proof(run);
                     }
                 }
             })
         });
+    }
+
+    /// Show the prove of run `id` (under way or ended): its Operator page.
+    pub fn show_proof(&self, id: &str) {
+        self.page.set(Page::Operator);
+        if self
+            .current
+            .with_untracked(|c| c.as_ref().is_some_and(|m| m.id == id))
+        {
+            self.dismiss();
+        } else {
+            self.open_run(id);
+        }
     }
 
     /// Bring the app's window to the front and focus it (a reopen, files opened with it).
@@ -1621,7 +1671,8 @@ impl Store {
     /// Run the selected run again, as it ran: its operator and its whole workload
     /// (`App::replaying` of its spec). Local `lab://` targets start at once; real
     /// storage targets open New Run with their plan so writes are reviewed first. A production
-    /// trace has no workload to repeat: New Run opens on its operator.
+    /// trace has no workload to repeat: New Run opens on one like it
+    /// (`reproduce`).
     pub fn run_again(&self) {
         self.verify_origin.replace(None);
         let Some(cur) = self.current.get_untracked() else {
@@ -1666,9 +1717,8 @@ impl Store {
     }
 
     /// Reproduce the workload of the selected production trace (9.9 L2): New Run opens on the
-    /// run `App::reproducing` names (its service, mix, range sizes, hot keys, concurrency),
-    /// planned first on a real target, as every run of one is. A trace that does not name its
-    /// service opens New Run on what it has.
+    /// workload `App::reproducing` names (its mix, range sizes, hot keys, concurrency), with
+    /// the operator left to the user: the run writes, and what was traced is production.
     pub fn reproduce(&self) {
         let Some(cur) = self.current.get_untracked() else {
             return;
@@ -1690,12 +1740,7 @@ impl Store {
                     .and_then(|s| s.duration.clone())
                     .unwrap_or_default(),
             );
-            f.operator.set(
-                shown
-                    .as_ref()
-                    .and_then(|s| s.operators.first().cloned())
-                    .unwrap_or_else(|| cur.operator_ref.clone()),
-            );
+            f.operator.set(String::new());
             let preset = shown.as_ref().and_then(|s| s.preset.clone());
             if let Some(p) = PRESETS.iter().find(|p| Some(**p) == preset.as_deref()) {
                 f.preset.set(p);
@@ -1709,16 +1754,24 @@ impl Store {
             );
             f.existing.set(String::new());
         });
-        self.replay.replace(request);
+        self.plan.set(None);
+        self.replay.replace(Some(request.unwrap_or_default()));
         self.dialog.set(Some(Dialog::NewRun));
-        if !untracked(|| self.form_is_lab()) {
-            self.plan_run();
-        }
+    }
+
+    /// Whether New Run holds a trace's workload, for an operator the user still names.
+    pub fn reproduces(&self) -> bool {
+        self.replay
+            .with(|r| r.as_ref().is_some_and(|r| r.operators.is_empty()))
     }
 
     /// Ask for run, prove or operator files with the system's open dialog and open them.
     pub fn pick_run_file(&self) {
         use nsh_core::file_dialog::FileFilter;
+        if crate::ui::kit::in_terminal() {
+            self.ask_path(PathFor::Open, "");
+            return;
+        }
         let s = *self;
         let dialog = file_dialog()
             .filter(FileFilter::new(
@@ -2141,9 +2194,8 @@ impl Store {
         let whole = with.is_empty() && finding.is_none();
         let budget =
             Some(self.prove_budget.get_untracked().trim().to_owned()).filter(|b| !b.is_empty());
-        let run_id = cur.id.clone();
         let req = ProveRequest {
-            run: run_id.clone(),
+            run: cur.id.clone(),
             finding,
             with,
             // The whole operator: each step is judged on its finding's own objective.
@@ -2152,26 +2204,86 @@ impl Store {
             pairs: self.prove_pairs.get_untracked(),
             ..Default::default()
         };
-        let job = Job::prove(self.app(), req, cur.operator.clone());
+        let base = cur.operator.clone();
+        // The lab is local and its data goes with it. Every other target is planned first, as
+        // its runs are: a proof is many of them.
+        if base.url.starts_with("lab://") {
+            self.launch_prove(req, base);
+        } else {
+            self.plan_prove(req, base);
+        }
+    }
+
+    /// Show core's plan of prove `req` (its dry run) before it starts.
+    fn plan_prove(&self, req: ProveRequest, base: crate::operator::OperatorSpec) {
+        let seq = self.prove_ask_seq.with(|n| n.wrapping_add(1));
+        self.prove_ask_seq.replace(seq);
+        let (app, s, asked) = (self.app(), *self, req.clone());
+        self.prove_ask.replace(Some((req, base)));
+        self.prove_plan.set(Some(PlanState::Planning));
+        self.dialog.set(Some(Dialog::Prove));
+        self.root.run(|| {
+            spawn(async move {
+                let res = jobs::off_thread(move || jobs::prove_plan(&app, asked)).await;
+                if s.prove_ask_seq.with(|n| *n) != seq
+                    || s.dialog.get_untracked() != Some(Dialog::Prove)
+                {
+                    return;
+                }
+                s.prove_plan.set(Some(match res {
+                    Some(Ok(p)) => PlanState::Ready(Rc::new(p)),
+                    Some(Err(e)) => PlanState::Failed(e),
+                    None => PlanState::Failed(i18n::tr("app.failed").to_owned()),
+                }));
+            })
+        });
+    }
+
+    /// Start the prove whose plan is shown.
+    pub fn confirm_prove(&self) {
+        if !matches!(self.prove_plan.get_untracked(), Some(PlanState::Ready(_))) {
+            return;
+        }
+        let ask = self.prove_ask.with(|a| a.clone());
+        self.dialog.set(None);
+        if let Some((req, base)) = ask.filter(|_| !self.proving()) {
+            self.launch_prove(req, base);
+        }
+    }
+
+    fn launch_prove(&self, req: ProveRequest, base: crate::operator::OperatorSpec) {
+        let run_id = req.run.clone();
+        let job = Job::prove(self.app(), req, base);
         jobs::track(&job);
         self.ask_notifications();
         self.dismiss();
-        self.prove_run_id.replace(Some(run_id));
+        self.prove_run_id.set(Some(run_id));
         self.prove_state.set(Some(job.peek()));
         self.proving_state.set(Some(job.peek()));
         self.prove_job.replace(Some(job));
-        // The sidebar shows the case as proving.
-        self.refresh();
     }
 
     /// A prove of run `id` is running (its case is *proving*).
     pub fn proving_run(&self, id: &str) -> bool {
-        self.prove_job.with(|j| j.is_some()) && self.prove_run_id.with(|r| r.as_deref() == Some(id))
+        self.proving() && self.prove_run_id.with(|r| r.as_deref() == Some(id))
     }
 
     pub fn stop_prove(&self) {
         if let Some(j) = self.prove_job.with(|j| j.clone()) {
             j.stop();
+        }
+    }
+
+    /// Save the change prove `p` proved: into the run's operator file, else to a file the user
+    /// names.
+    pub fn save_proven(&self, p: &jobs::Proved) {
+        let has_file = self
+            .current
+            .with_untracked(|c| c.as_ref().is_some_and(|m| m.operator_file.is_some()));
+        if has_file {
+            self.save_proven_to_file(&p.run_id, &p.change);
+        } else {
+            self.save_operator_as(&p.run_id, p.change.clone());
         }
     }
 
@@ -2212,13 +2324,13 @@ impl Store {
     /// Save the current run's operator with `edits` to a newly chosen `op.toml` file.
     pub fn save_operator_as(&self, origin_run_id: &str, edits: Vec<String>) {
         use nsh_core::file_dialog::FileFilter;
-        let Some(cur) = self.current.get_untracked() else {
-            return;
-        };
-        if !origin_run_id.is_empty() && cur.id != origin_run_id {
+        if crate::ui::kit::in_terminal() {
+            self.save_ask
+                .replace(Some((origin_run_id.to_owned(), edits)));
+            self.ask_path(PathFor::Save, "op.toml");
             return;
         }
-        let s = *self;
+        let (s, origin) = (*self, origin_run_id.to_owned());
         let dialog = file_dialog()
             .file_name("op.toml")
             .filter(FileFilter::new(i18n::tr("runs.operator_file"), ["toml"]));
@@ -2226,46 +2338,9 @@ impl Store {
             spawn(async move {
                 match dialog.save_file().await {
                     Ok(Some(path)) => {
-                        let dest = path.to_string_lossy().into_owned();
-                        // Resolve unredacted operator from `[operators.NAME]` in config.toml when
-                        // the run came from a named operator, preserving its `${ENV}` placeholders
-                        // and secrets, while keeping the run's layers/read/write/http settings.
-                        let base_spec = crate::operator::resolve::save_base(
-                            &cur.operator,
-                            &cur.operator_ref,
-                            s.app().config().ok().as_deref(),
-                        );
-                        match s
-                            .app()
-                            .save_operator(&dest, &base_spec, &cur.operator_ref, &edits)
+                        if let Err(e) = s.save_operator_to(&path.to_string_lossy(), &origin, &edits)
                         {
-                            Ok(saved) => {
-                                s.record_saved(&cur.id, &saved);
-                                let name = match &saved.file {
-                                    Some(f) => f
-                                        .file_name()
-                                        .map(|n| n.to_string_lossy().into_owned())
-                                        .unwrap_or_else(|| saved.to.clone()),
-                                    None => saved.to.clone(),
-                                };
-                                // The run keeps the operator it ran with (B8): running the
-                                // file is Verify.
-                                if s.current
-                                    .with_untracked(|c| c.as_ref().map(|m| &m.id) == Some(&cur.id))
-                                {
-                                    s.edits.set(BTreeMap::new());
-                                }
-                                if let Ok(cfg_ops) = s.app().configured_operators() {
-                                    s.configured.set(cfg_ops);
-                                }
-                                s.say(i18n::trf("operator.saved_toml", &[&name]), Tone::Ok);
-                                // A config file's entry is no file to run.
-                                if let Some(f) = saved.file {
-                                    s.saved_offer
-                                        .set(Some((f.display().to_string(), cur.id.clone())));
-                                }
-                            }
-                            Err(e) => s.say(format!("{e:#}"), Tone::Crit),
+                            s.say(e, Tone::Crit)
                         }
                     }
                     Ok(None) => {}
@@ -2275,20 +2350,109 @@ impl Store {
         });
     }
 
+    /// Save the current run's operator with `edits` to `dest` (`App::save_operator`).
+    fn save_operator_to(
+        &self,
+        dest: &str,
+        origin_run_id: &str,
+        edits: &[String],
+    ) -> Result<(), String> {
+        let Some(cur) = self
+            .current
+            .get_untracked()
+            .filter(|c| origin_run_id.is_empty() || c.id == origin_run_id)
+        else {
+            return Ok(());
+        };
+        // Resolve unredacted operator from `[operators.NAME]` in config.toml when the run came
+        // from a named operator, preserving its `${ENV}` placeholders and secrets, while keeping
+        // the run's layers/read/write/http settings.
+        let base_spec = crate::operator::resolve::save_base(
+            &cur.operator,
+            &cur.operator_ref,
+            self.app().config().ok().as_deref(),
+        );
+        let saved = self
+            .app()
+            .save_operator(dest, &base_spec, &cur.operator_ref, edits)
+            .map_err(|e| format!("{e:#}"))?;
+        self.record_saved(&cur.id, &saved);
+        let name = saved
+            .file
+            .as_ref()
+            .and_then(|f| f.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| saved.to.clone());
+        // The run keeps the operator it ran with (B8): running the file is Verify.
+        self.edits.set(BTreeMap::new());
+        if let Ok(cfg_ops) = self.app().configured_operators() {
+            self.configured.set(cfg_ops);
+        }
+        self.say(i18n::trf("operator.saved_toml", &[&name]), Tone::Ok);
+        // A config file's entry is no file to run.
+        if let Some(f) = saved.file {
+            self.saved_offer
+                .set(Some((f.display().to_string(), cur.id.clone())));
+        }
+        Ok(())
+    }
+
+    /// Ask for a file's path (a terminal has no file dialog).
+    pub fn ask_path(&self, what: PathFor, first: &str) {
+        self.path.set(first.to_owned());
+        self.path_error.set(None);
+        self.dialog.set(Some(Dialog::Path(what)));
+    }
+
+    /// The path typed is the one: open the file, or save to it. The dialog stays and says why
+    /// when that fails.
+    pub fn submit_path(&self, what: PathFor) {
+        let typed = self.path.get_untracked();
+        let typed = typed.trim();
+        let path = match typed.strip_prefix("~/").zip(std::env::home_dir()) {
+            Some((rest, home)) => home.join(rest).to_string_lossy().into_owned(),
+            None => typed.to_owned(),
+        };
+        let done = match what {
+            _ if path.is_empty() => Err(i18n::tr("path.empty").to_owned()),
+            PathFor::Open if !std::path::Path::new(&path).is_file() => {
+                Err(i18n::trf("path.no_file", &[&path]))
+            }
+            PathFor::Open => {
+                // Before the file opens: an operator file opens a dialog of its own.
+                self.dialog.set(None);
+                self.open_file(&path);
+                return;
+            }
+            PathFor::Save => match self.save_ask.with(|a| a.clone()) {
+                Some((run, edits)) => self.save_operator_to(&path, &run, &edits),
+                None => Ok(()),
+            },
+        };
+        match done {
+            Ok(()) => self.dialog.set(None),
+            Err(e) => self.path_error.set(Some(e)),
+        }
+    }
+
     // ---------------------------------------------------------------------------------
     // Quitting and closing
     // ---------------------------------------------------------------------------------
 
     /// The user asked to quit (Quit, Exit, ⌘Q / Ctrl+Q, the main window's close button): while
     /// a run or a prove goes on, ask first ("Stop and Quit" or Cancel); else quit.
-    /// A terminal quits with Ctrl+C, which stops a job and waits for its cleanup (`term`).
+    /// A terminal does not ask, as its Ctrl+C does not: it stops the job and shows the wait.
     pub fn request_quit(&self) {
         // Already quitting: the Quitting dialog shows the wait.
-        if crate::ui::kit::in_terminal() || self.quit_since.with(|q| q.is_some()) {
+        if self.quit_since.with(|q| q.is_some()) {
             return;
         }
         if !untracked(|| self.running() || self.proving()) {
             quit();
+            return;
+        }
+        if crate::ui::kit::in_terminal() {
+            self.stop_and_quit();
             return;
         }
         if self.alert.get_untracked() {
@@ -2368,6 +2532,45 @@ impl Store {
         quit();
     }
 
+    /// Read the case of run `id` again, when it is the run shown: a prove of it ended.
+    fn reload_case(&self, id: &str) {
+        let (app, s, id) = (self.app(), *self, id.to_owned());
+        self.root.run(|| {
+            spawn(async move {
+                let run = id.clone();
+                let case = jobs::off_thread(move || app.case(&RunRef::from(run.as_str()))).await;
+                let Some(Ok(case)) = case else { return };
+                s.current.update(|cur| {
+                    if let Some(m) = cur.as_mut().filter(|m| m.id == id) {
+                        let mut next = (**m).clone();
+                        next.case = case;
+                        *cur = Some(Rc::new(next));
+                    }
+                });
+            })
+        });
+    }
+
+    /// A prove of run `origin` ended with `p`: read to screen readers when its page shows, else
+    /// a notice that offers it.
+    fn tell_proved(&self, origin: &str, p: &jobs::Proved, shown: bool) {
+        let line = i18n::trf(
+            "notify.prove_result",
+            &[
+                &origin.rsplit('-').next().unwrap_or(origin),
+                &i18n::tr(p.verdict_key()),
+                &i18n::tr(crate::ui::views::proved::objective_key(p.objective)),
+                &crate::ui::fmt::delta(p.delta.0),
+            ],
+        );
+        if shown {
+            announce_for_accessibility(line);
+        } else {
+            self.say(line, Tone::Neutral);
+            self.proved_offer.set(Some(origin.to_owned()));
+        }
+    }
+
     /// When a job ends while the window is in the background: a notification and the Dock's
     /// or taskbar's attention.
     fn tell_in_background(&self, id: String, title: String, body: String) {
@@ -2380,7 +2583,13 @@ impl Store {
         if untracked(|| w.state()).is_none_or(|st| st.focused) {
             return;
         }
-        let _ = show_notification(nsh_core::notifications::Notification::new(id, title, body));
+        let opens = id != "job";
+        let mut n = nsh_core::notifications::Notification::new(id, title, body);
+        if opens {
+            // A press anywhere on it opens the result too ([`Self::follow_notification_presses`]).
+            n = n.action("show", i18n::tr("notify.show"));
+        }
+        let _ = show_notification(n);
         w.request_attention(false);
         let n = self.unseen.with(|n| *n + 1);
         self.unseen.replace(n);
@@ -2424,7 +2633,10 @@ impl Store {
                     Outcome::Ran(ids) if ids.len() == 1 && origin.is_some() => {
                         self.show_selection(vec![origin.unwrap_or_default(), ids[0].clone()])
                     }
-                    Outcome::Ran(ids) if ids.len() == 1 => self.open_run(&ids[0]),
+                    Outcome::Ran(ids) if ids.len() == 1 => {
+                        self.page.set(Page::Profile);
+                        self.open_run(&ids[0])
+                    }
                     Outcome::Ran(ids) if ids.len() > 1 => self.show_selection(ids),
                     Outcome::Failed { message, hint, run } => {
                         if let Some(id) = run {
@@ -2445,7 +2657,7 @@ impl Store {
         if let Some(job) = self.prove_job.with(|j| j.clone()) {
             let st = job.peek();
             let ended = st.outcome.clone();
-            let origin = self.prove_run_id.with(|r| r.clone());
+            let origin = self.prove_run_id.get_untracked();
             let on_origin = self
                 .current
                 .with_untracked(|c| c.as_ref().map(|m| m.id.clone()))
@@ -2459,8 +2671,15 @@ impl Store {
             }
             if let Some(o) = ended {
                 self.prove_job.replace(None);
-                self.prove_run_id.replace(None);
+                self.prove_run_id.set(None);
                 self.refresh();
+                if let Some(run) = &origin {
+                    self.reload_case(run);
+                }
+                if let (Some(origin), Outcome::Proved(p)) = (&origin, &o) {
+                    let shown = on_origin && self.page.get_untracked() == Page::Operator;
+                    self.tell_proved(origin, p, shown);
+                }
                 if on_origin && let Outcome::Proved(ref p) = o {
                     self.current.update(|cur| {
                         if let Some(m) = cur {
@@ -2472,13 +2691,7 @@ impl Store {
                     });
                 }
                 let body = match &o {
-                    Outcome::Proved(p) => i18n::tr(match p.verdict {
-                        crate::app::ProveVerdict::Improved => "prove.improved",
-                        crate::app::ProveVerdict::TradeOff => "prove.trade_off",
-                        crate::app::ProveVerdict::Worse => "prove.worse",
-                        crate::app::ProveVerdict::Inconclusive => "prove.inconclusive",
-                    })
-                    .to_owned(),
+                    Outcome::Proved(p) => i18n::tr(p.verdict_key()).to_owned(),
                     Outcome::Failed { message, .. } => message.clone(),
                     _ => String::new(),
                 };

@@ -120,6 +120,14 @@ pub fn tr(key: &'static str) -> &'static str {
     tr_dyn(key).unwrap_or(key)
 }
 
+/// One of core's sentences (advice, a warning, a difference) in the app's language.
+pub fn core_text(text: &str) -> String {
+    match current() {
+        Lang::Zh => super::core_zh::zh(text),
+        Lang::En => text.to_owned(),
+    }
+}
+
 /// A key made at run time (`verdict.ok`, `finding.throttling`): `None` when the catalog has
 /// no entry in either language.
 pub fn tr_dyn(key: &str) -> Option<&'static str> {
@@ -304,6 +312,8 @@ static EN: &[(&str, &str)] = &[
     ("ev.server_errors_count", "Server errors"),
     ("ev.network_errors_count", "Network errors"),
     ("ev.failed_ops_count", "Failed operations"),
+    ("ev.failed_attempts_count", "Failed attempts"),
+    ("ev.failed_attempt_ratio", "Failed attempts"),
     ("ev.hung_requests_count", "Hung requests"),
     ("ev.timeouts_count", "Timeouts"),
     ("ev.cut_requests_count", "Requests the timeout cut"),
@@ -326,6 +336,7 @@ static EN: &[(&str, &str)] = &[
     ("app.dismiss", "Dismiss"),
     ("metric.p999", "p99.9"),
     ("metric.errors_of_ops", "Failed ops"),
+    ("metric.errors_of_attempts", "Failed attempts"),
     ("metric.throttled_of_requests", "Throttled reqs"),
     (
         "metric.counts",
@@ -485,6 +496,10 @@ static EN: &[(&str, &str)] = &[
         "runs.operator_hint",
         "s3://bucket/prefix, op.toml, a configured name, or lab://demo",
     ),
+    (
+        "runs.reproduce_on",
+        "Name a test bucket of the same service, not the one recorded: the run writes to it.",
+    ),
     ("runs.start", "Run"),
     ("runs.stop", "Stop"),
     ("runs.lab", "Lab"),
@@ -598,7 +613,7 @@ static EN: &[(&str, &str)] = &[
     ),
     (
         "meaning.client_bound",
-        "The load generator's CPU or scheduler set the pace, or an open loop fell behind: its numbers understate the service.",
+        "The client may have set the pace: its CPU was busy, its scheduler lagged, or an open loop fell behind. The evidence says which.",
     ),
     (
         "meaning.errors",
@@ -609,6 +624,14 @@ static EN: &[(&str, &str)] = &[
         "The run cannot be judged: performance findings are suppressed.",
     ),
     ("headline.clean", "No finding: the run looks healthy."),
+    (
+        "headline.unsteady",
+        "No finding explains it, but the run was not steady: from {}s to {}s the median operation took {}, {} in the rest of it.",
+    ),
+    (
+        "headline.rising",
+        "No finding explains it, but operations slowed down all along: the median took {} from {}s on, {} early on.",
+    ),
     (
         "headline.steady",
         "No finding: the run looks healthy. The load was not varied, so it cannot show a limit: Run Again at a higher concurrency to look for one.",
@@ -643,6 +666,8 @@ static EN: &[(&str, &str)] = &[
         "profile.none_hint",
         "Select a run in the sidebar, or start one.",
     ),
+    ("profile.measuring", "Measuring"),
+    ("profile.measuring_hint", "The run opens here when it ends."),
     ("profile.to_operator", "Open in Operator"),
     ("profile.time", "Where the time went"),
     ("profile.findings", "Findings · {}"),
@@ -782,7 +807,7 @@ static EN: &[(&str, &str)] = &[
     ("wf.cold", "cold"),
     (
         "operator.reproduce_hint",
-        "A production trace has no workload of its own to prove a change on. Reproduce runs one like it against the same service (its operation mix, range sizes, hot keys and concurrency), planned first; prove a change on that run.",
+        "A production trace has no workload of its own to prove a change on. Reproduce runs one like it (its operation mix, range sizes, hot keys and concurrency) on a test bucket you name, planned first; prove a change on that run.",
     ),
     ("operator.prove_planning", "Planning the proof…"),
     ("case.found", "found"),
@@ -793,9 +818,41 @@ static EN: &[(&str, &str)] = &[
     ("case.verified", "verified"),
     ("case.observed", "improved in production"),
     ("case.label", "Case: {}"),
+    ("path.open_title", "Open Run File"),
+    ("path.save_title", "Save Operator"),
+    ("path.file", "File"),
+    (
+        "path.open_hint",
+        "A run or a trace (.oprobe), a prove (.prove.json) or an operator (op.toml).",
+    ),
+    (
+        "path.save_hint",
+        "A new file, or the op.toml of the same service, whose other settings stay.",
+    ),
+    ("path.empty", "Enter the file's path."),
+    ("path.no_file", "There is no file {}."),
+    (
+        "plan.proof",
+        "At most {} trials, the run's operator and the changed one in turn, {} in all at most.",
+    ),
+    (
+        "plan.trial_traffic",
+        "Each trial: about {} operations, {} requests, {} moved.",
+    ),
+    (
+        "case.trace_line",
+        "{} names an operator remedy: reproduce this trace's workload, then prove it on that run.",
+    ),
+    ("case.prove", "Prove"),
+    ("case.save", "Save"),
+    ("case.show_proof", "Show Proof"),
+    ("operator.proving", "Proving"),
+    ("operator.proof", "Proof"),
+    ("notify.show", "Show Result"),
+    ("notify.prove_result", "Prove of {} ended: {} · {} {}"),
     (
         "case.found_line",
-        "{} names an operator remedy: prove it on the Operator page.",
+        "{} names an operator remedy: prove what it brings.",
     ),
     (
         "case.proved_line",
@@ -869,7 +926,7 @@ static EN: &[(&str, &str)] = &[
     ),
     ("compare.of", "{} runs compared"),
     ("compare.findings", "Findings"),
-    ("compare.operator", "Operator vs first"),
+    ("compare.operator", "Operator diff"),
     ("compare.baseline", "(the first)"),
     ("compare.same", "same operator"),
     ("profile.distribution", "Latency distribution"),
@@ -1127,6 +1184,10 @@ static EN: &[(&str, &str)] = &[
         "chart.fact_no_knee",
         "throughput still rises at the most in flight",
     ),
+    (
+        "chart.fact_knee_unknown",
+        "this run cannot tell where throughput stops rising: vary the load to see",
+    ),
     ("chart.fact_conns", "{} connections, busy {} of their time"),
     ("prove.steps", "Step by step"),
     ("prove.step_run", "This run's operator"),
@@ -1318,6 +1379,10 @@ static EN: &[(&str, &str)] = &[
     (
         "term.metric.errors_of_ops",
         "The share of operations that returned an error after every retry.",
+    ),
+    (
+        "term.metric.errors_of_attempts",
+        "The share of attempts that failed. This trace does not link its retries, so it cannot tell which of them a retry recovered.",
     ),
     (
         "term.metric.throttled_of_requests",
@@ -1629,6 +1694,8 @@ static ZH: &[(&str, &str)] = &[
     ("ev.server_errors_count", "服务端错误"),
     ("ev.network_errors_count", "网络错误"),
     ("ev.failed_ops_count", "失败操作"),
+    ("ev.failed_attempts_count", "失败的尝试"),
+    ("ev.failed_attempt_ratio", "失败的尝试"),
     ("ev.hung_requests_count", "挂起的请求"),
     ("ev.timeouts_count", "超时"),
     ("ev.cut_requests_count", "被超时切断的请求"),
@@ -1648,6 +1715,7 @@ static ZH: &[(&str, &str)] = &[
     ("app.dismiss", "关闭"),
     ("metric.p999", "p99.9"),
     ("metric.errors_of_ops", "失败操作"),
+    ("metric.errors_of_attempts", "失败的尝试"),
     ("metric.throttled_of_requests", "被限流请求"),
     (
         "metric.counts",
@@ -1797,6 +1865,10 @@ static ZH: &[(&str, &str)] = &[
         "runs.operator_hint",
         "s3://bucket/prefix、op.toml、配置中的名称，或 lab://demo",
     ),
+    (
+        "runs.reproduce_on",
+        "请填同一服务的测试 bucket，不要填 trace 记录的那个：这次运行会写入它。",
+    ),
     ("runs.start", "运行"),
     ("runs.stop", "停止"),
     ("runs.lab", "实验室"),
@@ -1900,7 +1972,7 @@ static ZH: &[(&str, &str)] = &[
     ),
     (
         "meaning.client_bound",
-        "压测端的 CPU 已饱和、其调度滞后超过本次请求中位数的十分之一，或开环调度落后：延迟和吞吐低估了服务。只读计时的发现须远超滞后才保留，计数类发现始终保留；CPU 空闲时的调度滞后只作为其他发现下方的提醒。",
+        "节奏可能由压测端决定：它的 CPU 繁忙、其调度滞后超过本次请求中位数的十分之一，或开环调度落后，是哪一种以证据为准；此时延迟和吞吐可能低估服务。只读计时的发现须远超滞后才保留，计数类发现始终保留；CPU 空闲时的调度滞后只作为其他发现下方的提醒。",
     ),
     (
         "meaning.errors",
@@ -1911,6 +1983,14 @@ static ZH: &[(&str, &str)] = &[
         "没有操作完成、失败超过 1%，或窗口短于预热：性能类发现被抑制，只保留限流与错误。",
     ),
     ("headline.clean", "没有发现问题：这次运行看起来正常。"),
+    (
+        "headline.unsteady",
+        "没有发现能解释它的问题，但这次运行并不平稳：第 {} 秒到第 {} 秒，操作的中位耗时为 {}，其余时间为 {}。",
+    ),
+    (
+        "headline.rising",
+        "没有发现能解释它的问题，但操作一路变慢：中位耗时为 {}（从第 {} 秒起），早先为 {}。",
+    ),
     (
         "headline.steady",
         "没有发现问题：这次运行看起来正常。负载没有变化，因此看不出上限：用更高的并发再运行一次来寻找。",
@@ -1941,6 +2021,8 @@ static ZH: &[(&str, &str)] = &[
     ("req.client", "客户端"),
     ("profile.none", "没有打开的运行"),
     ("profile.none_hint", "在边栏中选择一次运行，或新建一次。"),
+    ("profile.measuring", "正在测量"),
+    ("profile.measuring_hint", "运行结束后会在这里打开。"),
     ("profile.to_operator", "在 Operator 中打开"),
     ("profile.time", "时间花在哪里"),
     ("profile.findings", "发现 · {}"),
@@ -2064,7 +2146,7 @@ static ZH: &[(&str, &str)] = &[
     ("wf.cold", "新建"),
     (
         "operator.reproduce_hint",
-        "生产 trace 本身没有可用来证明改动的负载。「复现此负载」会对同一服务运行一个与它相似的负载（操作比例、range 大小、热点 key 和并发），先给出计划；再在那次运行上证明改动。",
+        "生产 trace 本身没有可用来证明改动的负载。「复现此负载」会在你指定的测试 bucket 上运行一个与它相似的负载（操作比例、range 大小、热点 key 和并发），先给出计划；再在那次运行上证明改动。",
     ),
     ("operator.prove_planning", "正在规划证明…"),
     ("case.found", "已发现"),
@@ -2075,9 +2157,41 @@ static ZH: &[(&str, &str)] = &[
     ("case.verified", "已验证"),
     ("case.observed", "上线后变好"),
     ("case.label", "案例：{}"),
+    ("path.open_title", "打开运行文件"),
+    ("path.save_title", "保存 Operator"),
+    ("path.file", "文件"),
+    (
+        "path.open_hint",
+        "运行或 trace（.oprobe）、证明（.prove.json）或 Operator 文件（op.toml）。",
+    ),
+    (
+        "path.save_hint",
+        "新文件，或同一服务的 op.toml：其中其他设置保持不变。",
+    ),
+    ("path.empty", "请输入文件路径。"),
+    ("path.no_file", "没有文件 {}。"),
+    (
+        "plan.proof",
+        "最多 {} 次试验，原 Operator 与改动后的交替进行，总共最长 {}。",
+    ),
+    (
+        "plan.trial_traffic",
+        "每次试验：约 {} 次操作，{} 次请求，传输 {}。",
+    ),
+    (
+        "case.trace_line",
+        "发现项「{}」给出了一个 Operator 改法：先复现这份 trace 的负载，再在那次运行上证明它。",
+    ),
+    ("case.prove", "证明"),
+    ("case.save", "保存"),
+    ("case.show_proof", "查看证明"),
+    ("operator.proving", "正在证明"),
+    ("operator.proof", "证明结果"),
+    ("notify.show", "查看结果"),
+    ("notify.prove_result", "运行 {} 的证明结束：{} · {} {}"),
     (
         "case.found_line",
-        "发现项「{}」给出了一个 Operator 改法：在 Operator 页证明它。",
+        "发现项「{}」给出了一个 Operator 改法：证明它的收益。",
     ),
     ("case.proved_line", "已证明：保存这项改动，然后验证它。"),
     (
@@ -2135,7 +2249,7 @@ static ZH: &[(&str, &str)] = &[
     ),
     ("compare.of", "对比 {} 次运行"),
     ("compare.findings", "发现"),
-    ("compare.operator", "与第一个的 Operator 差异"),
+    ("compare.operator", "Operator 差异"),
     ("compare.baseline", "（第一个）"),
     ("compare.same", "Operator 相同"),
     ("profile.distribution", "延迟分布"),
@@ -2350,6 +2464,10 @@ static ZH: &[(&str, &str)] = &[
     ("chart.fact_stage", "多数时间在{}（{}）"),
     ("chart.fact_knee", "在途超过 {} 个后不再多完成"),
     ("chart.fact_no_knee", "在途最多时吞吐仍在上升"),
+    (
+        "chart.fact_knee_unknown",
+        "这次运行看不出吞吐在哪里停止上升：改变负载再看",
+    ),
     ("chart.fact_conns", "{} 条连接，{} 的时间在忙"),
     ("prove.steps", "逐步改进"),
     ("prove.step_run", "本次运行的 Operator"),
@@ -2395,7 +2513,10 @@ static ZH: &[(&str, &str)] = &[
         "交替运行基线与改动的试验，直到差异明确",
     ),
     ("operator.prove_stop_hint", "停止证明并删除其试验数据"),
-    ("operator.save_toml_hint", "把已证明的改动写入Operator文件"),
+    (
+        "operator.save_toml_hint",
+        "把已证明的改动写入 Operator 文件",
+    ),
     ("runs.start_hint", "对实验室开始运行"),
     ("runs.plan_hint", "开始前先显示这次运行将写入什么"),
     ("app.copy_failed", "未能复制：剪贴板拒绝了写入。"),
@@ -2435,7 +2556,7 @@ static ZH: &[(&str, &str)] = &[
     ("about.version", "版本 {}"),
     (
         "about.tagline",
-        "OpenDAL Operator 的性能分析器：分析、解释、证明。",
+        "OpenDAL Operator 的性能剖析器：剖析、解释、证明。",
     ),
     ("about.website", "网站"),
     ("about.license", "Apache License 2.0"),
@@ -2496,6 +2617,10 @@ static ZH: &[(&str, &str)] = &[
     (
         "term.metric.errors_of_ops",
         "重试之后仍然返回错误的操作所占的比例。",
+    ),
+    (
+        "term.metric.errors_of_attempts",
+        "失败的尝试所占的比例。这份录制没有关联重试，无法知道其中哪些已被重试挽回。",
     ),
     (
         "term.metric.throttled_of_requests",

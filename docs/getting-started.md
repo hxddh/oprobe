@@ -36,7 +36,7 @@ with 16 workers for 8 seconds:
         one had started its body
       next: oprobe prove 20261130-102347-bb72 tail_stragglers
   1001.7 ops/s · 56.4 MiB/s · p50 9.71ms · p99 261ms · errors 0.00%
-  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v18.2.0/docs/concepts.md#glossary
+  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v18.3.0/docs/concepts.md#glossary
 ```
 
 The brief that `run` prints has three parts:
@@ -94,15 +94,21 @@ Set `layers.tail_cut = on`, `layers.tail_cut.percentile = 90`, `layers.retry.min
   ✓ kept      tail_stragglers: layers.tail_cut=on layers.tail_cut.percentile=90 layers.retry.min_delay=20ms
              goodput 990 → 1357 ops/s, p99 -68.5 %; server −5.15ms, retry +0.51ms per operation
 proven in step 1: 1 change tried, 1 kept
+use std::time::Duration;
+use opendal::layers::{RetryLayer, TailCutLayer};
 + TailCutLayer::builder().percentile(90).safety_factor(1.5).min_samples(32).min_deadline(Duration::from_millis(50)).max_deadline(Duration::from_secs(10)).build()
 ~ RetryLayer::new().with_min_delay(Duration::from_millis(20))
+each in .layer(…), in this order: TimeoutLayer, TailCutLayer, RetryLayer
+Cargo.toml: opendal features "layers-tail-cut"
 op.toml:
 [layers]
 retry = { min_delay = "20ms" }
 tail_cut = { percentile = 90 }
 ```
 
-The diff is Rust you can paste into your operator, and the same change as `op.toml`; `--detail` also gives it as
+The diff is Rust you can paste into your operator: each line without its `+` or `~`, in a `.layer(…)` in the order it
+names, with the `use` lines above it and what `Cargo.toml` needs. The same change follows as `op.toml`. `--detail` adds the
+whole operator as one function that compiles as written, and the change as
 OpenDAL 0.60's own options (`layers=timeout,tail_cut,retry`, …), for an operator built with `Operator::from_uri`. TailCutLayer
 sets no deadline before its first samples, so the first candidate trial warms it up for 2 s and
 the later ones reuse it. To prove a change of your own: `oprobe prove last --with layers.retry.jitter=on`.

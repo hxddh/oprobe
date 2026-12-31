@@ -377,7 +377,14 @@ impl RunStore {
         if RunId::parse(id).is_none() {
             return Err(std::io::Error::other(format!("invalid run id `{id}`")));
         }
-        super::create_private_dir_all(&self.dir)?;
+        super::create_private_dir_all(&self.dir).map_err(|e| match e.kind() {
+            // A file is in the directory's way (on Windows, anywhere on its path): not a run
+            // that has this id, which another id gets past.
+            std::io::ErrorKind::AlreadyExists => {
+                std::io::Error::new(std::io::ErrorKind::NotADirectory, e)
+            }
+            _ => e,
+        })?;
         if self.run_path(id).exists() || self.prove_path(id).exists() {
             return Err(std::io::ErrorKind::AlreadyExists.into());
         }
@@ -655,6 +662,26 @@ impl RunStore {
         // (9.3.3 refused it).
         if p.is_file() {
             return Ok(p.to_path_buf());
+        }
+        // A proof where a run is asked for (`prove last-prove`): its run is what can be proved
+        // again.
+        if let Ok(Some(path)) = self.resolve_prove(r) {
+            let run = std::fs::read(&path)
+                .ok()
+                .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+                .and_then(|v| Some(v.get("run_id")?.as_str()?.to_owned()));
+            return Err(OprobeError::new(
+                ErrorCode::UsageUnknownRun,
+                match &run {
+                    Some(run) => format!("`{r}` is a proof of the run {run}, not a run"),
+                    None => format!("`{r}` is a proof, not a run"),
+                },
+            )
+            .with_hint(match run {
+                Some(run) => format!("name the run: `{run}`; see the proof with `oprobe show {r}`"),
+                None => format!("see the proof with `oprobe show {r}`"),
+            })
+            .into());
         }
         Err(unknown(format!("no run matches `{r}`")))
     }

@@ -84,6 +84,36 @@ impl HttpTransport for ServiceLabelTransport {
     }
 }
 
+/// On a request its service did not name: the service's signer sent it.
+#[derive(Clone, Copy)]
+pub(crate) struct SignerRequest;
+
+/// The services that name every storage request they send (OpenDAL's `Operation` and
+/// `ServiceOperation`, read in the sources of 0.58 to 0.60) and get credentials through the
+/// operator's own transport: a request without a name is a credential one. Any other service's
+/// may be a storage request (`webhdfs` names some only, an application's own service maybe
+/// none).
+const NAMES_ITS_REQUESTS: [&str; 20] = [
+    "s3", "r2", "minio", "ceph-rgw", "gcs", "azblob", "azdls", "azfile", "oss", "cos", "cosn",
+    "obs", "tos", "b2", "gdrive", "onedrive", "dropbox", "aliyun-drive", "koofr", "seafile",
+];
+
+/// Marks the requests of the service's signer for the observed transport beneath it.
+#[derive(Clone)]
+struct SignerStampTransport {
+    inner: HttpTransporter,
+}
+
+impl HttpTransport for SignerStampTransport {
+    async fn fetch(&self, mut req: http::Request<Buffer>) -> Result<http::Response<HttpBody>> {
+        let e = req.extensions();
+        if e.get::<Operation>().is_none() && e.get::<ServiceOperation>().is_none() {
+            req.extensions_mut().insert(SignerRequest);
+        }
+        self.inner.fetch(req).await
+    }
+}
+
 /// Makes the operator's HTTP transport an observed one and propagates [`OpScope`] into
 /// OpenDAL's background tasks.
 ///
@@ -141,7 +171,7 @@ impl TraceContextLayer {
 }
 
 impl Layer for TraceContextLayer {
-    fn apply_context(&self, _srv: Servicer, inner: OperationContext) -> OperationContext {
+    fn apply_context(&self, srv: Servicer, inner: OperationContext) -> OperationContext {
         let exec = ScopePropagatingExecutor::wrap(inner.executor().clone());
         let transport = match &self.http {
             Http::Own(transport) => transport.clone(),
@@ -152,6 +182,11 @@ impl Layer for TraceContextLayer {
                     limiter.clone(),
                 ))
             }
+        };
+        let transport = if NAMES_ITS_REQUESTS.contains(&srv.info().scheme()) {
+            HttpTransporter::new(SignerStampTransport { inner: transport })
+        } else {
+            transport
         };
         inner.with_http_transport(transport).with_executor(exec)
     }
@@ -459,6 +494,11 @@ pub struct ObserveReader {
 }
 
 impl oio::Read for ObserveReader {
+    #[cfg(feature = "opendal-0-60")]
+    fn check_range(&self, range: BytesRange) -> Result<()> {
+        self.inner.check_range(range)
+    }
+
     async fn open(&self, range: BytesRange) -> Result<(RpRead, Box<dyn oio::ReadStreamDyn>)> {
         let t = Instant::now();
         let (rp, stream) = match self.inner.open(range).await {
@@ -843,6 +883,11 @@ pub struct CacheObserveReader {
 }
 
 impl oio::Read for CacheObserveReader {
+    #[cfg(feature = "opendal-0-60")]
+    fn check_range(&self, range: BytesRange) -> Result<()> {
+        self.inner.check_range(range)
+    }
+
     async fn open(&self, range: BytesRange) -> Result<(RpRead, Box<dyn oio::ReadStreamDyn>)> {
         let Some(scope) = OpScope::current() else {
             return self.inner.open(range).await;
@@ -924,6 +969,7 @@ impl oio::ReadStream for CacheObserveStream {
         let Some(inner) = self.inner.as_mut() else {
             return Ok(Buffer::new());
         };
+        // Read again after an error: the stream beneath answers (`RetryLayer`'s resumes).
         let r = crate::scope::with_cache_probe(self.probe.clone(), inner.read_dyn()).await;
         match &r {
             Ok(b) if b.is_empty() => {
@@ -931,10 +977,7 @@ impl oio::ReadStream for CacheObserveStream {
                 self.finish(true);
             }
             Ok(b) => self.bytes += b.len() as u64,
-            Err(_) => {
-                drop(self.inner.take());
-                self.finish(false);
-            }
+            Err(_) => self.finish(false),
         }
         r
     }
@@ -1140,6 +1183,11 @@ impl CacheFetchReader {
 }
 
 impl oio::Read for CacheFetchReader {
+    #[cfg(feature = "opendal-0-60")]
+    fn check_range(&self, range: BytesRange) -> Result<()> {
+        self.inner.check_range(range)
+    }
+
     async fn open(&self, range: BytesRange) -> Result<(RpRead, Box<dyn oio::ReadStreamDyn>)> {
         let Some((scope, probe, fetching)) = self.adopted.clone() else {
             let Some(fetching) = self.in_scope() else {

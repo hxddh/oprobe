@@ -4,6 +4,66 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## v18.3.0 — 2026-12-31
+
+What oprobe says is what happened: corrections from a second full review, from the positions of a new user, the owner of a
+production trace, a reader of proofs and a user of the app. No command, page, flag or finding is new, and files of 18.x open
+unchanged. oprobe-trace is 1.6.2, and the app is built on nsh 0.12. The design notes are `docs/design/v18.md` §9.
+
+### Fixed in `oprobe-trace`
+
+- **An `Exporter` hook may use the `Handle`**: a snapshot taken in `on_request` could hang the application.
+- **Token requests (ECS, IMDS, STS, OAuth) are not storage requests.** They could become the trace's endpoint, and counted in an
+  operation's requests, bytes and over-read. They are `Control` requests now.
+- **The layer no longer panics on a Tokio runtime without timers.**
+- A read of an earlier part of an object through the same `Reader`, such as an index after its footer, is an operation of its own.
+- `compose` is an operation.
+- A stream read again after an error no longer looks like the end of the object.
+- Opening a reader stays cheap with thousands of them open.
+- `check_range` reaches the service (OpenDAL 0.60).
+
+### Fixed: conclusions
+
+- **A change that makes more operations fail is a trade-off, never "improved"**, and says by how many. A run that fails more than its
+  proof is not "verified".
+- **`exists()` answered "not found" is no failure.** An uploader that asks first was told that 25 % of its operations failed. Files
+  saved before are read the new way too. Reads of objects that do not exist say that, not "credentials".
+- **Failed attempts of a trace that does not link its retries are no longer called failed operations**; the finding says what to add.
+- **A run that slowed down for a while, or all along, is no longer "[OK] No finding"**: it says when and by how much.
+- An outage no longer asks for a shorter retry backoff, nor slow objects for a tail cut.
+- Reads under 1 MiB on slow streams are found. `slow_multipart` on a local disk and `serial_reads` of cached reads are gone.
+- Findings of one severity rank by the time they cost.
+- A proof names a p50 that got worse in its first sentence.
+- Two production traces: an application that works one unit after another and got faster carries the same load, and fewer failures at the
+  same latency read "improved".
+- The curve of requests in flight says when it cannot tell, and charts no longer end in a false drop.
+- `prove` with nothing to prove says what the first finding needs.
+
+### Fixed: command line
+
+- **A trace no longer suggests commands on its own bucket**: they name `OPERATOR`, a test bucket of the same service. *Reproduce This
+  Workload* in the app leaves it empty too.
+- **`prove` prints Rust that is ready to paste**: imports, the order of the layers, Cargo features and crates; after a replay, the trace's
+  retry notifier and cache layer. `--detail` prints the whole operator.
+- `run --replay` says whether the replay matched its recording, in its brief and in `runs[].brief.replay`.
+- A data directory that cannot be written stops a run before anything is sent.
+- A missing bucket, a wrong region and a refused list, write or delete each have their own message and hint. A missing bucket is
+  `storage.not_found` (exit code 1), a wrong region `config.invalid` (2).
+- A mistyped key in a layer's table names the closest one, `--preset` lists the presets, `--region` points to
+  `--set options.region`, and `prove last-prove` names the run to prove.
+
+### Fixed: app
+
+- **A prove begins its page**: progress, verdict and Save come first. The case line offers the next step, and the list says which run is
+  being proved.
+- **A prove on real storage shows its plan first**, as a run does.
+- **In a terminal the app takes the terminal's own colours**, shows only shortcuts a terminal can send, has Quit, saves an operator to a
+  path you type, and keeps its buttons in view down to 50×18.
+- Numbers and tables are not cut in narrow windows, and the charts over time share one plot area.
+- Advice, warnings and comparisons read in Chinese. The notes and reasons of each step of a proof are still in English.
+- The list of runs is one Tab stop. An opened file is listed by its name.
+- A terminal's settings are kept with the window's; those saved by an earlier version in a terminal are not carried over.
+
 ## v18.2.0 — 2026-12-29
 
 A release of corrections only: what an independent review of 18.1 found. No command, page, flag or finding is new, and files of

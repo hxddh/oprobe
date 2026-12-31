@@ -1447,12 +1447,17 @@ impl Entered {
             .map_or(now, |e| e.0.min(now));
         // The exact API the service named (OpenDAL `ServiceOperation`); the URL heuristic only
         // when the service attached none.
-        let (api, service_op) = crate::Api::resolve(
-            parts.extensions.get::<ServiceOperation>().map(|o| o.0),
-            &parts.method,
-            path,
-            query,
-        );
+        let (api, service_op) = if parts.extensions.get::<crate::layer::SignerRequest>().is_some()
+        {
+            (crate::Api::Control, None)
+        } else {
+            crate::Api::resolve(
+                parts.extensions.get::<ServiceOperation>().map(|o| o.0),
+                &parts.method,
+                path,
+                query,
+            )
+        };
         let range_bytes = parts
             .headers
             .get(http::header::RANGE)
@@ -1616,9 +1621,6 @@ impl HttpTransport for FidelityTransport {
         let server = url
             .host_str()
             .map(|host| (Arc::from(host), url.port_or_known_default().unwrap_or(0)));
-        if let (Some(r), Some((host, port))) = (&recorder, &server) {
-            r.note_endpoint(url.scheme() == "https", host, *port);
-        }
         let Entered {
             t_start,
             scope,
@@ -1634,6 +1636,11 @@ impl HttpTransport for FidelityTransport {
             bytes_up,
             &recorder,
         );
+        if let (Some(r), Some((host, port)), false) =
+            (&recorder, &record.server, record.is_signer())
+        {
+            r.note_endpoint(url.scheme() == "https", host, *port);
+        }
         let (api, service_op) = (record.api, record.service_op);
 
         let permit = match &self.limiter {
@@ -1734,9 +1741,9 @@ impl HttpTransport for FidelityTransport {
                 if !probe.peek().is_some_and(|r| r.notsent_bytes > 0) {
                     return;
                 }
-                let mut wait = Duration::from_micros(250);
+                let mut wait = Duration::from_millis(1);
                 loop {
-                    tokio::time::sleep(wait).await;
+                    crate::timer::sleep(wait).await;
                     if !probe.peek().is_some_and(|r| r.notsent_bytes > 0) {
                         let us = t_start.elapsed().as_micros() as u64;
                         if us > end_ref.load(Ordering::Acquire) {
@@ -2702,6 +2709,56 @@ mod tests {
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert!(rows[0].tcp.is_some() && rows[0].error.is_some(), "{rows:?}");
         drop(client);
+    }
+
+    /// Until 1.6.2 an upload whose body waited in the send queue panicked on a runtime without
+    /// timers, and the stall watch beside it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_upload_needs_no_timers() {
+        use std::io::{Read, Write};
+        const BODY: usize = 2 << 20;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Several: which connection an upload is on is not always known in time to watch it.
+        const UPLOADS: usize = 8;
+        let server = std::thread::spawn(move || {
+            for _ in 0..UPLOADS {
+                let (mut s, _) = listener.accept().unwrap();
+                // The body fills the socket's buffers meanwhile.
+                std::thread::sleep(Duration::from_millis(100));
+                let (mut buf, mut got) = (vec![0u8; 1 << 20], 0);
+                while got < BODY {
+                    got += s.read(&mut buf).unwrap();
+                }
+                s.write_all(b"HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 0\r\n\r\n")
+                    .unwrap();
+            }
+        });
+        let recorder = Recorder::always_on(8);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            recorder.watch_client();
+            let cfg = TransportConfig {
+                keep_alive: false,
+                tcp_info: true,
+                ..Default::default()
+            };
+            let t = FidelityTransport::new(cfg, false, Some(recorder.clone())).unwrap();
+            for _ in 0..UPLOADS {
+                let put = Request::put(format!("http://{addr}/k"))
+                    .body(Buffer::from(vec![0u8; BODY]))
+                    .unwrap();
+                assert_eq!(t.fetch(put).await.unwrap().status(), 200);
+            }
+            // The watch ticked and lives.
+            crate::timer::sleep(Duration::from_millis(50)).await;
+            assert!(recorder.watches_client());
+        });
+        server.join().unwrap();
     }
 
     /// A dial belongs to the request that started it. When that request is answered on

@@ -156,6 +156,8 @@ struct ReadGroup {
     retry_range: Option<RangeKey>,
     /// The ranges read, or being read (not those that failed).
     ranges: Vec<RangeKey>,
+    /// The end of the furthest range asked for, those that failed included.
+    asked_to: u64,
 }
 
 /// A read's range, as [`ReadGroup::retry_range`] compares it.
@@ -165,10 +167,13 @@ fn range_key(r: &BytesRange) -> RangeKey {
     (r.offset(), r.size())
 }
 
+fn range_end(r: RangeKey) -> u64 {
+    r.1.map_or(u64::MAX, |n| r.0.saturating_add(n))
+}
+
 /// Two ranges share bytes, or may (one without an end, the whole object).
 fn overlap(a: RangeKey, b: RangeKey) -> bool {
-    let end = |r: RangeKey| r.1.map_or(u64::MAX, |n| r.0.saturating_add(n));
-    a.0 < end(b) && b.0 < end(a)
+    a.0 < range_end(b) && b.0 < range_end(a)
 }
 
 impl ReadGroup {
@@ -186,6 +191,14 @@ impl ReadGroup {
         self.ranges
             .iter()
             .any(|r| r.1.is_some_and(|n| r.0.saturating_add(n) == range.0))
+    }
+
+    /// With none of its reads in flight, `range` can still be the next part of this read: it
+    /// lies after all of them (a chunked stream goes on where it was, `Reader::fetch` reads its
+    /// ranges in order). One before them is another read: an index after its footer. (Until
+    /// 1.6.2 any range within [`READ_COALESCE_IDLE`] joined.)
+    fn goes_on_with(&self, range: RangeKey) -> bool {
+        self.asked_to <= range.0
     }
 
     /// `range` was not read: the retry asks for it again.
@@ -250,6 +263,7 @@ impl Drop for ActiveRead<'_> {
         if self.returned {
             return;
         }
+        let mut given_up = Vec::new();
         let mut g = self.slot.group.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(x) = g.of(self.op) {
             x.active = x.active.saturating_sub(1);
@@ -262,10 +276,12 @@ impl Drop for ActiveRead<'_> {
             // succeeded still left the group `cancelled`).
             if self.slot.obs.linker.enabled() {
                 let cut = Error::new(ErrorKind::Unexpected, "cancelled").set_temporary();
-                self.slot.obs.failed_call(&x.st, &cut);
+                given_up = self.slot.obs.hold_failed_call(&x.st, &cut);
                 x.mark_retry(self.range);
             }
         }
+        drop(g);
+        self.slot.obs.complete_parked(given_up);
     }
 }
 
@@ -393,7 +409,39 @@ pub struct Linker {
     /// Where the parked calls of a unit that ends complete.
     recorder: std::sync::OnceLock<std::sync::Weak<Recorder>>,
     /// Active [`OpReader`] slots holding coalesced chunked/range reads.
-    readers: Mutex<Vec< std::sync::Weak<ReadSlot> >>,
+    readers: Mutex<Readers>,
+}
+
+/// The readers alive, and some gone since they were last looked through.
+#[derive(Default)]
+struct Readers {
+    slots: Vec<std::sync::Weak<ReadSlot>>,
+    /// How many `slots` may hold before it is looked through: twice those alive the last time,
+    /// so that a new reader costs the same however many there are.
+    prune_at: usize,
+}
+
+impl Readers {
+    fn add(&mut self, slot: &Arc<ReadSlot>) {
+        if self.slots.len() >= self.prune_at.max(MAX_PARKED) {
+            self.slots.retain(|w| w.strong_count() > 0);
+            self.prune_at = self.slots.len() * 2;
+        }
+        self.slots.push(Arc::downgrade(slot));
+    }
+
+    /// Those alive; the others go.
+    fn live(&mut self) -> Vec<Arc<ReadSlot>> {
+        let mut live = Vec::with_capacity(self.slots.len());
+        self.slots.retain(|w| {
+            let slot = w.upgrade();
+            let alive = slot.is_some();
+            live.extend(slot);
+            alive
+        });
+        self.prune_at = live.len() * 2;
+        live
+    }
 }
 
 impl std::fmt::Debug for Linker {
@@ -488,18 +536,11 @@ impl Linker {
     /// Complete every parked call that is not being retried, or whose retry never came
     /// (before a snapshot), plus any idle coalesced [`OpReader`] bursts.
     pub fn flush(&self, rec: &Recorder) {
-        let slots: Vec<Arc<ReadSlot>> = {
-            let mut r = self.readers.lock().unwrap_or_else(|e| e.into_inner());
-            let mut live = Vec::with_capacity(r.len());
-            r.retain(|w| match w.upgrade() {
-                Some(s) => {
-                    live.push(s);
-                    true
-                }
-                None => false,
-            });
-            live
-        };
+        let slots = self
+            .readers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .live();
         for s in slots {
             s.flush_idle(false);
         }
@@ -729,13 +770,29 @@ impl Observer {
         if OpScope::current().is_some() {
             return None;
         }
-        let key_of_path = private_key(path);
         if self.linker.enabled() {
             self.linker.expire(&self.recorder);
+            self.complete_parked(self.linker.take_not_retried(key()));
+        }
+        self.begin(verb, path)
+    }
+
+    /// Complete parked calls that no retry followed. Never with a lock held: the exporter
+    /// hears of them.
+    fn complete_parked(&self, calls: Vec<Parked>) {
+        for p in calls {
+            complete(&self.recorder, p.op, p.ended, Some(p.error));
+        }
+    }
+
+    /// [`Observer::start`], once this task's calls that were not retried are taken out.
+    fn begin(&self, verb: &'static str, path: &str) -> Option<OpState> {
+        if OpScope::current().is_some() {
+            return None;
+        }
+        let key_of_path = private_key(path);
+        if self.linker.enabled() {
             let id = key();
-            for p in self.linker.take_not_retried(id) {
-                complete(&self.recorder, p.op, p.ended, Some(p.error));
-            }
             // The retry of a parked call: the retry layer calls again with the same verb family
             // (a mid-stream `read.full` retry resumes with `read.range`) and path.
             let mut parked = self.linker.parked();
@@ -841,14 +898,20 @@ impl Observer {
     /// A call of a multi-call operation failed: a retry notification on this task belongs to
     /// its scope.
     fn failed_call(&self, st: &OpState, e: &Error) {
-        if e.is_temporary() && self.linker.enabled() {
-            // Parked calls of this task not retried by now never will be: the notification
-            // that follows is this call's.
-            for p in self.linker.take_not_retried(key()) {
-                complete(&self.recorder, p.op, p.ended, Some(p.error));
-            }
-            self.linker.hold_scope(key(), st.scope.clone());
+        self.complete_parked(self.hold_failed_call(st, e));
+    }
+
+    /// [`Observer::failed_call`], leaving the calls it ends to [`Observer::complete_parked`].
+    #[must_use]
+    fn hold_failed_call(&self, st: &OpState, e: &Error) -> Vec<Parked> {
+        if !e.is_temporary() || !self.linker.enabled() {
+            return Vec::new();
         }
+        // Parked calls of this task not retried by now never will be: the notification
+        // that follows is this call's.
+        let given_up = self.linker.take_not_retried(key());
+        self.linker.hold_scope(key(), st.scope.clone());
+        given_up
     }
 }
 
@@ -866,7 +929,10 @@ fn retry_reason(e: &Error, last_status: Option<u16>) -> &'static str {
 }
 
 fn class_of(scope: &OpScope, e: &Error) -> String {
-    let last = scope.with(|d| d.requests.last().map(|r| r.status));
+    let last = scope.with(|d| {
+        d.signer_refused
+            .or_else(|| d.requests.last().map(|r| r.status))
+    });
     error_class(e, last)
 }
 
@@ -1015,7 +1081,7 @@ impl Service for OpService {
     type Deleter = OpDeleter;
     type Copier = OpCopier;
     #[cfg(not(feature = "opendal-0-58"))]
-    type Composer = oio::Composer;
+    type Composer = OpComposer;
 
     fn info(&self) -> ServiceInfo {
         self.inner.info()
@@ -1099,7 +1165,21 @@ impl Service for OpService {
 
     #[cfg(not(feature = "opendal-0-58"))]
     fn compose(&self, ctx: &OperationContext, to: &str, args: opendal_core::raw::OpCompose) -> Result<Self::Composer> {
-        self.inner.compose(ctx, to, args)
+        let st = if OpScope::current().is_some() {
+            None
+        } else {
+            self.obs.start("compose", to)
+        };
+        let inner = match in_sync_scope(&st, || self.inner.compose(ctx, to, args)) {
+            Ok(i) => i,
+            Err(e) => return Err(self.obs.failed_start(st, e)),
+        };
+        Ok(OpComposer {
+            inner: Some(inner),
+            obs: self.obs.clone(),
+            st,
+            error: None,
+        })
     }
 
     async fn rename(
@@ -1246,6 +1326,11 @@ fn note_returned(obs: &Observer, scope: &OpScope, range: &BytesRange, len: u64) 
 }
 
 impl oio::Read for OpReader {
+    #[cfg(feature = "opendal-0-60")]
+    fn check_range(&self, range: BytesRange) -> Result<()> {
+        self.inner.check_range(range)
+    }
+
     async fn open(&self, range: BytesRange) -> Result<(RpRead, Box<dyn oio::ReadStreamDyn>)> {
         if OpScope::current().is_some() {
             return self.inner.open(range).await;
@@ -1286,19 +1371,20 @@ impl oio::Read for OpReader {
                 group: Mutex::default(),
                 obs: self.obs.clone(),
             });
-            let mut r = self
-                .obs
+            self.obs
                 .linker
                 .readers
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if r.len() >= MAX_PARKED {
-                r.retain(|w| w.strong_count() > 0);
-            }
-            r.push(Arc::downgrade(&s));
+                .unwrap_or_else(|e| e.into_inner())
+                .add(&s);
             s
         });
         let rkey = range_key(&range);
+        // What ends here completes once the group's lock is released.
+        let mut given_up = Vec::new();
+        if self.obs.linker.enabled() {
+            self.obs.linker.expire(&self.obs.recorder);
+        }
         let (flushed, scope, retry) = {
             let mut g = slot.group.lock().unwrap_or_else(|e| e.into_inner());
             let recent = |x: &ReadGroup| {
@@ -1319,7 +1405,14 @@ impl oio::Read for OpReader {
                 .or_else(|| {
                     g.open
                         .as_ref()
-                        .filter(|x| recent(x) && x.takes(rkey))
+                        .filter(|x| {
+                            let goes_on =
+                                x.active > 0 || x.retry_pending() || x.goes_on_with(rkey);
+                            // Asked for while the group was reading, and late to run.
+                            let at_once = crate::scope::spawned_at()
+                                .is_some_and(|t| x.last_end.is_some_and(|end| t <= end));
+                            x.takes(rkey) && (at_once || recent(x) && goes_on)
+                        })
                         .map(|x| x.st.scope.id)
                 });
             if joins.is_none()
@@ -1331,6 +1424,7 @@ impl oio::Read for OpReader {
             if let Some(x) = joins.and_then(|id| g.of(id)) {
                 x.active += 1;
                 x.ranges.push(rkey);
+                x.asked_to = x.asked_to.max(range_end(rkey));
                 if retried.is_some() {
                     x.retry_mark = None;
                     x.retry_range = None;
@@ -1341,9 +1435,12 @@ impl oio::Read for OpReader {
                     x.st.verb = "read.range";
                 }
                 (flushed, Some(x.st.scope.clone()), retried.is_some())
-            } else if let Some(st) =
-                Unit::or(self.unit.as_ref(), || self.obs.start(verb, &self.path))
-            {
+            } else if let Some(st) = Unit::or(self.unit.as_ref(), || {
+                if self.obs.linker.enabled() {
+                    given_up = self.obs.linker.take_not_retried(key());
+                }
+                self.obs.begin(verb, &self.path)
+            }) {
                 // Its unit ends when the application has the bytes, which is before a task of
                 // OpenDAL's lets go of the reader: the read counts in the unit all the same.
                 if let Some(u) = st.scope.with(|d| d.unit.clone()) {
@@ -1360,12 +1457,14 @@ impl oio::Read for OpReader {
                     retry_mark: None,
                     retry_range: None,
                     ranges: vec![rkey],
+                    asked_to: range_end(rkey),
                 });
                 (flushed, Some(sc), false)
             } else {
                 (flushed, None, false)
             }
         };
+        self.obs.complete_parked(given_up);
         for prev in flushed {
             prev.finish(&self.obs);
         }
@@ -1389,6 +1488,7 @@ impl oio::Read for OpReader {
         if let Some(a) = active.as_mut() {
             a.returned = true;
         }
+        let mut given_up = Vec::new();
         {
             let mut g = slot.group.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(x) = scope.as_ref().and_then(|s| g.of(s.id)) {
@@ -1408,7 +1508,7 @@ impl oio::Read for OpReader {
                         // Whatever the call count: 9.3.4 linked only the failures of a group's
                         // later calls, so a first read that failed and was retried after a
                         // backoff became two operations, one of them failed.
-                        self.obs.failed_call(&x.st, e);
+                        given_up = self.obs.hold_failed_call(&x.st, e);
                         if e.is_temporary() && self.obs.linker.enabled() {
                             x.mark_retry(rkey);
                         }
@@ -1422,6 +1522,7 @@ impl oio::Read for OpReader {
                 }
             }
         }
+        self.obs.complete_parked(given_up);
         r
     }
 }
@@ -1466,7 +1567,8 @@ impl oio::ReadStream for OpStream {
                 }
             }
             Err(e) => {
-                drop(self.inner.take());
+                // The operation ends here; the stream stays, to answer whoever reads it again as
+                // it would without the layer (dropped, it said the object had ended).
                 if let Some(st) = self.st.take() {
                     self.obs.finish(st, Some(e));
                 }
@@ -1754,6 +1856,65 @@ impl Drop for OpCopier {
     }
 }
 
+/// Objects joined into one: from the composer's making until it is closed.
+#[cfg(not(feature = "opendal-0-58"))]
+pub struct OpComposer {
+    inner: Option<oio::Composer>,
+    obs: Observer,
+    st: Option<OpState>,
+    error: Option<String>,
+}
+
+#[cfg(not(feature = "opendal-0-58"))]
+impl OpComposer {
+    fn note<T>(&mut self, r: &Result<T>) {
+        match (r, &self.st) {
+            (Ok(_), _) => self.error = None,
+            (Err(e), Some(st)) => {
+                self.error = Some(class_of(&st.scope, e));
+                self.obs.failed_call(st, e);
+            }
+            (Err(_), None) => {}
+        }
+    }
+}
+
+#[cfg(not(feature = "opendal-0-58"))]
+impl oio::Compose for OpComposer {
+    async fn compose(&mut self, path: &str, args: OpRead) -> Result<()> {
+        if let Some(st) = &self.st {
+            st.scope.add_key(path);
+        }
+        let inner = self.inner.as_mut().ok_or_else(|| ended("composer"))?;
+        let r = call_in(&self.obs, &self.st, inner.compose(path, args)).await;
+        self.note(&r);
+        r
+    }
+
+    async fn close(&mut self) -> Result<Metadata> {
+        let inner = self.inner.as_mut().ok_or_else(|| ended("composer"))?;
+        let r = call_in(&self.obs, &self.st, inner.close()).await;
+        self.note(&r);
+        if r.is_ok() {
+            drop(self.inner.take());
+            end_multi(&self.obs, &mut self.st, None);
+        }
+        r
+    }
+}
+
+#[cfg(not(feature = "opendal-0-58"))]
+impl Drop for OpComposer {
+    /// Dropped before `close`: the objects were not joined, as for a copier.
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.take() {
+            in_sync_scope(&self.st, || drop(inner));
+        }
+        let error = self.error.take().or_else(|| Some("cancelled".into()));
+        end_multi(&self.obs, &mut self.st, error);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2018,7 +2179,11 @@ mod tests {
                 match range.offset() {
                     0 => Err(Error::new(ErrorKind::PermissionDenied, "denied")),
                     10 => futures::future::pending().await,
-                    _ => Ok((RpRead::default(), Buffer::from(vec![0u8; 10]))),
+                    _ => {
+                        // In flight while the other fails.
+                        tokio::task::yield_now().await;
+                        Ok((RpRead::default(), Buffer::from(vec![0u8; 10])))
+                    }
                 }
             }
         }
@@ -2667,6 +2832,240 @@ mod tests {
         let s = rec.snapshot();
         assert_eq!(s.summary.failed_ops, 0);
         assert_eq!(s.summary.inflight_ops, 0);
+    }
+
+    /// A hook that another thread's snapshot, or another part of its operation, waits for would
+    /// hang the application (until 1.6.2 `on_request` held the operation's lock, and `on_op`
+    /// that of a reader whose next read ended a parked call).
+    #[tokio::test]
+    async fn no_exporter_hook_holds_a_lock() {
+        struct Probe {
+            rec: std::sync::Weak<Recorder>,
+            linker: Arc<Linker>,
+            heard: Mutex<Vec<(&'static str, bool)>>,
+        }
+        impl Probe {
+            fn heard(&self, hook: &'static str) {
+                let (rec, linker) = (self.rec.upgrade().unwrap(), self.linker.clone());
+                let scope = OpScope::current();
+                let (free, is_free) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    if let Some(s) = scope {
+                        s.with(|_| ());
+                    }
+                    linker.flush(&rec);
+                    rec.snapshot();
+                    let _ = free.send(());
+                });
+                let free = is_free.recv_timeout(std::time::Duration::from_secs(10));
+                self.heard.lock().unwrap().push((hook, free.is_ok()));
+            }
+        }
+        impl crate::Exporter for Probe {
+            fn on_request(&self, _: &crate::RequestRecord) {
+                self.heard("request");
+            }
+            fn on_op(&self, verb: &'static str, _: u64, _: bool) {
+                self.heard(verb);
+            }
+            fn on_retry(&self, _: &'static str, _: std::time::Duration) {
+                self.heard("retry");
+            }
+        }
+        struct OneRequest;
+        impl oio::Read for OneRequest {
+            async fn open(&self, _: BytesRange) -> Result<(RpRead, Box<dyn oio::ReadStreamDyn>)> {
+                unreachable!("read whole")
+            }
+            async fn read(&self, r: BytesRange) -> Result<(RpRead, Buffer)> {
+                OpScope::current()
+                    .unwrap()
+                    .push_request(crate::net::stats::tests::rec());
+                if r.offset() == 20 {
+                    return Err(slow_down());
+                }
+                Ok((RpRead::default(), Buffer::from(vec![0u8; 10])))
+            }
+        }
+        let (rec, obs, notify) = linked();
+        let probe = Arc::new(Probe {
+            rec: Arc::downgrade(&rec),
+            linker: obs.linker.clone(),
+            heard: Mutex::default(),
+        });
+        assert!(rec.set_exporter(probe.clone()));
+        let reader = OpReader {
+            inner: Box::new(OneRequest),
+            obs: obs.clone(),
+            path: "a/b".into(),
+            slot: std::sync::OnceLock::new(),
+            unit: None,
+        };
+        // The read ends a call of its task that no retry followed.
+        let stat = obs.start("stat", "a/c").unwrap();
+        obs.finish(stat, Some(&slow_down()));
+        let range = |at| BytesRange::new(at, Some(10));
+        oio::Read::read(&reader, range(0)).await.unwrap();
+        // So does the failure of one.
+        let stat = obs.start("stat", "a/c").unwrap();
+        obs.finish(stat, Some(&slow_down()));
+        oio::Read::read(&reader, range(20)).await.unwrap_err();
+        notify.retrying(&slow_down(), std::time::Duration::from_millis(1));
+        drop(reader);
+        let heard = probe.heard.lock().unwrap().clone();
+        assert!(heard.iter().all(|(_, free)| *free), "{heard:?}");
+        for (hook, n) in [("request", 2), ("stat", 2), ("retry", 1)] {
+            assert_eq!(heard.iter().filter(|(h, _)| *h == hook).count(), n, "{heard:?}");
+        }
+    }
+
+    /// Reads that wait on each other are operations of their own, however soon each follows (a
+    /// footer, then the index it points to): only one that goes on after what was read is part
+    /// of it. Until 1.6.2 all of these were one operation, one round trip of their unit.
+    #[tokio::test]
+    async fn a_read_before_the_last_is_another_read() {
+        struct Zeros;
+        impl oio::Read for Zeros {
+            async fn open(&self, _: BytesRange) -> Result<(RpRead, Box<dyn oio::ReadStreamDyn>)> {
+                unreachable!("read whole")
+            }
+            async fn read(&self, r: BytesRange) -> Result<(RpRead, Buffer)> {
+                Ok((RpRead::default(), Buffer::from(vec![0u8; r.size().unwrap() as usize])))
+            }
+        }
+        let (rec, obs, _) = linked();
+        let reader = OpReader {
+            inner: Box::new(Zeros),
+            obs: obs.clone(),
+            path: "a/b".into(),
+            slot: std::sync::OnceLock::new(),
+            unit: None,
+        };
+        crate::label("page", async {
+            for at in [5_000, 4_000, 3_000, 0] {
+                oio::Read::read(&reader, BytesRange::new(at, Some(10))).await.unwrap();
+            }
+        })
+        .await;
+        let s = rec.snapshot();
+        assert_eq!(s.summary.ops, 4, "{:?}", s.verbs);
+        assert_eq!(s.units[0].round_trips_per_unit, 4.0, "{:?}", s.units);
+
+        // The chunks of a concurrent read were asked for at once: one that ends before an
+        // earlier one's task has run is part of the same read.
+        let (rec, obs, _) = linked();
+        let reader = Arc::new(OpReader {
+            inner: Box::new(Zeros),
+            obs: obs.clone(),
+            path: "a/b".into(),
+            slot: std::sync::OnceLock::new(),
+            unit: None,
+        });
+        let exec = crate::ScopePropagatingExecutor::wrap(opendal_core::Executor::with(OnTokio))
+            .into_inner();
+        let (last_done, wait) = tokio::sync::oneshot::channel::<()>();
+        let (first_done, done) = tokio::sync::oneshot::channel::<()>();
+        let r = reader.clone();
+        exec.execute(Box::pin(async move {
+            wait.await.unwrap();
+            oio::Read::read(&*r, BytesRange::new(0, Some(10))).await.unwrap();
+            first_done.send(()).unwrap();
+        }));
+        let r = reader.clone();
+        exec.execute(Box::pin(async move {
+            oio::Read::read(&*r, BytesRange::new(10, Some(10))).await.unwrap();
+            last_done.send(()).unwrap();
+        }));
+        done.await.unwrap();
+        drop(reader);
+        assert_eq!(rec.snapshot().summary.ops, 1);
+    }
+
+    struct OnTokio;
+    impl opendal_core::Execute for OnTokio {
+        fn execute(&self, f: opendal_core::raw::BoxedStaticFuture<()>) {
+            tokio::spawn(f);
+        }
+    }
+
+    /// Read again after an error, a stream answers as it does without the layer. Until 1.6.2 it
+    /// said the object had ended.
+    #[tokio::test]
+    async fn a_stream_read_again_after_an_error_does_not_end() {
+        struct Cut;
+        impl oio::ReadStream for Cut {
+            async fn read(&mut self) -> Result<Buffer> {
+                Err(Error::new(ErrorKind::Unexpected, "cut"))
+            }
+        }
+        let (rec, obs, _) = linked();
+        let mut s = OpStream {
+            inner: Some(Box::new(Cut)),
+            st: obs.start("read.full", "a/b"),
+            obs: obs.clone(),
+            in_call: false,
+        };
+        for _ in 0..3 {
+            assert!(oio::ReadStream::read(&mut s).await.is_err());
+        }
+        drop(s);
+        let s = rec.snapshot();
+        assert_eq!((s.summary.ops, s.summary.failed_ops), (1, 1));
+    }
+
+    /// Until 1.6.2 every new reader looked through all of them once there were 4 096.
+    #[test]
+    fn a_new_reader_does_not_look_through_the_others() {
+        let (_, obs, _) = linked();
+        let slot = || {
+            Arc::new(ReadSlot {
+                group: Mutex::default(),
+                obs: obs.clone(),
+            })
+        };
+        let mut readers = Readers::default();
+        let mut alive = Vec::new();
+        let mut looked_through = 0;
+        for _ in 0..MAX_PARKED * 8 {
+            let before = readers.prune_at;
+            alive.push(slot());
+            readers.add(alive.last().unwrap());
+            looked_through += usize::from(readers.prune_at != before);
+        }
+        assert_eq!(looked_through, 3, "at 1, 2 and 4 times the first");
+        // Those gone do not pile up.
+        alive.clear();
+        for _ in 0..MAX_PARKED * 20 {
+            readers.add(&slot());
+        }
+        assert!(readers.slots.len() <= MAX_PARKED * 8, "{}", readers.slots.len());
+        assert!(readers.live().is_empty());
+    }
+
+    #[cfg(feature = "opendal-0-60")]
+    #[test]
+    fn a_reader_checks_a_range_as_the_service_does() {
+        struct NoSuffix;
+        impl oio::Read for NoSuffix {
+            fn check_range(&self, _: BytesRange) -> Result<()> {
+                Err(Error::new(ErrorKind::Unsupported, "no suffix"))
+            }
+            async fn open(&self, _: BytesRange) -> Result<(RpRead, Box<dyn oio::ReadStreamDyn>)> {
+                unreachable!()
+            }
+            async fn read(&self, _: BytesRange) -> Result<(RpRead, Buffer)> {
+                unreachable!()
+            }
+        }
+        let (_, obs, _) = linked();
+        let reader = OpReader {
+            inner: Box::new(NoSuffix),
+            obs,
+            path: "a/b".into(),
+            slot: std::sync::OnceLock::new(),
+            unit: None,
+        };
+        assert!(oio::Read::check_range(&reader, BytesRange::suffix(4)).is_err());
     }
 
     /// 9.5 C4: a scope held for a retry that never came goes at the next flush (a snapshot),

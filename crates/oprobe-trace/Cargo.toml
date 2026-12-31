@@ -1,6 +1,6 @@
 [package]
 name = "oprobe-trace"
-version = "1.6.1"
+version = "1.6.2"
 edition.workspace = true
 # OpenDAL 0.60's own floor (`opendal-core` declares 1.95), not the workspace's: the workbench needs a
 # newer compiler for its UI toolkit, an embedder of this crate does not.
@@ -78,6 +78,8 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-
 # The overhead bench's HTTP line: OpenDAL's `http` service and its default reqwest client.
 opendal-service-http = "0.60"
 opendal-service-fs = "0.60"
+# A service whose signer fetches tokens through the operator's transport.
+opendal-service-gcs = "0.60"
 opendal-http-transport-reqwest = "0.60"
 # (0.58 and 0.59 have it in `opendal-core`.)
 opendal-executor-tokio = "0.60"

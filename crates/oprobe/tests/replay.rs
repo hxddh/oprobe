@@ -189,6 +189,8 @@ async fn a_recorded_workload_replays_and_proves() {
     let r = &v["runs"][0]["report"];
     let c = &r["replay"];
     assert!(as_recorded(&v), "{c}");
+    // Where the README and the skill say it is: `run -o json` has it without `--detail`.
+    assert_eq!(&v["runs"][0]["brief"]["replay"], c);
     assert_eq!(c["left_out_count"], 0, "{c}");
     assert_eq!(c["recorded"]["ops_count"], ops.len() as u64);
     assert_eq!(c["replayed"]["ops_count"], ops.len() as u64, "{c}");

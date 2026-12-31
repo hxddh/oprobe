@@ -826,7 +826,7 @@
           "type": "string"
         },
         "rust": {
-          "description": "The changed layers and options as Rust (`+` added, `~` changed, `-` removed).",
+          "description": "The changed layers and options as Rust (`+` added, `~` changed, `-` removed). Of a\nreplayed trace, the retry layer carries `.with_notify(handle.retry_notify())`.",
           "type": "string"
         },
         "toml": {
@@ -1324,6 +1324,14 @@
           "minimum": 0,
           "type": "integer"
         },
+        "p50_ms": {
+          "description": "The median operation (18.3; absent in earlier results).",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
         "p99_ms": {
           "description": "A lower bound (\"≥\") when `censored_ops_count` > 0.",
           "format": "double",
@@ -1471,6 +1479,114 @@
       },
       "type": "object"
     },
+    "ReplayCheck": {
+      "description": "How a replay compares with its recording, over the same part of the log.",
+      "properties": {
+        "differs": {
+          "description": "What was otherwise than when recorded, though it did the recorded work: how long that\ntook. What is found and proved on it is then this environment's.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "file": {
+          "description": "The trace file replayed.",
+          "type": "string"
+        },
+        "left_out_count": {
+          "description": "Recorded operations that were not replayed (renames, listings no request answered, reads of too many\nranges).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "matched": {
+          "description": "The replay did the recorded work: `prove` can stand on it.",
+          "type": "boolean"
+        },
+        "reasons": {
+          "description": "Why it did not (empty when it did).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "recorded": {
+          "$ref": "#/$defs/ReplayNumbers"
+        },
+        "replayed": {
+          "$ref": "#/$defs/ReplayNumbers"
+        },
+        "units": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReplayedUnits"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The units of the application's work (each call of `oprobe_trace::label`), when enough\nwere recorded: their durations are then what the replay is judged by, and `prove` too."
+        },
+        "units_follow": {
+          "description": "The application started a unit of work when another was done, and so did the replay (and\na proof on it): a faster operator gets more to do. Otherwise everything starts when it\nwas recorded to.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "file",
+        "matched",
+        "recorded",
+        "replayed",
+        "left_out_count"
+      ],
+      "type": "object"
+    },
+    "ReplayNumbers": {
+      "description": "One side of a [`ReplayCheck`].",
+      "properties": {
+        "ops_count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "p50_ms": {
+          "format": "double",
+          "type": "number"
+        },
+        "p99_ms": {
+          "format": "double",
+          "type": "number"
+        },
+        "requests_count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "ops_count",
+        "requests_count",
+        "p50_ms",
+        "p99_ms"
+      ],
+      "type": "object"
+    },
+    "ReplayedUnits": {
+      "description": "The units of a [`ReplayCheck`].",
+      "properties": {
+        "recorded": {
+          "$ref": "#/$defs/UnitNumbers"
+        },
+        "replayed": {
+          "$ref": "#/$defs/UnitNumbers"
+        }
+      },
+      "required": [
+        "recorded",
+        "replayed"
+      ],
+      "type": "object"
+    },
     "Report": {
       "$ref": "report.json"
     },
@@ -1537,6 +1653,17 @@
         },
         "preset": {
           "type": "string"
+        },
+        "replay": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReplayCheck"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "A replay (`--replay`): whether it did the recorded work (`matched`), and in another time\n(`differs`)."
         },
         "target": {
           "description": "The target as displayed (credentials removed).",
@@ -1876,6 +2003,49 @@
         }
       ]
     },
+    "UnitNumbers": {
+      "description": "How long the units of one side took.",
+      "properties": {
+        "mean_error_ratio": {
+          "default": 0.0,
+          "format": "double",
+          "type": "number"
+        },
+        "mean_ms": {
+          "default": 0.0,
+          "description": "How long one took on average, and the standard error of that mean as a share of it.",
+          "format": "double",
+          "type": "number"
+        },
+        "p50_ms": {
+          "format": "double",
+          "type": "number"
+        },
+        "p99_ms": {
+          "format": "double",
+          "type": "number"
+        },
+        "p99_spread_ratio": {
+          "description": "How far apart the latencies at the ends of the p99's 95 % rank interval are, as their\nlog-ratio's standard deviation.",
+          "format": "double",
+          "type": "number"
+        },
+        "units_count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "units_count",
+        "p50_ms",
+        "p99_ms",
+        "mean_ms",
+        "mean_error_ratio",
+        "p99_spread_ratio"
+      ],
+      "type": "object"
+    },
     "VerdictLevel": {
       "description": "Overall judgement.",
       "oneOf": [
@@ -1988,7 +2158,7 @@
       "type": "object"
     }
   },
-  "$id": "https://raw.githubusercontent.com/hxddh/oprobe/v18.2.0/schemas/run.json",
+  "$id": "https://raw.githubusercontent.com/hxddh/oprobe/v18.3.0/schemas/run.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "The result of `oprobe run -o json` (and `demo`): one run per operator, each with its brief (and its report with `--detail`), and the comparison when there are several; `oprobe show A B -o json` prints the same document",
   "properties": {

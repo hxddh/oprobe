@@ -745,6 +745,36 @@ pub(crate) struct Preflight {
     pub write_delete: Option<bool>,
 }
 
+/// How a preflight error starts: the call the target refused follows, up to the next colon.
+const REFUSED: &str = "preflight: cannot ";
+
+/// The three calls of a preflight, as its errors name them.
+pub(crate) const LIST: &str = "list the target";
+pub(crate) const WRITE: &str = "write a test object";
+pub(crate) const DELETE: &str = "delete a test object";
+
+/// The call a preflight error names: [`LIST`], [`WRITE`] or [`DELETE`]; `None` when `text` is
+/// no preflight error.
+pub(crate) fn refused_call(text: &str) -> Option<&'static str> {
+    let (_, rest) = text.split_once(REFUSED)?;
+    [LIST, WRITE, DELETE]
+        .into_iter()
+        .find(|c| rest.starts_with(c))
+}
+
+impl Access {
+    /// The access a check that failed with `error` found: the calls before the refused one
+    /// worked.
+    pub(crate) fn refused(error: crate::errors::ErrorBody) -> Self {
+        let call = refused_call(error.detail.as_deref().unwrap_or(&error.message));
+        Self {
+            list: matches!(call, Some(WRITE | DELETE)),
+            write_delete: matches!(call, Some(WRITE | DELETE)).then_some(false),
+            error: Some(error),
+        }
+    }
+}
+
 /// How long the probe object's delete may take once the preflight has failed or was stopped
 /// (the target may be unreachable, which is often why).
 const PROBE_DELETE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -764,42 +794,39 @@ pub(crate) async fn preflight(
     write_probe: bool,
 ) -> anyhow::Result<Preflight> {
     let classify = |what: &str, e: opendal::Error| -> anyhow::Error {
+        let text = e.to_string();
         // Typed from the OpenDAL error (a credential that cannot be loaded is
-        // `auth.no_credentials`).
+        // `auth.no_credentials`), after what only the provider's own code says.
         // An error that says nothing more than "unexpected" is a failing service or network
         // path when OpenDAL marks it temporary.
-        let code = crate::errors::opendal_code(&e).unwrap_or(if e.is_temporary() {
-            ErrorCode::NetUnreachable
-        } else {
-            ErrorCode::Internal
-        });
-        let hint = if code == ErrorCode::AuthNoCredentials {
-            "set credentials for the operator (OpenDAL's credential chain for the service), or send unsigned requests to a public bucket with --set options.skip_signature=true"
-        } else {
-            "check the credentials and permissions of the operator"
-        };
-        OprobeError::new(code, format!("preflight: cannot {what}: {e}"))
-            .with_hint(hint)
-            .into()
+        let code = crate::errors::provider_code(&text)
+            .or_else(|| crate::errors::opendal_code(&e))
+            .unwrap_or(if e.is_temporary() {
+                ErrorCode::NetUnreachable
+            } else {
+                ErrorCode::Internal
+            });
+        // The hint is `explain_preflight`'s: it knows the service.
+        OprobeError::new(code, format!("{REFUSED}{what}: {text}")).into()
     };
     let mut out = Preflight::default();
     admin
         .list_with("")
         .limit(1)
         .await
-        .map_err(|e| classify("list the target", e))?;
+        .map_err(|e| classify(LIST, e))?;
     out.list = true;
     if write_probe {
         let key = format!("{run_prefix}.oprobe-preflight");
         if let Err(e) = admin.write(&key, vec![0u8]).await {
             // A write that failed may still have been stored (its answer was lost or cut).
             let _ = tokio::time::timeout(PROBE_DELETE_TIMEOUT, cleaner.delete(&key)).await;
-            return Err(classify("write a test object", e));
+            return Err(classify(WRITE, e));
         }
         cleaner
             .delete(&key)
             .await
-            .map_err(|e| classify("delete a test object", e))?;
+            .map_err(|e| classify(DELETE, e))?;
         out.write_delete = Some(true);
     }
     Ok(out)

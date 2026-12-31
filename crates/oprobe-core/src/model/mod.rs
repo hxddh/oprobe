@@ -5,6 +5,7 @@
 
 pub(crate) mod build;
 pub(crate) mod ids;
+pub(crate) mod normalize;
 pub(crate) mod report;
 pub(crate) mod sections;
 pub mod spec;

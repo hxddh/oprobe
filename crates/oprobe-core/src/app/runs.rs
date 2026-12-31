@@ -1130,6 +1130,15 @@ fn judge_against(
         );
         return Some(judged(Held::Unclear, None, Some(why)));
     }
+    // Faster and failing more is not what was proven.
+    if let Some((then, now)) = fails_more(p, a, b) {
+        let why = format!(
+            "{:.2} % of this run's operations failed, {:.2} % of the proof's",
+            now * 100.0,
+            then * 100.0
+        );
+        return Some(judged(Held::Unclear, None, Some(why)));
+    }
     let d = &p.objective_delta;
     let (lo, hi) = (d.low.min(d.high), d.low.max(d.high));
     // The proven direction: goodput up, p99 down (the estimate's sign).
@@ -1157,6 +1166,36 @@ fn judge_against(
         return Some(judged(Held::Unclear, Some(short_by), Some(why)));
     }
     Some(judged(Held::Short, Some(short_by), None))
+}
+
+/// The share of operations that failed in the proof and in run `b` of its operator, when `b`
+/// failed more beyond chance (throttling aside, as in a trial). A proof whose changed operator
+/// failed no more than the current one measured one share with all its trials and its run `a`;
+/// one that did (a trade-off) allows what its changed operator failed.
+fn fails_more(
+    p: &super::prove::ProveOutput,
+    a: &crate::model::Report,
+    b: &crate::model::Report,
+) -> Option<(f64, f64)> {
+    use super::prove::{TrialKind, failures, failures_rose};
+    let of = |r: &crate::model::Report| {
+        let failed = crate::analysis::findings::non_throttle_failures(r);
+        (failed as f64, r.summary.ops as f64)
+    };
+    let arm = |kind| {
+        let v: Vec<_> = (p.trials.iter())
+            .filter(|t| t.kind == kind && t.pair.is_some())
+            .collect();
+        failures(&v)
+    };
+    let (base, cand) = (arm(TrialKind::Baseline), arm(TrialKind::Candidate));
+    let proof = if failures_rose(base, cand).is_some() {
+        cand
+    } else {
+        let run = of(a);
+        (base.0 + cand.0 + run.0, base.1 + cand.1 + run.1)
+    };
+    failures_rose(proof, of(b))
 }
 
 /// How far one more run's log ratio can be from the proof's estimate, 95 times in 100, by the
@@ -1566,6 +1605,51 @@ mod tests {
         assert!(off > room);
         let room = one_run_varies(&agree, 0.07, proven);
         assert!(off < room && room < 0.28, "{room}");
+    }
+
+    /// 18.3 A: a run that matches the proof's gain and fails more than its trials did is not
+    /// "verified"; one that fails as the proof said it would, or by chance, is.
+    #[test]
+    fn a_run_that_fails_more_than_the_proof_is_not_verified() {
+        use crate::app::prove::{ProveOutput, TrialKind};
+        let report = |goodput: f64, failed: u64| {
+            let mut r = crate::report::fixture::run().report;
+            r.summary.ops = 4000;
+            r.summary.failed_ops = failed;
+            r.summary.ops_per_s = goodput;
+            r.run.window_s = 4000.0 / goodput;
+            r.resilience.error_classes = [("server_error".to_owned(), failed)].into();
+            r
+        };
+        let proof = |cand_failed: f64| -> ProveOutput {
+            let mut p = crate::app::prove::tests::proof();
+            for t in &mut p.trials {
+                t.ops_count = 2000;
+                t.error_ratio = if t.kind == TrialKind::Candidate {
+                    cand_failed
+                } else {
+                    0.0
+                };
+            }
+            p
+        };
+        let held = |p: &ProveOutput, failed: u64| {
+            judge_against(p, &report(100.0, 0), &report(130.0, failed)).expect("judged")
+        };
+        let j = held(&proof(0.0), 0);
+        assert!(j.held.confirmed(), "{:?} {}", j.held, j.observed);
+        assert!(held(&proof(0.0), 2).held.confirmed(), "chance");
+        let j = held(&proof(0.0), 13);
+        assert_eq!(j.held, Held::Unclear);
+        let why = j.unclear.unwrap();
+        assert!(
+            why.contains("0.33 % of this run's operations failed, 0.00 %"),
+            "{why}"
+        );
+        assert!(
+            held(&proof(0.004), 13).held.confirmed(),
+            "as the proof said"
+        );
     }
 
     /// 11.1 U1: a run of a proven `tail_cut` is measured after the 2 s warm-up the layer

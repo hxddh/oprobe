@@ -68,6 +68,13 @@ No stored run matches the reference. `oprobe show --list`; use more characters o
 An operator file or the config file does not parse, or has an invalid value (an unknown key, a
 size that does not parse). The message names the key.
 
+"cannot write to the data directory": runs are stored there, so this is checked before anything is
+sent. Set `OPROBE_DATA_DIR` to a directory you can write to.
+
+"wrong region" (`PermanentRedirect`, `AuthorizationHeaderMalformed`): the bucket is in another
+region than the operator says. Set `--set options.region=…` (the service's message often names it)
+or `AWS_REGION`.
+
 "`op.toml` now names …, not the operator the run used": `prove` replays a stored run with the
 secrets of the operator it was run with, and the operator file or configured operator it names
 now has another URL or endpoint. Its keys are not sent to the run's endpoint. Put the file back
@@ -91,7 +98,8 @@ reference `${ENV_VARS}`).
 
 The service refused the credentials or the operation (`AccessDenied`, `SignatureDoesNotMatch`,
 403). oprobe needs list/read/write/delete on the prefix; profile read-only with
-`--existing PREFIX`.
+`--existing PREFIX`. When only one kind of call is refused, the message names it ("may not write a
+test object"), and `run --dry-run` marks it. On `fs://` it is the directory's permissions.
 
 <a id="net-unreachable"></a>
 ### `net.unreachable` (exit 1, retryable)

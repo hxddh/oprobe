@@ -299,7 +299,7 @@ pub fn cpu(t: &TimelineView) -> Option<Plot> {
     Some(time_plot(
         t,
         Scale::zero_based(top.max(1.0)),
-        Unit::Count,
+        Unit::Cores,
         vec![Line::step(
             tr("plot.cpu_cores"),
             "series-a",
@@ -1185,10 +1185,9 @@ pub fn sizing(trials: &[crate::report::view::SizingView], time: bool, other: boo
     Some(plot)
 }
 
-fn compact_run_labels(ms: &[&ProfileModel]) -> Vec<String> {
-    if ms.len() <= 2 {
-        return ms.iter().map(|m| m.id.clone()).collect();
-    }
+/// Each run's short name (the end of its id, as the sidebar writes it), or every whole id when
+/// two would read alike.
+pub fn compact_run_labels(ms: &[&ProfileModel]) -> Vec<String> {
     let shorts: Vec<&str> = ms
         .iter()
         .map(|m| m.id.rsplit('-').next().unwrap_or(&m.id))
@@ -1369,6 +1368,15 @@ fn stacked_over_time(
     Some(plot)
 }
 
+/// What the in-flight curve says: a knee, still rising, or that the run cannot tell.
+pub fn inflight_fact(c: &crate::report::insight::InflightCurve) -> String {
+    match (c.knee_count, c.still_rising) {
+        (Some(k), _) => trf("chart.fact_knee", &[&k]),
+        (None, true) => tr("chart.fact_no_knee").to_owned(),
+        (None, false) => tr("chart.fact_knee_unknown").to_owned(),
+    }
+}
+
 /// What more requests in flight bought: requests served per second at each level, and the
 /// median time to first byte there; the knee ruled on both (14.0).
 pub fn inflight_curve(c: &crate::report::insight::InflightCurve) -> (Option<Plot>, Option<Plot>) {
@@ -1396,10 +1404,7 @@ pub fn inflight_curve(c: &crate::report::insight::InflightCurve) -> (Option<Plot
             notes: Vec::new(),
             y2: None,
             strips: Vec::new(),
-            fact: Some(match c.knee_count {
-                Some(k) => trf("chart.fact_knee", &[&k]),
-                None => tr("chart.fact_no_knee").to_owned(),
-            }),
+            fact: Some(inflight_fact(c)),
         })
     };
     let served = c

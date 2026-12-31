@@ -250,11 +250,12 @@ pub(crate) fn between(first: &Run, second: &Run) -> ProductionChange {
     let (verdict, reasons) = judge(
         (measured.0, measured.1),
         load_ratio(a, b, out.of),
-        errors_rose(a, b),
+        errors_moved(a, b),
         out.of,
     );
     (out.verdict, out.reasons) = (verdict, reasons);
     out.reasons.extend(measured.2);
+    out.reasons.extend(unlinked(a, b));
     out
 }
 
@@ -305,7 +306,10 @@ fn endpoint(r: &Run) -> Option<String> {
     Some(host.trim_end_matches('/').to_ascii_lowercase())
 }
 
-/// Operations (or units of work) per second, after over before.
+/// What the application asked of the service, after over before: operations (or units of work)
+/// per second. Units that follow one another start when one ends, so their rate is their speed,
+/// not their load: more of them per second is the improvement itself. Their load is how many the
+/// application keeps in progress.
 fn load_ratio(a: &Run, b: &Run, of: Compared) -> f64 {
     let rate = |r: &Run| {
         let n = match of {
@@ -314,20 +318,62 @@ fn load_ratio(a: &Run, b: &Run, of: Compared) -> f64 {
         };
         n as f64 / r.report.run.window_s.max(1e-9)
     };
+    if of == Compared::Units
+        && let (Some(a), Some(b)) = (units_in_progress(a), units_in_progress(b))
+    {
+        return b / a;
+    }
     rate(b) / rate(a).max(1e-9)
 }
 
-/// The failure ratios (before, after) when more operations fail than chance explains, by
-/// [`MAX_ERROR_RISE`] or more.
-fn errors_rose(a: &Run, b: &Run) -> Option<(f64, f64)> {
+/// How many units of work a closed loop keeps in progress, itself included; `None` when they
+/// come by a clock or from many clients, and when their rows are a sample.
+fn units_in_progress(r: &Run) -> Option<f64> {
+    let counted: u64 = r.report.units.iter().map(|u| u.units_count).sum();
+    let mut spans: Vec<(u64, u64)> = (r.units.iter())
+        .filter(|u| !u.inner)
+        .map(|u| (u.t_us.saturating_sub(u.latency_us), u.latency_us))
+        .collect();
+    if counted as f64 > r.units.len() as f64 * 1.01 {
+        return None;
+    }
+    spans.sort_unstable();
+    let running = crate::replay::follows(&spans)?;
+    let n = running.len().max(1) as f64;
+    Some(1.0 + running.iter().map(|(n, _)| *n as f64).sum::<f64>() / n)
+}
+
+/// The failure ratios (before, after) when they differ by more than chance explains. Of a trace
+/// that did not link its retries, only the failures no retry recovers count.
+fn errors_moved(a: &Run, b: &Run) -> Option<(f64, f64)> {
     let of = |r: &Run| {
         let n = r.report.summary.ops.max(1) as f64;
-        (r.report.summary.failed_ops as f64 / n, n)
+        let failed =
+            (r.report.summary.failed_ops).saturating_sub(super::findings::unsettled(&r.report));
+        (failed as f64 / n, n)
     };
     let ((pa, na), (pb, nb)) = (of(a), of(b));
     let p = (pa * na + pb * nb) / (na + nb);
     let se = (p * (1.0 - p) * (1.0 / na + 1.0 / nb)).sqrt();
-    (pb - pa >= MAX_ERROR_RISE && pb - pa > 3.0 * se).then_some((pa, pb))
+    ((pb - pa).abs() > 3.0 * se).then_some((pa, pb))
+}
+
+/// What of the failures the traces cannot tell.
+fn unlinked(a: &Run, b: &Run) -> Option<String> {
+    let of = |(name, r): (&str, &Run)| {
+        let n = super::findings::unsettled(&r.report);
+        (n > 0).then(|| format!("{n} attempts of the {name} trace failed, and it"))
+    };
+    let which: Vec<String> = [("before", a), ("after", b)]
+        .into_iter()
+        .filter_map(of)
+        .collect();
+    (!which.is_empty()).then(|| {
+        format!(
+            "{} does not link its retries, so whether one recovered them is not known: add `.with_notify(handle.retry_notify())` to the RetryLayer",
+            which.join("; ")
+        )
+    })
 }
 
 /// The verdict of the two measured changes.
@@ -338,15 +384,18 @@ fn judge(
     of: Compared,
 ) -> (ChangeVerdict, Vec<String>) {
     use ChangeVerdict::*;
-    if let Some((a, b)) = errors {
-        return (
-            Worse,
-            vec![format!(
-                "{:.1} % of the operations fail, {:.1} % did",
-                b * 100.0,
-                a * 100.0
-            )],
-        );
+    let failing = errors.map(|(a, b)| {
+        // Enough digits to tell the two apart.
+        let digits = if (a - b).abs() < 0.001 { 2 } else { 1 };
+        format!(
+            "{:.digits$} % of the operations fail, {:.digits$} % did",
+            b * 100.0,
+            a * 100.0
+        )
+    });
+    let rise = errors.map_or(0.0, |(a, b)| b - a);
+    if rise >= MAX_ERROR_RISE {
+        return (Worse, failing.into_iter().collect());
     }
     let better = |i: Interval| i.high < 0.0 && i.estimate <= -MIN_CHANGE;
     let worse = |i: Interval| i.low > 0.0 && i.estimate >= MIN_CHANGE;
@@ -361,7 +410,12 @@ fn judge(
     } else if both.into_iter().any(better) {
         Improved
     } else if both.into_iter().zip(RULED_OUT).all(same) {
-        Unchanged
+        // As fast as before, and fewer operations fail.
+        if rise <= -MAX_ERROR_RISE {
+            Improved
+        } else {
+            Unchanged
+        }
     } else {
         return (
             NotComparable,
@@ -390,7 +444,7 @@ fn judge(
     }
     // One latency better does not say the other is not worse (18.1 said "improved" beside a p99
     // whose estimate had risen, without a word).
-    let mut why = Vec::new();
+    let mut why: Vec<String> = failing.into_iter().collect();
     if verdict == Improved {
         for (name, i) in [("p50", p50), ("p99", p99)] {
             if i.estimate >= MIN_CHANGE {
@@ -898,5 +952,111 @@ mod tests {
         let c = between(&before, &faster);
         assert_eq!(c.verdict, ChangeVerdict::Worse);
         assert!(c.reasons[0].contains("5.0 % of the operations fail"));
+    }
+
+    /// 18.2: an application that runs one unit after another and got faster read "the load
+    /// differs (6.0× the units of work per second)": its units per second are its speed.
+    #[test]
+    fn a_closed_loop_that_got_faster_carries_the_same_load() {
+        // `workers` run units of about `ms` one after the other for a minute.
+        let looped = |mut r: Run, ms: f64, workers: u64, pause_ms: f64| {
+            let mut rng = Rng::new(3);
+            r.ops.iter_mut().for_each(|o| o.label = Some("page".into()));
+            r.units.clear();
+            for w in 0..workers {
+                let mut at = w * 1_000;
+                while at < 60_000_000 {
+                    let us = (ms * (0.1 * normal(&mut rng)).exp() * 1000.0) as u64;
+                    at += us;
+                    r.units.push(crate::trace::UnitRow {
+                        slowest_op_us: 0,
+                        storage_us: None,
+                        retry_us: 0,
+                        inner: false,
+                        label: "page".into(),
+                        t_us: at,
+                        latency_us: us,
+                    });
+                    at += (pause_ms * 1000.0) as u64 + 20;
+                }
+            }
+            r.report.run.window_s = 60.0;
+            r.report.units = vec![crate::trace::UnitStats {
+                label: "page".into(),
+                units_count: r.units.len() as u64,
+                ..Default::default()
+            }];
+            r
+        };
+        let verdict = |a: Run, b: Run| {
+            let c = between(&a, &b);
+            assert_eq!(c.of, Compared::Units, "{}", c.line());
+            (c.verdict, c.line())
+        };
+        for pause in [0.0, 40.0] {
+            let (v, line) = verdict(
+                looped(WINDOW.run(), 90.0, 1, pause),
+                looped(after(WINDOW), 15.0, 1, pause),
+            );
+            assert_eq!(v, ChangeVerdict::Improved, "{line}");
+        }
+        // Four times the workers, each slower: that is more load.
+        let (v, line) = verdict(
+            looped(WINDOW.run(), 90.0, 1, 0.0),
+            looped(after(WINDOW), 140.0, 4, 0.0),
+        );
+        assert_eq!(v, ChangeVerdict::NotComparable, "{line}");
+        assert!(line.contains("the load differs"), "{line}");
+    }
+
+    /// 18.2: failures gone at the same latency read "unchanged", and faster at the price of
+    /// failures under 1 % read "improved" without a word.
+    #[test]
+    fn a_change_in_failures_is_part_of_the_verdict() {
+        let failing = |mut r: Run, ratio: f64| {
+            r.report.summary.failed_ops = (r.report.summary.ops as f64 * ratio) as u64;
+            r
+        };
+        let same = |a: f64, b: f64| between(&failing(WINDOW.run(), a), &failing(after(WINDOW), b));
+        let c = same(0.05, 0.0);
+        assert_eq!(c.verdict, ChangeVerdict::Improved, "{}", c.line());
+        assert!(c.line().contains("0.0 % of the operations fail, 5.0 % did"));
+        assert_eq!(same(0.05, 0.05).verdict, ChangeVerdict::Unchanged);
+        assert!(same(0.05, 0.05).reasons.is_empty());
+        let faster = after(Window {
+            factor: 0.7,
+            ..WINDOW
+        });
+        let c = between(&WINDOW.run(), &failing(faster, 0.008));
+        assert_eq!(c.verdict, ChangeVerdict::Improved);
+        assert!(
+            c.line().contains("0.8 % of the operations fail, 0.0 % did"),
+            "{}",
+            c.line()
+        );
+    }
+
+    /// 18.2: the attempts of an unlinked trace, which its RetryLayer recovered, were "3.0 % of
+    /// the operations fail" and the change "worse".
+    #[test]
+    fn attempts_whose_retries_are_not_linked_are_not_failures() {
+        let mut b = after(WINDOW);
+        let r = &mut b.report;
+        r.summary.failed_ops = r.summary.ops / 30;
+        r.resilience.failed_ops = r.summary.failed_ops;
+        let mut classes = std::collections::BTreeMap::new();
+        classes.insert("server_error".to_owned(), r.summary.failed_ops);
+        r.resilience.error_classes = classes;
+        r.spec.profile.operator.layers.retry = Some(Default::default());
+        assert_eq!(between(&WINDOW.run(), &b).verdict, ChangeVerdict::Worse);
+        b.report.resilience.retry_linking = crate::trace::RetryLinking::Unlinked;
+        let c = between(&WINDOW.run(), &b);
+        assert_eq!(c.verdict, ChangeVerdict::Unchanged, "{}", c.line());
+        assert!(c.line().contains(".with_notify(handle.retry_notify())"));
+        // A missing permission is not what a retry recovers.
+        let n = b.report.summary.failed_ops;
+        b.report.resilience.error_classes =
+            [("permission_denied".to_owned(), n)].into_iter().collect();
+        assert_eq!(between(&WINDOW.run(), &b).verdict, ChangeVerdict::Worse);
     }
 }

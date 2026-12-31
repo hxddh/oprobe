@@ -220,6 +220,7 @@ fn trial(v: f64, p99: f64, feasible: bool) -> ProveTrial {
         stages: Vec::new(),
         units_count: None,
         unit_p50_ms: None,
+        p50_ms: None,
         unit_mean_ms: None,
         unit_mean_error_ratio: 0.0,
         logical_bytes: 0,
@@ -696,6 +697,56 @@ fn an_inconclusive_proof_leads_to_longer_trials() {
     );
 }
 
+/// 18.3: the printed change is ready to paste: its imports, the layer order and the crates it
+/// needs; after a replay, the layers keep telling the application's trace of retries and hits.
+/// The whole operator is `--detail`'s.
+#[test]
+fn a_proven_change_is_ready_to_paste() {
+    crate::report::style::set(false);
+    let a = OperatorSpec::from_url("s3://b/x");
+    let mut b = a.clone();
+    for (k, v) in [
+        ("layers.cache", "on"),
+        ("layers.tail_cut", "on"),
+        ("layers.retry.jitter", "on"),
+    ] {
+        b.set(k, v).unwrap();
+    }
+    let mut o = output(4, ProveVerdict::Improved);
+    o.diff = crate::operator::diff::diff(&a, &b);
+    let brief = o.render(false);
+    for said in [
+        "use foyer::HybridCacheBuilder;\n",
+        "use opendal::layers::{CacheLayer, RetryLayer, TailCutLayer};\n",
+        "in this order: TimeoutLayer, TailCutLayer, RetryLayer, CacheLayer\n",
+        "Cargo.toml: opendal features \"layers-cache\", \"services-foyer\", \"layers-tail-cut\"; foyer",
+    ] {
+        assert!(brief.contains(said), "no `{said}` in\n{brief}");
+    }
+    assert!(!brief.contains("handle."), "{brief}");
+    assert!(!brief.contains("fn build_operator"), "{brief}");
+    assert!(o.render(true).contains("async fn build_operator"));
+    o.diff = o.diff.traced();
+    let brief = o.render(false);
+    for said in [
+        "RetryLayer::new().with_jitter().with_notify(handle.retry_notify())\n",
+        "// then .layer(handle.cache_layer())",
+        "in this order: oprobe-trace's layer first, then TimeoutLayer",
+    ] {
+        assert!(brief.contains(said), "no `{said}` in\n{brief}");
+    }
+    let whole = o.render(true);
+    assert!(
+        whole.contains("// With oprobe-trace: RetryLayer::"),
+        "{whole}"
+    );
+    // The trace layer would replace a client installed before it.
+    let mut b = a.clone();
+    b.set("http.version", "h2").unwrap();
+    let client = crate::operator::diff::diff(&a, &b).traced().rust;
+    assert!(client.contains("keep_http_transport(true)"), "{client}");
+}
+
 fn output(pairs: u64, verdict: ProveVerdict) -> ProveOutput {
     let a = OperatorSpec::from_url("s3://b/x");
     let mut b = a.clone();
@@ -1019,6 +1070,7 @@ fn pair_trial(kind: TrialKind, pair: u64, goodput: f64, p99: f64, censored: bool
         stages: Vec::new(),
         units_count: None,
         unit_p50_ms: None,
+        p50_ms: None,
         unit_mean_ms: None,
         unit_mean_error_ratio: 0.0,
         logical_bytes: 0,
@@ -2239,4 +2291,164 @@ async fn a_gap_that_merges_nothing_is_never_chosen() {
         assert!(feasible, "{:?}", lab.1);
         assert!((apart..=at_most).contains(&v), "{v}: {:?}", lab.1);
     }
+}
+
+/// The trials of six pairs: `(error_ratio, p50 ms)` of each side.
+fn sides(a: (f64, f64), b: (f64, f64)) -> Vec<ProveTrial> {
+    (0..6)
+        .flat_map(|pair| {
+            [
+                (TrialKind::Baseline, a, 400.0),
+                (TrialKind::Candidate, b, 60.0),
+            ]
+            .map(|(kind, (error_ratio, p50), p99)| {
+                let wobble = 1.0 + 0.01 * (pair % 3) as f64;
+                ProveTrial {
+                    error_ratio,
+                    p50_ms: Some(p50 * wobble),
+                    ops_count: 2000,
+                    ..pair_trial(kind, pair, 100.0, p99 * wobble, false)
+                }
+            })
+        })
+        .collect()
+}
+
+/// 18.3 A: a gain that fails more operations beyond chance is a trade-off that says so,
+/// under the error ratio a run allows too; what chance explains is no cost.
+#[test]
+fn a_gain_that_fails_more_operations_is_a_trade_off() {
+    let decided = |trials: &[ProveTrial]| {
+        let mut test = AbTest::new(false, 6, 6);
+        for p in ab_pairs(ProveObjective::P99, trials) {
+            test.push(p);
+        }
+        let mut notes = Vec::new();
+        let d = decide(
+            AbRun {
+                test,
+                decision: AbDecision::Decided,
+                unjudged: None,
+                ran_on: false,
+            },
+            trials,
+            (6, 6, 6),
+            ProveObjective::P99,
+            &crate::report::fixture::run(),
+            Duration::from_secs(2),
+            (0.01, 0.01),
+            &mut notes,
+        );
+        (d.verdict, notes)
+    };
+    let (verdict, notes) = decided(&sides((0.0, 10.0), (0.004, 10.0)));
+    assert_eq!(verdict, ProveVerdict::TradeOff, "{notes:?}");
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("0.40 % of its operations fail (0.00 % did)")),
+        "{notes:?}"
+    );
+    // Six more of 12 000 is chance; so is as many on both sides.
+    assert_eq!(
+        decided(&sides((0.0, 10.0), (0.0005, 10.0))).0,
+        ProveVerdict::Improved
+    );
+    assert_eq!(
+        decided(&sides((0.004, 10.0), (0.004, 10.0))).0,
+        ProveVerdict::Improved
+    );
+    // Over what the run allows, it stays inconclusive.
+    assert_eq!(
+        decided(&sides((0.0, 10.0), (0.05, 10.0))).0,
+        ProveVerdict::Inconclusive
+    );
+
+    let mut o = output(6, ProveVerdict::TradeOff);
+    o.trials = sides((0.0, 10.0), (0.004, 10.0));
+    let lead = o.lead_sentence();
+    assert!(
+        lead.contains("but 0.40 % of its operations fail (0.00 % did)"),
+        "{lead}"
+    );
+}
+
+/// 18.3 A: undecided or worse, it is said too.
+#[test]
+fn more_failures_are_said_whatever_was_decided() {
+    for verdict in [ProveVerdict::Inconclusive, ProveVerdict::Worse] {
+        let mut o = output(6, verdict);
+        o.trials = sides((0.0, 10.0), (0.004, 10.0));
+        let lead = o.lead_sentence();
+        assert!(
+            lead.contains("0.40 % of its operations fail (0.00 % did)"),
+            "{lead}"
+        );
+    }
+}
+
+/// 18.3 B: the p50 that pays for a better mean or p99 is in the lead sentence.
+#[test]
+fn a_p50_that_got_worse_is_in_the_lead_sentence() {
+    let mut o = output(6, ProveVerdict::Improved);
+    o.trials = sides((0.0, 31.0), (0.0, 61.6));
+    let lead = o.lead_sentence();
+    assert!(
+        lead.contains("but the p50 got worse (31.3ms → 62.2ms)"),
+        "{lead}"
+    );
+    // Of units of work, theirs.
+    for t in &mut o.trials {
+        t.units_count = Some(100);
+        t.unit_p50_ms = Some(20.0);
+    }
+    assert!(!o.lead_sentence().contains("p50"));
+    // Within the noise, nothing.
+    o.trials = sides((0.0, 31.0), (0.0, 31.5));
+    assert!(!o.lead_sentence().contains("p50"));
+}
+
+/// 18.3 O: a run whose only finding is no operator change is told what to do about that one.
+#[test]
+fn nothing_to_prove_says_what_the_finding_needs() {
+    let mut run = crate::report::fixture::run();
+    run.report.findings = vec![crate::model::Finding {
+        code: "client_bound".into(),
+        remedy: crate::analysis::findings::remedy("client_bound", None),
+        ..Default::default()
+    }];
+    let e = choose_change(&run, &ProveRequest::default()).unwrap_err();
+    let e = crate::errors::classify(&e, "s3");
+    let hint = e.hint.unwrap_or_default();
+    assert!(hint.starts_with("see to `client_bound` first"), "{hint}");
+    assert!(!hint.contains("concurrent_limit"), "{hint}");
+}
+
+/// A proof of +30 % goodput in six pairs.
+pub(crate) fn proof() -> ProveOutput {
+    let mut o = output(6, ProveVerdict::Improved);
+    o.trials = sides((0.0, 10.0), (0.0, 10.0));
+    for t in &mut o.trials {
+        t.goodput_ops_per_s = if t.kind == TrialKind::Candidate {
+            130.0
+        } else {
+            100.0
+        };
+    }
+    o
+}
+
+/// The count of failures beyond chance is exact: ten against none of as many operations is,
+/// nine is not, and a side eight times as large does not turn two into a rise.
+#[test]
+fn a_rise_in_failures_is_counted_exactly() {
+    use super::ab::failures_rose as rose;
+    assert!(rose((0.0, 5000.0), (10.0, 5000.0)).is_some());
+    assert!(rose((0.0, 5000.0), (9.0, 5000.0)).is_none());
+    assert!(rose((0.0, 28_000.0), (2.0, 4000.0)).is_none());
+    assert!(rose((0.0, 28_000.0), (5.0, 4000.0)).is_some());
+    assert!(rose((100.0, 5000.0), (120.0, 5000.0)).is_none());
+    assert!(rose((1000.0, 50_000.0), (1200.0, 50_000.0)).is_some());
+    assert!(rose((10.0, 5000.0), (0.0, 5000.0)).is_none());
+    assert!(rose((0.0, 0.0), (10.0, 5000.0)).is_none());
 }

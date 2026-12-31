@@ -143,6 +143,17 @@ impl Ctx {
         app
     }
 
+    /// The app in a window `width` points wide.
+    fn start_wide(&self, width: f32) -> Headless {
+        let config = self.config(Os::Linux, Locale::EN_US);
+        let mut app = Headless::start(config).unwrap();
+        app.wait_for("id:sidebar").unwrap();
+        // The app opened its window at its own size.
+        app.set_viewport(Size::new(Points(width), Points(800.0)))
+            .unwrap();
+        app
+    }
+
     fn config(&self, os: Os, locale: Locale) -> EngineConfig {
         let viewport = Size::new(Points(1360.0), Points(900.0));
         EngineConfig {
@@ -324,11 +335,18 @@ fn a_lab_run_streams_into_the_sidebar_and_opens_in_profile() {
     app.clear("id:run-operator").unwrap();
     app.type_text("id:run-operator", "lab://throttle").unwrap();
     app.type_text("id:run-duration", "2s").unwrap();
+    // From the Operator page: the new run opens on Profile all the same.
     app.press("id:run-start").unwrap();
     // It streams in: the dialog closes, the running row shows in the sidebar, Stop in the
     // toolbar.
     wait_long(&mut app, "id:live-run");
     assert!(!has(&app, "id:new-run-dialog"));
+    // 18.3: nothing says there is no run while the first one is measured, and no number is
+    // shown before one is.
+    assert!(!app.shows("No runs yet") && !app.shows("No run open"));
+    wait_long(&mut app, "text:The run opens here when it ends.");
+    assert!(!has(&app, "text:/· 0\\/s ·/"), "{:?}", app.screen().texts());
+    app.press_key("ctrl+2").unwrap();
     wait_long(&mut app, "id:stop");
     // It finishes, is saved and opens in Profile.
     wait_long(&mut app, "id:profile");
@@ -426,6 +444,13 @@ fn proven_change_saves_back_to_op_toml() {
     app.press("role:switch[layers.retry.jitter]").unwrap();
     wait_long(&mut app, "text:layers.retry.jitter = on");
     app.press("id:prove-start").unwrap();
+    // 18.3: a target of your own is planned first, as New Run plans it: what the trials send,
+    // and nothing sent before Prove is pressed again.
+    wait_long(&mut app, "id:prove-plan-dialog");
+    wait_long(&mut app, "id:run-plan-ready");
+    wait_long(&mut app, "id:plan-proof");
+    assert!(!has(&app, "id:stop"), "nothing runs yet");
+    app.press("id:prove-confirm").unwrap();
     wait_long(&mut app, "id:prove-result");
     drop(app);
     // Jitter changes nothing on `memory://`: the stored verdict is given instead. 18.2: a
@@ -453,6 +478,8 @@ fn proven_change_saves_back_to_op_toml() {
     wait_long(&mut app, "id:profile");
     // What the proof was worth is on the first page.
     wait_long(&mut app, "text:/^Proved: .*% .*Save the change/");
+    // With the step it asks for beside it.
+    assert!(has(&app, "id:case-save"));
     app.press_key("ctrl+2").unwrap();
     wait_long(&mut app, "id:prove-result");
     assert!(app.shows("The proven diff"));
@@ -527,7 +554,7 @@ fn a_context_menu_compares_and_deletes_runs() {
     app.choose_menu_item("Compare With Selected").unwrap();
     wait_long(&mut app, "id:compare-table");
     wait_long(&mut app, "text:2 runs compared");
-    assert!(app.shows("Operator vs first"));
+    assert!(app.shows("Operator diff"));
     wait_long(&mut app, "id:compare-charts");
     wait_long(&mut app, "id:compare-note");
     assert!(app.shows("Goodput over time") && app.shows("Latency distribution"));
@@ -1661,7 +1688,15 @@ fn the_app_opens_its_main_window_with_its_content() {
 impl Ctx {
     /// The app on a terminal grid 200 columns wide and 40 rows high.
     fn start_in_terminal(&self) -> Headless {
-        let viewport = Size::new(Points(200.0 * 8.0), Points(40.0 * 16.0));
+        self.start_in_terminal_of(200, 40)
+    }
+
+    /// The app on a terminal of `cols` × `rows`.
+    fn start_in_terminal_of(&self, cols: u16, rows: u16) -> Headless {
+        let viewport = Size::new(
+            Points(f32::from(cols) * 8.0),
+            Points(f32::from(rows) * 16.0),
+        );
         let config = EngineConfig {
             viewport,
             data_dir: Some(self.dir.path().join("app")),
@@ -2066,6 +2101,13 @@ fn a_trace_reproduces_its_workload_from_operator() {
     // The Prove shortcut on a trace reproduces it too (9.10 B5: it reached core's refusal).
     app.press_key("ctrl+shift+p").unwrap();
     wait_long(&mut app, "id:new-run-dialog");
+    // The run writes, and what was traced is production: the form names no operator, says
+    // which to name, and does not go on without one.
+    wait_long(&mut app, "id:reproduce-on");
+    app.press("id:run-start").unwrap();
+    wait_long(&mut app, "text:/^Enter an operator first/");
+    assert!(!has(&app, "id:run-plan-ready"));
+    app.type_text("id:run-operator", "memory://").unwrap();
     wait_long(&mut app, "text:/^oprobe run memory:\\/\\/ .*mix=/");
     app.clear("id:run-duration").unwrap();
     app.type_text("id:run-duration", "300ms").unwrap();
@@ -2841,4 +2883,262 @@ fn a_throttled_requests_bar_marks_the_wait_it_was_asked_for() {
     choose(&mut app, "English");
     wait_long(&mut app, "id:profile");
     wait_long(&mut app, "id:slowest >> id:mark-retry-after");
+}
+
+/// Where a view ends, right edge (root points).
+fn right_edge(app: &Headless, sel: &str) -> f32 {
+    let b = app
+        .screen()
+        .layout(sel)
+        .unwrap()
+        .unwrap_or_else(|| panic!("{sel} is not drawn"))
+        .bounds;
+    b.origin.x.0 + b.size.width.0
+}
+
+/// Where a view ends, bottom edge (root points).
+fn bottom_edge(app: &Headless, sel: &str) -> f32 {
+    let b = app
+        .screen()
+        .layout(sel)
+        .unwrap()
+        .unwrap_or_else(|| panic!("{sel} is not drawn"))
+        .bounds;
+    b.origin.y.0 + b.size.height.0
+}
+
+/// 18.3: a prove's progress, then its verdict and what to do next, begin the Operator page; the
+/// sidebar and the case line say *proving* while it runs, and lead back to it. 18.2 showed all
+/// of it below the page's controls, more than a screen down.
+#[test]
+fn a_prove_begins_its_page_and_the_case_follows_it() {
+    let cx = Ctx::new();
+    let id = seed_retried(&cx);
+    cx.launch(Some(id.clone()));
+    let mut app = cx.start();
+    choose(&mut app, "English");
+    // Found: the case line names the next step and takes it.
+    wait_long(&mut app, "id:case-prove");
+    app.press_key("ctrl+2").unwrap();
+    wait_long(&mut app, "id:operator");
+    app.clear("id:prove-budget").unwrap();
+    app.type_text("id:prove-budget", "3m").unwrap();
+    app.press_key("ctrl+1").unwrap();
+    wait_long(&mut app, "id:case-prove");
+    app.press("id:case-prove").unwrap();
+    wait_long(&mut app, "id:prove-progress");
+    app.wait_until("the page goes to its top", LONG, |sc| {
+        let y = top(sc, "id:prove-outcome");
+        (0.0..200.0).contains(&y)
+    })
+    .unwrap();
+    assert!(
+        top(app.screen(), "id:prove-outcome") < top(app.screen(), "id:prove-start"),
+        "the prove under way comes before the controls"
+    );
+    wait_long(&mut app, &format!("id:case-{id}"));
+    wait_long(&mut app, "text:proving");
+    app.press_key("ctrl+1").unwrap();
+    wait_long(&mut app, "id:case-proof");
+    app.press("id:case-proof").unwrap();
+    wait_long(&mut app, "id:prove-outcome");
+    wait_long(&mut app, "id:prove-verdict");
+    assert!(top(app.screen(), "id:prove-verdict") < top(app.screen(), "id:prove-start"));
+    app.wait_for_gone("text:proving", LONG).unwrap();
+}
+
+/// 18.3: at 1000 points wide no number of the tiles and no column of the requests table is cut.
+#[test]
+fn a_narrow_window_cuts_no_number_and_no_column() {
+    let cx = Ctx::new();
+    let id = seed_retried(&cx);
+    cx.launch(Some(id));
+    for width in [1000.0, 1280.0] {
+        let mut app = cx.start_wide(width);
+        choose(&mut app, "English");
+        wait_long(&mut app, "id:requests >> role:table");
+        let table = right_edge(&app, "id:requests >> role:table");
+        assert!(table <= width, "{width}: the table ends at {table}");
+        let last = right_edge(&app, "id:requests >> text:/Bytes|Down/");
+        assert!(last <= width - 20.0, "{width}: a column ends at {last}");
+        for t in ["Goodput", "p99.9"] {
+            let tile = right_edge(&app, &format!("id:tiles >> text:{t}"));
+            assert!(tile <= width - 20.0, "{width}: {t} ends at {tile}");
+        }
+    }
+}
+
+/// 18.3: a finding's buttons are on one line, and Prove stands out.
+#[test]
+fn a_findings_buttons_share_a_line() {
+    let cx = Ctx::new();
+    let id = seed_retried(&cx);
+    cx.launch(Some(id));
+    let mut app = cx.start();
+    choose(&mut app, "English");
+    wait_long(&mut app, "id:examples-throttling");
+    wait_long(&mut app, "id:rows-throttling");
+    assert_eq!(
+        top(app.screen(), "id:examples-throttling"),
+        top(app.screen(), "id:rows-throttling")
+    );
+}
+
+/// 18.3: a small terminal keeps the toolbar's last button and a dialog's buttons on screen: the
+/// plan of a target of your own scrolls above them. 18.2 lost ☰ at 80 columns, and Run under
+/// the last row.
+#[test]
+fn a_small_terminal_keeps_its_buttons() {
+    let cx = Ctx::new();
+    let id = cx.seed("memory://");
+    for (cols, rows) in [(80, 24), (50, 18)] {
+        let (w, h) = (f32::from(cols) * 8.0, f32::from(rows) * 16.0);
+        cx.launch(Some(id.clone()));
+        let mut app = cx.start_in_terminal_of(cols, rows);
+        wait_long(&mut app, "id:tiles");
+        assert!(right_edge(&app, "id:primary-menu") <= w);
+        // When a run was is on its one row.
+        if cols == 80 {
+            assert!(has(&app, &format!("id:time-{id}")));
+        }
+        app.press_key("ctrl+n").unwrap();
+        wait_long(&mut app, "id:new-run-dialog");
+        app.clear("id:run-operator").unwrap();
+        app.type_text("id:run-operator", "memory://").unwrap();
+        wait_long(&mut app, "text:Review Plan");
+        assert!(bottom_edge(&app, "id:run-start") <= h, "{cols}x{rows}");
+        app.press("id:run-start").unwrap();
+        wait_long(&mut app, "id:run-plan-ready");
+        assert!(bottom_edge(&app, "id:run-start") <= h, "{cols}x{rows}");
+        app.press_key("Escape").unwrap();
+        app.wait_for_gone("id:dialog", LONG).unwrap();
+        // A job in the toolbar gives way to its buttons.
+        app.press_key("ctrl+n").unwrap();
+        wait_long(&mut app, "id:new-run-dialog");
+        app.clear("id:run-operator").unwrap();
+        app.type_text("id:run-operator", "lab://demo").unwrap();
+        app.type_text("id:run-duration", "60s").unwrap();
+        app.press("id:run-start").unwrap();
+        wait_long(&mut app, "id:stop");
+        assert!(right_edge(&app, "id:primary-menu") <= w, "{cols}x{rows}");
+        app.press("id:stop").unwrap();
+        app.wait_for_gone("id:stop", LONG).unwrap();
+    }
+}
+
+/// 18.3: in a terminal the shortcuts it can send work, its menu names only those, and Quit is in
+/// it. 18.2's menu showed Ctrl+1 and Ctrl+, , which no terminal sends.
+#[test]
+fn a_terminals_shortcuts_are_ones_it_can_send() {
+    let cx = Ctx::new();
+    let id = cx.seed("memory://");
+    cx.launch(Some(id));
+    let mut app = cx.start_in_terminal();
+    wait_long(&mut app, "id:profile");
+    app.press_key("alt+2").unwrap();
+    wait_long(&mut app, "id:operator");
+    app.press_key("alt+1").unwrap();
+    wait_long(&mut app, "id:profile");
+    app.press_key("ctrl+k").unwrap();
+    wait_long(&mut app, "text:Commands");
+    app.press_key("Escape").unwrap();
+    app.press_key("f10").unwrap();
+    let menu = format!("{:?}", app.menu().expect("F10 opens the menu"));
+    assert!(menu.contains("Quit"), "{menu}");
+    assert!(
+        !menu.to_lowercase().contains("ctrl+,") && !menu.to_lowercase().contains("ctrl+1"),
+        "{menu}"
+    );
+}
+
+/// 18.3: a terminal has no file dialog: saving the operator asks for a path in one of the app's
+/// own. 18.2 had no way to save there.
+#[test]
+fn a_terminal_saves_the_operator_to_a_path() {
+    let cx = Ctx::new();
+    let id = cx.seed("lab://clean");
+    {
+        let svc = App::new(cx.paths());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let req = oprobe::app::ProveRequest {
+            run: id.clone(),
+            with: vec!["layers.retry.jitter=on".into()],
+            trial_duration: Some("300ms".into()),
+            pairs: 3,
+            budget: Some("2m".into()),
+            ..Default::default()
+        };
+        rt.block_on(svc.prove(req, EventSink::silent(), Cancel::new()))
+            .unwrap();
+    }
+    cx.store_verdict("improved");
+    cx.launch(Some(id));
+    let mut app = cx.start_in_terminal();
+    wait_long(&mut app, "id:case-save");
+    app.press("id:case-save").unwrap();
+    wait_long(&mut app, "id:path-dialog");
+    // A path that cannot be written: the dialog stays, with the reason.
+    std::fs::write(cx.dir.path().join("file"), "").unwrap();
+    app.clear("id:path").unwrap();
+    app.type_text(
+        "id:path",
+        cx.dir.path().join("file/op.toml").to_str().unwrap(),
+    )
+    .unwrap();
+    app.press("id:path-ok").unwrap();
+    wait_long(&mut app, "id:path-error");
+    let to = cx.dir.path().join("mine.toml");
+    app.clear("id:path").unwrap();
+    app.type_text("id:path", to.to_str().unwrap()).unwrap();
+    app.press("id:path-ok").unwrap();
+    app.wait_for_gone("id:path-dialog", LONG).unwrap();
+    let saved = std::fs::read_to_string(&to).unwrap();
+    assert!(saved.contains("jitter = true"), "{saved}");
+}
+
+/// 18.3: what core says in English reads in Chinese too: a finding's advice and how compared runs
+/// differ.
+#[test]
+fn cores_sentences_read_in_chinese() {
+    let cx = Ctx::new();
+    let a = cx.seed("memory://");
+    let b = cx.seed("lab://clean");
+    let mut app = cx.start_in(Locale::parse("zh-CN").unwrap());
+    wait_long(&mut app, &format!("id:run-{b}"));
+    app.press(&format!("id:run-{b}")).unwrap();
+    app.press_key("down").unwrap();
+    app.press(&format!("id:run-{a}")).unwrap();
+    app.press_key("shift+up").unwrap();
+    wait_long(&mut app, "id:compare-differences");
+    wait_long(&mut app, "text:/服务.*不同/");
+    assert!(
+        !has(&app, "text:/differs in/"),
+        "{:?}",
+        app.screen().texts()
+    );
+}
+
+/// The sidebar's list is one Tab stop, however many runs it holds: the next Tab leaves it, so
+/// its arrows move the selection no longer.
+#[test]
+fn the_list_of_runs_is_one_tab_stop() {
+    let cx = Ctx::new();
+    let old = cx.seed("memory://");
+    next_second(&old);
+    let new = cx.seed("memory://");
+    cx.launch(Some(new.clone()));
+    let mut app = cx.start_in_terminal();
+    let title = |id: &str| format!("role:toolbar >> text:{id}");
+    wait_long(&mut app, &title(&new));
+    // The button that hides the sidebar, then the list.
+    app.press_key("Tab").unwrap();
+    app.press_key("Tab").unwrap();
+    app.press_key("Down").unwrap();
+    wait_long(&mut app, &title(&old));
+    app.press_key("Up").unwrap();
+    wait_long(&mut app, &title(&new));
+    app.press_key("Tab").unwrap();
+    app.press_key("Down").unwrap();
+    app.idle(Duration::from_millis(300)).unwrap();
+    assert!(has(&app, &title(&new)), "{:?}", app.screen().texts());
 }

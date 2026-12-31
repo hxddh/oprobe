@@ -106,10 +106,28 @@ pub struct InflightPoint {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct InflightCurve {
     pub points: Vec<InflightPoint>,
-    /// The fewest requests in flight that served within 5 % of the most any level did; absent
-    /// while throughput still rose at the highest level held.
+    /// The fewest requests in flight that served within 10 % of the most any level did, when the
+    /// requests sent past it took that much longer; absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub knee_count: Option<u64>,
+    /// Throughput still rose at the most in flight. Neither this nor a knee: the run cannot
+    /// tell (it held too few levels, or its requests took too different times).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub still_rising: bool,
+}
+
+impl InflightCurve {
+    /// What the curve says, in one line.
+    pub fn sentence(&self) -> String {
+        match (self.knee_count, self.still_rising) {
+            (Some(k), _) => format!("nothing more is served past {k} in flight"),
+            (None, true) => "throughput still rises at the most in flight".to_owned(),
+            (None, false) => {
+                "this run cannot tell where throughput stops rising: vary the load to see"
+                    .to_owned()
+            }
+        }
+    }
 }
 
 /// The successful requests of one direction and size.
@@ -466,7 +484,7 @@ fn stage_timeline(
     let step = readable_step(window);
     // At least a dozen operations to an interval, or it draws noise.
     let step = step.max((window * 12.0 / ops.len() as f64).min(window / 4.0));
-    let n = (window / step - 1e-9).ceil().max(1.0) as usize;
+    let n = crate::model::normalize::columns(window, step);
     let mut sum = vec![[0.0f64; 8]; n];
     for ((o, w), st) in ops.iter().zip(stages) {
         let lat = o.latency_us() as f64;
@@ -477,7 +495,9 @@ fn stage_timeline(
         let b = a + lat / 1e6;
         let first = ((a / step).floor().max(0.0)) as usize;
         for (i, acc) in sum.iter_mut().enumerate().skip(first) {
-            let (lo, hi) = (i as f64 * step, ((i + 1) as f64 * step).min(window));
+            let lo = i as f64 * step;
+            // The last column runs to the end of the window.
+            let hi = if i + 1 == n { window } else { lo + step };
             if lo >= b {
                 break;
             }
@@ -491,7 +511,7 @@ fn stage_timeline(
         .enumerate()
         .map(|(i, s)| {
             let lo = i as f64 * step;
-            let len = (window - lo).min(step);
+            let len = if i + 1 == n { window - lo } else { step };
             StageInterval {
                 t_s: since + lo,
                 len_s: len,
@@ -526,8 +546,87 @@ fn inflight(run: &Run) -> Option<InflightCurve> {
     if points.len() < 3 {
         return None;
     }
-    let knee_count = knee(&points);
-    Some(InflightCurve { points, knee_count })
+    let (_, slots) = super::view::slots_by_inflight(run);
+    let knee_count = knee(&points).filter(|k| levels_off(&slots, *k));
+    let refused = run.report.resilience.throttled_responses as f64
+        > REFUSED_RATIO * run.report.connections.requests.max(1) as f64;
+    let still_rising = knee_count.is_none() && !refused && rises(&slots, &points);
+    Some(InflightCurve {
+        points,
+        knee_count,
+        still_rising,
+    })
+}
+
+/// The requests sent at the levels of one range: how many were in flight (mean), the slot time
+/// one answer took (its logarithm) and how far off that can be.
+struct Slots {
+    level: f64,
+    ln_us: f64,
+    error: f64,
+}
+
+/// The fewest requests that say how long one takes at some levels.
+const MIN_SLOTS: usize = 20;
+/// Standard errors two ranges must be apart by (the requests of one moment are alike, so their
+/// spread understates it).
+const SLOTS_Z: f64 = 3.0;
+/// The share of requests refused (429/503) from which the slots, freed at once by a refusal, do
+/// not show a service with room.
+const REFUSED_RATIO: f64 = 0.01;
+
+type SentAt = BTreeMap<u64, Vec<(f64, bool)>>;
+
+fn slots(at: &SentAt, levels: std::ops::RangeInclusive<u64>) -> Option<Slots> {
+    let sent = || {
+        at.range(levels.clone())
+            .flat_map(|(l, v)| v.iter().map(move |x| (*l, x)))
+    };
+    let n = sent().count();
+    let answered = sent().filter(|(_, x)| x.1).count() as f64;
+    let us: f64 = sent().map(|(_, x)| x.0).sum();
+    if n < MIN_SLOTS || answered < 1.0 || us <= 0.0 {
+        return None;
+    }
+    let each = us / answered;
+    let off: f64 = sent()
+        .map(|(_, x)| (x.0 - if x.1 { each } else { 0.0 }).powi(2))
+        .sum();
+    Some(Slots {
+        level: sent().map(|(l, _)| l as f64).sum::<f64>() / n as f64,
+        ln_us: each.ln(),
+        error: off.sqrt() / us,
+    })
+}
+
+/// By how much longer an answer took between two ranges of levels, against how many more were
+/// in flight (logarithms: 1 is "all of it was waiting", 0 "none was"), as `(low, high)`.
+fn waiting(few: &Slots, many: &Slots) -> Option<(f64, f64)> {
+    let more = (many.level / few.level).ln();
+    let half = SLOTS_Z * few.error.hypot(many.error);
+    let grew = many.ln_us - few.ln_us;
+    (more > 0.2).then_some(((grew - half) / more, (grew + half) / more))
+}
+
+/// Past `knee` in flight an answer takes longer by at least half of what the added requests
+/// would explain: the rates of the levels alone put a knee where a few hung requests fell
+/// (18.2: "nothing more is served past 3" of a service with no limit).
+fn levels_off(at: &SentAt, knee: u64) -> bool {
+    let few = slots(at, knee.div_ceil(2)..=knee);
+    let many = slots(at, (knee * 5).div_ceil(4).max(knee + 1)..=u64::MAX);
+    let w = few.zip(many).and_then(|(few, many)| waiting(&few, &many));
+    w.is_some_and(|(low, _)| low >= 0.5)
+}
+
+/// At the most in flight an answer takes about as long as at half of it or fewer.
+fn rises(at: &SentAt, points: &[InflightPoint]) -> bool {
+    let Some(top) = points.last().map(|p| p.inflight_count) else {
+        return false;
+    };
+    let few = slots(at, 1..=top / 2);
+    let many = slots(at, (top * 4).div_ceil(5)..=u64::MAX);
+    let w = few.zip(many).and_then(|(few, many)| waiting(&few, &many));
+    w.is_some_and(|(_, high)| high <= 0.5)
 }
 
 /// The level past which nothing more is served. The best of many noisy levels is above what
@@ -1076,5 +1175,67 @@ mod tests {
         let mut moments: Vec<_> = (1..=8).map(|l| (l, 1.0, 100.0 * l as f64)).collect();
         moments.extend((9..=20).map(|l| (l, 0.01, 800.0)));
         assert_eq!(knee(&points(&moments)), None);
+    }
+
+    /// A run whose requests `(sent ms, took ms)` are all answered.
+    fn sent(reqs: impl IntoIterator<Item = (f64, f64)>) -> Run {
+        let mut run = crate::analysis::simulate::tests::straggler_run();
+        run.ops.clear();
+        run.reqs = (reqs.into_iter())
+            .map(|(t, ms)| {
+                crate::analysis::outliers::test_req((t * 1000.0) as i64, (ms * 1000.0) as u64)
+            })
+            .collect();
+        run.report.connections.requests = run.reqs.len() as u64;
+        run
+    }
+
+    /// One second at each of 1 to 16 in flight, each request taking `ms(level)`.
+    fn stairs(ms: impl Fn(u64) -> f64) -> Vec<(f64, f64)> {
+        let mut v = Vec::new();
+        for level in 1..=16u64 {
+            let (from, took) = ((level - 1) as f64 * 1000.0, ms(level));
+            for worker in 0..level {
+                let mut t = from + took * worker as f64 / level as f64;
+                while t + took <= from + 1000.0 {
+                    v.push((t, took));
+                    t += took;
+                }
+            }
+        }
+        v
+    }
+
+    /// 18.3 H: a knee, still rising, or that the run cannot tell. 18.2 said "nothing more is
+    /// served past 3" of a service with no limit whose requests hung now and then, and "still
+    /// rises" of what it could not know.
+    #[test]
+    fn the_inflight_curve_says_when_it_cannot_tell() {
+        let curve = |reqs| inflight(&sent(reqs)).expect("sixteen levels");
+        // No limit: a request takes as long however many are beside it.
+        let c = curve(stairs(|_| 10.0));
+        assert_eq!((c.knee_count, c.still_rising), (None, true), "{c:?}");
+        // Four servers: past four in flight, a request waits its turn.
+        let c = curve(stairs(|n| 10.0 * (n as f64 / 4.0).max(1.0)));
+        assert!(c.knee_count.is_some_and(|k| (4..=5).contains(&k)), "{c:?}");
+        assert!(!c.still_rising);
+        // Eight workers of 10 ms, and one request in fifty hangs for 400 ms whatever is
+        // beside it.
+        let mut hangs = Vec::new();
+        for worker in 0..8u64 {
+            let (mut t, mut n) = (worker as f64, worker * 7);
+            while t < 8000.0 {
+                n += 1;
+                let took = if n % 50 == 0 { 400.0 } else { 10.0 };
+                hangs.push((t, took));
+                // The worker is at something else for a while.
+                t += took + (n * 7919 % 30) as f64;
+            }
+        }
+        let c = curve(hangs);
+        assert_eq!(c.knee_count, None, "{c:?}");
+        if !c.still_rising {
+            assert!(c.sentence().contains("cannot tell"), "{c:?}");
+        }
     }
 }

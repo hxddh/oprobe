@@ -678,6 +678,10 @@ pub struct Verdict {
     /// critical.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub problems: Vec<String>,
+    /// A run without findings that was not the same from beginning to end: when and how much
+    /// longer its operations took (18.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsteady: Option<crate::analysis::steady::Unsteady>,
 }
 
 /// Where operation time went.
@@ -818,7 +822,7 @@ impl Heatmap {
     pub(crate) fn from_ops(ops: &[super::OpRow], window_s: f64, max_columns: usize) -> Self {
         let window = window_s.max(0.0);
         let width = (window / max_columns.max(1) as f64).ceil().max(1.0);
-        let n_t = ((window / width).ceil() as usize).max(1);
+        let n_t = super::normalize::columns(window, width);
         let bounds = HEATMAP_LATENCY_BOUNDS_MS;
         let mut counts = vec![vec![0u64; bounds.len()]; n_t];
         for o in ops {
@@ -848,7 +852,7 @@ impl Heatmap {
         }
         let window = window_s.max(0.0);
         let width = (window / max_columns.max(1) as f64).ceil().max(1.0);
-        let n_t = ((window / width).ceil() as usize).max(1);
+        let n_t = super::normalize::columns(window, width);
         let bounds = HEATMAP_LATENCY_BOUNDS_MS;
         let mut counts = vec![vec![0u64; bounds.len()]; n_t];
         for p in timeline {
@@ -1008,6 +1012,7 @@ pub(crate) fn evidence_label(key: &str, v: f64) -> (String, String) {
         "inflight_per_op_mean" => Some("In flight per operation"),
         "server_errors_count" => Some("Server errors"),
         "failed_ops_count" => Some("Failed operations"),
+        "failed_attempts_count" | "failed_attempt_ratio" => Some("Failed attempts"),
         "hung_requests_count" => Some("Hung requests"),
         "timeouts_count" => Some("Timeouts"),
         "throttled_responses_count" => Some("Throttled responses"),

@@ -512,7 +512,8 @@ pub(super) fn no_follow(_: u64, _: &Run) -> Vec<(String, String)> {
     Vec::new()
 }
 
-/// `read.chunk` for `read.concurrent = n`: the mean read split in `n`, at least 256 KiB.
+/// `read.chunk` for `read.concurrent = n`: the mean read split in `n`, at least 256 KiB (of a
+/// read under 1 MiB, 64 KiB: one stream takes long enough over it to be split).
 pub(super) fn read_chunk_follow(n: u64, run: &Run) -> Vec<(String, String)> {
     let reads: Vec<u64> = run
         .reqs
@@ -521,7 +522,8 @@ pub(super) fn read_chunk_follow(n: u64, run: &Run) -> Vec<(String, String)> {
         .map(|q| q.bytes_down())
         .collect();
     let mean = reads.iter().sum::<u64>() / reads.len().max(1) as u64;
-    let chunk = (mean / n.max(1)).max(256 * 1024).next_power_of_two();
+    let least = if mean < 1 << 20 { 64 } else { 256 } * 1024;
+    let chunk = (mean / n.max(1)).max(least).next_power_of_two();
     vec![("read.chunk".into(), ByteSize(chunk).to_string())]
 }
 
@@ -1104,10 +1106,23 @@ pub(super) fn choose_change(run: &Run, req: &ProveRequest) -> Result<Change> {
                     ErrorCode::UsageInvalidArgument,
                     format!("run {} has no finding with an operator remedy", run.id()),
                 )
-                .with_hint("pass the change to test with --with PATH=VALUE, e.g. --with layers.concurrent_limit.http=16")
+                .with_hint(nothing_to_prove(findings))
             })?,
     };
     remedy_change(run, f)
+}
+
+/// What to do about a run none of whose findings names an operator change: what its first one
+/// says. (18.2 suggested a cap on the requests in flight whatever the run had found, on a run
+/// its own client had slowed for one.)
+fn nothing_to_prove(findings: &[Finding]) -> String {
+    match findings.first() {
+        None => "pass the change to test with --with PATH=VALUE, e.g. --with layers.concurrent_limit.http=16".to_owned(),
+        Some(f) => format!(
+            "see to `{}` first: {} (or pass a change to test with --with PATH=VALUE)",
+            f.code, f.remedy.text
+        ),
+    }
 }
 
 /// Wall time a trial adds to its plan's ETA: opening the session, saving the trial run.
@@ -1186,8 +1201,8 @@ pub(super) fn proof_budget(
     Ok(b.max_duration_s.map(Duration::from_secs_f64))
 }
 
-/// The hint of a refusal to prove a production trace: the run to make instead, on the service
-/// the trace recorded (`oprobe run s3://bucket/root`), when the file names it.
+/// The hint of a refusal to prove a production trace: the run to make instead, on a bucket for
+/// tests (never the one recorded).
 pub(super) fn trace_hint(r: &crate::model::Report) -> String {
     if r.recorded_workload.is_some() {
         return format!(
@@ -1196,16 +1211,11 @@ pub(super) fn trace_hint(r: &crate::model::Report) -> String {
             crate::model::trace_file::replay_command(r.run.label.as_deref().unwrap_or("FILE"))
         );
     }
-    match crate::model::trace_file::run_command(r) {
-        // With its endpoint when the trace's requests went to a custom one (K8).
-        Some(cmd) => format!(
-            "prove needs a run oprobe drove: profile the same service with `{cmd}`, then \
-             prove that run"
-        ),
-        None => "prove needs a run oprobe drove: profile the operator with `oprobe run URL`, \
-                 then prove that run"
-            .to_owned(),
-    }
+    format!(
+        "prove needs a run oprobe drove: run a workload like it on a bucket for tests of the same \
+         service with `{}`, then prove that run",
+        crate::model::trace_file::run_command(r)
+    )
 }
 
 /// A run that cannot be judged on performance (invalid, or partial and too short: its

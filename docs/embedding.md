@@ -12,7 +12,7 @@ It is the only crate oprobe publishes, and it has a semver promise.
 minimum; the oprobe workbench itself needs 1.97), and, for the `otel` feature, `opentelemetry`
 0.33. It is the version OpenDAL 0.60's `opendal-layer-otelmetrics` uses, so one meter provider
 feeds both layers. Each OpenTelemetry 0.x minor is a separate crate with its own provider types and
-global, and oprobe-trace moves with OpenDAL (9.6 took 0.32 with OpenDAL 0.59, 10.0 takes 0.33).
+global, and oprobe-trace moves with OpenDAL.
 With `opendal-core` alone (no `opendal` facade), install an executor before building operators,
 `opendal_executor_tokio::install_default()`: `RetryLayer`'s backoff needs its timer.
 
@@ -20,7 +20,7 @@ With `opendal-core` alone (no `opendal` facade), install an executor before buil
 
 ```toml
 [dependencies]
-oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v18.2.0" }
+oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v18.3.0" }
 ```
 
 `oprobe-trace` is not on crates.io yet: the git dependency above is the one that resolves today
@@ -60,7 +60,7 @@ let op = op.layer(cache_layer).layer(handle.cache_layer());
 oprobe-trace builds against one OpenDAL minor, 0.60 by default. For another, turn the default off:
 
 ```toml
-oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v18.2.0", default-features = false, features = ["opendal-0-59"] }
+oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v18.3.0", default-features = false, features = ["opendal-0-59"] }
 ```
 
 `opendal-0-58`, `opendal-0-59` and `opendal-0-60` are exclusive: with none or two of them the build
@@ -132,13 +132,11 @@ Each step of the integration adds signals; the smallest one changes no client:
 
 Without `retry_notify`, every attempt of a retried call is an operation of its own (a retried
 failure is a failed operation) and `retries_count` stays 0. A trace says so:
-`resilience.retry_linking` is `"unlinked"`, and `oprobe show FILE` prints how to link them
-(9.4; before, "no retries" and "retries not linked" both read 0).
+`resilience.retry_linking` is `"unlinked"`, and `oprobe show FILE` prints how to link them.
 
 What was not observed is not reported as a number. With `keep_http_transport(true)`:
 - `Snapshot::connections` counts the requests by protocol, and nothing else:
-  `connections.observed()` is false, and `dialed`, `reused_requests` and `reuse_ratio` say nothing
-  (until 9.2 every answered request counted as reused: "100 %"). `oprobe show FILE` prints
+  `connections.observed()` is false, and `dialed`, `reused_requests` and `reuse_ratio` say nothing. `oprobe show FILE` prints
   `dials not observed · reuse not observed`.
 - The file's `service` says `"http_transport": "installed"` and leaves out `http_version` and
   `keep_alive`, which describe the instrumented client (the client is yours).
@@ -150,14 +148,19 @@ What was not observed is not reported as a number. With `keep_http_transport(tru
 Every OpenDAL call is one **operation**, linked to the backend requests it issued, as in a run
 oprobe drives: `stat`, `read.full` / `read.range` (one `open` until its stream ends, or one ranged
 read), `write` / `write.multipart` (the writer's life), `list`, `delete` (a batch), `copy`,
-`rename`, `create_dir`. The ranges of one `fetch`, or of one chunked read, count as one read, as long as
-they come one after another in the object or at once without overlapping; separate reads through a shared `Reader`
-count each on their own when they ask for bytes another one asked for. (Reads of different ranges at the same time look like the
-parts of one: give each task its own `Reader` to tell them apart.) So a trace has verbs, operation latency and where its time went (queue,
-backend, retry, client), the slowest operations with their requests, hot keys and prefixes, size
-buckets, cold and warm reads, and over-read. A call your code drops (a timeout, a cancelled
-future) is recorded as `cancelled`; one dropped while it waits to be retried is counted when its
-labelled unit of work ends, or else not at all. Keys are recorded hashed: see [The file](#the-file).
+`compose`, `rename`, `restore`, `create_dir`. The ranges of one `fetch`, or of one chunked read,
+count as one read, as long as they come one after another in the object or at once without
+overlapping. A read of an earlier part of the object once the last one returned (an index after its
+footer) is a read of its own, and so is one through a shared `Reader` that asks for bytes another
+one asked for. (Reads of different ranges at the same time look like the parts of one: give each
+task its own `Reader` to tell them apart.) So a trace has verbs, operation latency and where its
+time went (queue, backend, retry, client), the slowest operations with their requests, hot keys and
+prefixes, size buckets, cold and warm reads, and over-read. A call your code drops (a timeout, a
+cancelled future) is recorded as `cancelled`; one dropped while it waits to be retried is counted
+when its labelled unit of work ends, or else not at all. The requests of the service's own signer
+(tokens from ECS, IMDS, STS, OAuth) are `Control` requests of no operation: they count in no
+operation's requests or bytes, and what waited for them shows it as backend time. Keys are recorded
+hashed: see [The file](#the-file).
 
 - **`handle.snapshot()`**: a `Snapshot` with the aggregates so far: per storage API and stage
   (queue, connect, send, TTFB, body, stall; count, mean, p50/p90/p99/p99.9/max), per verb,
@@ -204,7 +207,8 @@ labelled unit of work ends, or else not at all. Keys are recorded hashed: see [T
   warning in the profile, and the stall on the timeline. Latencies measured across one are the
   client's, not the service's. The layer's own HTTP client is what watches: not `memory`, `fs`, an
   operator that keeps its own transport, or `keep_alive(false)`.
-- **`Exporter`**: called for every request as it completes, on the request path (keep it cheap).
+- **`Exporter`**: called for every request as it completes, on the request path (keep it cheap). A
+  hook may use the `Handle`: the layer holds no lock while it runs.
 
 ```rust
 struct Slow;
@@ -219,7 +223,7 @@ let cfg = oprobe_trace::Config::default().exporter(std::sync::Arc::new(Slow));
 ```
 
 - **OpenTelemetry** (feature `otel`, `opentelemetry` 0.33): `oprobe_trace::otel::config(&meter)`
-  records eight instruments (durations in seconds, sizes in bytes). The set is fixed (9.7): it
+  records eight instruments (durations in seconds, sizes in bytes). The set is fixed: it
   covers the HTTP requests beneath OpenDAL, and the rest of monitoring is OpenDAL's own metrics
   layers'.
   - `http.client.request.duration`, the standard metric of the HTTP semantic conventions:
@@ -229,34 +233,31 @@ let cfg = oprobe_trace::Config::default().exporter(std::sync::Arc::new(Slow));
     requests, as any HTTP dashboard assumes.
   - `oprobe.http.client.request.stage.duration`: where each request's time went, once per stage
     that took time. `oprobe.stage` is `queue`, `dns`, `tcp`, `proxy`, `tls`, `send`, `ttfb`,
-    `body` or `stall` (they add up to the request's duration; until 9.3 the four parts of a
-    dial were one `connect`); it also carries `oprobe.api`,
+    `body` or `stall` (they add up to the request's duration); it also carries `oprobe.api`,
     `http.request.method`, `http.response.status_code` and OpenDAL's own metric labels
     (`scheme`, `namespace`, `root`, `operation`), so its series join
     `opendal-layer-otelmetrics`'. `scheme`, `namespace` and `root` are those of the operator
     that issued the request: a layer cloned onto several operators labels each one's requests
-    with its own (until 9.2, with the first operator's). Your own `Exporter` reads the same
+    with its own. Your own `Exporter` reads the same
     from `RequestRecord::service`.
-  - `http.client.request.body.size` and `http.client.response.body.size` (bytes, 9.4): the
+  - `http.client.request.body.size` and `http.client.response.body.size` (bytes): the
     standard body-size metrics, with the attributes of `http.client.request.duration`.
   - `oprobe.http.client.retries` (a counter) and `oprobe.http.client.retry.backoff.duration`
-    (seconds, 9.4): each retry a `RetryLayer` with `handle.retry_notify()` makes, by
+    (seconds): each retry a `RetryLayer` with `handle.retry_notify()` makes, by
     `oprobe.retry.reason`: `throttled` (429/503), `server_error`, `timeout`, `tail_cut`,
     `network` or `other`. Your own `Exporter` hears them in `on_retry`.
-  - `http.client.active_requests` (an up-down counter, 9.5): the HTTP requests in flight now,
+  - `http.client.active_requests` (an up-down counter): the HTTP requests in flight now,
     by `http.request.method`, `server.address` and `server.port`: the live count behind the
     in-flight ceiling oprobe fits. A request waiting for its `max_inflight` permit is not in
-    flight yet (9.7: it was counted while it queued). Your own `Exporter` hears each request's
+    flight yet. Your own `Exporter` hears each request's
     start and end in `on_request_start` and `on_request_end` (exactly one end per start, however
-    the request ends), with a record already redacted, as every hook's is (9.7).
-  - `oprobe.client.stall.duration` (seconds, 13.0): each time the process itself stood still for
+    the request ends), with a record already redacted, as every hook's is.
+  - `oprobe.client.stall.duration` (seconds): each time the process itself stood still for
     100 ms or more, without attributes. Your own `Exporter` hears it in `on_client_stall`. Set it
     beside a latency spike before you look at the service.
 
   Backend calls of `memory` and `fs` are not HTTP requests and are in neither. Operation
   durations and cache metrics are not repeated: use OpenDAL's own metrics layers for them.
-  (Until 9.1 the stages were recorded into `http.client.request.duration` itself, under
-  `oprobe.stage`, so every request counted up to seven times; query the new histogram for them.)
 
 ## Configuration
 
@@ -338,7 +339,7 @@ of a workload. Its findings are `errors`, `throttling` (and `rate_limit`, `key_l
 run. `oprobe prove` needs trials, which a trace alone cannot run: prove a run that repeats the
 traffic. With [`Config::record_workload`](#recording-the-workload) that is `oprobe run URL --replay
 FILE`, the application's own operations. Without it, the trace's findings name a run like it
-(`oprobe run URL -c N --object-size S --set mix=… --set access=hotset:F/P`), a workload like the
+(`oprobe run OPERATOR -c N --object-size S --set mix=… --set access=hotset:F/P`), a workload like the
 trace's (its operation mix, range and write sizes, its hot keys when it found one, its
 concurrency), and the app's **Reproduce This Workload** opens it in New Run.
 

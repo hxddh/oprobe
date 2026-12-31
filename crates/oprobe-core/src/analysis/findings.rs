@@ -160,6 +160,13 @@ pub(crate) fn remedy(code: &str, variant: Option<&str>) -> Remedy {
             true,
             "shape the bandwidth on the client below the shared cap instead of adding streams",
         ),
+        ("tail_stragglers", Some("keys")) => r(
+            None,
+            &[],
+            "",
+            false,
+            "look at what the slow objects have in common (their size, their storage class, the partition or cache they are on): a request for one of them is slow again when it is sent again, so cutting it only adds load; not a layer",
+        ),
         ("tail_stragglers", _) => r(
             Some("layers.tail_cut"),
             &["layers.retry.min_delay"],
@@ -306,6 +313,28 @@ pub(crate) fn remedy(code: &str, variant: Option<&str>) -> Remedy {
             "RetryLayer::with_min_delay + RetryLayer::with_jitter",
             true,
             "retry transient failures after a short first backoff, with jitter: they do not follow the load, so a long backoff only adds latency",
+        ),
+        // An outage outlasts a short backoff: the attempts are spent before it ends.
+        ("errors", Some("outage")) => r(
+            None,
+            &[],
+            "",
+            false,
+            "keep a retry backoff that outlasts the outages: these failures came together in time, and a shorter first backoff would spend its attempts before the service is back, so operations that now succeed would fail (advice, not a change to prove)",
+        ),
+        ("errors", Some("unlinked")) => r(
+            None,
+            &[],
+            "",
+            false,
+            "link the retries, then record the trace again: add `.with_notify(handle.retry_notify())` to the application's RetryLayer",
+        ),
+        ("errors", Some("not_found")) => r(
+            None,
+            &[],
+            "",
+            false,
+            "check the keys the application asks for and what writes and deletes them: the service answered that the objects do not exist, which no layer changes",
         ),
         ("errors", Some("timeout_io")) => r(
             Some("layers.timeout.io"),
@@ -501,6 +530,24 @@ impl Ctx<'_> {
         self.run.reqs.iter().filter(|q| q.t_us() >= 0)
     }
 
+    /// What `excess_us` of each request costs, as a share (0–1) of the operations' time
+    /// ([`COST_KEY`]): the requests share it with the retry backoff between them.
+    fn cost(&self, excess_us: impl Fn(&ReqRow) -> f64) -> f64 {
+        let w = self.run.op_weights();
+        let (mut cost, mut total) = (0.0, 0.0);
+        for q in self.reqs() {
+            let weight = w.get(&q.op_id()).copied().unwrap_or(1.0);
+            total += weight * q.total_us() as f64;
+            cost += weight * excess_us(q).clamp(0.0, q.total_us() as f64);
+        }
+        let sent = 1.0 - self.r.stages.shares.retry_ratio.clamp(0.0, 1.0);
+        if total > 0.0 {
+            cost / total * sent
+        } else {
+            0.0
+        }
+    }
+
     fn reads(&self) -> bool {
         self.r
             .workload
@@ -587,7 +634,17 @@ fn rate_limited_failures(r: &Report) -> u64 {
 
 /// Operations that failed when their retries ran out against the service's throttling.
 pub(crate) fn throttled_out_of_retries(r: &Report) -> u64 {
+    // Whether a retry followed is not known: none is known to have run out.
+    if unsettled(r) > 0 {
+        return 0;
+    }
     rate_limited_failures(r) - refused_by_client(r)
+}
+
+/// Failed operations that may be attempts a retry recovered
+/// ([`super::diagnosis::unsettled`]).
+pub(crate) fn unsettled(r: &Report) -> u64 {
+    super::diagnosis::unsettled(&r.resilience, &r.spec.profile.operator)
 }
 
 /// The share of operation time (0–1) in the retry backoff that followed a throttled response
@@ -610,25 +667,29 @@ fn throttle_backoff_ratio(r: &Report) -> f64 {
 }
 
 /// Failed operations by error class, most common first, without those the service's
-/// throttling failed.
+/// throttling failed, nor those a retry may have recovered.
 fn failure_classes(r: &Report) -> Vec<(&str, u64)> {
     let throttling = throttled_out_of_retries(r) > 0;
+    let open = unsettled(r) > 0;
     let mut v: Vec<(&str, u64)> = r
         .resilience
         .error_classes
         .iter()
         .filter(|(k, n)| !(throttling && k.as_str() == "rate_limited") && **n > 0)
+        .filter(|(k, _)| !(open && super::diagnosis::may_be_retried(k, &r.resilience)))
         .map(|(k, n)| (k.as_str(), *n))
         .collect();
     v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
     v
 }
 
-/// Operations that failed for a reason other than the service's throttling (T10).
+/// Operations that failed for a reason other than the service's throttling (T10), without
+/// those a retry may have recovered.
 pub(crate) fn non_throttle_failures(r: &Report) -> u64 {
     r.summary
         .failed_ops
         .saturating_sub(throttled_out_of_retries(r))
+        .saturating_sub(unsettled(r))
 }
 
 /// Fewer than this many failures (or under [`MIN_ERROR_SHARE`] of their population) raise no
@@ -728,6 +789,109 @@ fn client_cuts(c: &Ctx) -> Option<Cuts> {
 /// The fewest requests whose median says what a request takes.
 const MIN_ENDED: usize = 20;
 
+/// The failures of a trace that did not link its retries which a retry may have recovered
+/// ([`unsettled`]).
+struct Unlinked {
+    count: u64,
+    /// `server_error ×12, network ×3`.
+    classes: String,
+}
+
+/// Without the throttled ones, unless their throttling is reported as errors (`random`), and
+/// the timeouts of requests that `hung`: each is another finding's.
+fn unlinked_attempts(r: &Report, random: bool, hung: bool) -> Unlinked {
+    let mut classes: Vec<(&str, u64)> = (r.resilience.error_classes.iter())
+        .filter(|(k, n)| {
+            **n > 0
+                && unsettled(r) > 0
+                && super::diagnosis::may_be_retried(k, &r.resilience)
+                && !(k.as_str() == "rate_limited" && !random)
+                && !(k.as_str() == "timeout" && hung)
+        })
+        .map(|(k, n)| (k.as_str(), *n))
+        .collect();
+    classes.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    Unlinked {
+        count: classes.iter().map(|c| c.1).sum(),
+        classes: (classes.iter())
+            .map(|(k, n)| format!("{k} ×{n}"))
+            .collect::<Vec<_>>()
+            .join(", "),
+    }
+}
+
+/// `errors` of a trace that shows failed attempts and not what became of them.
+fn unlinked_errors(c: &Ctx, open: &Unlinked) -> Finding {
+    let ops = c.r.summary.ops;
+    let ratio = open.count as f64 / ops.max(1) as f64;
+    Finding {
+        code: "errors".into(),
+        severity: Severity::Warning,
+        confidence: Confidence::Medium,
+        cause: format!(
+            "{:.2}% of attempts failed, and this trace cannot tell whether a retry recovered them: its retries are not linked.",
+            ratio * 100.0
+        ),
+        evidence: Evidence {
+            text: format!(
+                "{} of {ops} attempts failed ({}); each attempt of a retried call is recorded as an operation of its own",
+                open.count, open.classes
+            ),
+            values: values(&[
+                ("failed_attempts_count", open.count as f64),
+                ("failed_attempt_ratio", ratio),
+                (
+                    COST_KEY,
+                    c.cost(|q| {
+                        if q.is_error() && q.status() != 404 {
+                            q.total_us() as f64
+                        } else {
+                            0.0
+                        }
+                    }),
+                ),
+            ]),
+            op_ids: slowest_ops(
+                c.run,
+                c.run.ops.iter().filter(|o| !o.ok()).map(|o| o.op_id()),
+            ),
+            windows: windows_where(&c.run.reqs, |q| q.is_error() && q.status() != 404),
+        },
+        remedy: remedy("errors", Some("unlinked")),
+    }
+}
+
+/// How much likelier than any other request the one after a failure is to fail, for the
+/// failures to have come together: at least half the time, and this far above their share.
+const TOGETHER_RATIO: f64 = 0.5;
+const TOGETHER_ABOVE: f64 = 0.4;
+/// The fewest failures that say so.
+const MIN_TOGETHER: usize = 5;
+
+/// Whether the requests that `failed` came together in time (the service was away for a
+/// while), not one here and one there. Read off the order the requests were sent in: of a
+/// failure's successor, a request of another operation, on another connection or sent after the
+/// failure (one connection that breaks fails what is on it at one instant).
+fn came_together(c: &Ctx, failed: impl Fn(&ReqRow) -> bool) -> bool {
+    let mut reqs: Vec<&ReqRow> = c.reqs().collect();
+    reqs.sort_unstable_by_key(|q| q.t_us());
+    let total = reqs.iter().filter(|q| failed(q)).count();
+    let (mut followed, mut by_failure) = (0usize, 0usize);
+    for (i, q) in reqs.iter().enumerate().filter(|(_, q)| failed(q)) {
+        let end = q.t_us() + q.total_us() as i64;
+        let next = reqs[i + 1..]
+            .iter()
+            .find(|n| n.op_id() != q.op_id() && (n.conn_id() != q.conn_id() || n.t_us() >= end));
+        if let Some(n) = next {
+            followed += 1;
+            by_failure += usize::from(failed(n));
+        }
+    }
+    let share = total as f64 / reqs.len().max(1) as f64;
+    let together = by_failure as f64 / followed.max(1) as f64;
+    followed >= MIN_TOGETHER && together >= TOGETHER_RATIO && together >= share + TOGETHER_ABOVE
+}
+
 fn errors(c: &Ctx, random_throttle: bool, cuts: Option<&Cuts>) -> Option<Finding> {
     let r = c.r;
     // What a hang cost is `hung_requests`'.
@@ -759,6 +923,11 @@ fn errors(c: &Ctx, random_throttle: bool, cuts: Option<&Cuts>) -> Option<Finding
     // requests (K14): an application that stats a missing key fails one operation.
     let trace = r.run.source == crate::model::RunSource::Trace;
     let failed_counts = failed > 0 && !(trace && too_few_errors(failed, r.summary.ops));
+    // Attempts that failed and may have been sent again: not known to be failures.
+    let open = unlinked_attempts(r, random_throttle, hung.is_some());
+    if open.count > 0 && !failed_counts {
+        return (!too_few_errors(open.count, r.summary.ops)).then(|| unlinked_errors(c, &open));
+    }
     if !failed_counts && too_few_errors(retried, requests) {
         return None;
     }
@@ -875,6 +1044,25 @@ fn errors(c: &Ctx, random_throttle: bool, cuts: Option<&Cuts>) -> Option<Finding
             crate::util::percent(own, 0)
         );
     }
+    if open.count > 0 {
+        text += &format!(
+            "; {} more attempts failed ({}), and whether a retry recovered them is not known: the trace does not link its retries",
+            open.count, open.classes
+        );
+    }
+    let missing = classes
+        .iter()
+        .find(|(k, _)| crate::model::normalize::is_not_found(k));
+    // Most of the failures asked for objects that are not there: the service answered.
+    let absent = missing.filter(|(_, n)| !burst && !exhausted && !recovered && *n * 2 >= failed);
+    let is_failure =
+        |q: &ReqRow| q.is_error() && q.status() != 404 && (random_throttle || !q.is_throttle());
+    // The remedy of failures the retries absorb is a shorter backoff, unless they came as an
+    // outage: 18.2 shortened it there, and the operations it would have outlasted failed.
+    let outage = recovered && cut_by.is_none() && came_together(c, is_failure);
+    if outage {
+        text += "; they came together in time, not one here and one there: the service was away for a while";
+    }
     let error_ratio = failed as f64 / r.summary.ops.max(1) as f64;
     let retried_ratio = retried as f64 / requests as f64;
     let cause = if burst {
@@ -914,6 +1102,11 @@ fn errors(c: &Ctx, random_throttle: bool, cuts: Option<&Cuts>) -> Option<Finding
             x.which,
             x.limit
         )
+    } else if let Some((_, n)) = absent {
+        format!(
+            "{:.2}% of operations failed: {n} asked for objects that do not exist.",
+            error_ratio * 100.0
+        )
     } else if recovered {
         format!(
             "{:.2}% of requests failed with a server error or a lost connection and were retried: the time goes to the retry backoff, and {failed} {} out of retries.",
@@ -943,9 +1136,27 @@ fn errors(c: &Ctx, random_throttle: bool, cuts: Option<&Cuts>) -> Option<Finding
         } else {
             "exhausted"
         })
+    } else if absent.is_some() {
+        Some("not_found")
+    } else if outage {
+        Some("outage")
     } else {
         recovered.then_some("retried")
     };
+    // What the failures took: their requests, and the backoff that is theirs.
+    let backoff = if random_throttle {
+        r.stages.shares.retry_ratio
+    } else {
+        r.stages.shares.retry_ratio - throttle_backoff_ratio(r)
+    };
+    let cost = backoff.max(0.0)
+        + c.cost(|q| {
+            if is_failure(q) {
+                q.total_us() as f64
+            } else {
+                0.0
+            }
+        });
     Some(Finding {
         code: "errors".into(),
         severity: if error_ratio > crate::analysis::diagnosis::MAX_ERROR_RATIO {
@@ -962,14 +1173,13 @@ fn errors(c: &Ctx, random_throttle: bool, cuts: Option<&Cuts>) -> Option<Finding
                 ("error_ratio", error_ratio),
                 ("server_errors_count", (server + random) as f64),
                 ("network_errors_count", network as f64),
+                (COST_KEY, cost.min(1.0)),
             ]),
             op_ids: slowest_ops(
                 c.run,
                 c.run.ops.iter().filter(|o| !o.ok()).map(|o| o.op_id()),
             ),
-            windows: windows_where(&c.run.reqs, |q| {
-                q.is_error() && q.status() != 404 && (random_throttle || !q.is_throttle())
-            }),
+            windows: windows_where(&c.run.reqs, is_failure),
         },
         remedy: remedy("errors", variant),
     })
@@ -1096,7 +1306,16 @@ fn throttle_family(c: &Ctx) -> (Option<Finding>, bool) {
         1 => "; 1 operation failed when its retries ran out".to_owned(),
         n => format!("; {n} operations failed when their retries ran out"),
     };
-    let cause = if backoff_ratio >= 0.005 {
+    let open = unsettled(r) > 0;
+    let cause = if open {
+        let mut s = what;
+        if let Some(c) = s.get_mut(..1) {
+            c.make_ascii_uppercase();
+        }
+        format!(
+            "{s} (429/503). What they cost is not known: the trace does not link its retries (add `.with_notify(handle.retry_notify())` to the RetryLayer)."
+        )
+    } else if backoff_ratio >= 0.005 {
         format!(
             "{} of operation time is spent in retry backoff after 429/503: {what}{failed}.",
             crate::util::percent(backoff_ratio, 0)
@@ -1125,7 +1344,12 @@ fn throttle_family(c: &Ctx) -> (Option<Finding>, bool) {
                 failed_ratio,
                 backoff_share,
                 crate::analysis::diagnosis::MAX_ERROR_RATIO,
-            ),
+            )
+            .max(if open {
+                Severity::Warning
+            } else {
+                Severity::Info
+            }),
             confidence,
             cause,
             evidence: Evidence {
@@ -1142,7 +1366,9 @@ fn throttle_family(c: &Ctx) -> (Option<Finding>, bool) {
 
 /// Evidence value of the share of operation time a finding costs (retry backoff for the
 /// throttle family, the stragglers' wait beyond a typical request for `tail_stragglers`): it
-/// orders findings of one severity.
+/// orders findings of one severity. Every finding but `client_bound` and `invalid_run`, which
+/// say what the numbers are worth, has one (18.3: `errors` and the ranges had none, and came
+/// last or first by chance).
 pub(crate) const COST_KEY: &str = "time_cost_ratio";
 
 /// Backoff share of operation time from which throttling is critical.
@@ -1382,6 +1608,10 @@ fn bandwidth_cap(c: &Ctx) -> Option<(Finding, Direction)> {
                 ("fitted_bytes_per_s", bps),
                 ("explains_ratio", h.explains_ratio),
                 ("typical_transfer_ms", typical_transfer_ms),
+                (
+                    COST_KEY,
+                    c.cost(|q| if upload { upload_us(q) } else { q.body_us() } as f64),
+                ),
             ]),
             op_ids: slowest_ops(c.run, c.reqs().map(|q| q.op_id())),
             windows: Vec::new(),
@@ -1611,12 +1841,26 @@ fn tail_stragglers(c: &Ctx) -> Option<Finding> {
         .map(|q| (q.ttfb_us(), weight(q.op_id())))
         .collect();
     let typ_all_us = weighted_quantile_us_ms(&mut ttfb_all, 0.5) * 1000.0;
-    let excess: f64 = affected
-        .iter()
-        .flat_map(|a| a.2.iter())
-        .map(|q| (q.total_us() as f64 - typ_all_us).max(0.0))
-        .sum();
-    let total: f64 = c.reqs().map(|q| q.total_us() as f64).sum::<f64>().max(1.0);
+    let slow: std::collections::HashSet<*const ReqRow> = (affected.iter())
+        .flat_map(|a| a.2.iter().map(|q| std::ptr::from_ref(*q)))
+        .collect();
+    let cost = c.cost(|q| {
+        if slow.contains(&std::ptr::from_ref(q)) {
+            q.total_us() as f64 - typ_all_us
+        } else {
+            0.0
+        }
+    });
+    let of_keys = slow_keys(
+        c,
+        &affected.iter().map(|a| (a.1, &a.2[..])).collect::<Vec<_>>(),
+    );
+    if let Some(n) = of_keys {
+        text += &format!(
+            "; they are the requests for {n} {}, slow nearly every time they were asked for",
+            if n == 1 { "object" } else { "objects" }
+        );
+    }
     Some(Finding {
         code: "tail_stragglers".into(),
         severity: Severity::Warning,
@@ -1631,7 +1875,12 @@ fn tail_stragglers(c: &Ctx) -> Option<Finding> {
         } else {
             Confidence::Medium
         },
-        cause: if too_loose {
+        cause: if of_keys.is_some() {
+            format!(
+                "{} requests wait far longer for the server's first byte because of the objects they ask for: the same ones are slow each time, not a few attempts at any of them.",
+                join_and(&shares)
+            )
+        } else if too_loose {
             format!(
                 "{} requests wait far longer for the server's first byte than their peers (stragglers), below the deadline of the TailCutLayer configured, which cuts none of them.",
                 join_and(&shares)
@@ -1664,7 +1913,7 @@ fn tail_stragglers(c: &Ctx) -> Option<Finding> {
                     },
                 ),
                 ("affected_apis_count", per_api.len() as f64),
-                (COST_KEY, excess / total),
+                (COST_KEY, cost),
                 (
                     "unit_held_up_ratio",
                     held.map_or(f64::NAN, |u| u.held_up_ratio),
@@ -1679,8 +1928,52 @@ fn tail_stragglers(c: &Ctx) -> Option<Finding> {
             ),
             windows: Vec::new(),
         },
-        remedy: remedy("tail_stragglers", None),
+        remedy: remedy("tail_stragglers", of_keys.map(|_| "keys")),
     })
+}
+
+/// Another request for a straggler's object is slow this often when the object is what is slow,
+/// and this many times as often as any request is.
+const SLOW_KEY_RATIO: f64 = 0.5;
+const SLOW_KEY_FACTOR: f64 = 2.5;
+/// The fewest other requests for the stragglers' objects that say so.
+const MIN_KEY_REPEATS: f64 = 10.0;
+
+/// How many objects the stragglers of each API are about, when their slowness is the objects':
+/// a straggler sent again is as fast as its peers, a request for a slow object is not (18.2
+/// offered to cut these, and `prove` measured it worse).
+fn slow_keys(c: &Ctx, affected: &[(crate::trace::Api, &[&ReqRow])]) -> Option<usize> {
+    let w = c.run.op_weights();
+    let key: HashMap<u64, &str> = (c.run.ops.iter()).map(|o| (o.op_id(), o.key())).collect();
+    // Per object, all requests and the slow ones.
+    let mut by: HashMap<(&str, &str), (f64, f64)> = HashMap::new();
+    let of = |q: &ReqRow| Some((q.api().label(), *key.get(&q.op_id())?));
+    let (mut all, mut slow) = (0.0, 0.0);
+    for (api, over) in affected {
+        for q in c.reqs().filter(|q| q.api() == *api && !q.is_error()) {
+            let weight = w.get(&q.op_id()).copied().unwrap_or(1.0);
+            all += weight;
+            by.entry(of(q)?).or_default().0 += weight;
+        }
+        for q in *over {
+            let weight = w.get(&q.op_id()).copied().unwrap_or(1.0);
+            slow += weight;
+            by.entry(of(q)?).or_default().1 += weight;
+        }
+    }
+    // Of the other requests for a straggler's object, the slow ones.
+    let (mut others, mut again) = (0.0, 0.0);
+    for (n, s) in by.values() {
+        others += s * (n - 1.0).max(0.0);
+        again += s * (s - 1.0).max(0.0);
+    }
+    let ratio = again / f64::max(others, 1.0);
+    let keys = by.values().filter(|(_, s)| *s >= 2.0).count();
+    (others >= MIN_KEY_REPEATS
+        && ratio >= SLOW_KEY_RATIO
+        && ratio >= SLOW_KEY_FACTOR * slow / f64::max(all, 1.0)
+        && keys > 0)
+        .then_some(keys)
 }
 
 /// `a`, `a and b`, `a, b and c`.
@@ -1828,6 +2121,8 @@ fn hung_requests(c: &Ctx, capped: Option<Direction>, cuts: Option<&Cuts>) -> Opt
                 if x.requests == 1 { "it" } else { "them" }
             );
             s += &match timeouts {
+                // What became of them is not recorded.
+                _ if unsettled(c.r) > 0 => String::new(),
                 0 => " and a retry was answered".to_owned(),
                 n => format!("; {n} operations failed with a timeout"),
             };
@@ -1874,10 +2169,22 @@ fn hung_requests(c: &Ctx, capped: Option<Direction>, cuts: Option<&Cuts>) -> Opt
             ),
         )
     };
+    // What they waited beyond a request that is answered.
+    let stuck: std::collections::HashSet<*const ReqRow> =
+        hung.iter().map(|q| std::ptr::from_ref(*q)).collect();
+    let cost = c.cost(|q| {
+        let cut = cut.is_some() && q.detail().is_some_and(|d| d.aborted && !d.cut);
+        if cut || stuck.contains(&std::ptr::from_ref(q)) {
+            q.total_us() as f64 - median_ms * 1000.0
+        } else {
+            0.0
+        }
+    });
     let mut vals = vec![
         ("hung_requests_count", hung.len() as f64),
         ("median_request_ms", median_ms),
         ("timeouts_count", timeouts as f64),
+        (COST_KEY, cost),
     ];
     if let Some(x) = cut {
         vals.push(("cut_requests_count", x.requests as f64));
@@ -1915,6 +2222,11 @@ const SHARED_STREAM_SLOPE: f64 = -0.5;
 
 /// The mean wait for a first byte from which a range read is a round trip worth saving.
 const MIN_ROUND_TRIP_MS: f64 = 0.1;
+
+/// The least read worth splitting when one stream takes long over it: two chunks of 64 KiB.
+const MIN_SPLIT_BYTES: f64 = 128.0 * 1024.0;
+/// The mean body time from which a read under 1 MiB is worth splitting.
+const MIN_SPLIT_BODY_MS: f64 = 5.0;
 
 fn small_ranges(c: &Ctx, have_cap: bool) -> Option<Finding> {
     if !c.reads() {
@@ -1954,6 +2266,17 @@ fn small_ranges(c: &Ctx, have_cap: bool) -> Option<Finding> {
     // A first byte that takes no time leaves nothing to save by asking for fewer ranges or for
     // several at once (18.1 found this on `memory://`, 17 µs a range: proved, it cost 39 %).
     let round_trip = ttfb / reads.len() as f64 / 1000.0 >= MIN_ROUND_TRIP_MS;
+    // The share of the operations' time the ranges after the first wait for, and the one the
+    // bodies take.
+    let get = |q: &ReqRow| q.api() == crate::trace::Api::GetObject && !q.is_error();
+    let waits = c.cost(|q| {
+        if get(q) {
+            (q.send_us() + q.ttfb_us()) as f64
+        } else {
+            0.0
+        }
+    }) * (1.0 - 1.0 / per_op.max(1.0));
+    let bodies = c.cost(|q| if get(q) { q.body_us() as f64 } else { 0.0 });
     let gap_set = c.spec().read.gap.is_some();
     let small_gap = c.spec().read.gap.is_some_and(|g| g.0 < 256 * 1024);
     let concurrent = c.spec().read_concurrent();
@@ -1986,6 +2309,7 @@ fn small_ranges(c: &Ctx, have_cap: bool) -> Option<Finding> {
                     ("mean_request_bytes", mean),
                     ("ttfb_ratio", ttfb / total),
                     ("mean_ttfb_ms", ttfb / reads.len() as f64 / 1000.0),
+                    (COST_KEY, waits),
                 ]),
                 ..Default::default()
             },
@@ -2015,14 +2339,19 @@ fn small_ranges(c: &Ctx, have_cap: bool) -> Option<Finding> {
                     ("mean_request_bytes", mean),
                     ("ttfb_ratio", ttfb / total),
                     ("mean_ttfb_ms", ttfb / reads.len() as f64 / 1000.0),
+                    (COST_KEY, waits),
                 ]),
                 ..Default::default()
             },
             remedy: remedy("small_ranges", Some("sequential")),
         });
     }
-    // Large reads streamed through one request each: split them.
-    if !have_cap && concurrent <= 1 && mean >= 1024.0 * 1024.0 && body / total >= 0.5 {
+    // Reads whose body takes longer than their first byte, streamed through one request each:
+    // split them. How long the body takes says it, not its size alone: 500 KiB at 4 MiB/s are
+    // 120 ms of one stream (18.2 asked for 1 MiB). Under a few ms there is nothing to win.
+    let slow_body = mean >= 1024.0 * 1024.0
+        || (mean >= MIN_SPLIT_BYTES && body / reads.len() as f64 / 1000.0 >= MIN_SPLIT_BODY_MS);
+    if !have_cap && concurrent <= 1 && slow_body && body / total >= 0.5 {
         let mut rates: Vec<f64> = reads
             .iter()
             .filter(|q| q.body_us() > 0)
@@ -2046,7 +2375,12 @@ fn small_ranges(c: &Ctx, have_cap: bool) -> Option<Finding> {
             code: "small_ranges".into(),
             severity: Severity::Warning,
             confidence: Confidence::Medium,
-            cause: "Each large read streams through one request at one stream's rate.".into(),
+            cause: if mean >= 1024.0 * 1024.0 {
+                "Each large read streams through one request at one stream's rate."
+            } else {
+                "Each read spends longer on its body, at one stream's rate, than waiting for it."
+            }
+            .into(),
             evidence: Evidence {
                 text: format!(
                     "reads of {} on average spend {} of their time on the body at ~{:.1} MiB/s per stream; reads are not split (read.concurrent is 1)",
@@ -2058,6 +2392,7 @@ fn small_ranges(c: &Ctx, have_cap: bool) -> Option<Finding> {
                     ("mean_request_bytes", mean),
                     ("body_time_ratio", body / total),
                     ("stream_bytes_per_s", per_stream),
+                    (COST_KEY, bodies),
                 ]),
                 ..Default::default()
             },
@@ -2069,6 +2404,17 @@ fn small_ranges(c: &Ctx, have_cap: bool) -> Option<Finding> {
 
 /// A single PUT at least this large is worth splitting into parts (twice S3's smallest part).
 const SINGLE_PUT_MIN_BYTES: u64 = 16 << 20;
+
+/// The share of the operations' time the uploads of `api` take.
+fn upload_cost(c: &Ctx, api: crate::trace::Api) -> f64 {
+    c.cost(|q| {
+        if q.api() == api {
+            upload_us(q) as f64
+        } else {
+            0.0
+        }
+    })
+}
 
 /// Large writes sent as one PUT, most of whose time is the upload: one stream carries them.
 fn single_put(c: &Ctx) -> Option<Finding> {
@@ -2085,6 +2431,13 @@ fn single_put(c: &Ctx) -> Option<Finding> {
         })
         .collect();
     if puts.len() < 5 {
+        return None;
+    }
+    // One stream at link speed has nothing to gain from another (as [`small_ranges`]).
+    let rates: Vec<f64> = (puts.iter())
+        .map(|q| q.bytes_up() as f64 / (upload_us(q).max(1) as f64 / 1e6))
+        .collect();
+    if super::stats::median(&rates) >= LINK_STREAM_BYTES_PER_S {
         return None;
     }
     let up: f64 = puts.iter().map(|q| upload_us(q) as f64).sum();
@@ -2117,6 +2470,7 @@ fn single_put(c: &Ctx) -> Option<Finding> {
                 // The request time (C2, 11.1): what a saturated client's lag must dwarf
                 // ([`basis`]), for the reason the parts' is.
                 ("put_ms_mean", total / puts.len() as f64 / 1000.0),
+                (COST_KEY, upload_cost(c, crate::trace::Api::PutObject)),
             ]),
             op_ids: slowest_ops(c.run, puts.iter().map(|q| q.op_id())),
             windows: Vec::new(),
@@ -2126,6 +2480,10 @@ fn single_put(c: &Ctx) -> Option<Finding> {
 }
 
 fn slow_multipart(c: &Ctx) -> Option<Finding> {
+    // A disk or memory has no stream to add: the parts of a file are written to one place.
+    if !c.network {
+        return None;
+    }
     let parts: Vec<&ReqRow> = c
         .reqs()
         .filter(|q| q.api() == crate::trace::Api::UploadPart && !q.is_error())
@@ -2179,6 +2537,7 @@ fn slow_multipart(c: &Ctx) -> Option<Finding> {
                 ("upload_time_ratio", up / total),
                 ("upload_ms_mean", up / parts.len() as f64 / 1000.0),
                 ("part_ms_mean", total / parts.len() as f64 / 1000.0),
+                (COST_KEY, upload_cost(c, crate::trace::Api::UploadPart)),
             ]),
             op_ids: slowest_ops(c.run, writes.iter().map(|o| o.op_id())),
             windows: Vec::new(),
@@ -2251,6 +2610,16 @@ fn list_pages(c: &Ctx) -> Option<Finding> {
             values: values(&[
                 ("pages_per_list_mean", per_op),
                 ("list_limit_count", limit as f64),
+                (
+                    COST_KEY,
+                    c.cost(|q| {
+                        if q.api() == crate::trace::Api::ListObjects {
+                            q.total_us() as f64
+                        } else {
+                            0.0
+                        }
+                    }) * (1.0 - 1.0 / per_op),
+                ),
             ]),
             op_ids: slowest_ops(c.run, lists.iter().map(|o| o.op_id())),
             windows: Vec::new(),
@@ -2309,6 +2678,14 @@ fn stat_before_read(c: &Ctx) -> Option<Finding> {
             values: values(&[
                 ("stat_reads_count", reads.len() as f64),
                 ("stat_time_ratio", share),
+                (
+                    COST_KEY,
+                    c.cost(|q| {
+                        let head = q.api() == crate::trace::Api::HeadObject;
+                        let read = head && gets.contains_key(&q.op_id());
+                        if read { q.total_us() as f64 } else { 0.0 }
+                    }),
+                ),
             ]),
             op_ids: slowest_ops(c.run, reads.iter().map(|o| o.op_id())),
             windows: Vec::new(),
@@ -2324,6 +2701,10 @@ fn serial_reads(c: &Ctx) -> Option<Finding> {
         u.units_count >= MIN_SERIAL_UNITS
             && u.waiting_reads_per_unit >= MIN_WAITING_READS
             && u.storage_ratio >= 0.5
+            // Each waited for as long as an operation takes: behind one a cache answers at once,
+            // the next is not waiting (18.2 read `try_join_all` over a cache as one after
+            // another). A trace of before 1.6 does not say how long that is.
+            && (u.op_p50_ms <= 0.0 || waited(u) >= MIN_WAITED_RATIO)
     })?;
     let label = &u.label;
     Some(Finding {
@@ -2349,12 +2730,29 @@ fn serial_reads(c: &Ctx) -> Option<Finding> {
                 ("unit_p50_ms", u.p50_ms),
                 ("unit_storage_ratio", u.storage_ratio),
                 ("units_count", u.units_count as f64),
+                (
+                    COST_KEY,
+                    if u.op_p50_ms > 0.0 {
+                        waited(u).min(u.storage_ratio)
+                    } else {
+                        f64::NAN
+                    },
+                ),
             ]),
             ..Default::default()
         },
         remedy: remedy("serial_reads", None),
     })
 }
+
+/// The share of a unit its reads spent waiting for the reads before them, each as long as the
+/// median operation takes.
+fn waited(u: &crate::trace::UnitStats) -> f64 {
+    u.waiting_reads_per_unit * u.op_p50_ms / u.mean_ms.max(1e-9)
+}
+
+/// The least share of a unit's time for `serial_reads`.
+const MIN_WAITED_RATIO: f64 = 0.1;
 
 /// A mean count per unit: whole when it is.
 fn number(v: f64) -> String {
@@ -2384,6 +2782,22 @@ fn repeated_reads(c: &Ctx) -> Option<Finding> {
     if p.requests_per_1k_ops_delta > -300.0 {
         return None;
     }
+    // The time of the reads the cache would answer.
+    let get = |q: &ReqRow| q.api() == crate::trace::Api::GetObject;
+    let w = c.run.op_weights();
+    let sent: f64 = (c.reqs().filter(|q| get(q)))
+        .map(|q| w.get(&q.op_id()).copied().unwrap_or(1.0))
+        .sum();
+    let read_ops: f64 = (c.run.ops.iter())
+        .filter(|o| {
+            o.t_us() >= 0
+                && o.ok()
+                && (o.verb().starts_with("read") || o.verb().contains("parquet"))
+        })
+        .map(|o| o.weight())
+        .sum();
+    let saved = -p.requests_per_1k_ops_delta / 1000.0 * read_ops / sent.max(1.0);
+    let cost = c.cost(|q| if get(q) { q.total_us() as f64 } else { 0.0 }) * saved.min(1.0);
     // The same rule `prove` sizes the cache with: when no in-memory cache fits these reads,
     // the remedy is advice and says why.
     let fit = simulate::sized_cache(c.run);
@@ -2403,10 +2817,13 @@ fn repeated_reads(c: &Ctx) -> Option<Finding> {
         cause: "The same bytes are read again and again.".into(),
         evidence: Evidence {
             text,
-            values: values(&[(
-                "saved_requests_per_1k_ops_mean",
-                -p.requests_per_1k_ops_delta,
-            )]),
+            values: values(&[
+                (
+                    "saved_requests_per_1k_ops_mean",
+                    -p.requests_per_1k_ops_delta,
+                ),
+                (COST_KEY, cost),
+            ]),
             ..Default::default()
         },
         remedy: remedy("repeated_reads", fit.as_ref().err().map(|_| "no_cache")),
@@ -2518,6 +2935,7 @@ fn cold_connections(c: &Ctx) -> Option<Finding> {
                 ("dns_p50_ms", dns),
                 ("tcp_p50_ms", tcp),
                 ("tls_p50_ms", tls),
+                (COST_KEY, connect / total.max(1.0)),
             ]),
             op_ids: slowest_ops(c.run, cold.iter().map(|q| q.op_id())),
             windows: windows_where(reqs, |q| !q.reused() && q.connect_us() > 0),
@@ -5284,5 +5702,235 @@ pub(crate) mod tests {
             "{}",
             split.text
         );
+    }
+
+    // ---- 18.3: the loop tells the truth ----
+
+    /// `n` requests of `run`, from `first` on every `step`th, answered 503 for want of nothing
+    /// but the service; their operations sent another and succeeded.
+    fn failing(mut run: Run, at: impl Fn(usize) -> bool, op_fails: bool) -> Run {
+        let mut n = 0;
+        for i in (0..run.reqs.len()).filter(|i| at(*i)) {
+            run.reqs[i].status = 500;
+            run.ops[i].ok = !op_fails;
+            n += 1;
+        }
+        let r = &mut run.report;
+        r.resilience.server_errors = n;
+        if op_fails {
+            r.summary.failed_ops = n;
+            r.resilience.error_classes = [("server_error".to_owned(), n)].into();
+        } else {
+            r.resilience.retries = n;
+            r.stages.shares.retry_ratio = 0.2;
+        }
+        run
+    }
+
+    fn of(run: &Run, code: &str) -> Finding {
+        let all = derive(run);
+        let found = all.iter().find(|x| x.code == code);
+        found
+            .cloned()
+            .unwrap_or_else(|| panic!("no {code}: {all:#?}"))
+    }
+
+    /// C: failures that came together are an outage, which a short backoff does not outlast
+    /// (18.2 shortened it, and 11 to 13 operations failed that had succeeded); one here and
+    /// one there are not.
+    #[test]
+    fn an_outage_does_not_ask_for_a_shorter_backoff() {
+        let outage = failing(
+            quiet(),
+            |i| (300..330).contains(&i) || (700..720).contains(&i),
+            false,
+        );
+        let f = of(&outage, "errors");
+        assert_eq!(f.remedy.path, None, "{f:#?}");
+        assert!(f.remedy.text.contains("outlasts the outages"), "{f:#?}");
+        assert!(f.evidence.text.contains("came together in time"), "{f:#?}");
+        let random = failing(quiet(), |i| i % 20 == 3, false);
+        let f = of(&random, "errors");
+        assert_eq!(f.remedy.path.as_deref(), Some("layers.retry.min_delay"));
+        // The backoff is what they cost.
+        assert!((0.2..0.35).contains(&f.evidence.values[COST_KEY]), "{f:#?}");
+    }
+
+    /// E: attempts of retries that are not linked may have been recovered.
+    #[test]
+    fn attempts_of_unlinked_retries_are_not_failed_operations() {
+        let mut run = failing(quiet(), |i| i % 20 == 3, true);
+        run.report.resilience.retry_linking = crate::trace::RetryLinking::Unlinked;
+        assert_eq!(non_throttle_failures(&run.report), 0);
+        let f = of(&run, "errors");
+        assert_eq!(f.severity, Severity::Warning);
+        assert!(
+            f.cause
+                .contains("cannot tell whether a retry recovered them"),
+            "{f:#?}"
+        );
+        assert!(
+            f.remedy
+                .text
+                .contains(".with_notify(handle.retry_notify())"),
+            "{f:#?}"
+        );
+        // Without a RetryLayer, and with what no retry repeats, a failure is one.
+        let mut plain = run.clone();
+        plain.report.spec.profile.operator.layers.retry = None;
+        assert_eq!(non_throttle_failures(&plain.report), 50);
+        assert_eq!(of(&plain, "errors").severity, Severity::Critical);
+        run.report.resilience.error_classes = [("permission_denied".to_owned(), 50)].into();
+        assert_eq!(non_throttle_failures(&run.report), 50);
+        assert_eq!(of(&run, "errors").severity, Severity::Critical);
+    }
+
+    /// D: a read of an object that is not there is told as that.
+    #[test]
+    fn reads_of_missing_objects_are_not_blamed_on_credentials() {
+        let mut run = failing(quiet(), |i| i % 10 == 3, true);
+        run.reqs
+            .iter_mut()
+            .filter(|q| q.status == 500)
+            .for_each(|q| q.status = 404);
+        run.report.resilience.server_errors = 0;
+        run.report.resilience.error_classes = [("not_found".to_owned(), 100)].into();
+        let f = of(&run, "errors");
+        assert_eq!(f.severity, Severity::Critical);
+        assert!(
+            f.cause.contains("asked for objects that do not exist"),
+            "{f:#?}"
+        );
+        assert!(!f.remedy.text.contains("credentials"), "{f:#?}");
+        assert!(!f.evidence.text.contains("lost their connection"), "{f:#?}");
+    }
+
+    /// I: the same objects are slow each time: a request sent again would be as slow.
+    #[test]
+    fn slow_objects_are_not_stragglers_to_cut() {
+        let mut run = base();
+        assert_eq!(
+            of(&run, "tail_stragglers").remedy.path.as_deref(),
+            Some("layers.tail_cut")
+        );
+        // The slow ones all ask for one of five objects, which nothing else asks for.
+        for (i, o) in run.ops.iter_mut().enumerate() {
+            let slow = i % 40 == 7;
+            o.key = if slow {
+                format!("slow{}", i % 5)
+            } else {
+                format!("k{}", i % 100)
+            };
+        }
+        let f = of(&run, "tail_stragglers");
+        assert_eq!(f.remedy.path, None, "{f:#?}");
+        assert!(f.cause.contains("because of the objects"), "{f:#?}");
+        assert!(f.remedy.text.contains("not a layer"), "{f:#?}");
+    }
+
+    /// `run` with every request moving `bytes` down over `body_us`, after `ttfb_us`.
+    fn moving(mut run: Run, bytes: u64, ttfb_us: u64, body_us: u64) -> Run {
+        run.report.target.scheme = "s3".into();
+        run.report.workload.mix = vec![crate::model::MixEntry {
+            op: "read.range".into(),
+            weight: 1,
+            ..Default::default()
+        }];
+        for (q, o) in run.reqs.iter_mut().zip(&mut run.ops) {
+            (q.bytes_down, q.ttfb_us, q.body_us) = (bytes, ttfb_us, body_us);
+            q.total_us = ttfb_us + body_us;
+            q.reused = true;
+            (o.bytes, o.latency_us) = (bytes, q.total_us);
+            o.breakdown.backend_us = q.total_us;
+        }
+        run
+    }
+
+    /// G: 500 KiB at 4 MiB/s are 120 ms of one stream: the body against the first byte says
+    /// that a read is worth splitting, not 1 MiB.
+    #[test]
+    fn a_read_under_a_mebibyte_on_a_slow_stream_is_split() {
+        let slow = moving(quiet(), 500 << 10, 8_000, 120_000);
+        let f = of(&slow, "small_ranges");
+        assert_eq!(f.remedy.path.as_deref(), Some("read.concurrent"), "{f:#?}");
+        assert!(f.evidence.values[COST_KEY] > 0.8, "{f:#?}");
+        let none = |run: &Run| derive(run).iter().all(|f| f.code != "small_ranges");
+        // Mostly the wait, a short body, or a small one.
+        assert!(none(&moving(quiet(), 500 << 10, 200_000, 120_000)));
+        assert!(none(&moving(quiet(), 500 << 10, 1_000, 3_000)));
+        assert!(none(&moving(quiet(), 64 << 10, 8_000, 16_000)));
+    }
+
+    /// K: a disk has no stream to add, and one stream at link speed nothing to gain.
+    #[test]
+    fn one_upload_at_a_time_is_a_finding_only_on_a_slow_stream() {
+        let puts = |api: crate::trace::Api, scheme: &str, upload_us: u64| {
+            let mut run = moving(quiet(), 0, 2_000, 0);
+            run.report.target.scheme = scheme.into();
+            for (q, o) in run.reqs.iter_mut().zip(&mut run.ops) {
+                q.api = api;
+                q.method = "PUT".into();
+                q.bytes_up = 32 << 20;
+                q.send_us = upload_us;
+                q.total_us = upload_us + 2_000;
+                o.verb = "write".into();
+                o.bytes = 32 << 20;
+                o.latency_us = q.total_us;
+            }
+            let all = derive(&run);
+            all.into_iter()
+                .map(|f| f.code)
+                .filter(|c| c.contains("put") || c.contains("multipart"))
+                .collect::<Vec<_>>()
+        };
+        let put = crate::trace::Api::PutObject;
+        assert_eq!(puts(put, "s3", 640_000), ["slow_multipart"]);
+        assert!(puts(put, "s3", 10_000).is_empty(), "3 GiB/s");
+        assert!(puts(put, "fs", 640_000).is_empty());
+        assert!(puts(crate::trace::Api::UploadPart, "fs", 640_000).is_empty());
+    }
+
+    /// L: reads a cache answers at once are not waited for, one after another.
+    #[test]
+    fn reads_a_cache_answers_at_once_are_not_serial() {
+        let with = |op_p50_ms: f64| {
+            let mut run = quiet();
+            run.report.units = vec![crate::trace::UnitStats {
+                label: "page".into(),
+                units_count: 200,
+                p50_ms: 50.0,
+                p99_ms: 60.0,
+                mean_ms: 50.0,
+                ops_per_unit: 5.0,
+                waiting_reads_per_unit: 4.0,
+                round_trips_per_unit: 5.0,
+                storage_ratio: 0.95,
+                op_p50_ms,
+                ..Default::default()
+            }];
+            derive(&run).into_iter().find(|f| f.code == "serial_reads")
+        };
+        let f = with(10.0).expect("five reads of 10 ms in 50 ms");
+        assert!((f.evidence.values[COST_KEY] - 0.8).abs() < 1e-9, "{f:#?}");
+        assert!(with(0.0).is_some(), "an earlier trace does not say");
+        assert!(with(0.02).is_none());
+    }
+
+    /// J: the costliest finding leads, whichever kind it is.
+    #[test]
+    fn a_cost_is_given_and_leads() {
+        // 5 % of operations spend 830 ms more; each reads 500 KiB over 120 ms.
+        let run = failing(
+            moving(quiet(), 500 << 10, 8_000, 120_000),
+            |i| i % 20 == 3,
+            false,
+        );
+        let mut cheap = run;
+        cheap.report.stages.shares.retry_ratio = 0.02;
+        let all = derive(&cheap);
+        assert_eq!(all[0].code, "small_ranges", "{all:#?}");
+        for f in &all {
+            assert!(f.evidence.values.contains_key(COST_KEY), "{f:#?}");
+        }
     }
 }
