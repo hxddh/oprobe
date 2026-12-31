@@ -977,6 +977,19 @@ pub struct PlanView {
     pub budgets: Option<String>,
     pub warnings: Vec<String>,
     pub command: String,
+    /// Of a prove: its trials at most, and how long they take at most (seconds). The rest is
+    /// then of one trial.
+    pub proof: Option<(u64, f64)>,
+}
+
+/// The plan of a prove in the app's terms.
+pub fn prove_plan_view(p: crate::app::PlanOutput) -> PlanView {
+    PlanView {
+        proof: p.proof.as_ref().map(|e| (e.trials_max_count, e.eta_max_s)),
+        ..plan_view(&crate::app::RunPlan {
+            plans: vec![p.plan],
+        })
+    }
 }
 
 /// The plan of a run in the app's terms.
@@ -1036,6 +1049,7 @@ pub fn plan_view(p: &crate::app::RunPlan) -> PlanView {
             .map(|x| x.command.clone())
             .collect::<Vec<_>>()
             .join("\n"),
+        proof: None,
     }
 }
 

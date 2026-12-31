@@ -10,13 +10,12 @@ use crossterm::{ExecutableCommand, terminal};
 use nsh_core::clipboard::ClipboardBackend;
 use nsh_core::element::Root;
 use nsh_platform_tui::{
-    AppOptions, AppView, ColorDepth, Input, Modifiers, MouseButton, MouseInput, MouseKind,
-    RunEvent, run_app,
+    AppOptions, AppView, Input, Modifiers, MouseButton, MouseInput, MouseKind, RunEvent, run_app,
 };
 use ratatui_core::terminal::Terminal;
 use ratatui_crossterm::CrosstermBackend;
 
-use crate::ui::jobs;
+use crate::ui::{jobs, termcaps};
 
 /// Terminal clipboard backend: OSC-52 (works over SSH and inside tmux) + OS clipboard tools
 /// (`pbcopy`/`pbpaste`, `wl-copy`/`wl-paste`, `xclip`, `xsel`, `clip.exe`) + an in-memory
@@ -297,24 +296,30 @@ fn take_signal(handled: &mut usize) -> bool {
     fresh
 }
 
-fn is_ctrl_c(ev: &Event) -> bool {
+/// Ctrl+C, and Ctrl+Q, which nsh leaves to the host.
+fn quits(ev: &Event) -> bool {
     matches!(ev, Event::Key(k)
         if k.kind == KeyEventKind::Press
-            && k.code == KeyCode::Char('c')
+            && matches!(k.code, KeyCode::Char('c' | 'q'))
             && k.modifiers == KeyModifiers::CONTROL)
 }
 
-/// Run the app full-screen in this terminal until Ctrl+C. Ctrl+C while a job runs stops it
+/// Run the app full-screen in this terminal until Ctrl+C or Ctrl+Q. Either while a job runs stops it
 /// and waits for its cleanup (`STOP_GRACE` at most, then says what was left); a second Ctrl+C
 /// leaves at once.
 pub fn run(monochrome: bool) -> io::Result<()> {
     let mut options = AppOptions::default();
     options.ui_sets = crate::ui::ui_sets();
     options.clipboard = Some(std::sync::Arc::new(TermClipboard::default()));
-    if monochrome {
-        options.capabilities.colors = ColorDepth::Monochrome;
-    }
     let guard = Guard::enter()?;
+    // Before anything else reads the terminal: what it answers is input too.
+    let detected = termcaps::detect(&mut options.capabilities, monochrome);
+    if detected.interrupted {
+        return Ok(());
+    }
+    let mut late = detected.late;
+    let known = options.capabilities.background_color.is_some();
+    crate::ui::kit::FLAT.store(!known, std::sync::atomic::Ordering::Relaxed);
     // A panic of the UI thread restores the terminal first; one of an engine thread goes to
     // the log file instead of over the screen.
     let ui_thread = std::thread::current().id();
@@ -338,7 +343,7 @@ pub fn run(monochrome: bool) -> io::Result<()> {
     let mut view = AppView::new(options);
     let mut term = Terminal::new(CrosstermBackend::new(io::BufWriter::new(io::stdout())))?;
     term.draw(|f| view.render(f, f.area()))?;
-    view.load(Root::of::<crate::ui::App>())
+    view.load(Root::of::<crate::ui::App>().app_id(crate::ui::APP_ID))
         .map_err(|e| io::Error::other(e.to_string()))?;
     let mut stopping: Option<Instant> = None;
     // A second Ctrl+C: leave without waiting any longer.
@@ -372,7 +377,11 @@ pub fn run(monochrome: bool) -> io::Result<()> {
                     .saturating_duration_since(Instant::now())
                     .min(Duration::from_millis(100));
                 if event::poll(slice)? {
-                    break Some(event::read()?);
+                    let ev = event::read()?;
+                    if late.takes(&ev, Instant::now()) {
+                        continue;
+                    }
+                    break Some(ev);
                 }
                 if take_signal(&mut signals) {
                     break None;
@@ -382,7 +391,7 @@ pub fn run(monochrome: bool) -> io::Result<()> {
                 }
             }
         };
-        if ev.as_ref().is_none_or(is_ctrl_c) {
+        if ev.as_ref().is_none_or(quits) {
             if stopping.is_some() || !jobs::busy() {
                 hurried = stopping.is_some();
                 return Ok(RunEvent::Exit);

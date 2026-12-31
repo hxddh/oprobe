@@ -203,6 +203,8 @@ pub enum Unit {
     Change,
     /// A whole count (in-flight requests, a pair number).
     Count,
+    /// Cores busy: tenths below ten.
+    Cores,
     /// A small share on a log axis (a tail plot): `100%`, `1%`, `0.01%`, `3.47%`.
     Tail,
 }
@@ -235,6 +237,10 @@ impl Unit {
             },
             Unit::Change => fmt::delta,
             Unit::Tail => tail_share,
+            Unit::Cores => |v| {
+                let s = format!("{v:.*}", usize::from(v < 10.0));
+                s.strip_suffix(".0").unwrap_or(&s).to_owned()
+            },
             Unit::Count => |v| {
                 let v = v.round();
                 if v.abs() < 1000.0 {
@@ -457,6 +463,37 @@ pub fn frame_for(y: &Scale, f: fn(f64) -> String, h: f32) -> Frame {
 
 const FONT: &str = "11px system-ui";
 
+/// Where each tick's label goes (`cw` points a character) on a canvas `w` wide: centred under
+/// it, moved inwards rather than cut at the canvas's ends, and left out (`None`) where it would
+/// run into the one before. The last tick's wins over the one before it.
+fn x_labels(ticks: Vec<(f32, String)>, w: f32, cw: f32) -> Vec<(f32, Option<(f32, String)>)> {
+    let half = |s: &str| s.chars().count() as f32 * cw / 2.0;
+    let mut out: Vec<(f32, Option<(f32, String)>)> = Vec::new();
+    let n = ticks.len();
+    for (i, (px, label)) in ticks.into_iter().enumerate() {
+        let r = half(&label);
+        let at = px.clamp(r, (w - r).max(r));
+        let runs_into = |(_, l): &(f32, Option<(f32, String)>)| {
+            l.as_ref()
+                .is_some_and(|(before, s)| before + half(s) + cw > at - r)
+        };
+        let mut shown = true;
+        for before in out.iter_mut().rev() {
+            if !runs_into(before) {
+                continue;
+            }
+            if i + 1 == n && n > 2 {
+                before.1 = None;
+            } else {
+                shown = false;
+                break;
+            }
+        }
+        out.push((px, shown.then_some((at, label))));
+    }
+    out
+}
+
 /// Axes, grid and tick labels over a `w`×`h` canvas.
 #[allow(clippy::too_many_arguments)]
 pub fn axes(
@@ -478,7 +515,14 @@ pub fn axes(
         .text_align(CanvasTextAlign::Right)
         .text_baseline(CanvasTextBaseline::Middle);
     let mut last_row = None;
+    let mut last_label = String::new();
     for t in y_ticks(y, y0 - y1) {
+        // Two ticks a whole number reads alike (0.5 and 1 are both "1") would say the axis
+        // stands still.
+        let label = y_fmt(t);
+        if label == last_label {
+            continue;
+        }
         let py = y0 - (y.norm(t) as f32) * (y0 - y1);
         // On a terminal two labels on one row of cells run together ("0.011.00 ms").
         let row = (py / 16.0).round() as i32;
@@ -494,7 +538,8 @@ pub fn axes(
                 .line_to(x1, py.round() + 0.5)
                 .stroke();
         }
-        p = p.fill_color(axis).fill_text(&y_fmt(t), x0 - 5.0, py);
+        p = p.fill_color(axis).fill_text(&label, x0 - 5.0, py);
+        last_label = label;
     }
     let cw = if term { 8.0 } else { 6.6 };
     let target = ((x1 - x0) / (10.0_f32 * cw).max(56.0)).clamp(2.0, 8.0) as usize;
@@ -506,16 +551,23 @@ pub fn axes(
     // On a terminal the bottom y label and the first x label share a row ("0/s0 s"): the x
     // axis starts unlabelled there.
     let clear = |t: &f64| !term || (x.norm(*t) as f32) * (x1 - x0) >= 4.0 * cw;
-    for t in x.ticks(target).into_iter().filter(honest).filter(clear) {
-        let px = x0 + (x.norm(t) as f32) * (x1 - x0);
+    let ticks: Vec<(f32, String)> = x
+        .ticks(target)
+        .into_iter()
+        .filter(honest)
+        .filter(clear)
+        .map(|t| (x0 + (x.norm(t) as f32) * (x1 - x0), x_fmt(t)))
+        .collect();
+    for (px, label) in x_labels(ticks, w, cw) {
         p = p
             .stroke_color(axis)
             .begin_path()
             .move_to(px.round() + 0.5, y0)
             .line_to(px.round() + 0.5, y0 + 3.0)
-            .stroke()
-            .fill_color(axis)
-            .fill_text(&x_fmt(t), px.min(w - 18.0), y0 + 4.0);
+            .stroke();
+        if let Some((at, label)) = label {
+            p = p.fill_color(axis).fill_text(&label, at, y0 + 4.0);
+        }
     }
     p.stroke_color(axis)
         .begin_path()
@@ -526,9 +578,8 @@ pub fn axes(
 }
 
 /// The plot: bands under everything, then the axes, the series and the rules.
-pub fn paint_plot(plot: &Plot, w: f32, h: f32) -> Painter {
+pub fn paint_plot(plot: &Plot, f: Frame, w: f32, h: f32) -> Painter {
     let term = kit::in_terminal();
-    let f = plot.frame(h);
     let (x0, x1, y0, y1) = (f.left, f.x1(w), f.y0(h), f.top);
     let sx = |v: f64| x0 + (plot.x.norm(v) as f32) * (x1 - x0);
     let sy = |v: f64| y0 - (plot.y.norm(v) as f32) * (y0 - y1);
@@ -796,6 +847,9 @@ pub struct TimeLink {
     pub drag: Signal<Option<(f64, f64)>>,
     /// Where a keyboard `Shift+←/→` range began (so extending then reversing shrinks it).
     pub anchor: Signal<Option<f64>>,
+    /// The left and right margin each chart's labels need: all draw in the widest, so one time
+    /// is at one place in every chart.
+    gutters: Signal<std::collections::BTreeMap<&'static str, (f32, f32)>>,
 }
 
 impl TimeLink {
@@ -805,7 +859,36 @@ impl TimeLink {
             range: signal(None),
             drag: signal(None),
             anchor: signal(None),
+            gutters: signal(Default::default()),
         }
+    }
+
+    /// Chart `id` needs the margins of `need` (`None`: it draws nothing yet), for as long as it
+    /// is on screen.
+    pub fn reserve(self, id: &'static str, need: impl Fn() -> Option<Frame> + 'static) {
+        effect(move || {
+            let need = need().map(|f| (f.left, f.right));
+            untracked(|| {
+                if self.gutters.with(|g| g.get(id).copied() != need) {
+                    self.gutters.update(|g| {
+                        match need {
+                            Some(n) => g.insert(id, n),
+                            None => g.remove(id),
+                        };
+                    });
+                }
+            });
+        });
+        cleanup(move || {
+            self.gutters.update(|g| {
+                g.remove(id);
+            })
+        });
+    }
+
+    /// Frame `f` with the margins the charts of this link share.
+    pub fn shared(&self, f: Frame) -> Frame {
+        self.gutters.with(|g| shared(f, g.values()))
     }
 
     /// The range shaded now: the drag in progress, else the selection.
@@ -821,6 +904,15 @@ impl TimeLink {
         self.drag.set(None);
         self.anchor.set(None);
     }
+}
+
+/// `f` with margins as wide as the widest of `needs`.
+fn shared<'a>(f: Frame, needs: impl Iterator<Item = &'a (f32, f32)>) -> Frame {
+    needs.fold(f, |f, (left, right)| Frame {
+        left: f.left.max(*left),
+        right: f.right.max(*right),
+        ..f
+    })
 }
 
 impl Default for TimeLink {
@@ -960,8 +1052,7 @@ pub fn paint_time_overlay(
 }
 
 /// The value of each line at `xv` as dots on the cursor.
-fn paint_dots(mut p: Painter, plot: &Plot, w: f32, h: f32, xv: f64) -> Painter {
-    let f = plot.frame(h);
+fn paint_dots(mut p: Painter, plot: &Plot, f: Frame, w: f32, h: f32, xv: f64) -> Painter {
     let (x0, x1, y0, y1) = (f.left, f.x1(w), f.y0(h), f.top);
     if xv < plot.x.min || xv > plot.x.max {
         return p;
@@ -982,8 +1073,7 @@ fn paint_dots(mut p: Painter, plot: &Plot, w: f32, h: f32, xv: f64) -> Painter {
 }
 
 /// The x value under canvas x `hx` (`None` off the plot area).
-fn x_at(plot: &Plot, w: f32, h: f32, hx: f32) -> Option<f64> {
-    let f = plot.frame(h);
+fn x_at(plot: &Plot, f: Frame, w: f32, hx: f32) -> Option<f64> {
     let (x0, x1) = (f.left, f.x1(w));
     (hx >= x0 - 1.0 && hx <= x1 + 1.0)
         .then(|| plot.x.value(((hx - x0) / (x1 - x0)).clamp(0.0, 1.0) as f64))
@@ -1080,6 +1170,16 @@ fn chart_with(
                 .unwrap_or_else(|| h.clone())
         })
     };
+    let frame = move |p: &Plot, h: f32| match link {
+        Some(l) => l.shared(p.frame(h)),
+        None => p.frame(h),
+    };
+    if let Some(l) = link {
+        l.reserve(id, move || {
+            let (w, h) = size.get();
+            plot.with(|p| p.as_ref().filter(|_| w > 0.0).map(|p| p.frame(h)))
+        });
+    }
     let gesture = Gesture::new();
     let overlay = canvas(move || {
         let (w, h) = size.get();
@@ -1087,11 +1187,11 @@ fn chart_with(
         let band = link.and_then(|l| l.shaded());
         plot.with(|p| match p {
             Some(p) if w > 0.0 => {
-                let f = p.frame(h);
+                let f = frame(p, h);
                 let area = (f.left, f.x1(w), f.y0(h), f.top);
                 let layer = paint_time_overlay(Painter::new(), &p.x, area, c, band);
                 match c {
-                    Some(xv) => paint_dots(layer, p, w, h, xv),
+                    Some(xv) => paint_dots(layer, p, f, w, h, xv),
                     None => layer,
                 }
             }
@@ -1108,7 +1208,10 @@ fn chart_with(
     .label(a11y)
     .on_mouse_move(move |e: &MouseEvent| {
         let (w, h) = size.get_untracked();
-        let xv = plot.with_untracked(|p| p.as_ref().and_then(|p| x_at(p, w, h, e.position.x.0)));
+        let xv = plot.with_untracked(|p| {
+            p.as_ref()
+                .and_then(|p| x_at(p, frame(p, h), w, e.position.x.0))
+        });
         cursor.set(xv);
     })
     .on_mouse_leave(move |_: &MouseEvent| cursor.set(None));
@@ -1189,8 +1292,9 @@ fn chart_with(
             .claim_touches(TouchClaim::on_start())
             .on_touch(move |e: &TouchEvent| {
                 let (w, h) = size.get_untracked();
-                let to_t =
-                    |hx: f32| plot.with_untracked(|p| p.as_ref().and_then(|p| x_at(p, w, h, hx)));
+                let to_t = |hx: f32| {
+                    plot.with_untracked(|p| p.as_ref().and_then(|p| x_at(p, frame(p, h), w, hx)))
+                };
                 on_brush(e, link, gesture, &to_t, &|_, _| {});
             }),
         None => overlay,
@@ -1260,7 +1364,7 @@ fn chart_with(
                         let (w, h) = size.get();
                         let _ = theme();
                         plot.with(|p| match p {
-                            Some(p) if w > 0.0 => paint_plot(p, w, h),
+                            Some(p) if w > 0.0 => paint_plot(p, frame(p, h), w, h),
                             _ => Painter::new(),
                         })
                     })
@@ -1323,4 +1427,43 @@ pub fn sparkline(height: f32, values: impl Fn() -> Vec<f64> + 'static) -> impl I
     .min_w(px(0.0))
     .test_id("sparkline")
     .on_layout(move |frame: &Bounds<Points>| size.set((frame.size.width.0, frame.size.height.0)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Charts one above the other share the widest margins, so a time is at one place in all.
+    #[test]
+    fn linked_charts_share_one_plot_area() {
+        let f = Frame {
+            left: 20.0,
+            right: 4.0,
+            top: 1.0,
+            bottom: 2.0,
+        };
+        let s = shared(f, [(48.0, 0.0), (30.0, 16.0)].iter());
+        assert_eq!((s.left, s.right, s.top, s.bottom), (48.0, 16.0, 1.0, 2.0));
+    }
+
+    #[test]
+    fn a_time_axis_cuts_no_label_and_overlaps_none() {
+        let ticks = |at: &[f32]| at.iter().map(|x| (*x, "10.0 s".to_owned())).collect();
+        let shown = |at: &[f32], w: f32| -> Vec<f32> {
+            x_labels(ticks(at), w, 8.0)
+                .into_iter()
+                .filter_map(|(_, l)| l.map(|l| l.0))
+                .collect()
+        };
+        // The outer labels move inwards; the ticks stay where they are.
+        assert_eq!(shown(&[0.0, 100.0, 200.0], 200.0), [24.0, 100.0, 176.0]);
+        // Too close: the last label wins over the one it would run into.
+        assert_eq!(shown(&[0.0, 60.0, 100.0, 130.0], 130.0), [24.0, 106.0]);
+    }
+
+    #[test]
+    fn a_few_cores_keep_their_tenths() {
+        let f = Unit::Cores.f();
+        assert_eq!([f(0.5), f(2.0), f(16.0)], ["0.5", "2", "16"]);
+    }
 }

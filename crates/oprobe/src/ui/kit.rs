@@ -10,6 +10,7 @@ use nsh_core::prelude::*;
 
 use crate::analysis::diagnosis::Severity;
 use crate::model::VerdictLevel;
+use crate::ui::fmt;
 
 /// A theme token of `theme.json`, falling back to a visibly wrong colour if missing.
 pub fn token(name: &'static str) -> impl Fn() -> AdaptiveColor + Copy + 'static {
@@ -88,6 +89,10 @@ impl Tone {
 fn mac() -> bool {
     matches!(os(), Os::MacOs) && !in_terminal()
 }
+
+/// The terminal did not tell its background: its buttons all take the plain look, which reads on
+/// any.
+pub static FLAT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether the app draws on a terminal grid (character cells).
 pub fn in_terminal() -> bool {
@@ -260,6 +265,13 @@ pub fn btn(
 ) -> nsh_base::ButtonElement {
     let label = label.into_reactive();
     let a11y = label.clone();
+    // On a terminal of unknown background nsh draws a tone's label in the accent, on the accent.
+    let kind = move || match kind() {
+        Kind::Primary | Kind::Danger if FLAT.load(std::sync::atomic::Ordering::Relaxed) => {
+            Kind::Plain
+        }
+        kind => kind,
+    };
     let bg = move || match kind() {
         Kind::Primary => accent(),
         Kind::Danger => theme().destructive,
@@ -408,11 +420,23 @@ pub fn segmented<T: Copy + PartialEq + 'static>(
     value: impl Fn() -> T + Copy + 'static,
     set: impl Fn(T) + Copy + 'static,
 ) -> impl IntoElement {
-    toggle_group()
+    // Whole cells in a terminal: half of one cuts a label's last letter.
+    let (inset, pad) = if in_terminal() {
+        (0.0, 8.0)
+    } else {
+        (2.0, 12.0)
+    };
+    let group = toggle_group();
+    // Two or three options keep one line; more wrap where there is no room.
+    let group = if options.len() <= 3 {
+        group.flex_shrink_0()
+    } else {
+        group.flex_wrap()
+    };
+    group
         .flex_row()
-        .flex_wrap()
-        .p(px(2.0))
-        .gap(px(2.0))
+        .p(px(inset))
+        .gap(px(inset))
         .rounded(radius)
         .bg(move || theme().muted)
         .children(options.into_iter().map(move |(key, label)| {
@@ -420,7 +444,8 @@ pub fn segmented<T: Copy + PartialEq + 'static>(
                 .pressed(move || value() == key)
                 .accessibility_label(label.clone())
                 .on_change(move |_: &bool| set(key))
-                .px(px(12.0))
+                .flex_shrink_0()
+                .px(px(pad))
                 .min_h(px((control_h() - 4.0).max(16.0)))
                 .justify_center()
                 .rounded(radius)
@@ -561,13 +586,22 @@ pub fn term(label: Text, key: &str) -> AnyElement {
 /// A key number: fixed height, never wraps, so values arriving never move the layout.
 pub fn tile(
     label: impl IntoElement,
-    value: impl Fn() -> SharedString + 'static,
+    label_text: &str,
+    value: SharedString,
     tone: impl Fn() -> Tone + Copy + 'static,
 ) -> View {
     let term = in_terminal();
+    let (body, small) = if term {
+        (8.0, 8.0)
+    } else {
+        // Wider than a semibold digit and a caption's letter are drawn.
+        ((metrics().body + 6.0) * 0.62, metrics().small * 0.6)
+    };
+    let need = (fmt::columns(&value) as f32 * body).max(fmt::columns(label_text) as f32 * small);
     view()
         .flex_1()
-        .min_w(px(if term { 104.0 } else { 96.0 }))
+        // Its number and name whole: the row takes another line before it cuts one.
+        .min_w(px((need + 24.0).max(if term { 104.0 } else { 96.0 })))
         .h(px(if term { 48.0 } else { 56.0 }))
         .justify_center()
         .gap(px(2.0))
@@ -755,7 +789,7 @@ fn table_cell(c: Col, first: bool, t: String, head: bool, bar: Option<CellBar>) 
         AccessibilityRole::Cell
     });
     let v = if first {
-        v.flex_1().min_w(px(120.0))
+        v.flex_1().min_w(px(FIRST_COL_W))
     } else {
         v.w(px(c.width)).flex_shrink_0()
     };
@@ -768,12 +802,27 @@ fn table_cell(c: Col, first: bool, t: String, head: bool, bar: Option<CellBar>) 
 
 /// A column of a [`table_bars`]: its heading, width and whether its cells are numbers (right-aligned,
 /// tabular).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Col {
     pub heading: &'static str,
     pub width: f32,
     pub numeric: bool,
 }
+
+/// The width a table of `cols` needs: its columns, the gaps between them, and the first one's
+/// least.
+pub fn table_w(cols: &[Col]) -> f32 {
+    let gaps = cols.len().saturating_sub(1) as f32 * col_gap();
+    FIRST_COL_W + gaps + cols.iter().skip(1).map(|c| c.width).sum::<f32>()
+}
+
+/// The gap between a table's columns.
+fn col_gap() -> f32 {
+    if in_terminal() { 12.0 } else { 10.0 }
+}
+
+/// The least width of a table's first column.
+const FIRST_COL_W: f32 = 120.0;
 
 /// A compact table: a heading row, then one hairline-separated row per item. The first column
 /// takes the room left; the others have their widths. It scrolls sideways when the window is
@@ -786,14 +835,14 @@ pub fn table_bars(
     bars: Vec<Vec<Option<CellBar>>>,
 ) -> impl IntoElement {
     let cols: Vec<Col> = cols.to_vec();
-    let total: f32 = cols.iter().skip(1).map(|c| c.width).sum::<f32>() + 160.0;
+    let total = table_w(&cols);
     let row =
         |cells: Vec<String>, bars: Vec<Option<CellBar>>, head: bool, cols: &[Col]| {
             view()
                 .role(AccessibilityRole::Row)
                 .flex_row()
                 .items_center()
-                .gap_3()
+                .gap(px(col_gap()))
                 .py(px(if in_terminal() { 0.0 } else { 4.0 }))
                 .border_t(px(if head { 0.0 } else { 1.0 }))
                 .border_color(move || theme().border)
@@ -868,7 +917,7 @@ pub fn pressable_table_bars(
     on_row: impl Fn(usize) + Clone + 'static,
 ) -> impl IntoElement {
     let cols: Vec<Col> = cols.to_vec();
-    let total: f32 = cols.iter().skip(1).map(|c| c.width).sum::<f32>() + 160.0;
+    let total = table_w(&cols);
     let heads: Vec<String> = cols
         .iter()
         .map(|c| crate::ui::i18n::tr(c.heading).to_owned())
@@ -877,7 +926,7 @@ pub fn pressable_table_bars(
         .role(AccessibilityRole::Row)
         .flex_row()
         .items_center()
-        .gap_3()
+        .gap(px(col_gap()))
         .py(px(if in_terminal() { 0.0 } else { 4.0 }))
         .children(
             cols.iter()
@@ -902,7 +951,7 @@ pub fn pressable_table_bars(
                     .test_id(&format!("{id}-{i}"))
                     .flex_row()
                     .items_center()
-                    .gap_3()
+                    .gap(px(col_gap()))
                     .py(px(if in_terminal() { 0.0 } else { 4.0 }))
                     .border_t(px(1.0))
                     .border_color(move || theme().border)

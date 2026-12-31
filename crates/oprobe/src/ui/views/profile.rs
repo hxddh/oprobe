@@ -46,14 +46,20 @@ pub fn profile() -> impl IntoElement {
     let open = Opened::new();
     dynamic(move || {
         let (cur, pane) = (s.current.get(), pane.get());
+        let measuring = cur.is_none() && s.running();
         untracked(|| match cur {
             Some(m) => {
                 open.follow(&m.id);
                 veiled(s, page(content(s, m, open))).into_element()
             }
-            None => {
-                idle(pane, || empty(tr("profile.none"), tr("profile.none_hint"))).into_element()
-            }
+            None => idle(pane, move || {
+                if measuring {
+                    empty(tr("profile.measuring"), tr("profile.measuring_hint"))
+                } else {
+                    empty(tr("profile.none"), tr("profile.none_hint"))
+                }
+            })
+            .into_element(),
         })
     })
 }
@@ -202,8 +208,11 @@ fn content(s: Store, m: Rc<ProfileModel>, open: Opened) -> View {
             move || setup(&m3),
         ))
         .child((!m.warnings.is_empty()).then(|| {
-            section(tr("profile.warnings"))
-                .children(m.warnings.iter().map(|w| small(w.clone()).selectable(true)))
+            section(tr("profile.warnings")).children(
+                m.warnings
+                    .iter()
+                    .map(|w| small(crate::ui::i18n::core_text(w)).selectable(true)),
+            )
         }))
 }
 
@@ -276,7 +285,7 @@ fn trust_notice(m: &ProfileModel) -> Option<View> {
         }
     }
     if let Some(p) = &t.partial {
-        lines.push(fill("trust.partial", &[p]));
+        lines.push(fill("trust.partial", &[&crate::ui::i18n::core_text(p)]));
     }
     if let Some(mr) = t.missed_arrivals_ratio.filter(|m| *m > 0.01) {
         lines.push(fill("trust.missed", &[&fmt::ratio(mr)]));
@@ -294,7 +303,14 @@ fn trust_notice(m: &ProfileModel) -> Option<View> {
         ));
     }
     if !t.breaches.is_empty() {
-        lines.push(fill("trust.breaches", &[&t.breaches.join("; ")]));
+        lines.push(fill(
+            "trust.breaches",
+            &[&t.breaches
+                .iter()
+                .map(|b| crate::ui::i18n::core_text(b))
+                .collect::<Vec<_>>()
+                .join("; ")],
+        ));
     }
     Some(
         kit::panel()
@@ -391,7 +407,11 @@ fn case_strip(s: Store, m: &ProfileModel) -> Option<View> {
     } else {
         match c.state {
             CaseState::Found => fill(
-                "case.found_line",
+                if m.rows.0.report.is_trace() {
+                    "case.trace_line"
+                } else {
+                    "case.found_line"
+                },
                 &[&m.case_finding
                     .as_deref()
                     .map(finding_title)
@@ -425,7 +445,6 @@ fn case_strip(s: Store, m: &ProfileModel) -> Option<View> {
         CaseState::Verified => "case.verified",
         CaseState::Observed => "case.observed",
     };
-    let can_verify = rec.saved.as_ref().is_some_and(|x| x.operator_ref.is_some());
     // C6: what the verifying run and production observed against the prove's interval.
     let proved = rec
         .verified
@@ -448,30 +467,130 @@ fn case_strip(s: Store, m: &ProfileModel) -> Option<View> {
             )
         })
         .map(crate::ui::forest::promise);
-    let strip = view()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .gap_3()
-        .test_id("case")
-        .child(
-            small(fill("case.label", &[&tr(key)]))
-                .font_weight(FontWeight::SEMIBOLD)
-                .test_id("case-state"),
-        )
-        .child(small(line).selectable(true).flex_1().min_w(px(0.0)))
-        .child(can_verify.then(|| {
-            btn(
-                tr("operator.run_saved"),
-                || Kind::Plain,
-                move || s.verify_saved(),
-            )
-            .test_id("case-verify")
-        }));
+    let (id, proves) = (m.id.clone(), m.proves.clone());
+    let next = case_next(m, c);
+    let strip = dynamic(move || {
+        // Proving: the sidebar says so, and so does this line, with the way to its progress.
+        let proving = s
+            .proving_run(&id)
+            .then(|| s.proving_state.get())
+            .flatten()
+            .map(|st| st.prove_progress());
+        let (id, line, next) = (id.clone(), line.clone(), next.clone());
+        untracked(|| {
+            let (key, line, button) = match proving {
+                Some(progress) => (
+                    "case.proving",
+                    progress,
+                    Some(
+                        btn(
+                            tr("case.show_proof"),
+                            || Kind::Plain,
+                            move || s.show_proof(&id),
+                        )
+                        .test_id("case-proof")
+                        .into_element(),
+                    ),
+                ),
+                None => (key, line, next.map(|n| n.button(s, &proves).into_element())),
+            };
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_3()
+                .test_id("case")
+                .child(
+                    small(fill("case.label", &[&tr(key)]))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .test_id("case-state"),
+                )
+                .child(
+                    small(line)
+                        .tabular_nums()
+                        .selectable(true)
+                        .flex_1()
+                        .min_w(px(0.0)),
+                )
+                .child(button)
+        })
+    });
     Some(match promise {
         Some(p) => view().gap_1().child(strip).child(p),
-        None => strip,
+        None => view().child(strip),
     })
+}
+
+/// The next step of a run's case: what its line asks for, on a button beside it.
+#[derive(Clone)]
+enum CaseNext {
+    /// Prove the finding the case is about.
+    Prove(String),
+    /// A production trace: reproduce its workload, to prove on that run.
+    Reproduce,
+    /// Save the change this prove proved.
+    Save(String),
+    /// Run the saved operator on this workload.
+    Verify,
+}
+
+fn case_next(m: &ProfileModel, c: &crate::app::Case) -> Option<CaseNext> {
+    use crate::app::CaseState;
+    if let Some(saved) = &c.record.saved {
+        return saved.operator_ref.is_some().then_some(CaseNext::Verify);
+    }
+    match c.state {
+        CaseState::Found if m.rows.0.report.is_trace() => Some(CaseNext::Reproduce),
+        CaseState::Found => m.case_finding.clone().map(CaseNext::Prove),
+        CaseState::Proved => m
+            .proves
+            .iter()
+            .find(|p| Some(&p.prove_id) == c.prove_id.as_ref() && p.savable())
+            .map(|p| CaseNext::Save(p.prove_id.clone())),
+        _ => None,
+    }
+}
+
+impl CaseNext {
+    fn button(self, s: Store, proves: &[crate::ui::jobs::Proved]) -> impl IntoElement + use<> {
+        use crate::ui::kit::{Kind, btn};
+        let (label, id) = match &self {
+            CaseNext::Prove(_) => ("case.prove", "case-prove"),
+            CaseNext::Reproduce => ("operator.reproduce", "case-reproduce"),
+            CaseNext::Save(_) => ("case.save", "case-save"),
+            CaseNext::Verify => ("operator.run_saved", "case-verify"),
+        };
+        let proved = match &self {
+            CaseNext::Save(id) => proves.iter().find(|p| p.prove_id == *id).cloned(),
+            _ => None,
+        };
+        let busy = match &self {
+            CaseNext::Prove(_) => Some(true),
+            CaseNext::Reproduce | CaseNext::Verify => Some(false),
+            CaseNext::Save(_) => None,
+        };
+        btn(
+            tr(label),
+            || Kind::Plain,
+            move || match &self {
+                CaseNext::Prove(code) => s.prove_remedy(code),
+                CaseNext::Reproduce => s.reproduce(),
+                CaseNext::Save(_) => {
+                    if let Some(p) = &proved {
+                        s.save_proven(p)
+                    }
+                }
+                CaseNext::Verify => s.verify_saved(),
+            },
+        )
+        // One prove and one run at a time.
+        .disabled(move || match busy {
+            Some(true) => s.proving(),
+            Some(false) => s.running(),
+            None => false,
+        })
+        .test_id(id)
+    }
 }
 
 /// The key numbers: of the whole run, or of the selected range.
@@ -551,7 +670,8 @@ fn numbers_view(n: &Numbers) -> View {
     let t = |label: &'static str, v: String, tone: Tone| {
         tile(
             kit::term(caption(tr(label)).number_of_lines(1), label),
-            move || v.clone().into(),
+            tr(label),
+            v.into(),
             move || tone,
         )
     };
@@ -608,7 +728,23 @@ fn numbers_view(n: &Numbers) -> View {
 }
 
 /// The requests-by-API columns (the total's on a terminal wider, so `261 ms / 1.20 s` fits).
-fn api_cols() -> [Col; 9] {
+/// In a page `room` points wide that cannot show them all, those another place says too are left
+/// out: errors and throttled (the status codes count them), then reuse (Connections), and the
+/// total's bar.
+fn api_cols(room: f32) -> Vec<Col> {
+    let mut cols = api_cols_all().to_vec();
+    if kit::table_w(&cols) > room {
+        cols.retain(|c| !matches!(c.heading, "col.errors" | "col.throttled" | "col.reused"));
+    }
+    if kit::table_w(&cols) > room
+        && let Some(c) = cols.iter_mut().find(|c| c.heading == API_TOTAL)
+    {
+        c.width -= kit::CELL_BAR_W;
+    }
+    cols
+}
+
+fn api_cols_all() -> [Col; 9] {
     let term = kit::in_terminal();
     [
         Col {
@@ -633,17 +769,17 @@ fn api_cols() -> [Col; 9] {
         },
         Col {
             heading: "col.status",
-            width: if term { 176.0 } else { 140.0 },
+            width: if term { 176.0 } else { 128.0 },
             numeric: false,
         },
         Col {
             heading: "col.ttfb",
-            width: if term { 144.0 } else { 116.0 },
+            width: if term { 144.0 } else { 112.0 },
             numeric: true,
         },
         Col {
-            heading: "col.total_p50_p99",
-            width: if term { 144.0 } else { 128.0 } + kit::CELL_BAR_W,
+            heading: API_TOTAL,
+            width: api_total_w() + kit::CELL_BAR_W,
             numeric: true,
         },
         Col {
@@ -660,7 +796,11 @@ fn api_cols() -> [Col; 9] {
 }
 
 /// The total-latency column (its inline bar).
-const API_TOTAL_COL: usize = 6;
+const API_TOTAL: &str = "col.total_p50_p99";
+
+fn api_total_w() -> f32 {
+    if kit::in_terminal() { 144.0 } else { 112.0 }
+}
 
 /// An API's status codes: its commonest answers and every error code (core's
 /// `ApiRow::shown_status`).
@@ -718,6 +858,7 @@ fn requests(m: &Rc<ProfileModel>, cx: Ctx) -> Option<View> {
     }
     let m = m.clone();
     let picked = signal(None::<String>);
+    let cols = computed(move || api_cols(super::shell::page_w()));
     let writes = m
         .write_path
         .as_ref()
@@ -747,6 +888,7 @@ fn requests(m: &Rc<ProfileModel>, cx: Ctx) -> Option<View> {
             .child(m.has_rows().then(|| small(tr("drill.api_hint"))))
             .child(dynamic(move || {
                 let r = cx.range.get();
+                let cols = cols.get();
                 let apis = r
                     .as_ref()
                     .map(|r| r.view.apis.clone())
@@ -757,7 +899,7 @@ fn requests(m: &Rc<ProfileModel>, cx: Ctx) -> Option<View> {
                     let rows = apis
                         .iter()
                         .map(|a| {
-                            vec![
+                            let cells = [
                                 a.api.clone(),
                                 fmt::count(a.requests_count),
                                 fmt::count(a.errors_count),
@@ -784,16 +926,22 @@ fn requests(m: &Rc<ProfileModel>, cx: Ctx) -> Option<View> {
                                 } else {
                                     "–".to_owned()
                                 },
-                            ]
+                            ];
+                            api_cols_all()
+                                .iter()
+                                .zip(cells)
+                                .filter(|(c, _)| cols.iter().any(|k| k.heading == c.heading))
+                                .map(|(_, t)| t)
+                                .collect()
                         })
                         .collect();
                     let names: Vec<String> = apis.iter().map(|a| a.api.clone()).collect();
                     let names_sel = names.clone();
                     let names_press = names.clone();
-                    let bars = api_bars(&apis);
+                    let bars = api_bars(&apis, &cols);
                     let table = if m.has_rows() {
                         kit::pressable_table_bars(
-                            &api_cols(),
+                            &cols,
                             rows,
                             bars,
                             "api-row",
@@ -808,7 +956,7 @@ fn requests(m: &Rc<ProfileModel>, cx: Ctx) -> Option<View> {
                         )
                         .into_element()
                     } else {
-                        kit::table_bars(&api_cols(), rows, bars).into_element()
+                        kit::table_bars(&cols, rows, bars).into_element()
                     };
                     view()
                         .child(table)
@@ -838,13 +986,16 @@ fn requests(m: &Rc<ProfileModel>, cx: Ctx) -> Option<View> {
 
 /// Each API's total p50 inside its p99, as a bar scaled to the slowest API's p99: the slow API
 /// stands out without reading numbers.
-fn api_bars(apis: &[crate::report::view::ApiRow]) -> Vec<Vec<Option<kit::CellBar>>> {
+fn api_bars(apis: &[crate::report::view::ApiRow], cols: &[Col]) -> Vec<Vec<Option<kit::CellBar>>> {
+    let total = cols
+        .iter()
+        .position(|c| c.heading == API_TOTAL && c.width > api_total_w() + kit::CELL_BAR_W / 2.0);
     let top = apis.iter().map(|a| a.total_p99_ms).fold(0.0, f64::max);
     apis.iter()
         .map(|a| {
-            let mut row = vec![None; api_cols().len()];
-            if top > 0.0 {
-                row[API_TOTAL_COL] = Some(kit::CellBar {
+            let mut row = vec![None; cols.len()];
+            if let Some(total) = total.filter(|_| top > 0.0) {
+                row[total] = Some(kit::CellBar {
                     inner: a.total_p50_ms / top,
                     outer: a.total_p99_ms / top,
                     tok: "stage-server",
@@ -1510,7 +1661,7 @@ fn findings(s: Store, m: &Rc<ProfileModel>, cx: Ctx) -> View {
 }
 
 /// "Show all in a table": the rows a finding was made from, on demand.
-fn finding_rows(m: &Rc<ProfileModel>, f: &FindingRow) -> Option<View> {
+fn finding_rows(m: &Rc<ProfileModel>, f: &FindingRow) -> Option<Closer> {
     let run = &m.rows.0;
     let q = m
         .has_rows()
@@ -1519,33 +1670,29 @@ fn finding_rows(m: &Rc<ProfileModel>, f: &FindingRow) -> Option<View> {
     let open = signal(false);
     let m = m.clone();
     let title = fill("evidence.of_finding", &[&finding_title(&f.code)]);
-    Some(
-        view()
-            .child(
-                btn(
-                    move || {
-                        SharedString::from(if open.get() {
-                            tr("evidence.hide")
-                        } else {
-                            tr("evidence.show")
-                        })
-                    },
-                    || Kind::Plain,
-                    move || open.update(|o| *o = !*o),
-                )
-                .test_id(&format!("rows-{}", f.code))
-                .self_start(),
-            )
-            .child(dynamic(move || {
-                let o = open.get();
-                let (m, q, title) = (m.clone(), q.clone(), title.clone());
-                untracked(move || {
-                    o.then(|| {
-                        evidence::panel(&m, title, q, "finding-rows", move || open.set(false))
-                    })
+    Some((
+        btn(
+            move || {
+                SharedString::from(if open.get() {
+                    tr("evidence.hide")
+                } else {
+                    tr("evidence.show")
                 })
-            })),
-    )
+            },
+            || Kind::Ghost,
+            move || open.update(|o| *o = !*o),
+        )
+        .test_id(&format!("rows-{}", f.code))
+        .into_element(),
+        dynamic(move || {
+            let o = open.get();
+            let (m, q, title) = (m.clone(), q.clone(), title.clone());
+            untracked(move || {
+                o.then(|| evidence::panel(&m, title, q, "finding-rows", move || open.set(false)))
+            })
+        })
+        .into_element(),
+    ))
 }
 
 /// Each verb: its numbers and its own stage split.
@@ -1802,7 +1949,12 @@ fn finding(s: Store, m: &Rc<ProfileModel>, f: FindingRow) -> View {
                 .flatten()
                 .map(|m| body(m).selectable(true)),
         )
-        .child(f.card.cause.clone().map(|c| body(c).selectable(true)))
+        .child(
+            f.card
+                .cause
+                .as_deref()
+                .map(|c| body(crate::ui::i18n::core_text(c)).selectable(true)),
+        )
         .child(f.card.evidence.clone().map(|e| small(e).selectable(true)))
         .children(
             f.items
@@ -1810,14 +1962,17 @@ fn finding(s: Store, m: &Rc<ProfileModel>, f: FindingRow) -> View {
                 .map(|i| prop(evidence_label(i), evidence_value(i))),
         )
         .child(evidence(m, &f))
-        .child(examples(m, &f))
-        .child(finding_rows(m, &f))
+        .child(look_closer(m, &f))
         .child(if remedy.is_empty() {
             view()
                 .flex_row()
                 .gap_2()
                 .child(caption(tr("profile.advice")))
-                .child(small(f.advice.clone()).flex_1().selectable(true))
+                .child(
+                    small(crate::ui::i18n::core_text(&f.advice))
+                        .flex_1()
+                        .selectable(true),
+                )
         } else {
             view()
                 .flex_row()
@@ -1829,7 +1984,7 @@ fn finding(s: Store, m: &Rc<ProfileModel>, f: FindingRow) -> View {
                 .child(
                     btn(
                         tr("profile.try_remedy"),
-                        || Kind::Plain,
+                        || Kind::Primary,
                         move || s.prove_remedy(&code),
                     )
                     .accessibility_label(fill("profile.try_remedy_of", &[&f.code])),
@@ -1872,8 +2027,34 @@ pub fn evidence_value(i: &crate::report::view::EvidenceItem) -> String {
     }
 }
 
+/// A button that shows the rows behind a finding, and what it shows.
+type Closer = (AnyElement, AnyElement);
+
+/// The ways to look behind a finding, their buttons on one line: its examples' waterfalls, its
+/// rows.
+fn look_closer(m: &Rc<ProfileModel>, f: &FindingRow) -> Option<View> {
+    let (buttons, shown): (Vec<_>, Vec<_>) = [examples(m, f), finding_rows(m, f)]
+        .into_iter()
+        .flatten()
+        .unzip();
+    (!buttons.is_empty()).then(|| {
+        view()
+            .gap_1()
+            .child(
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap_2()
+                    // Their words line up with the finding's: the buttons have no edge.
+                    .ml(px(if kit::in_terminal() { -8.0 } else { -12.0 }))
+                    .children(buttons),
+            )
+            .children(shown)
+    })
+}
+
 /// "Show N examples": the waterfalls of the operations behind a finding, on demand.
-fn examples(m: &ProfileModel, f: &FindingRow) -> Option<View> {
+fn examples(m: &ProfileModel, f: &FindingRow) -> Option<Closer> {
     if f.op_ids.is_empty() || !m.has_rows() {
         return None;
     }
@@ -1885,30 +2066,27 @@ fn examples(m: &ProfileModel, f: &FindingRow) -> Option<View> {
     let n = ws.len();
     let code = f.code.clone();
     let id = format!("examples-{code}");
-    Some(
-        view()
-            .gap_1()
-            .child(
-                btn(
-                    move || -> SharedString {
-                        if open.get() {
-                            tr("profile.hide_examples").into()
-                        } else {
-                            fill("profile.examples", &[&n]).into()
-                        }
-                    },
-                    || Kind::Plain,
-                    move || open.update(|o| *o = !*o),
-                )
-                .test_id(&id)
-                .self_start(),
-            )
-            .child(dynamic(move || {
-                let o = open.get();
-                let ws = ws.clone();
-                untracked(move || o.then(|| waterfalls(&ws, "examples")))
-            })),
-    )
+    Some((
+        btn(
+            move || -> SharedString {
+                if open.get() {
+                    tr("profile.hide_examples").into()
+                } else {
+                    fill("profile.examples", &[&n]).into()
+                }
+            },
+            || Kind::Ghost,
+            move || open.update(|o| *o = !*o),
+        )
+        .test_id(&id)
+        .into_element(),
+        dynamic(move || {
+            let o = open.get();
+            let ws = ws.clone();
+            untracked(move || o.then(|| waterfalls(&ws, "examples")))
+        })
+        .into_element(),
+    ))
 }
 
 /// Each verb: its numbers and its own stage split (of the range when one is selected).

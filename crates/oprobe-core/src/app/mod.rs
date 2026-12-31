@@ -245,9 +245,10 @@ impl RunForm {
     /// - While it names its preset too, the rest of the workload is kept (the rate, the
     ///   dataset, the seed, the settings without a flag). Another preset is another workload:
     ///   it starts from its own defaults.
-    /// - Other operators are another run: nothing of `repeated` is kept.
+    /// - Other operators are another run: nothing of `repeated` is kept. One that names none
+    ///   ([`App::reproducing`]) is a workload for the operator the form names.
     pub fn request(&self, repeated: Option<&RunRequest>) -> RunRequest {
-        let repeated = repeated.filter(|r| r.operators == self.operators);
+        let repeated = repeated.filter(|r| r.operators.is_empty() || r.operators == self.operators);
         let same_workload = repeated.is_some_and(|r| Self::of(r).preset == self.preset);
         let mut req = RunRequest::new(self.operators.iter().cloned());
         if let Some(r) = repeated {
@@ -276,7 +277,8 @@ impl RunForm {
     /// The command of the request the form sends while it repeats `repeated` (it still names
     /// its operators); `None` once it names others.
     pub fn repeat_command(&self, repeated: &RunRequest) -> Option<String> {
-        (repeated.operators == self.operators).then(|| self.request(Some(repeated)).command())
+        (repeated.operators.is_empty() || repeated.operators == self.operators)
+            .then(|| self.request(Some(repeated)).command())
     }
 }
 
@@ -503,17 +505,18 @@ impl App {
         }
     }
 
-    /// The run that reproduces the workload a production trace recorded (9.9 L1/L2): its
-    /// service, with `crate::model::trace_file::reproduction`'s settings (the preset and the
-    /// concurrency in their fields, the rest as `--set` pairs). A workload like the trace's,
-    /// not a replay: a trace has none. `None` for a run that is not a trace, or a trace that
+    /// The run that reproduces the workload a production trace recorded (9.9 L1/L2):
+    /// `crate::model::trace_file::reproduction`'s workload settings (the preset and the
+    /// concurrency in their fields, the rest as `--set` pairs). It names no operator: the run
+    /// writes, and the traced service is production, so its URL and endpoint stay out and the
+    /// user names a test bucket. A workload like the trace's, not a replay: a trace has none. `None` for a run that is not a trace, or a trace that
     /// does not name its service.
     pub fn reproducing(&self, report: &crate::model::Report) -> Option<RunRequest> {
         if !report.is_trace() {
             return None;
         }
-        let (url, sets) = crate::model::trace_file::reproduction(report)?;
-        let mut req = RunRequest::new([url]);
+        let (_, sets) = crate::model::trace_file::reproduction(report)?;
+        let mut req = RunRequest::default();
         for (key, value) in sets {
             match key {
                 "preset" => req.workload.preset = Some(value),
@@ -521,6 +524,8 @@ impl App {
                 // Settings with a flag are refused by `--set` (one spelling, 11.0).
                 "object_size" => req.workload.object_size = Some(value),
                 "objects" => req.workload.objects = value.parse().ok(),
+                // The traced service's endpoint.
+                _ if key.starts_with("options.") => {}
                 _ => req.set.push(format!("{key}={value}")),
             }
         }
@@ -891,6 +896,25 @@ mod tests {
         let req = app.reproducing(&r).expect("a reproduction");
         assert!(req.workload.object_size.is_some(), "{:?}", req.set);
         crate::model::spec::Overrides::parse(&req.set).unwrap();
+        // It names neither the traced bucket nor its endpoint, and keeps its workload on the
+        // operator the form names.
+        r.spec
+            .profile
+            .operator
+            .set("options.endpoint", "https://prod.example.com")
+            .unwrap();
+        let req = app.reproducing(&r).expect("a reproduction");
+        let said = format!("{req:?}");
+        assert!(
+            !said.contains("bkt") && !said.contains("prod.example"),
+            "{said}"
+        );
+        let mut form = RunForm::of(&req);
+        form.operators = vec!["s3://test-bkt".into()];
+        let sent = form.request(Some(&req));
+        assert_eq!(sent.operators, ["s3://test-bkt"]);
+        assert_eq!(sent.set, req.set);
+        assert_eq!(sent.workload.object_size, req.workload.object_size);
     }
 
     /// An app on a temporary directory whose config file declares `[operators.prod]` (with a

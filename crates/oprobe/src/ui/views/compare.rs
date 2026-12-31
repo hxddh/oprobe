@@ -15,7 +15,7 @@ use super::shell::{Pane, idle, page, veiled};
 use crate::ui::chart::chart;
 use crate::ui::data::{self, ProfileModel};
 use crate::ui::fmt;
-use crate::ui::i18n::{finding_title, tr};
+use crate::ui::i18n::{core_text, finding_title, tr};
 use crate::ui::kit::{caption, empty, mono, section, small, strong};
 use crate::ui::plots;
 use crate::ui::store::store;
@@ -55,9 +55,11 @@ pub fn compare() -> impl IntoElement {
 /// left for less time, to the right for more, all on one scale.
 fn stage_changes(ms: &[Rc<ProfileModel>]) -> Option<View> {
     use crate::report::charts::stage_changes as changes;
+    let names = names(ms);
     let runs: Vec<(String, Vec<crate::report::charts::StageChange>)> = ms[1..]
         .iter()
-        .map(|m| (m.id.clone(), changes(&ms[0].stage_ms, &m.stage_ms)))
+        .zip(&names[1..])
+        .map(|(m, name)| (name.clone(), changes(&ms[0].stage_ms, &m.stage_ms)))
         .filter(|(_, c)| !c.is_empty())
         .collect();
     let max = runs
@@ -79,17 +81,16 @@ fn stage_changes(ms: &[Rc<ProfileModel>]) -> Option<View> {
             .gap(px(2.0))
             .role(AccessibilityRole::Image)
             .label(plots::stage_change_summary(&id, &c))
-            .child(small(id.clone()).number_of_lines(1));
+            .child(small(id.clone()).tabular_nums().number_of_lines(1));
         for x in c {
             let d = x.change_ms();
             let w = ((d.abs() / max) as f32 * half).max(if d == 0.0 { 0.0 } else { 1.0 });
-            let tone = if d < 0.0 { "ok" } else { "warn" };
             let bar = move || {
                 view()
                     .w(px(w))
                     .h(px(bar_h))
                     .rounded(px(2.0))
-                    .bg(crate::ui::kit::token(tone))
+                    .bg(crate::ui::kit::token("series-a"))
             };
             let sign = if d < 0.0 { "−" } else { "+" };
             block = block.child(
@@ -172,7 +173,13 @@ fn api_table(ms: &[Rc<ProfileModel>]) -> Option<View> {
         .role(AccessibilityRole::Table)
         .label(tr("compare.apis"))
         .min_w(px(min_w))
-        .child(row("").children(ms.iter().map(|m| cell(strong(m.id.clone())))));
+        .child(
+            row("").children(
+                names(ms)
+                    .into_iter()
+                    .map(|n| cell(strong(n).number_of_lines(1))),
+            ),
+        );
     for a in &apis {
         let base_n = a.requests_count[0] as f64;
         let base_t = a.ttfb_p99_ms[0];
@@ -219,6 +226,12 @@ fn pair(v: String, d: Option<String>) -> View {
                 .tabular_nums()
                 .text_color(move || theme().muted_foreground)
         }))
+}
+
+/// The runs' short names, as the sidebar and the charts write them (whole ids when two are
+/// alike).
+fn names(ms: &[Rc<ProfileModel>]) -> Vec<String> {
+    plots::compact_run_labels(&ms.iter().map(|m| &**m).collect::<Vec<_>>())
 }
 
 const COL: f32 = 170.0;
@@ -310,7 +323,11 @@ fn production(c: &crate::analysis::change::ProductionChange) -> View {
             (c.of == crate::analysis::change::Compared::Units)
                 .then(|| small(tr("compare.by_unit"))),
         )
-        .children(c.reasons.iter().map(|r| small(r.clone()).selectable(true)))
+        .children(
+            c.reasons
+                .iter()
+                .map(|r| small(core_text(r)).selectable(true)),
+        )
         .child(small(tr("compare.production_note")))
 }
 
@@ -318,6 +335,7 @@ fn table(ms: &[Rc<ProfileModel>]) -> View {
     let plain: Vec<ProfileModel> = ms.iter().map(|m| (**m).clone()).collect();
     let diffs = data::compare_differences(&store().app(), &plain);
     let change = data::compare_change(&store().app(), &plain);
+    let names = names(ms);
     let first = plain[0].operator.clone();
     let min_w = HEAD + ms.len() as f32 * (COL + 8.0);
     let mut inner = view()
@@ -336,7 +354,7 @@ fn table(ms: &[Rc<ProfileModel>]) -> View {
                             .gap_1()
                             .child(crate::ui::kit::swatch(tok))
                             .child(
-                                strong(m.id.clone())
+                                strong(names[i].clone())
                                     .number_of_lines(1)
                                     .test_id(&format!("compare-col{i}-{}", m.id)),
                             ),
@@ -421,7 +439,7 @@ fn table(ms: &[Rc<ProfileModel>]) -> View {
                 .gap_1()
                 .test_id("compare-differences")
                 .children(diffs.into_iter().map(|d| {
-                    small(d)
+                    small(core_text(&d))
                         .text_color(move || crate::ui::kit::Tone::Warn.color())
                         .selectable(true)
                 }))

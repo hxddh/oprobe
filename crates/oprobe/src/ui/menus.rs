@@ -290,7 +290,21 @@ impl Action {
         }
     }
 
+    /// The shortcut shown for it: on a terminal, one every terminal sends.
     pub fn shortcut(self) -> Option<&'static str> {
+        if crate::ui::kit::in_terminal() {
+            return Some(match self {
+                Action::NewRun => "ctrl+n",
+                Action::OpenFile => "ctrl+o",
+                Action::RunAgain => "ctrl+r",
+                Action::Stop => "alt+.",
+                Action::Prove => "alt+p",
+                Action::Profile => "alt+1",
+                Action::Operator => "alt+2",
+                Action::Settings => "alt+,",
+                Action::Docs | Action::Glossary => return None,
+            });
+        }
         Some(match self {
             Action::NewRun => "mod+n",
             Action::OpenFile => "mod+o",
@@ -311,7 +325,6 @@ impl Action {
             Action::RunAgain => !s.running() && one,
             Action::Stop => s.running() || s.proving(),
             Action::Prove => !s.proving() && one,
-            Action::OpenFile => !crate::ui::kit::in_terminal(),
             _ => true,
         }
     }
@@ -562,31 +575,38 @@ fn dock(s: Store, shown: Shown) -> Vec<MenuItem> {
 pub fn primary(s: Store) -> Vec<MenuItem> {
     let modal = s.modal();
     let term = crate::ui::kit::in_terminal();
+    // A terminal has no menu bar to show the shortcuts in.
+    let item = |a: Action| {
+        let i = MenuItem::new(tr(a.label()));
+        match a.shortcut().filter(|_| term) {
+            Some(k) => i.shortcut(k),
+            None => i,
+        }
+    };
     let mut items = vec![
-        MenuItem::new(tr("menu.new_run"))
+        item(Action::NewRun)
             .disabled(modal)
             .on_select(move || s.dialog.set(Some(Dialog::NewRun))),
         find_item(s, modal),
     ];
-    if !term {
-        items.push(
-            MenuItem::new(tr("menu.open_file"))
-                .disabled(modal)
-                .on_select(move || s.pick_run_file()),
-        );
-    } else {
+    items.push(
+        item(Action::OpenFile)
+            .disabled(modal)
+            .on_select(move || s.pick_run_file()),
+    );
+    if term {
         let running = s.running();
         let proving = s.proving();
         let sel = s.selection.get_untracked();
         let one = sel.len() == 1 && s.current.with_untracked(|c| c.is_some());
         let page = s.page.get_untracked();
         items.push(
-            MenuItem::new(tr("menu.run_again"))
+            item(Action::RunAgain)
                 .disabled(modal || running || !one)
                 .on_select(move || s.run_again()),
         );
         items.push(
-            MenuItem::new(tr("menu.stop"))
+            item(Action::Stop)
                 .disabled(!running && !proving)
                 .on_select(move || {
                     s.stop_run();
@@ -594,7 +614,7 @@ pub fn primary(s: Store) -> Vec<MenuItem> {
                 }),
         );
         items.push(
-            MenuItem::new(tr("menu.prove"))
+            item(Action::Prove)
                 .disabled(modal || proving || !one)
                 .on_select(move || {
                     s.page.set(Page::Operator);
@@ -609,25 +629,30 @@ pub fn primary(s: Store) -> Vec<MenuItem> {
         );
         items.push(MenuItem::separator());
         items.push(
-            MenuItem::new(tr("nav.profile"))
+            item(Action::Profile)
                 .checked(page == Page::Profile)
                 .disabled(modal)
                 .on_select(move || s.page.set(Page::Profile)),
         );
         items.push(
-            MenuItem::new(tr("nav.operator"))
+            item(Action::Operator)
                 .checked(page == Page::Operator)
                 .disabled(modal)
                 .on_select(move || s.page.set(Page::Operator)),
         );
     }
     items.push(MenuItem::separator());
+    let sidebar = MenuItem::new(if s.sidebar.get() {
+        tr("menu.hide_sidebar")
+    } else {
+        tr("menu.show_sidebar")
+    });
     items.push(
-        MenuItem::new(if s.sidebar.get() {
-            tr("menu.hide_sidebar")
+        if term {
+            sidebar.shortcut("alt+s")
         } else {
-            tr("menu.show_sidebar")
-        })
+            sidebar
+        }
         .disabled(modal)
         .on_select(move || s.sidebar.update(|v| *v = !*v)),
     );
@@ -639,21 +664,22 @@ pub fn primary(s: Store) -> Vec<MenuItem> {
     }
     items.push(MenuItem::separator());
     items.push(
-        MenuItem::new(tr(settings_key()))
+        item(Action::Settings)
             .disabled(modal)
             .on_select(move || s.open_settings()),
     );
     items.extend(help_items());
     items.push(about_item(s, modal));
-    // A terminal quits with Ctrl+C.
-    if !term {
-        items.push(MenuItem::separator());
-        items.push(if windows() {
-            MenuItem::new(tr("menu.exit")).on_select(move || s.request_quit())
-        } else {
-            MenuItem::new(tr("menu.quit_plain")).on_select(move || s.request_quit())
-        });
-    }
+    items.push(MenuItem::separator());
+    items.push(if term {
+        MenuItem::new(tr("menu.quit_plain"))
+            .shortcut("ctrl+q")
+            .on_select(move || s.request_quit())
+    } else if windows() {
+        MenuItem::new(tr("menu.exit")).on_select(move || s.request_quit())
+    } else {
+        MenuItem::new(tr("menu.quit_plain")).on_select(move || s.request_quit())
+    });
     items
 }
 
@@ -710,8 +736,8 @@ pub fn run_context(s: Store, id: &str) {
         with_icon(MenuItem::new(tr("menu.prove")), Icon::Flask)
             .disabled(!one || s.proving())
             .on_select(move || {
-                s.open_run(&prove);
                 s.page.set(Page::Operator);
+                s.open_run(&prove);
             }),
         MenuItem::separator(),
         with_icon(MenuItem::new(tr("menu.copy_id")), Icon::Copy)
