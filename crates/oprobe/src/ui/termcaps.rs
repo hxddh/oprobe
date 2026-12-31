@@ -87,6 +87,25 @@ fn answers(b: &[u8]) -> Answer {
     a
 }
 
+/// Whether `fd`, a terminal, has input within `wait`. With `select`: macOS's `poll` answers at
+/// once for a device, whatever it has, and the read after it would wait for a key.
+#[cfg(unix)]
+fn readable(fd: std::os::fd::RawFd, wait: Duration) -> bool {
+    // SAFETY: a zeroed set is an empty one, `fd` is standard input's (far below FD_SETSIZE), and
+    // every pointer lives through the call.
+    unsafe {
+        let mut set: libc::fd_set = std::mem::zeroed();
+        libc::FD_ZERO(&mut set);
+        libc::FD_SET(fd, &mut set);
+        let mut left = libc::timeval {
+            tv_sec: wait.as_secs() as _,
+            tv_usec: wait.subsec_micros() as _,
+        };
+        let none = std::ptr::null_mut();
+        libc::select(fd + 1, &mut set, none, none, &mut left) > 0
+    }
+}
+
 /// Ask the terminal for its colours, in raw mode and before anything else reads its input.
 #[cfg(unix)]
 fn ask() -> Answer {
@@ -107,19 +126,13 @@ fn ask() -> Answer {
     let mut a = Answer::default();
     while asked.is_ok() && !a.done && !a.interrupted {
         let left = until.saturating_duration_since(Instant::now());
-        let mut p = libc::pollfd {
-            fd: stdin.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: one live descriptor.
-        if left.is_zero() || unsafe { libc::poll(&mut p, 1, left.as_millis() as i32 + 1) } <= 0 {
+        if left.is_zero() || !readable(stdin.as_raw_fd(), left) {
             break;
         }
         let mut buf = [0u8; 256];
         // SAFETY: `buf` is as long as said. Not through `Stdin`, which would keep what it reads
         // ahead from the event reader.
-        let n = unsafe { libc::read(p.fd, buf.as_mut_ptr().cast(), buf.len()) };
+        let n = unsafe { libc::read(stdin.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
         if n <= 0 {
             break;
         }

@@ -185,6 +185,22 @@ const SENTENCES: &[(&str, &str)] = &[
         "fix what makes the run invalid, then profile again",
         "先解决使这次运行无效的问题，再重新剖析",
     ),
+    (
+        "look at what the slow objects have in common (their size, their storage class, the partition or cache they are on): a request for one of them is slow again when it is sent again, so cutting it only adds load; not a layer",
+        "看看这些慢对象有什么共同点（大小、存储类别、所在的分区或缓存）：对它们的请求重发后还是慢，截断只会增加负载；不是某个 layer",
+    ),
+    (
+        "keep a retry backoff that outlasts the outages: these failures came together in time, and a shorter first backoff would spend its attempts before the service is back, so operations that now succeed would fail (advice, not a change to prove)",
+        "保留能撑过故障的重试退避：这些失败在时间上集中出现，首次退避更短会在服务恢复之前用尽重试次数，现在能成功的操作反而会失败（这是建议，不是可证明的改动）",
+    ),
+    (
+        "link the retries, then record the trace again: add `.with_notify(handle.retry_notify())` to the application's RetryLayer",
+        "先关联重试，再重新录制：给应用的 RetryLayer 加上 `.with_notify(handle.retry_notify())`",
+    ),
+    (
+        "check the keys the application asks for and what writes and deletes them: the service answered that the objects do not exist, which no layer changes",
+        "检查应用请求的键，以及谁在写入和删除它们：服务的应答是对象不存在，任何 layer 都改变不了这一点",
+    ),
     // A plan's warnings (`guard.rs`, `engine/workloads.rs`).
     ("the {} operators together: {}", "{} 个 Operator 合计：{}"),
     (
@@ -315,6 +331,26 @@ const SENTENCES: &[(&str, &str)] = &[
     (
         "the after trace holds fewer than {} successful operations",
         "改动后的录制中成功的操作少于 {} 个",
+    ),
+    (
+        "{} % of this run's operations failed, {} % of the proof's",
+        "本次运行有 {} % 的操作失败，证明中是 {} %",
+    ),
+    (
+        "{} does not link its retries, so whether one recovered them is not known: add `.with_notify(handle.retry_notify())` to the RetryLayer",
+        "{}没有关联重试，无法知道这些失败是否已被重试挽回：请给 RetryLayer 加上 `.with_notify(handle.retry_notify())`",
+    ),
+    (
+        "{} attempts of the before trace failed, and it; {} attempts of the after trace failed, and it",
+        "改动前的录制有 {} 次尝试失败，改动后的有 {} 次，两份录制都",
+    ),
+    (
+        "{} attempts of the before trace failed, and it",
+        "改动前的录制有 {} 次尝试失败，但它",
+    ),
+    (
+        "{} attempts of the after trace failed, and it",
+        "改动后的录制有 {} 次尝试失败，但它",
     ),
     (
         "{} % of the operations fail, {} % did",
