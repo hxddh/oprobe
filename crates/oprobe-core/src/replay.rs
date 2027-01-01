@@ -79,6 +79,9 @@ pub struct ReplaySpec {
     /// replay ran OpenDAL's defaults.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub undeclared: bool,
+    /// The OpenDAL minor of the application that recorded it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opendal: Option<String>,
     /// Where in it the measured window starts (a prove's pairs each replay their own part).
     #[serde(default, skip_serializing_if = "HumanDuration::is_zero")]
     pub at: HumanDuration,
@@ -329,6 +332,44 @@ struct Recorded {
     service: Option<crate::trace::ServiceRecord>,
     /// Retries were not linked to their operation (no `RetryNotify`).
     unlinked: bool,
+    /// The requests one read had in flight at once ([`read_concurrency`]).
+    read_concurrent: Option<usize>,
+}
+
+/// The ranges of a read of an object from its start to its end, however long that is.
+pub(crate) fn whole() -> Vec<Range<u64>> {
+    std::iter::once(0..u64::MAX).collect()
+}
+
+/// How many requests the recorded reads had in flight at once, each of its own, when they did:
+/// the application's `.concurrent(n)`, which it need not have declared. 18.4 replayed a Parquet
+/// scan that fetched its columns eight at a time one after another, and took half as long again.
+fn read_concurrency(rows: &crate::trace::TraceRows) -> Option<usize> {
+    let mut of: std::collections::HashMap<u64, Vec<(i64, i64)>> = (rows.ops.iter())
+        .filter(|o| o.ok && o.requests > 1 && o.attempts <= 1 && o.verb.starts_with("read"))
+        .map(|o| (o.op_id, Vec::new()))
+        .collect();
+    for r in &rows.reqs {
+        if let Some(v) = of.get_mut(&r.op_id) {
+            v.push((r.t_us, r.t_us + r.total_us as i64));
+        }
+    }
+    let mut most: Vec<usize> = (of.into_values())
+        .filter(|v| v.len() > 1)
+        .map(|v| {
+            (v.iter())
+                .map(|(at, _)| v.iter().filter(|(a, b)| a <= at && at < b).count())
+                .max()
+                .unwrap_or(1)
+        })
+        .collect();
+    if most.len() < 5 {
+        return None;
+    }
+    // A read of few ranges has as few at once: the limit shows in those of many. Not the very
+    // most, which a request sent twice (a tail cut) makes one more.
+    most.sort_unstable();
+    Some(most[(most.len() - 1) * 9 / 10]).filter(|n| *n > 1)
 }
 
 impl Recorded {
@@ -354,12 +395,14 @@ fn read_log(path: &std::path::Path) -> Result<Recorded> {
             "pass a file saved by oprobe-trace's `Handle::save` with `Config::record_workload`",
         ));
     }
-    let file = crate::trace::TraceFile::from_slice(&bytes, &shown.to_string()).map_err(|e| {
-        bad(
-            format!("cannot read trace file `{shown}`: {e}"),
-            "save the profile again with oprobe-trace's `Handle::save`",
-        )
-    })?;
+    let mut file =
+        crate::trace::TraceFile::from_slice(&bytes, &shown.to_string()).map_err(|e| {
+            bad(
+                format!("cannot read trace file `{shown}`: {e}"),
+                "save the profile again with oprobe-trace's `Handle::save`",
+            )
+        })?;
+    let read_concurrent = read_concurrency(&file.take_rows());
     let service = file.service;
     let linking = file.snapshot.resilience.retry_linking;
     let log = file.workload.ok_or_else(|| {
@@ -378,6 +421,7 @@ fn read_log(path: &std::path::Path) -> Result<Recorded> {
         log,
         service,
         unlinked: linking == crate::trace::RetryLinking::Unlinked,
+        read_concurrent,
     })
 }
 
@@ -432,7 +476,67 @@ fn unfinished_note(log: &WorkloadLog) -> String {
     }
 }
 
+/// What a log's read asked for, of its object: none for anything else, and for a read whose
+/// ranges were not all kept.
+fn asked(o: &WorkloadOp) -> Option<Vec<Range<u64>>> {
+    if o.error.is_some() || o.truncated || !o.verb.starts_with("read") {
+        return None;
+    }
+    if o.verb == "read.full" {
+        return Some(whole());
+    }
+    (o.ranges.iter())
+        .map(|r| match *r {
+            (Some(at), n) => Some(at..n.map_or(u64::MAX, |n| at.saturating_add(n))),
+            // From the end, of an object whose size the log does not say.
+            (None, _) => None,
+        })
+        .collect::<Option<Vec<_>>>()
+        .filter(|v| !v.is_empty())
+}
+
+/// The reads of a recorded log, in order, by what they asked for.
+pub(crate) fn reads_of(log: &WorkloadLog) -> Vec<Asked> {
+    (log.ops.iter())
+        .filter(|o| o.error.is_none() && o.verb.starts_with("read") && o.bytes > 0)
+        .map(|o| Asked {
+            object: o.key as usize,
+            ranges: asked(o).unwrap_or_default(),
+            bytes: o.bytes,
+            requests: o.requests_count,
+        })
+        .collect()
+}
+
+/// One read: the object, the ranges of it (none: not known), and what it took.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Asked {
+    pub object: usize,
+    pub ranges: Vec<Range<u64>>,
+    pub bytes: u64,
+    pub requests: u64,
+}
+
 impl ReplayPlan {
+    /// The reads of the plan, in order, by what they ask for.
+    pub(crate) fn reads(&self) -> Vec<Asked> {
+        (self.ops.iter())
+            .filter_map(|o| match &o.kind {
+                PlannedKind::Read { object, ranges } => Some(Asked {
+                    object: *object,
+                    ranges: if ranges.is_empty() {
+                        whole()
+                    } else {
+                        ranges.to_vec()
+                    },
+                    bytes: o.kind.bytes(&self.sizes),
+                    requests: o.requests,
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// The part of `log` that starts in its first `window`.
     fn new(log: &WorkloadLog, window: Duration) -> Self {
         let end_us = window.as_micros() as u64;
@@ -805,6 +909,11 @@ pub(crate) fn apply(
                     .iter()
                     .any(|t| k.starts_with(t))
             });
+        if let Some(n) = recorded.read_concurrent
+            && operator.read.concurrent.is_none()
+        {
+            operator.read.concurrent = Some(n);
+        }
         operator.apply_edits(sets)?;
         p.operator = operator;
     }
@@ -844,6 +953,7 @@ pub(crate) fn apply(
         fingerprint: fingerprint(log),
         window: HumanDuration(window),
         undeclared,
+        opendal: recorded.service.as_ref().and_then(|s| s.opendal.clone()),
         in_proof: false,
         at: HumanDuration(Duration::ZERO),
         plan: Loaded(None),
@@ -883,6 +993,7 @@ pub(crate) fn apply_log(p: &mut Profile, log: &WorkloadLog, window: Duration) {
         fingerprint: fingerprint(log),
         window: HumanDuration(window),
         undeclared: false,
+        opendal: None,
         in_proof: false,
         at: HumanDuration(Duration::ZERO),
         plan: Loaded(None),
@@ -1243,6 +1354,18 @@ impl ReplayCheck {
         })
     }
 
+    /// Said of a match whose numbers are not alike (within twice [`TOLERANCE`]), but too few to
+    /// be told apart.
+    fn as_far_as(&self, pairs: &[(f64, f64)]) -> &'static str {
+        let alike =
+            |(a, b): &(f64, f64)| (a - b).abs() <= (a.max(*b) * 2.0 * TOLERANCE).max(TOLERANCE_MS);
+        if pairs.iter().all(alike) {
+            ""
+        } else {
+            " as far as so few can tell"
+        }
+    }
+
     /// The one line a profile shows.
     pub(crate) fn line(&self) -> String {
         if self.matched && !self.differs.is_empty() {
@@ -1252,7 +1375,11 @@ impl ReplayCheck {
             )
         } else if let (true, Some(u)) = (self.matched, &self.units) {
             format!(
-                "matches the recording: {} units of work{}, p50 {} ({} recorded), p99 {} ({} recorded)",
+                "matches the recording{}: {} units of work{}, p50 {} ({} recorded), p99 {} ({} recorded)",
+                self.as_far_as(&[
+                    (u.recorded.p50_ms, u.replayed.p50_ms),
+                    (u.recorded.p99_ms, u.replayed.p99_ms),
+                ]),
                 u.replayed.units_count,
                 if self.units_follow {
                     ", each after another as in the application"
@@ -1266,7 +1393,11 @@ impl ReplayCheck {
             )
         } else if self.matched {
             format!(
-                "matches the recording: {} operations, p50 {} ({} recorded), p99 {} ({} recorded)",
+                "matches the recording{}: {} operations, p50 {} ({} recorded), p99 {} ({} recorded)",
+                self.as_far_as(&[
+                    (self.recorded.p50_ms, self.replayed.p50_ms),
+                    (self.recorded.p99_ms, self.replayed.p99_ms),
+                ]),
                 self.replayed.ops_count,
                 crate::util::fmt_ms(self.replayed.p50_ms),
                 crate::util::fmt_ms(self.recorded.p50_ms),
@@ -1305,6 +1436,43 @@ mod tests {
             ops,
             units: Vec::new(),
         }
+    }
+
+    /// 18.4 replayed a scan that fetched eight column chunks at once one after another: 1.65 s a
+    /// scan, 1.12 s when recorded, and "matches the recording".
+    #[test]
+    fn a_read_s_requests_in_flight_at_once_are_the_recording_s() {
+        let mut rows = crate::trace::TraceRows::default();
+        let tests = crate::analysis::simulate::tests::straggler_run();
+        let (o, q) = (&tests.ops[0], &tests.reqs[0]);
+        let mut add = |id: u64, n: usize, at_once: usize| {
+            let mut o = o.clone();
+            (o.op_id, o.verb, o.requests, o.ok, o.attempts) =
+                (id, "read.range".into(), n as u32, true, 1);
+            rows.ops.push(o);
+            for i in 0..n {
+                let mut q = q.clone();
+                (q.op_id, q.t_us, q.total_us) = (id, (i / at_once * 1000) as i64, 1000);
+                rows.reqs.push(q);
+            }
+        };
+        for id in 1..=10 {
+            add(id, 1, 1);
+        }
+        for id in 11..=30 {
+            add(id, 4 + id as usize % 9, 8);
+        }
+        assert_eq!(read_concurrency(&rows), Some(8));
+        // One after another: none at once, whatever their number.
+        rows.reqs.clear();
+        for o in &mut rows.ops {
+            for i in 0..o.requests {
+                let mut q = q.clone();
+                (q.op_id, q.t_us, q.total_us) = (o.op_id, i as i64 * 1000, 1000);
+                rows.reqs.push(q);
+            }
+        }
+        assert_eq!(read_concurrency(&rows), None);
     }
 
     /// The objects are as large as what was read of them, a tail read is a tail read, and
@@ -1371,6 +1539,7 @@ mod tests {
                 log: log(ops, 100),
                 service: None,
                 unlinked,
+                read_concurrent: None,
             };
             recorded.plan(Duration::from_millis(50)).unlinked
         };

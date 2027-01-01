@@ -583,6 +583,7 @@ impl WorkloadSpec {
         let mut w = self.clone();
         if let Some(r) = &mut w.replay {
             r.undeclared = false;
+            r.opendal = None;
         }
         match serde_json::to_value(&w) {
             Ok(serde_json::Value::Object(m)) => m,

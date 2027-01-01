@@ -58,6 +58,15 @@ async fn a_memory_operator_reports_its_requests() {
     assert_eq!(doc["oprobe_trace_version"], env!("CARGO_PKG_VERSION"));
     // The service the layer was applied to (no options, no credentials).
     assert_eq!(doc["service"]["scheme"], "memory");
+    // The OpenDAL it was built for.
+    let minor = if cfg!(feature = "opendal-0-58") {
+        "0.58"
+    } else if cfg!(feature = "opendal-0-59") {
+        "0.59"
+    } else {
+        "0.60"
+    };
+    assert_eq!(doc["service"]["opendal"], minor);
     let reqs = doc["rows"]["reqs"].as_array().unwrap();
     assert_eq!(reqs.len(), 21);
     let ops = doc["rows"]["ops"].as_array().unwrap();

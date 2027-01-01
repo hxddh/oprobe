@@ -2609,6 +2609,13 @@
           "description": "`crc32c` of the log replayed: another log under the same name is refused.",
           "type": "string"
         },
+        "opendal": {
+          "description": "The OpenDAL minor of the application that recorded it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "undeclared": {
           "description": "The operator is a URL and the application did not declare how its own is built: the\nreplay ran OpenDAL's defaults.",
           "type": "boolean"
@@ -2686,6 +2693,12 @@
     },
     "ResilienceStats": {
       "properties": {
+        "absent_ops_count": {
+          "description": "Operations that were answered \"not found\" (an `exists`, a cache's miss): answered, so\nnot in `failed_ops_count`. Counted when the file is opened (18.5).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "client_errors_count": {
           "format": "uint64",
           "minimum": 0,
@@ -2829,6 +2842,13 @@
     "RunInfo": {
       "description": "Identity and context of the run.",
       "properties": {
+        "app_opendal": {
+          "description": "The OpenDAL minor of the application a trace was recorded in, or whose recording a run\nreplays (18.5; absent when its file does not say).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "ended_at": {
           "description": "RFC 3339.",
           "type": "string"
@@ -4632,7 +4652,7 @@
       "type": "object"
     }
   },
-  "$id": "https://raw.githubusercontent.com/hxddh/oprobe/v18.4.0/schemas/report.json",
+  "$id": "https://raw.githubusercontent.com/hxddh/oprobe/v18.5.0/schemas/report.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "The report (oprobe.report/11): the profile of one run, as `show -o json` and `run --detail -o json` carry it (the other schemas refer to it)",
   "properties": {

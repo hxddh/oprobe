@@ -189,6 +189,11 @@ pub struct RecordedWorkload {
     pub ops_count: u64,
     /// The log is complete up to here.
     pub window_s: f64,
+    /// The log itself, for the findings that need what a row does not hold (the offsets of a
+    /// read); not stored.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub(crate) log: Option<std::sync::Arc<crate::trace::workload::WorkloadLog>>,
 }
 
 impl Report {
@@ -248,7 +253,11 @@ impl Report {
         } else {
             "oprobe"
         };
-        format!("{maker} {}", self.run.oprobe_version)
+        let mut by = format!("{maker} {}", self.run.oprobe_version);
+        if let Some(v) = self.run.app_opendal.as_ref().filter(|_| self.is_trace()) {
+            by += &format!(", OpenDAL {v}");
+        }
+        by
     }
 
     /// What `oprobe show` takes to open this report again: the run id, or a trace's file (its
@@ -445,6 +454,10 @@ pub struct RunInfo {
     pub sampled: bool,
     pub trace: TraceInfo,
     pub oprobe_version: String,
+    /// The OpenDAL minor of the application a trace was recorded in, or whose recording a run
+    /// replays (18.5; absent when its file does not say).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_opendal: Option<String>,
     pub host: HostInfo,
     pub env: EnvInfo,
 }

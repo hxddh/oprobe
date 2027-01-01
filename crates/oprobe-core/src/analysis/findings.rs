@@ -242,6 +242,13 @@ pub(crate) fn remedy(code: &str, variant: Option<&str>) -> Remedy {
             false,
             "cache these reads outside OpenDAL (on disk, or in the application): one object read is larger than the in-memory CacheLayer oprobe sizes, so this is advice, not a layer to prove",
         ),
+        ("repeated_reads", Some("no_layer")) => r(
+            None,
+            &[],
+            "",
+            false,
+            "cache these reads in the application, or move it to OpenDAL 0.60: CacheLayer came with it, and the OpenDAL this application is built with has none (to see what it would bring, prove a replay with `--with layers.cache.memory=SIZE`)",
+        ),
         ("repeated_reads", _) => r(
             Some("layers.cache"),
             &[],
@@ -664,6 +671,19 @@ fn throttle_backoff_ratio(r: &Report) -> f64 {
         .saturating_sub(throttled_out_of_retries(r))
         .min(retries);
     r.stages.shares.retry_ratio * after_throttle as f64 / retries as f64
+}
+
+/// The share of the operation time spent inside a label, of an application that labels its
+/// work; `None` when nothing was done.
+pub(crate) fn labelled_time_ratio(run: &Run) -> Option<f64> {
+    let spent = |in_label: bool| -> f64 {
+        (run.ops.iter())
+            .filter(|o| o.t_us() >= 0 && (!in_label || o.label().is_some()))
+            .map(|o| o.weight() * o.latency_us() as f64)
+            .sum()
+    };
+    let all = spent(false);
+    (all > 0.0).then(|| spent(true) / all)
 }
 
 /// Failed operations by error class, most common first, without those the service's
@@ -2778,8 +2798,8 @@ fn repeated_reads(c: &Ctx) -> Option<Finding> {
     if ds.existing_prefix.is_none() && c.r.workload.access == "uniform" && !replay {
         return None;
     }
-    let p = simulate::cache(c.run, 256 << 20)?;
-    if p.requests_per_1k_ops_delta > -300.0 {
+    let again = simulate::reread(c.run, 256 << 20)?;
+    if again.saved_per_1k < 300.0 {
         return None;
     }
     // The time of the reads the cache would answer.
@@ -2796,16 +2816,22 @@ fn repeated_reads(c: &Ctx) -> Option<Finding> {
         })
         .map(|o| o.weight())
         .sum();
-    let saved = -p.requests_per_1k_ops_delta / 1000.0 * read_ops / sent.max(1.0);
+    let saved = again.saved_per_1k / 1000.0 * read_ops / sent.max(1.0);
     let cost = c.cost(|q| if get(q) { q.total_us() as f64 } else { 0.0 }) * saved.min(1.0);
     // The same rule `prove` sizes the cache with: when no in-memory cache fits these reads,
     // the remedy is advice and says why.
     let fit = simulate::sized_cache(c.run);
     let mut text = format!(
         "replaying the reads through an in-memory cache would save {} requests per {} successful read operations",
-        crate::model::group_thousands(-p.requests_per_1k_ops_delta, 0),
+        crate::model::group_thousands(again.saved_per_1k, 0),
         crate::model::group_thousands(1000.0, 0)
     );
+    if let Some(share) = again.bytes_ratio {
+        text = format!(
+            "{} of the bytes read had been read before; {text}",
+            crate::util::percent(share, 0)
+        );
+    }
     if let Err(why) = &fit {
         text.push_str("; ");
         text.push_str(why);
@@ -2818,15 +2844,18 @@ fn repeated_reads(c: &Ctx) -> Option<Finding> {
         evidence: Evidence {
             text,
             values: values(&[
-                (
-                    "saved_requests_per_1k_ops_mean",
-                    -p.requests_per_1k_ops_delta,
-                ),
+                ("saved_requests_per_1k_ops_mean", again.saved_per_1k),
                 (COST_KEY, cost),
             ]),
             ..Default::default()
         },
-        remedy: remedy("repeated_reads", fit.as_ref().err().map(|_| "no_cache")),
+        remedy: remedy(
+            "repeated_reads",
+            (c.r.run.app_opendal.as_deref())
+                .filter(|v| crate::operator::diff::before_0_60(v))
+                .map(|_| "no_layer")
+                .or_else(|| fit.as_ref().err().map(|_| "no_cache")),
+        ),
     })
 }
 
@@ -3315,6 +3344,8 @@ pub(crate) fn next_command(run_id: &str, f: &Finding) -> String {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Validity {
     pub invalid: Option<String>,
+    /// It is the failures that make it so.
+    pub failing: bool,
     /// Performance findings are suppressed.
     pub suppress: bool,
     /// A partial run long enough to judge: it keeps the findings it is sure of (medium or
@@ -3339,19 +3370,34 @@ impl Validity {
     }
 }
 
+/// The remedies that give a failed request another attempt.
+pub(crate) const WANTS_RETRIES: [&str; 2] = ["layers.retry", "layers.retry.max_times"];
+
+/// Whether `f` is transient failures that no retry, or too few, recovered.
+fn is_want_of_retries(f: &Finding) -> bool {
+    f.code == "errors" && (f.remedy.path.as_deref()).is_some_and(|p| WANTS_RETRIES.contains(&p))
+}
+
+/// Whether so many operations of the run fail, for want of a retry, that the failures are all
+/// that can be judged of it.
+pub(crate) fn wants_retries(r: &Report) -> bool {
+    !r.is_trace() && run_validity(r).failing && r.findings.iter().any(is_want_of_retries)
+}
+
 /// The run's [`Validity`].
 pub(crate) fn run_validity(r: &Report) -> Validity {
+    use crate::analysis::diagnosis::MAX_ERROR_RATIO;
     let s = &r.summary;
     let window = r.run.window_s;
     let failed = non_throttle_failures(r);
     let error_ratio = failed as f64 / s.ops.max(1) as f64;
     let invalid = if s.ops == 0 {
         Some("no operation completed in the measurement window".to_owned())
-    } else if !r.is_trace() && error_ratio > crate::analysis::diagnosis::MAX_ERROR_RATIO {
+    } else if !r.is_trace() && error_ratio > MAX_ERROR_RATIO {
         Some(format!(
             "{:.1}% of operations failed for reasons other than throttling (a run is judged at {}% or fewer), so latency and throughput describe failures",
             error_ratio * 100.0,
-            crate::analysis::diagnosis::MAX_ERROR_RATIO * 100.0
+            MAX_ERROR_RATIO * 100.0
         ))
     } else if !r.is_trace()
         && r.workload.warmup_s > 0.0
@@ -3372,9 +3418,11 @@ pub(crate) fn run_validity(r: &Report) -> Validity {
     // A budget or Ctrl-C cuts a window that was measuring fine: a second or more of it is
     // judged (10.0 P2.2). A fatal error is not.
     let partial = r.run.partial.as_ref();
-    let suppress = invalid.is_some()
-        || partial.is_some_and(|p| p.reason == crate::model::PartialReason::Error || too_short);
+    let cut = partial.is_some_and(|p| p.reason == crate::model::PartialReason::Error || too_short);
+    let suppress = invalid.is_some() || cut;
+    let failing = s.ops > 0 && invalid.is_some() && error_ratio > MAX_ERROR_RATIO && !cut;
     Validity {
+        failing,
         invalid,
         suppress,
         confident_only: partial.is_some() && !suppress,
@@ -3401,8 +3449,11 @@ pub(crate) fn validity(r: &Report, findings: Vec<Finding>) -> (Vec<Finding>, Val
     let Some(why) = v.unjudged(r) else {
         return (out, v);
     };
-    // The reason the run cannot be judged comes first; nothing points at `prove`.
-    for f in &mut out {
+    // The reason the run cannot be judged comes first, and nothing points at `prove`: but of a
+    // run that fails for want of a retry, that is the reason, and `prove` can show the remedy
+    // (18.4 named `layers.retry` and then refused to prove it).
+    let first = v.failing && out.first().is_some_and(is_want_of_retries);
+    for f in out.iter_mut().skip(usize::from(first)) {
         if f.remedy
             .next
             .as_deref()
@@ -3414,7 +3465,7 @@ pub(crate) fn validity(r: &Report, findings: Vec<Finding>) -> (Vec<Finding>, Val
     let mut rem = remedy("invalid_run", None);
     rem.next = Some(format!("oprobe show {} --detail", r.run.id));
     out.insert(
-        0,
+        usize::from(first),
         Finding {
             code: "invalid_run".into(),
             severity: Severity::Warning,

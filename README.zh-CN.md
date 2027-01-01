@@ -47,7 +47,7 @@ oprobe                           # 应用：运行记录、Profile、Operator、
         one had started its body
       next: oprobe prove 20261130-102347-bb72 tail_stragglers
   1001.7 ops/s · 56.4 MiB/s · p50 9.71ms · p99 261ms · errors 0.00%
-  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v18.4.0/docs/concepts.md#glossary
+  full profile: oprobe show 20261130-102347-bb72 --detail · terms: https://github.com/hxddh/oprobe/blob/v18.5.0/docs/concepts.md#glossary
 ```
 
 `prove last` 逐项尝试补救措施，交替运行当前 operator（A）与改动后的 operator（B），说明保留或放弃了什么、为什么，最后给出一份 diff（这次用时 20 秒；`--detail` 附上统计数据）：
@@ -119,7 +119,7 @@ version = "auto"                # auto | h1 | h2
 | `errors` | 被 operator 自己的超时切断的请求 | `layers.timeout.io`（或 `layers.timeout.op`） |
 | `errors` | 重试也没能恢复的瞬时失败 | `layers.retry`，或 `layers.retry.max_times` |
 | `errors` | 应用侧看到的其他失败 | 无：修复其原因（`show RUN --by api`） |
-| `invalid_run` | 没有操作完成、大多数操作失败，或窗口短于预热 | 无：先修好这次运行（凭证、endpoint、更长的 `-d`）；性能类发现不会给出 |
+| `invalid_run` | 没有操作完成、超过 1 % 的操作失败，或窗口短于预热 | 无：先修好这次运行（凭证、endpoint、更长的 `-d`）；性能类发现不会给出 |
 
 `run` 只给出补救措施；只有 `prove` 会给出数字。
 
@@ -129,7 +129,7 @@ version = "auto"                # auto | h1 | h2
 
 ```toml
 [dependencies]
-oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v18.4.0" }   # 尚未发布到 crates.io
+oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v18.5.0" }   # 尚未发布到 crates.io
 ```
 
 ```rust
@@ -171,7 +171,7 @@ oprobe prove last --with layers.retry.max_times=5 --max-duration 5m -o json > pr
 | macOS / Linux | `curl -fsSL https://github.com/hxddh/oprobe/releases/latest/download/install.sh \| sh`（`-s -- --cli` 只装命令行，不含应用） |
 | Windows | `irm https://github.com/hxddh/oprobe/releases/latest/download/install.ps1 \| iex` 或 `.msi` |
 | Debian / Ubuntu、Fedora / RHEL | 发布页上的 `.deb` / `.rpm` |
-| Rust（从源码） | `cargo install --locked --git https://github.com/hxddh/oprobe --tag v18.4.0 oprobe`（`--no-default-features --features cli` 只装命令行；Linux 上 `--features gui` 启用原生窗口） |
+| Rust（从源码） | `cargo install --locked --git https://github.com/hxddh/oprobe --tag v18.5.0 oprobe`（`--no-default-features --features cli` 只装命令行；Linux 上 `--features gui` 启用原生窗口） |
 
 macOS 和 Windows 安装包**没有代码签名**：首次打开需要确认一次（[方法](docs/install.md#first-open-of-unsigned-packages)）。每个文件在 `SHA256SUMS` 中都有 SHA-256，并带有 SLSA 构建来源证明；安装脚本会校验 SHA-256，并在 GitHub CLI 已登录时校验来源证明（[校验方法](docs/install.md#verifying-a-download)）。
 

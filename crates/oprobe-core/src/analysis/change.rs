@@ -35,6 +35,8 @@ const BLOCKS: usize = 20;
 /// The fewest blocks with operations, and the fewest kept operations, a trace needs.
 const MIN_BLOCKS: usize = 10;
 const MIN_OPS: usize = 200;
+/// The fewest units of work for their p99: of fewer, hardly one is beyond it.
+const MIN_UNITS_P99: usize = 200;
 /// The fewest kept operations of a kind, in each trace, for it to be compared.
 const MIN_CLASS_OPS: usize = 20;
 /// The least share of either trace's operation time the compared kinds must cover. Of time, not
@@ -184,22 +186,33 @@ fn timed(r: &Run, of: Compared) -> Vec<Timed<'_>> {
     }
 }
 
-/// Units, when both traces hold enough of them and the storage spends most of its time in them:
-/// what is outside a unit would go unseen.
-fn compared_by(a: &Run, b: &Run) -> Compared {
-    let enough = |r: &Run| {
-        let of_units = r.units.len() >= MIN_OPS;
-        let spent = |in_unit: bool| -> f64 {
-            let ops = r.ops.iter().filter(|o| !in_unit || o.label().is_some());
-            ops.map(|o| o.weight() * o.latency_us() as f64).sum()
-        };
-        of_units && spent(true) >= MIN_COVERAGE * spent(false)
-    };
-    if enough(a) && enough(b) {
-        Compared::Units
-    } else {
-        Compared::Operations
+/// Units, when both traces hold them and the storage spends most of its time in them (what is
+/// outside a unit would go unseen), however few they are: too few are said to be too few. 18.4
+/// compared the operations then, and called queries that took 29 % less time "worse". When
+/// labels are there and the operations are compared all the same, why.
+fn compared_by(a: &Run, b: &Run) -> (Compared, Option<String>) {
+    let held = [a, b].map(|r| !r.units.is_empty());
+    if held == [false, false] {
+        return (Compared::Operations, None);
     }
+    let by_ops = "compared by operation, not by unit of work";
+    if let Some(i) = held.iter().position(|h| !h) {
+        let name = ["before", "after"][i];
+        let why = format!("{by_ops}: the {name} trace holds no labelled unit");
+        return (Compared::Operations, Some(why));
+    }
+    let least = [a, b]
+        .map(|r| super::findings::labelled_time_ratio(r).unwrap_or(1.0))
+        .into_iter()
+        .fold(1.0, f64::min);
+    if least >= MIN_COVERAGE {
+        return (Compared::Units, None);
+    }
+    let why = format!(
+        "{by_ops}: only {:.0} % of the operation time is inside a label",
+        least * 100.0
+    );
+    (Compared::Operations, Some(why))
 }
 
 /// A kind of operation: what it does and the power of four its size is in.
@@ -227,12 +240,13 @@ pub(crate) fn between(first: &Run, second: &Run) -> ProductionChange {
         (first, second)
     };
     let file = |r: &Run| r.report.show_ref().to_owned();
+    let (of, by_ops) = compared_by(a, b);
     let mut out = ProductionChange {
         before: file(a),
         after: file(b),
         verdict: ChangeVerdict::NotComparable,
-        reasons: blockers(a, b),
-        of: compared_by(a, b),
+        reasons: blockers(a, b, of),
+        of,
         p50: None,
         p99: None,
     };
@@ -246,7 +260,7 @@ pub(crate) fn between(first: &Run, second: &Run) -> ProductionChange {
             return out;
         }
     };
-    (out.p50, out.p99) = (Some(measured.0), Some(measured.1));
+    (out.p50, out.p99) = (Some(measured.0), measured.1);
     let (verdict, reasons) = judge(
         (measured.0, measured.1),
         load_ratio(a, b, out.of),
@@ -254,13 +268,14 @@ pub(crate) fn between(first: &Run, second: &Run) -> ProductionChange {
         out.of,
     );
     (out.verdict, out.reasons) = (verdict, reasons);
+    out.reasons.extend(by_ops);
     out.reasons.extend(measured.2);
     out.reasons.extend(unlinked(a, b));
     out
 }
 
 /// What makes the traces two different things, whatever they measured.
-fn blockers(a: &Run, b: &Run) -> Vec<String> {
+fn blockers(a: &Run, b: &Run, of: Compared) -> Vec<String> {
     let mut v = Vec::new();
     let service = |r: &Run| {
         let t = &r.report.target;
@@ -287,7 +302,15 @@ fn blockers(a: &Run, b: &Run) -> Vec<String> {
                 s.client_stalled_ms / 1000.0
             ));
         }
-        if r.ops.iter().filter(|o| o.ok()).count() < MIN_OPS {
+        let (n, few) = (r.units.len(), MIN_CLASS_OPS);
+        if of == Compared::Units {
+            if n < few {
+                v.push(format!(
+                    "the {name} trace holds {n} {} of work, fewer than the {few} a comparison needs: record a longer one",
+                    if n == 1 { "unit" } else { "units" }
+                ));
+            }
+        } else if r.ops.iter().filter(|o| o.ok()).count() < MIN_OPS {
             v.push(format!(
                 "the {name} trace holds fewer than {MIN_OPS} successful operations"
             ));
@@ -378,7 +401,7 @@ fn unlinked(a: &Run, b: &Run) -> Option<String> {
 
 /// The verdict of the two measured changes.
 fn judge(
-    (p50, p99): (Interval, Interval),
+    (p50, p99): (Interval, Option<Interval>),
     load: f64,
     errors: Option<(f64, f64)>,
     of: Compared,
@@ -404,12 +427,12 @@ fn judge(
         let half = (at(i.high) - at(i.estimate)) * ONE_SIDED;
         i.estimate.abs() < MIN_CHANGE && at(i.estimate).abs() + half < at(out)
     };
-    let both = [p50, p99];
-    let verdict = if both.into_iter().any(worse) {
+    let both = || std::iter::once(p50).chain(p99);
+    let verdict = if both().any(worse) {
         Worse
-    } else if both.into_iter().any(better) {
+    } else if both().any(better) {
         Improved
-    } else if both.into_iter().zip(RULED_OUT).all(same) {
+    } else if both().zip(RULED_OUT).all(same) {
         // As fast as before, and fewer operations fail.
         if rise <= -MAX_ERROR_RISE {
             Improved
@@ -446,7 +469,7 @@ fn judge(
     // whose estimate had risen, without a word).
     let mut why: Vec<String> = failing.into_iter().collect();
     if verdict == Improved {
-        for (name, i) in [("p50", p50), ("p99", p99)] {
+        for (name, i) in std::iter::once(("p50", p50)).chain(p99.map(|p| ("p99", p))) {
             if i.estimate >= MIN_CHANGE {
                 why.push(format!(
                     "{name} is {:+.0} % at its estimate and could be worse (up to {:+.0} %): record longer traces to tell",
@@ -460,7 +483,11 @@ fn judge(
 }
 
 /// The change of p50 and p99 at the traces' common mix, and what was left out of it.
-fn compare(a: &Run, b: &Run, of: Compared) -> Result<(Interval, Interval, Option<String>), String> {
+type Measured = (Interval, Option<Interval>, Option<String>);
+
+fn compare(a: &Run, b: &Run, of: Compared) -> Result<Measured, String> {
+    let p99_known =
+        of == Compared::Operations || [a, b].iter().all(|r| r.units.len() >= MIN_UNITS_P99);
     let windows = [a.report.run.window_s, b.report.run.window_s];
     let runs = [timed(a, of), timed(b, of)];
     let mut classes: std::collections::BTreeMap<Class<'_>, [(usize, f64, f64); 2]> =
@@ -547,7 +574,13 @@ fn compare(a: &Run, b: &Run, of: Compared) -> Result<(Interval, Interval, Option
     let (blocks_a, blocks_b) = (filled(&a), filled(&b));
     let fewest = blocks_a.len().min(blocks_b.len());
     if fewest < MIN_BLOCKS {
-        return Err("a trace's operations came in a few bursts: record a longer one".into());
+        return Err(format!(
+            "a trace's {} came in a few bursts: record a longer one",
+            match of {
+                Compared::Operations => "operations",
+                Compared::Units => "units of work",
+            }
+        ));
     }
     let mut times = [1.0f64; BLOCKS];
     let one = |v: &[Op], times: &[f64; BLOCKS]| quantiles(v, times, &mix);
@@ -584,7 +617,11 @@ fn compare(a: &Run, b: &Run, of: Compared) -> Result<(Interval, Interval, Option
             high: (point[i] + half).exp() - 1.0,
         }
     };
-    Ok((interval(0), interval(1), left_out))
+    let few = (!p99_known)
+        .then(|| format!("the p99 is not compared: it needs {MIN_UNITS_P99} units of work"));
+    let notes: Vec<String> = left_out.into_iter().chain(few).collect();
+    let notes = (!notes.is_empty()).then(|| notes.join("; "));
+    Ok((interval(0), p99_known.then(|| interval(1)), notes))
 }
 
 /// Student's t at 0.9875 by degrees of freedom (from 0; up to 9 are never used).
@@ -848,7 +885,7 @@ mod tests {
             there.line()
         );
         assert!(why(&here).contains("with no custom endpoint recorded"));
-        assert!(blockers(&here, &at("https://MinIO-a:9000/")).is_empty());
+        assert!(blockers(&here, &at("https://MinIO-a:9000/"), Compared::Operations).is_empty());
         let mut stalled = after(WINDOW);
         stalled.report.self_stats.client_stalled_ms = 7_000.0;
         assert!(why(&stalled).contains("stood still for 7.0 s of the after trace"));
@@ -922,6 +959,35 @@ mod tests {
             c.line()
                 .starts_with("production, by unit of work: improved")
         );
+        // 18.4: two traces of 40 queries were compared by their operations, and queries that took
+        // 29 % less time were "worse".
+        let forty = |mut r: Run| {
+            let n = r.units.len();
+            let mut i = 0;
+            r.units.retain(|_| {
+                i += 1;
+                (i - 1) % (n / 40) == 0
+            });
+            r
+        };
+        let (a, b) = (units(WINDOW.run(), 80.0), units(after(slower_ops), 57.0));
+        let c = between(&forty(a.clone()), &forty(b.clone()));
+        assert_eq!(
+            (c.of, c.verdict, c.p99),
+            (Compared::Units, ChangeVerdict::Improved, None),
+            "{}",
+            c.line()
+        );
+        assert!(c.line().contains("the p99 is not compared"), "{}", c.line());
+        // Too few to compare are said to be too few.
+        let mut one = b;
+        one.units.truncate(1);
+        let c = between(&a, &one);
+        assert_eq!(
+            (c.of, c.verdict),
+            (Compared::Units, ChangeVerdict::NotComparable)
+        );
+        assert!(c.line().contains("holds 1 unit of work"), "{}", c.line());
         // Most of the storage time is outside the labels: they do not speak for the service.
         let mut few = units(after(slower_ops), 32.0);
         for o in few.ops.iter_mut().step_by(2) {
@@ -931,6 +997,12 @@ mod tests {
         assert_eq!(
             (c.of, c.verdict),
             (Compared::Operations, ChangeVerdict::Worse)
+        );
+        assert!(
+            c.line()
+                .contains("compared by operation, not by unit of work: only"),
+            "{}",
+            c.line()
         );
     }
 

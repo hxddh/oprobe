@@ -4,6 +4,37 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## v18.5.0 — 2027-01-01
+
+What oprobe says of programs that were not written for it: sccache, rustic, iceberg-rust and a Parquet reader were profiled, and every
+wrong answer corrected. No command, flag, page or finding is new, and files of 18.x open unchanged. oprobe-trace is 1.7.0. The
+design notes are `docs/design/v18.md` §11.
+
+### Fixed: conclusions
+
+- **An application's read answered "not found" is no failure**: a cache's misses were "33 % of operations failed", and hid the failures that
+  were real. They are counted apart.
+- **`repeated_reads` counts bytes that were read before**, not objects asked for twice: an index read in parts, or a backup, was told to
+  add a cache.
+- **Before and after are compared by the unit of work whenever it is labelled** (20 units; 200 for the p99), and it says so when they
+  cannot tell. 18.4 fell back to single operations, and called queries that got faster "worse".
+- Failures that a retry would end lead the profile, before "the run cannot be judged".
+- A replay "matches the recording" only as far as its numbers are alike.
+
+### Changed: proofs
+
+- **A missing or exhausted `RetryLayer` is proved**, on how many operations fail. `prove` refused these runs.
+- **A proof says what the change costs**: an outage the retries no longer outlast, and the requests per operation when they grow by half or more.
+- **A replay fetches the ranges of one read at once, as many as the application did**: a Parquet scan took half as long again.
+
+### Changed: for your OpenDAL
+
+- **A trace records the OpenDAL minor**, and remedies keep to it: no `CacheLayer` before 0.60, and what the older `TailCutLayer` does
+  differently is said. Printed `Cargo.toml` lines name that version.
+- **Printed code says which layers to build once and share**, and [embedding.md](docs/embedding.md#build-a-layer-once) shows how, for
+  libraries such as iceberg-rust that build an operator per file.
+- A trace warns when 5 % of its operations or more ran outside every label.
+
 ## v18.4.0 — 2026-12-31
 
 What 18.3 left open. No command, page, flag or finding is new, and files of 18.x open unchanged. oprobe-trace stays 1.6.2. The design

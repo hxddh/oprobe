@@ -222,6 +222,10 @@ pub struct ResilienceStats {
     pub network_errors: u64,
     #[serde(rename = "failed_ops_count")]
     pub failed_ops: u64,
+    /// Operations that were answered "not found" (an `exists`, a cache's miss): answered, so
+    /// not in `failed_ops_count`. Counted when the file is opened (18.5).
+    #[serde(rename = "absent_ops_count", default, skip_serializing_if = "is_zero")]
+    pub absent_ops: u64,
     /// Requests actively cut by `TailCutLayer` to re-issue a faster attempt.
     #[serde(rename = "tail_cuts_count", default, skip_serializing_if = "is_zero")]
     pub tail_cuts: u64,

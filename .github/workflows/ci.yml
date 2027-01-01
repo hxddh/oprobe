@@ -2,7 +2,8 @@ name: CI
 
 # Per pull request (design v6 §8): fmt + clippy (default, CLI only, oprobe-trace's public API,
 # gui), tests on Linux, macOS and Windows in debug with cargo-nextest (the lab tests in three
-# shards: on Linux, and on macOS too for a pull request into main), the oprobe-trace overhead
+# shards: on Linux, and on macOS too for a pull request into main; the push to main that merges
+# exactly what passed there does not run the macOS ones again), the oprobe-trace overhead
 # bench, docs, cargo-deny, MSRV, packaging and the installers. Release builds (app and CLI-only),
 # the macOS app bundle and the MSI run on pushes to main and nightly only. The nightly runs
 # every lab test five times and opens (or updates) an issue labelled `ci-nightly` when anything
@@ -129,17 +130,38 @@ jobs:
   #   failures surfaced only at release (three attempts for 11.0). With `test` and `gui` (on main
   #   and nightly `installers`) that is 5 macOS jobs a run, GitHub Free's 5 at once: more of
   #   them waited until they were cancelled ("not acquired by Runner", the nightlies of 18.1);
-  # - macOS and Windows on main (which the release waits for) and nightly;
+  # - Windows on main (which the release waits for) and nightly; macOS there too, unless the pull
+  #   request merged had this very tree and its macOS shards passed (`lab-os`): the release builds
+  #   on macOS at the same time, and no more than five such jobs run at once;
   # - nightly, every lab test runs 5 times (`ROUNDS`), never retrying a failure into a pass, and
   #   the failures go to `nightly-issue`.
   # A flake is fixed at its root, never retried.
+  lab-os:
+    name: where the lab tests run
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: read
+    outputs:
+      os: ${{ steps.os.outputs.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: os
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.base_ref }}
+        run: .github/scripts/lab-os.sh "$EVENT" "$BASE" "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+
   lab:
     name: lab (${{ matrix.os }}, ${{ matrix.shard }}/3)
+    needs: lab-os
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(github.event_name != 'pull_request' && '["ubuntu-latest", "macos-latest", "windows-latest"]' || github.base_ref == 'main' && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
+        os: ${{ fromJSON(needs.lab-os.outputs.os) }}
         shard: [1, 2, 3]
     env:
       ROUNDS: ${{ github.event_name == 'schedule' && 5 || 1 }}
@@ -576,11 +598,13 @@ jobs:
   # nightly only: nobody watched the nightly (9 of 13 failed in 12-01..12-16, the 12-14 one on
   # the shipped commit), so a failed one opens an issue labelled `ci-nightly`, or comments on
   # the open one, with the failed jobs and the lab tests that failed in any of their 5 rounds.
+  # A job that no runner took is `cancelled`, not failed: five nights in a row went unreported
+  # for it (2026-12-27..31). It is told apart: what it tests is unknown, not broken.
   # ---------------------------------------------------------------------------------------
   nightly-issue:
     name: issue for a failed nightly
-    needs: [lint, overhead, test, lab, deny, docs, install-script, backends, msrv-trace, opendal-compat, msrv, package, gui, release-targets, installers]
-    if: always() && github.event_name == 'schedule' && contains(needs.*.result, 'failure')
+    needs: [lint, overhead, test, lab-os, lab, deny, docs, install-script, engine, backends, msrv-trace, opendal-compat, msrv, package, gui, release-targets, installers]
+    if: always() && github.event_name == 'schedule' && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -599,13 +623,26 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           SHA: ${{ github.sha }}
         run: |
-          jobs=$(gh api --paginate "repos/$REPO/actions/runs/$RUN_ID/jobs?per_page=100" \
-            -q '.jobs[] | select(.conclusion == "failure" or .conclusion == "timed_out") | "- [\(.name)](\(.html_url))"')
+          of() {
+            gh api --paginate "repos/$REPO/actions/runs/$RUN_ID/jobs?per_page=100" \
+              -q ".jobs[] | select($1) | \"- [\(.name)](\(.html_url))\""
+          }
+          jobs=$(of '.conclusion == "failure" or .conclusion == "timed_out"')
+          cancelled=$(of '.conclusion == "cancelled"')
           {
-            echo "Nightly CI failed on $SHA ($(date -u +%F)): $RUN_URL"
-            echo
-            echo "Failed jobs:"
-            echo "${jobs:-"- (none reported)"}"
+            if [ -n "$jobs" ]; then
+              echo "Nightly CI failed on $SHA ($(date -u +%F)): $RUN_URL"
+              echo
+              echo "Failed jobs:"
+              echo "$jobs"
+            else
+              echo "Nightly CI did not finish on $SHA ($(date -u +%F)), nothing failed: $RUN_URL"
+            fi
+            if [ -n "$cancelled" ]; then
+              echo
+              echo "Cancelled (no runner took them, or they were stopped), so not tested:"
+              echo "$cancelled"
+            fi
             if ls failures/*/lab-failures.txt >/dev/null 2>&1; then
               echo
               echo "Lab tests that failed (OS, shard, round: test):"

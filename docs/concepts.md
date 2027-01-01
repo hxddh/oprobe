@@ -145,7 +145,8 @@ measured). The remedy of `errors` follows what failed:
   prove sizes upward from the one that fired (a run that failed more than 1 % of its operations
   is `invalid_run` first: correct the timeout and run again);
 - transient failures that reached the application because no `RetryLayer` sent them again
-  (`layers.retry`) or its attempts ran out (`layers.retry.max_times`, sized by prove);
+  (`layers.retry`) or its attempts ran out (`layers.retry.max_times`, sized by prove): this finding
+  leads, with `invalid_run` after it, and is proved on how many operations fail;
 - anything else (credentials, permissions, the endpoint): not a layer.
 
 ## Remedy
@@ -238,9 +239,10 @@ observation: whatever else changed between the two is in it. What it does about 
 
 - Operations are compared by kind (read, write, stat…, and size), at one mix common to both traces. More large
   reads than before are not a slowdown. Kinds in one trace alone are left out and named.
-- When both traces hold 200 or more [labelled](embedding.md#labels) units of work, and those cover 80 % of the
-  storage time, units are compared, by label: a change that sends reads at once can make every operation slower
-  and the work faster.
+- When both traces hold [labelled](embedding.md#labels) units of work that cover 80 % of the storage time, units are
+  compared, by label: a change that sends reads at once, or a limit that ends the refusals, can make every operation slower
+  and the work faster. It takes 20 units in each trace, and 200 for their p99; with fewer it says so, and does not compare
+  something else. When it compares operations although work is labelled, it says why.
 - The interval comes from how much each trace varied within itself, over blocks of time.
 - A verdict needs a change of p50 or p99 of 10 % or more whose interval excludes none, or a rise
   of the failure ratio by a point or more. *Unchanged* rules out a change of 20 % (p99: 30 %).

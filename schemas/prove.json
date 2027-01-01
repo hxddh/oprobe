@@ -369,6 +369,13 @@
           },
           "type": "array"
         },
+        "opendal": {
+          "description": "The OpenDAL minor of the application the change is for, when its recording says.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "operator_rust": {
           "description": "The whole of `b` as Rust that compiles as written ([`to_rust`]: `build_operator()`,\n`reader()`, `writer()`), secrets left to the credential chain. The `rust` lines above\nshow a change and do not paste.",
           "type": "string"
@@ -450,6 +457,11 @@
         {
           "const": "unit_mean",
           "description": "How long a unit of work the application labels takes, on average: what a replay of such\nan application is judged on (17.0). Its tail counts by how often it comes, so far fewer\nunits tell two operators apart than a p99 needs.",
+          "type": "string"
+        },
+        {
+          "const": "failures",
+          "description": "The share of operations that fail: what an operator without retries (or with too few) is\njudged on (18.5). Its latency and goodput describe failures, so no proof stood on them,\nand the one remedy that mattered could not be proved.",
           "type": "string"
         }
       ]
@@ -1073,7 +1085,7 @@
       "type": "object"
     }
   },
-  "$id": "https://raw.githubusercontent.com/hxddh/oprobe/v18.4.0/schemas/prove.json",
+  "$id": "https://raw.githubusercontent.com/hxddh/oprobe/v18.5.0/schemas/prove.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "The result of `oprobe prove -o json`: the verdict on the objective and the operator diff",
   "properties": {

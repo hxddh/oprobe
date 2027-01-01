@@ -1103,6 +1103,14 @@ fn judge_against(
             };
             (mean(a)?, mean(b)?)
         }
+        // As a trial's ([`ProveObjective::value`]).
+        ProveObjective::Failures => {
+            let failed = |r: &crate::model::Report| {
+                let n = crate::analysis::findings::non_throttle_failures(r);
+                (n as f64 + 0.5) / (r.summary.ops as f64 + 1.0)
+            };
+            (failed(a), failed(b))
+        }
     };
     if base <= 0.0 || now <= 0.0 {
         return None;

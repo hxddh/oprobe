@@ -1066,7 +1066,7 @@ pub fn prove(ab: &[AbPair], obj: ProveObjective, max_pairs: usize) -> Option<Plo
 /// its value. The readout names each trial's value.
 ///
 /// `other` draws the metric that is not the objective, at the same values.
-pub fn sizing(trials: &[crate::report::view::SizingView], time: bool, other: bool) -> Option<Plot> {
+pub fn sizing(trials: &[crate::report::view::SizingView], unit: Unit, other: bool) -> Option<Plot> {
     let trials: &[crate::report::view::SizingView] = &trials
         .iter()
         .cloned()
@@ -1125,7 +1125,7 @@ pub fn sizing(trials: &[crate::report::view::SizingView], time: bool, other: boo
     let max_x = xs.iter().copied().fold(0.0, f64::max);
     let feasible = pts(true);
     // A single point draws no line: a dot then.
-    let name = match (other, time) {
+    let name = match (other, unit == Unit::Ms) {
         (false, _) => tr("plot.sizing_feasible"),
         (true, true) => tr("metric.p99"),
         (true, false) => tr("metric.goodput"),
@@ -1152,7 +1152,7 @@ pub fn sizing(trials: &[crate::report::view::SizingView], time: bool, other: boo
         y: Scale::zero_based(top),
         step_w: 1.0,
         x_fmt: Unit::Count,
-        y_fmt: if time { Unit::Ms } else { Unit::Rate },
+        y_fmt: unit,
         lines,
         bands: Vec::new(),
         rules: Vec::new(),
@@ -2081,7 +2081,7 @@ mod tests {
                 t("16", 180.0, true, true),
                 t("32", 90.0, false, false),
             ],
-            false,
+            Unit::Rate,
             false,
         )
         .unwrap();
@@ -2095,11 +2095,11 @@ mod tests {
         assert_eq!(p.rules[0].label, "16");
         assert!(p.note_at(31.0).unwrap().contains("32"));
         assert!(p.note_at(9.0).unwrap().contains("8"));
-        assert!(sizing(&[], false, false).is_none());
+        assert!(sizing(&[], Unit::Rate, false).is_none());
         // Values that are not numbers keep the order they were tried in.
         let p = sizing(
             &[t("4MiB", 100.0, true, false), t("16MiB", 120.0, true, true)],
-            false,
+            Unit::Rate,
             false,
         )
         .unwrap();

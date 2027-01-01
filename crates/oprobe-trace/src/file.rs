@@ -89,6 +89,10 @@ pub struct ServiceRecord {
     /// say.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub declared: Vec<(String, String)>,
+    /// The OpenDAL minor the application is built with (`0.59`): which layers it has to offer
+    /// a remedy with. Absent in files before 1.7.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opendal: Option<String>,
 }
 
 impl ServiceRecord {

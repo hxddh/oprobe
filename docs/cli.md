@@ -227,8 +227,15 @@ such trial fits, that this workload has too little data to decide it. On `--obje
 latencies around a trial's p99 differ by more than 2×, a note says `p99 sits on a cliff: lengthen
 the trial`: pass a longer `--trial`, so that each trial has enough operations to place its p99.
 
-`prove` refuses a run that cannot be judged on performance (its first finding is `invalid_run`:
-it failed, or it is partial and too short); profile the operator again first.
+`prove` refuses a run that cannot be judged on performance (`invalid_run`: it failed, or it is partial
+and too short); profile the operator again first. One kind is proved: a run whose operations fail for
+want of a retry (`errors`, with the remedy `layers.retry` or `layers.retry.max_times`) is judged on how many of them fail
+(`failures`), since the latency and goodput of such a run describe failures. That an operation then takes longer, because it
+waits for its retry, is shown and is no trade-off.
+
+A proven change says what it costs, on a line of its own (`cost: …`): retries that outlast a much shorter outage than before
+(their backoffs added up), one and a half times the requests per operation or more, and, for a replay, what the
+application's own OpenDAL does not have of it.
 
 The verdict is whether the objective's interval excludes no change. The interval is on the
 paired log ratios of the objective (B over A, pair by pair):
@@ -278,7 +285,7 @@ are as long as it takes to tell that average (up to 200 units each), each A/B pa
 when the recording is too short to decide, the takeaway says how long a one would. `FINDING` is a finding code (`throttling`, `tail_stragglers`, …); a finding whose
 remedy is not a layer (`key_limit`, `client_bound`, a bandwidth cap on reads) has nothing to prove,
 and `prove` refuses it with where to look instead. Without `--objective`, a finding is proved on
-its own objective, the one its `next` command names: `p99` for `throttling` and `rate_limit` (a
+its own objective, the one its `next` command names: failures where a retry is missing, `p99` for `throttling` and `rate_limit` (a
 cap takes the
 throttled operations' backoffs out of the tail; it cannot raise goodput while spare workers keep
 the service at its limit). The objective's change prints with its 95 % interval

@@ -1,8 +1,10 @@
 //! What a recording means, before a report is built from it (18.3).
 //!
 //! Two things the recorder writes down are not what they look like:
-//! - a `stat` answered "not found" is how `Operator::exists` says no. The operation got its
-//!   answer: [`answered`] takes it out of the failures, for files saved before as well;
+//! - a `stat` answered "not found" is how `Operator::exists` says no, and an application that
+//!   reads a key it may not have (a cache) is told the same way. The operation got its answer:
+//!   [`answered`] takes it out of the failures, for files saved before as well, and keeps its
+//!   count (`resilience.absent_ops_count`);
 //! - the window closes a few µs into an interval. [`fold_sliver`] folds that interval into the
 //!   one before it: its rates, over 50 µs or a clamp of it, drew a collapse to nothing at the
 //!   end of every chart.
@@ -23,9 +25,22 @@ pub(crate) fn is_not_found(class: &str) -> bool {
     class.contains("not_found")
 }
 
-/// Count the `stat`s that were answered "not found" as answered. Idempotent.
-pub(crate) fn answered(s: &mut Snapshot, trace: &mut TraceRows) {
+/// Count the operations that were answered "not found" as answered: the `stat`s, and with
+/// `reads` the reads too (18.5: 151 misses of a cache were "[Critical] 33.41% of operations
+/// failed", and stood before the 55 operations that had failed). A run oprobe drives reads the
+/// objects it wrote: there a missing one is a failure. Idempotent.
+pub(crate) fn answered(s: &mut Snapshot, trace: &mut TraceRows, reads: bool) {
     unlose_requests(s, trace);
+    let verbs: Vec<String> = (s.verbs.iter())
+        .map(|v| v.verb.clone())
+        .filter(|v| v == "stat" || (reads && v.starts_with("read")))
+        .collect();
+    for verb in verbs {
+        answered_verb(s, trace, &verb);
+    }
+}
+
+fn answered_verb(s: &mut Snapshot, trace: &mut TraceRows, verb: &str) {
     let failed = s.summary.failed_ops;
     let not_found: u64 = (s.resilience.error_classes.iter())
         .filter(|(k, _)| is_not_found(k))
@@ -34,12 +49,12 @@ pub(crate) fn answered(s: &mut Snapshot, trace: &mut TraceRows) {
     let stats = s
         .verbs
         .iter()
-        .find(|v| v.verb == "stat")
+        .find(|v| v.verb == verb)
         .map_or(0, |v| v.errors);
     let mut kept = 0.0;
     for o in &mut trace.ops {
         let absent = !o.ok
-            && o.verb == "stat"
+            && o.verb == verb
             && (o.error_code == Some(crate::trace::rows::FailureCode::StorageNotFound)
                 || o.error.as_deref().is_some_and(is_not_found));
         if absent {
@@ -55,7 +70,7 @@ pub(crate) fn answered(s: &mut Snapshot, trace: &mut TraceRows) {
         return;
     }
     for o in &mut s.slow_ops {
-        if o.verb == "stat" && o.error.as_deref().is_some_and(is_not_found) {
+        if o.verb == verb && o.error.as_deref().is_some_and(is_not_found) {
             o.error = None;
         }
     }
@@ -63,6 +78,7 @@ pub(crate) fn answered(s: &mut Snapshot, trace: &mut TraceRows) {
     let of_all = |errors: u64| share(errors, n, failed);
     s.summary.failed_ops = failed.saturating_sub(n);
     s.resilience.failed_ops = s.resilience.failed_ops.saturating_sub(n);
+    s.resilience.absent_ops += n;
     let ops = s.summary.ops.max(1) as f64;
     s.summary.error_rate = s.summary.failed_ops as f64 / ops;
     s.summary.ops_per_s += n as f64 / s.elapsed_s.max(1e-9);
@@ -75,13 +91,13 @@ pub(crate) fn answered(s: &mut Snapshot, trace: &mut TraceRows) {
         }
         *count > 0
     });
-    for v in s.verbs.iter_mut().filter(|v| v.verb == "stat") {
+    for v in s.verbs.iter_mut().filter(|v| v.verb == verb) {
         v.errors = v.errors.saturating_sub(n);
     }
     for p in &mut s.timeline {
         let mut answered = 0;
         let mut ended = 0;
-        for v in p.verbs.iter_mut().filter(|v| v.verb == "stat") {
+        for v in p.verbs.iter_mut().filter(|v| v.verb == verb) {
             // Failures are counted where they ended, successes where they started.
             let ok = of_stats(v.ops_count.saturating_sub(v.ok_ops_count));
             let err = of_stats(v.errors_count);
@@ -105,7 +121,7 @@ pub(crate) fn answered(s: &mut Snapshot, trace: &mut TraceRows) {
         p.errors = p.errors.saturating_sub(ended);
         if let Some(d) = &mut p.drain {
             let mut drained = 0;
-            for v in d.verbs.iter_mut().filter(|v| v.verb == "stat") {
+            for v in d.verbs.iter_mut().filter(|v| v.verb == verb) {
                 let err = of_stats(v.errors_count);
                 v.errors_count -= err;
                 drained += err;
@@ -327,6 +343,52 @@ mod tests {
         assert_eq!(run.report.summary.failed_ops, 100);
     }
 
+    /// 18.4: 151 misses of a compiler cache were "[Critical] 33.41% of operations failed", and
+    /// of the 55 operations that had failed beside them nothing was said.
+    #[test]
+    fn an_application_s_read_answered_not_found_is_no_failure() {
+        let (mut s, mut trace) = (Snapshot::default(), TraceRows::default());
+        s.elapsed_s = 10.0;
+        for i in 0..300u64 {
+            let mut o: OpRow =
+                crate::analysis::simulate::tests::op(i + 1, i as i64 * 10_000, 9_000);
+            o.verb = if i < 200 { "read.full" } else { "stat" }.into();
+            o.error_code = match i {
+                0..100 => Some(FailureCode::StorageNotFound),
+                100..130 => Some(FailureCode::Internal),
+                200..210 => Some(FailureCode::StorageNotFound),
+                _ => None,
+            };
+            o.ok = o.error_code.is_none();
+            trace.ops.push(o);
+        }
+        s.summary.ops = 300;
+        (s.summary.failed_ops, s.resilience.failed_ops) = (140, 140);
+        s.resilience.error_classes = [
+            ("not_found".to_owned(), 110),
+            ("server_error".to_owned(), 30),
+        ]
+        .into();
+        let verb = |verb: &str, count, errors| crate::trace::VerbStats {
+            verb: verb.into(),
+            count,
+            errors,
+            ..Default::default()
+        };
+        s.verbs = vec![verb("read.full", 200, 130), verb("stat", 100, 10)];
+        for _ in 0..2 {
+            answered(&mut s, &mut trace, true);
+            assert_eq!((s.summary.failed_ops, s.resilience.failed_ops), (30, 30));
+            assert_eq!(s.resilience.absent_ops, 110, "the count stays");
+            assert_eq!(
+                s.resilience.error_classes,
+                [("server_error".to_owned(), 30)].into()
+            );
+            assert_eq!((s.verbs[0].errors, s.verbs[1].errors), (30, 0));
+            assert_eq!(trace.ops.iter().filter(|o| !o.ok).count(), 30);
+        }
+    }
+
     /// `fs` answers "not found" with an error and no HTTP: 18.2 said that 200 of 600 requests
     /// lost their connection.
     #[test]
@@ -344,7 +406,7 @@ mod tests {
             trace.reqs.push(q);
         }
         for _ in 0..2 {
-            answered(&mut s, &mut trace);
+            answered(&mut s, &mut trace, false);
             assert_eq!(s.resilience.network_errors, 1);
             assert_eq!(trace.reqs.iter().filter(|q| q.error.is_some()).count(), 1);
         }

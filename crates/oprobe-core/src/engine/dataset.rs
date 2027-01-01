@@ -317,9 +317,16 @@ impl Dataset {
         let parts: Vec<String> = (0..partitions)
             .map(|p| format!("{base}part={p:02}/"))
             .collect();
+        let sizes = || (0..n).map(|i| spec.size_at(seed, i));
+        let (least, most) = (sizes().min().unwrap_or(0), sizes().max().unwrap_or(0));
         progress(format!(
-            "uploading dataset: {n} × {} to {base}",
-            crate::util::fmt_bytes(spec.object_size.0)
+            "uploading dataset: {} to {base}",
+            if least == most {
+                format!("{n} × {}", crate::util::fmt_bytes(most))
+            } else {
+                let all = crate::util::fmt_bytes(sizes().sum());
+                format!("{n} objects, {all} in all")
+            }
         ));
         let uploaded = std::sync::Mutex::new(Vec::<String>::new());
         let upload = futures::stream::iter(0..n)

@@ -1495,12 +1495,8 @@ impl Store {
                 .with_untracked(|r| r.as_deref() == Some(m.id.as_str()))
             {
                 s.objective.set(
-                    m.rows
-                        .0
-                        .report
-                        .findings
-                        .first()
-                        .map(|f| ProveObjective::of_finding(&f.code))
+                    (m.rows.0.report.findings.first())
+                        .map(|f| ProveObjective::of(&m.rows.0.report, &f.code))
                         .unwrap_or_default(),
                 );
             }
@@ -2162,7 +2158,13 @@ impl Store {
     pub fn prove_remedy(&self, code: &str) {
         batch(|| {
             self.edits.set(BTreeMap::new());
-            self.objective.set(ProveObjective::of_finding(code));
+            let objective = self.current.with_untracked(|m| {
+                m.as_ref().map_or_else(
+                    || ProveObjective::of_finding(code),
+                    |m| ProveObjective::of(&m.rows.0.report, code),
+                )
+            });
+            self.objective.set(objective);
             self.prove_finding.set(Some(code.to_owned()));
             self.page.set(Page::Operator);
         });

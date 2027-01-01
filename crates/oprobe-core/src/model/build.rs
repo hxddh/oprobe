@@ -135,9 +135,12 @@ pub(crate) fn finish(run: &mut Run) {
         };
     }
     r.verdict.unsteady = unsteady;
-    if let Some(why) = &validity.invalid {
+    // Failures that a retry ends lead with what they are: that the rest of the run cannot be
+    // judged is the finding after them.
+    let named = validity.failing && r.findings.first().is_some_and(|f| f.code == "errors");
+    if let Some(why) = validity.invalid.as_ref().filter(|_| !named) {
         r.verdict.headline = format!("Run invalid: {why}.");
-    } else if let (Some(p), true) = (&r.run.partial, validity.suppress) {
+    } else if let (Some(p), true) = (&r.run.partial, validity.suppress && !named) {
         r.verdict.headline = format!(
             "Partial run ({} after {:.1} s): too short to judge performance.",
             p.reason.describe(),
@@ -476,7 +479,7 @@ pub fn build_run(i: ReportInput<'_>) -> Run {
         super::spec::RunSpec::new(profile, target_ref)
     });
     ensure_slowest(&snapshot, &mut trace);
-    super::normalize::answered(&mut snapshot, &mut trace);
+    super::normalize::answered(&mut snapshot, &mut trace, false);
     super::normalize::fold_sliver(&mut snapshot.timeline, snapshot.elapsed_s);
     let sampled = trace.sampled();
     exact_latency(&mut snapshot, &trace.ops, sampled);
@@ -583,6 +586,7 @@ pub fn build_run(i: ReportInput<'_>) -> Run {
             sampled,
             trace: trace.info.clone(),
             oprobe_version: env!("CARGO_PKG_VERSION").to_owned(),
+            app_opendal: (profile.workload.replay.as_ref()).and_then(|r| r.opendal.clone()),
             host: HostInfo::current(),
             env: EnvInfo {
                 region,

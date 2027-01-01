@@ -472,6 +472,32 @@ pub(crate) fn parse_rfc3339(s: &str) -> Option<SystemTime> {
 /// The run as the findings read a trace with operations: the operations it observed stand in
 /// for the workload mix (by verb, weighted by count), so the findings that apply to reads or
 /// writes know there were some. A view, never stored: the report's workload stays empty.
+/// What an application that labels its work did outside any label: a task it spawned starts
+/// without one, and is missing from every unit's numbers (18.5: 521 of 4 561 requests of a
+/// query engine, which nothing said).
+fn unlabelled(run: &Run) -> Option<String> {
+    if run.units.is_empty() {
+        return None;
+    }
+    let of = |label: bool| -> f64 {
+        (run.ops.iter())
+            .filter(|o| o.t_us() >= 0 && (!label || o.label().is_none()))
+            .map(|o| o.weight())
+            .sum()
+    };
+    let (all, out) = (of(false), of(true));
+    (out >= MIN_UNLABELLED_RATIO * all && out > 0.0).then(|| {
+        format!(
+            "{} of {} operations ran outside any label, and are in no unit of work: a task the application spawns starts without one (wrap it in `oprobe_trace::same_label`)",
+            out.round(),
+            all.round()
+        )
+    })
+}
+
+/// The share of the operations outside any label that is worth a word.
+const MIN_UNLABELLED_RATIO: f64 = 0.05;
+
 fn observed_view(run: &Run) -> Run {
     let mut counts: std::collections::BTreeMap<&str, u64> = Default::default();
     for o in run.ops.iter().filter(|o| o.t_us() >= 0) {
@@ -640,7 +666,7 @@ pub(crate) fn trace_run(
     path: &Path,
 ) -> Result<Run, crate::errors::OprobeError> {
     let has_rows = file.has_rows();
-    let rows = file.take_rows();
+    let mut rows = file.take_rows();
     let workload = file.workload.take();
     let valid = validate(&file.snapshot, &rows)
         .and_then(|()| workload.as_ref().map_or(Ok(()), crate::replay::validate));
@@ -656,7 +682,7 @@ pub(crate) fn trace_run(
     let mut profile = crate::config::Profile::from_url(&url);
     profile.name = None;
     let mut warnings = Vec::new();
-    let snapshot = std::mem::take(&mut file.snapshot);
+    let mut snapshot = std::mem::take(&mut file.snapshot);
     if let Some(svc) = file.service.as_ref() {
         match profile.operator.apply_declared(svc) {
             Some(unused) if !unused.is_empty() => {
@@ -704,6 +730,7 @@ pub(crate) fn trace_run(
                 .to_owned(),
         );
     }
+    super::normalize::answered(&mut snapshot, &mut rows, true);
     let mut run = super::build_run(super::ReportInput {
         run_id: &run_id,
         target_name: None,
@@ -724,10 +751,12 @@ pub(crate) fn trace_run(
         fingerprint: crate::replay::fingerprint(&w),
         ops_count: w.ops.len() as u64,
         window_s: w.complete_us as f64 / 1e6,
+        log: Some(std::sync::Arc::new(w)),
     });
     // The file as it was given: what `oprobe show` takes to open it again (`show_ref`).
     r.run.label = Some(path.display().to_string());
     r.run.oprobe_version = file.oprobe_trace_version.clone();
+    r.run.app_opendal = file.service.as_ref().and_then(|s| s.opendal.clone());
     // The layer records the remote addresses (`network.remotes`), not the endpoint URL: no
     // default endpoint is guessed from the scheme.
     r.target.endpoint = None;
@@ -738,6 +767,10 @@ pub(crate) fn trace_run(
         duration_s: r.run.window_s,
         ..Default::default()
     };
+    if let Some(why) = unlabelled(&run) {
+        run.report.warnings.push(why);
+    }
+    let r = &mut run.report;
     if file.service.is_none() {
         r.target.display = "unknown service".into();
         r.target.scheme = "unknown".into();

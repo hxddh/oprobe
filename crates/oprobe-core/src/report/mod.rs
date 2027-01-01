@@ -106,6 +106,7 @@ pub mod fixture {
                 ended_at: "2026-11-20T14:30:15Z".into(),
                 window_s: 10.0,
                 oprobe_version: "3.0.0".into(),
+                app_opendal: None,
                 ..Default::default()
             },
             target: TargetInfo {

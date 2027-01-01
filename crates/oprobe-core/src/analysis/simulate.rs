@@ -6,7 +6,8 @@
 //! network, the order of operations) and changes one thing. Findings quote them as such and
 //! pair them with the `oprobe run …` command that measures the real effect.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::ops::Range;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -373,6 +374,134 @@ pub(crate) fn cache(run: &Run, capacity_bytes: u64) -> Option<Prediction> {
     .bounded())
 }
 
+/// What a cache would save of the reads of a run.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Reread {
+    /// Requests saved per 1 000 successful reads.
+    pub saved_per_1k: f64,
+    /// The share of the bytes read that had been read before; `None` where the offsets are not
+    /// known and the saving is an estimate ([`cache`]).
+    pub bytes_ratio: Option<f64>,
+}
+
+/// What an in-memory cache of `capacity` bytes would save of the reads of `run`. An
+/// application's reads are judged by the bytes each asked for, which its recording holds (and a
+/// replay repeats): only a read whose every byte was read before is one the cache answers.
+/// Their offsets are no draw, so the estimate for oprobe's own random ranges does not hold for
+/// them (18.4 said "the same bytes are read again and again" of a backup that read each byte of
+/// its packs once).
+pub(crate) fn reread(run: &Run, capacity: u64) -> Option<Reread> {
+    let r = &run.report;
+    let replayed = (r.spec.profile.workload.replay.as_ref()).and_then(|x| x.plan());
+    let recorded = (r.recorded_workload.as_ref()).and_then(|w| w.log.as_deref());
+    let reads = if let Some(p) = replayed {
+        p.reads()
+    } else if let Some(log) = recorded {
+        crate::replay::reads_of(log)
+    } else if r.is_trace() {
+        // No offsets: only an object read whole is known to have been read before.
+        whole_reads(run)
+    } else {
+        return cache(run, capacity).map(|p| Reread {
+            saved_per_1k: -p.requests_per_1k_ops_delta,
+            bytes_ratio: None,
+        });
+    };
+    reread_of(&reads, capacity)
+}
+
+fn whole_reads(run: &Run) -> Vec<crate::replay::Asked> {
+    let mut ops: Vec<&OpRow> = (run.ops.iter())
+        .filter(|o| o.t_us() >= 0 && o.ok() && o.verb().starts_with("read") && o.bytes() > 0)
+        .collect();
+    ops.sort_by_key(|o| o.t_us());
+    let mut objects: HashMap<&str, usize> = HashMap::new();
+    ops.iter()
+        .map(|o| {
+            let n = objects.len();
+            crate::replay::Asked {
+                object: *objects.entry(o.key()).or_insert(n),
+                ranges: if o.verb() == "read.full" {
+                    crate::replay::whole()
+                } else {
+                    Vec::new()
+                },
+                bytes: o.bytes(),
+                requests: u64::from(o.requests()),
+            }
+        })
+        .collect()
+}
+
+/// The part of `r` that `held` (sorted, apart) does not cover, in bytes; `held` then covers it.
+fn take(held: &mut Vec<Range<u64>>, r: &Range<u64>) -> u64 {
+    let from = held.partition_point(|h| h.end < r.start);
+    let to = held.partition_point(|h| h.start <= r.end);
+    let (mut all, mut covered) = (r.clone(), 0);
+    for h in &held[from..to] {
+        covered += h.end.min(r.end) - h.start.max(r.start);
+        all = all.start.min(h.start)..all.end.max(h.end);
+    }
+    held.splice(from..to, [all]);
+    (r.end - r.start) - covered
+}
+
+fn reread_of(reads: &[crate::replay::Asked], capacity: u64) -> Option<Reread> {
+    if reads.len() < 50 {
+        return None;
+    }
+    #[derive(Default)]
+    struct Held {
+        ranges: Vec<Range<u64>>,
+        bytes: u64,
+        used_at: usize,
+    }
+    let mut held: HashMap<usize, Held> = HashMap::new();
+    // By when each object was last read: the first is the next to go.
+    let mut order: BTreeMap<usize, usize> = BTreeMap::new();
+    let (mut used, mut saved, mut again, mut all) = (0u64, 0u64, 0u64, 0u64);
+    for (i, r) in reads.iter().enumerate() {
+        all += r.bytes;
+        if r.ranges.is_empty() {
+            continue;
+        }
+        let h = held.entry(r.object).or_default();
+        let asked: u64 = r
+            .ranges
+            .iter()
+            .map(|x| x.end - x.start)
+            .fold(0, u64::saturating_add);
+        let new = (r.ranges.iter())
+            .map(|x| take(&mut h.ranges, x))
+            .fold(0, u64::saturating_add);
+        // A range that is open at its end (a whole object) is as long as what it returned.
+        let new = if asked > r.bytes && new > 0 {
+            r.bytes
+        } else {
+            new
+        };
+        if new == 0 {
+            saved += r.requests;
+        }
+        again += r.bytes.saturating_sub(new);
+        order.remove(&h.used_at);
+        h.used_at = i + 1;
+        order.insert(i + 1, r.object);
+        h.bytes += new;
+        used += new;
+        while used > capacity {
+            let Some((_, k)) = order.pop_first() else {
+                break;
+            };
+            used -= held.remove(&k).map_or(0, |h| h.bytes);
+        }
+    }
+    Some(Reread {
+        saved_per_1k: saved as f64 * 1000.0 / reads.len() as f64,
+        bytes_ratio: Some(again as f64 / all.max(1) as f64),
+    })
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -542,6 +671,49 @@ pub(crate) mod tests {
         run.report.workload.dataset.object_size_bytes = 64 << 10;
         let c = cache(&run, 1 << 30).unwrap();
         assert!(c.requests_per_1k_ops_delta < -900.0, "{c:?}");
+    }
+
+    /// 18.4: a restore that read each byte of its packs once was told that "the same bytes are
+    /// read again and again".
+    #[test]
+    fn only_bytes_read_before_are_read_again() {
+        let ask = |object, range: Range<u64>| crate::replay::Asked {
+            object,
+            bytes: (range.end - range.start).min(1000),
+            ranges: std::iter::once(range).collect(),
+            requests: 1,
+        };
+        // Ten objects, each read from its start to its end in ranges, out of order.
+        let once: Vec<_> = (0..100u64)
+            .map(|i| {
+                let at = (i * 7 % 10) * 100;
+                ask((i / 10) as usize, at..at + 100)
+            })
+            .collect();
+        let r = reread_of(&once, 1 << 20).unwrap();
+        assert_eq!((r.saved_per_1k, r.bytes_ratio), (0.0, Some(0.0)));
+        // Read once more, in other cuts: every byte was read before.
+        let mut twice = once.clone();
+        twice.extend((0..20u64).map(|i| ask((i / 2) as usize, i % 2 * 500..i % 2 * 500 + 500)));
+        let r = reread_of(&twice, 1 << 20).unwrap();
+        assert!(
+            (r.saved_per_1k - 20.0 * 1000.0 / 120.0).abs() < 1e-9,
+            "{r:?}"
+        );
+        assert_eq!(r.bytes_ratio, Some(0.5));
+        // … unless the cache is too small to hold them until then.
+        assert_eq!(reread_of(&twice, 3000).unwrap().saved_per_1k, 0.0);
+        // A whole object again, and a range partly new.
+        let mut whole: Vec<_> = (0..60).map(|i| ask(i % 2, 0..u64::MAX)).collect();
+        assert!(reread_of(&whole, 1 << 20).unwrap().saved_per_1k > 950.0);
+        whole.truncate(50);
+        whole.push(ask(7, 0..100));
+        whole.push(ask(7, 50..150));
+        let r = reread_of(&whole, 1 << 20).unwrap();
+        assert!(
+            (r.saved_per_1k - 48.0 * 1000.0 / 52.0).abs() < 1e-9,
+            "{r:?}"
+        );
     }
 
     #[test]

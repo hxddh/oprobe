@@ -117,6 +117,15 @@ extern crate opendal_layer_retry_058 as opendal_layer_retry;
 #[cfg(feature = "opendal-0-59")]
 extern crate opendal_layer_retry_059 as opendal_layer_retry;
 
+/// The OpenDAL minor this build is for.
+const OPENDAL: &str = if cfg!(feature = "opendal-0-58") {
+    "0.58"
+} else if cfg!(feature = "opendal-0-59") {
+    "0.59"
+} else {
+    "0.60"
+};
+
 /// Forwards `copy`: OpenDAL 0.58 passes its copier options beside the arguments.
 #[cfg(feature = "opendal-0-58")]
 macro_rules! copy {
@@ -488,6 +497,7 @@ impl opendal_core::raw::Layer for TraceLayer {
                 http_transport: installed.then(|| file::HTTP_TRANSPORT_INSTALLED.to_owned()),
                 endpoint: None,
                 declared: self.declared.to_vec(),
+                opendal: Some(OPENDAL.to_owned()),
             };
             first = true;
             s
