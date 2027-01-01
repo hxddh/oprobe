@@ -788,6 +788,167 @@ fn output(pairs: u64, verdict: ProveVerdict) -> ProveOutput {
     }
 }
 
+/// 18.4: a run without a RetryLayer named `layers.retry` as its remedy, and `prove` refused the
+/// run because its operations failed.
+#[test]
+fn what_ends_the_failures_is_proved_on_the_failures() {
+    let mut run = crate::analysis::simulate::tests::straggler_run();
+    run.report.run.window_s = 5.0;
+    run.report.spec.profile.operator.layers.retry = None;
+    let n = run.ops.len() as u64;
+    for (o, q) in run.ops.iter_mut().zip(&mut run.reqs).step_by(10) {
+        (o.ok, q.status) = (false, 500);
+    }
+    let r = &mut run.report;
+    (r.summary.ops, r.summary.failed_ops) = (n, n / 10);
+    r.resilience.server_errors = n / 10;
+    r.resilience.error_classes = [("server_error".to_owned(), n / 10)].into();
+    run.report.findings = crate::analysis::findings::derive(&run);
+    let f = &run.report.findings;
+    assert_eq!(f[0].remedy.path.as_deref(), Some("layers.retry"), "{f:#?}");
+    assert!(f[0].remedy.next.as_deref().unwrap().contains("prove"));
+    assert_eq!(f[1].code, "invalid_run", "{f:#?}");
+    refuse_unjudged(&run).unwrap();
+    assert_eq!(
+        ProveObjective::of(&run.report, "errors"),
+        ProveObjective::Failures
+    );
+    // Cut short before a second of it, nothing of it is judged.
+    let mut short = run.clone();
+    short.report.run.window_s = 0.5;
+    crate::model::build::mark_partial(&mut short, crate::model::PartialReason::Interrupted);
+    assert!(refuse_unjudged(&short).is_err());
+    // What no retry repeats is not ended by one.
+    run.report.resilience.server_errors = 0;
+    run.report.resilience.error_classes = [("permission_denied".to_owned(), n / 10)].into();
+    run.reqs
+        .iter_mut()
+        .filter(|q| q.status == 500)
+        .for_each(|q| q.status = 403);
+    run.report.findings = crate::analysis::findings::derive(&run);
+    assert!(refuse_unjudged(&run).is_err());
+
+    // Three pairs, 6 % against nothing: proven, whatever the wait for a retry costs.
+    let t = |kind, pair, failed: f64, goodput| ProveTrial {
+        kind,
+        pair: Some(pair),
+        ops_count: 500,
+        error_ratio: failed / 500.0,
+        goodput_ops_per_s: goodput,
+        ..trial(goodput, 10.0, true)
+    };
+    let mut test = AbTest::new(ProveObjective::Failures.higher_is_better(), 3, 12);
+    for (i, k) in [30.0, 26.0, 33.0].into_iter().enumerate() {
+        let (a, b) = (
+            t(TrialKind::Baseline, i as u64, k, 500.0),
+            t(TrialKind::Candidate, i as u64, 0.0, 400.0),
+        );
+        test.push(ab_pair(ProveObjective::Failures, &a, &b, i == 1));
+    }
+    assert_eq!(test.verdict(), AbVerdict::Improved, "{:?}", test.interval());
+
+    // Two that fail alike, 300 proofs of up to 12 pairs: as seldom told apart as any (5 %, and
+    // what chance adds to 300).
+    let mut rng = crate::analysis::stats::Rng::new(0x185);
+    let mut told = 0;
+    for _ in 0..300 {
+        let mut test = AbTest::new(false, 3, 12);
+        for i in 0..12u64 {
+            let mut side = |kind| {
+                let failed = (0..300).filter(|_| rng.index(100) < 2).count() as f64;
+                ProveTrial {
+                    ops_count: 300,
+                    error_ratio: failed / 300.0,
+                    ..t(kind, i, 0.0, 1.0)
+                }
+            };
+            let (a, b) = (side(TrialKind::Baseline), side(TrialKind::Candidate));
+            let pair = ab_pair(ProveObjective::Failures, &a, &b, candidate_first(7, i));
+            if test.push(pair) != AbDecision::Continue {
+                break;
+            }
+        }
+        told += u32::from(test.verdict() != AbVerdict::Inconclusive);
+    }
+    assert!(told <= 25, "{told} of 300 told apart");
+}
+
+/// 18.4 shortened the first backoff to 20 ms and said nothing of the outages the retries then no
+/// longer outlast, nor of a change that sent twelve times the requests.
+#[test]
+fn a_proven_change_says_what_it_costs() {
+    let op = |edits: &[&str]| {
+        let mut o = OperatorSpec::from_url("s3://b");
+        let edits: Vec<(String, String)> = (edits.iter())
+            .filter_map(|e| e.split_once('='))
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect();
+        o.apply_edits(&edits).unwrap();
+        o
+    };
+    let (default, short) = (op(&[]), op(&["layers.retry.min_delay=20ms"]));
+    let sent = |low: f64, estimate: f64| SecondaryMetric {
+        metric: "requests_per_op".into(),
+        baseline: 1.0,
+        candidate: 1.0 + estimate,
+        change: Interval {
+            estimate,
+            low,
+            high: estimate * 1.1,
+        },
+    };
+    let c = costs(&default, &short, &[sent(0.01, 0.02)]);
+    assert_eq!(c.len(), 1, "{c:?}");
+    assert!(
+        c[0].contains("outlast 140ms without the service, 7.00s before"),
+        "{c:?}"
+    );
+    assert!(costs(&short, &default, &[]).is_empty());
+    let more = op(&["layers.retry.min_delay=20ms", "layers.retry.max_times=9"]);
+    assert!(costs(&default, &more, &[]).is_empty(), "{:?}", more.layers);
+    let c = costs(&op(&["layers.retry=off"]), &short, &[]);
+    assert!(c[0].contains("with OpenDAL's defaults"), "{c:?}");
+    let c = costs(&default, &default, &[sent(10.0, 11.0)]);
+    assert!(c[0].contains("12.0× the requests per operation"), "{c:?}");
+}
+
+/// 18.4 proved a `CacheLayer` for an application on OpenDAL 0.59, which has none, and printed a
+/// tail cut that iceberg-rust then built anew for each file, where it cut nothing.
+#[test]
+fn a_change_is_for_the_applications_opendal_and_says_what_to_share() {
+    let a = OperatorSpec::from_url("s3://b");
+    let with = |k: &str, v: &str| {
+        let mut o = a.clone();
+        o.apply_edits(&[(k.to_owned(), v.to_owned())]).unwrap();
+        o
+    };
+    let cut = with("layers.tail_cut", "on");
+    let cache = with("layers.cache.memory", "64MiB");
+    assert!(older_opendal("0.59", &a, &cut)[0].contains("first 10 s"));
+    assert!(older_opendal("0.59", &a, &cache)[0].contains("has no CacheLayer"));
+    assert!(older_opendal("0.59", &cut, &cut).is_empty());
+    let d = |b: &OperatorSpec, v: Option<&str>| {
+        crate::operator::diff::diff(&a, b).for_opendal(v.map(str::to_owned))
+    };
+    let shared = d(&cut, None).shared_layers().unwrap();
+    assert!(
+        shared.contains("TailCutLayer holds the latencies"),
+        "{shared}"
+    );
+    assert_eq!(
+        d(&with("layers.retry.max_times", "9"), None).shared_layers(),
+        None
+    );
+    assert!(d(&cut, Some("0.59")).options.is_empty(), "0.60's");
+    assert!(!d(&cut, Some("0.60")).options.is_empty());
+    let client = with("http.version", "h1");
+    let needs = d(&client, Some("0.59")).rust_needs().unwrap();
+    assert!(
+        needs.contains("opendal-http-transport-reqwest = \"0.59\""),
+        "{needs}"
+    );
+}
+
 /// 6.3.0 proved a run interrupted after 4 s while it suppressed its findings. A run that
 /// cannot be judged (here: Ctrl-C before a second of the window) is refused.
 #[test]
@@ -981,6 +1142,7 @@ fn a_proof_is_judged_on_its_findings_objective_unless_told() {
             fingerprint: String::new(),
             window: Default::default(),
             undeclared: false,
+            opendal: None,
             in_proof: false,
             at: Default::default(),
             plan: Default::default(),
@@ -988,20 +1150,23 @@ fn a_proof_is_judged_on_its_findings_objective_unless_told() {
         ..Default::default()
     };
     assert_eq!(
-        objective_of(&req, Some("throttling"), &w),
+        objective_of(&req, Some("throttling"), ForRetries::No, &w),
         ProveObjective::P99
     );
     assert_eq!(
-        objective_of(&req, Some("rate_limit"), &w),
+        objective_of(&req, Some("rate_limit"), ForRetries::No, &w),
         ProveObjective::P99
     );
     assert_eq!(
-        objective_of(&req, Some("tail_stragglers"), &w),
+        objective_of(&req, Some("tail_stragglers"), ForRetries::No, &w),
         ProveObjective::Goodput
     );
-    assert_eq!(objective_of(&req, None, &w), ProveObjective::Goodput);
     assert_eq!(
-        objective_of(&req, None, &replay),
+        objective_of(&req, None, ForRetries::No, &w),
+        ProveObjective::Goodput
+    );
+    assert_eq!(
+        objective_of(&req, None, ForRetries::No, &replay),
         ProveObjective::P99,
         "a replay's arrivals are given: its goodput cannot rise"
     );
@@ -1010,7 +1175,7 @@ fn a_proof_is_judged_on_its_findings_objective_unless_told() {
         ..ProveRequest::default()
     };
     assert_eq!(
-        objective_of(&told, Some("throttling"), &w),
+        objective_of(&told, Some("throttling"), ForRetries::No, &w),
         ProveObjective::Goodput
     );
 }

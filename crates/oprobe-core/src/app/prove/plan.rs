@@ -493,6 +493,15 @@ pub(super) struct Change {
     pub(super) notes: Vec<String>,
 }
 
+impl Change {
+    /// The operator paths it sets.
+    pub(super) fn paths(&self) -> Vec<&str> {
+        (self.fixed.iter().map(|(k, _)| k.as_str()))
+            .chain(self.sized.as_ref().map(|s| s.path.as_str()))
+            .collect()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct SizedPath {
     pub(super) path: String,
@@ -1222,6 +1231,10 @@ pub(super) fn trace_hint(r: &crate::model::Report) -> String {
 /// `invalid_run` finding) is no baseline: its findings are leads, not remedies to size.
 pub(super) fn refuse_unjudged(run: &Run) -> Result<()> {
     let r = &run.report;
+    // Its failures can be judged, and what ends them proved.
+    if crate::analysis::findings::wants_retries(r) {
+        return Ok(());
+    }
     let v = crate::analysis::findings::run_validity(r);
     let why = v.unjudged(r).or_else(|| {
         r.findings

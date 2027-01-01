@@ -96,11 +96,23 @@ pub(super) fn save_step(
     changed
         .apply_edits(&sets)
         .context("apply the proven change")?;
+    if verdict.proven() {
+        notes.extend(costs(base_spec, &changed, &secondary));
+    }
     let mut diff = crate::operator::diff::diff(&shown_base, &changed);
     // Its application records traces: the pasted layers keep telling them.
     if run.report.spec.profile.workload.replay.is_some() {
         diff = diff.traced();
     }
+    let minor = run.report.run.app_opendal.clone();
+    if verdict.proven()
+        && let Some(v) = minor
+            .as_deref()
+            .filter(|v| crate::operator::diff::before_0_60(v))
+    {
+        notes.extend(older_opendal(v, base_spec, &changed));
+    }
+    let diff = diff.for_opendal(minor);
     let r = &run.report;
     let environment = if r.spec.operator_ref.starts_with("lab://") {
         format!("{} (local lab)", r.spec.operator_ref)

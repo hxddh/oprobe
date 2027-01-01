@@ -59,6 +59,9 @@ pub struct OperatorDiff {
     /// show a change and do not paste.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub operator_rust: String,
+    /// The OpenDAL minor of the application the change is for, when its recording says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opendal: Option<String>,
 }
 
 /// The names a printed line may use, and where each comes from.
@@ -94,14 +97,25 @@ const LAYER_FEATURES: &[(&str, &str)] = &[
     ("ThrottleLayer", "layers-throttle"),
 ];
 
-/// The crates printed lines name beside `opendal`: a name in the code, the `Cargo.toml` line.
+/// The crates printed lines name beside `opendal`: a name in the code, the `Cargo.toml` line
+/// (without a version: OpenDAL's own).
 const RUST_CRATES: &[(&str, &str)] = &[
     ("HybridCacheBuilder", "foyer = \"0.22\""),
     ("reqwest", "reqwest = \"0.13\""),
-    (
-        "ReqwestTransport",
-        "opendal-http-transport-reqwest = \"0.60\"",
-    ),
+    ("ReqwestTransport", "opendal-http-transport-reqwest"),
+];
+
+/// The OpenDAL oprobe is built with.
+pub(crate) const OPENDAL: &str = "0.60";
+
+/// Layers that work by what they have counted or learnt: what is in the code, the layer, and what
+/// it holds. Each keeps it in itself, and its clones share it.
+const SHARED_LAYERS: &[(&str, &str)] = &[
+    ("TailCutLayer", "the latencies its deadline comes from"),
+    ("ConcurrentLimitLayer", "the permits it hands out"),
+    ("ThrottleLayer", "the bytes it has let through"),
+    ("AimdLayer", "the limit it has found"),
+    ("CacheLayer", "what it has cached"),
 ];
 
 /// Whether `code` uses the identifier `name`.
@@ -116,6 +130,12 @@ fn import(module: &str, names: &[&str]) -> String {
         [one] => format!("use {module}::{one};\n"),
         _ => format!("use {module}::{{{}}};\n", names.join(", ")),
     }
+}
+
+/// Whether an application on OpenDAL `minor` lacks what 0.60 brought: `CacheLayer`, string
+/// configuration, and a `TailCutLayer` that acts from its first samples.
+pub(crate) fn before_0_60(minor: &str) -> bool {
+    matches!(minor, "0.58" | "0.59")
 }
 
 impl OperatorDiff {
@@ -162,8 +182,42 @@ impl OperatorDiff {
                     .join(", ")
             ));
         }
-        out.extend(pick(RUST_CRATES).into_iter().map(str::to_owned));
+        out.extend(pick(RUST_CRATES).into_iter().map(|c| {
+            if c.contains('=') {
+                return c.to_owned();
+            }
+            format!("{c} = {:?}", self.opendal.as_deref().unwrap_or(OPENDAL))
+        }));
         (!out.is_empty()).then(|| out.join("; "))
+    }
+
+    /// The added layers that must be built once and shared, with why: an application that builds
+    /// its operator anew for each file or request (iceberg-rust does) and the layer with it
+    /// starts the layer from nothing each time (18.4's tail cut changed nothing there: each
+    /// operator had its own, and none saw its first 32 requests).
+    pub(crate) fn shared_layers(&self) -> Option<String> {
+        let code: Vec<&str> = self.rust_added().collect();
+        let code = code.join("\n");
+        let used: Vec<String> = (SHARED_LAYERS.iter())
+            .filter(|(n, _)| names(&code, n))
+            .map(|(n, holds)| format!("{n} holds {holds}"))
+            .collect();
+        (!used.is_empty()).then(|| {
+            format!(
+                "build once and share: {}. Where operators are built per file or request, keep the layer and give each `.layer(it.clone())`",
+                used.join(", ")
+            )
+        })
+    }
+
+    /// The change for an application built with OpenDAL `minor`.
+    pub(crate) fn for_opendal(mut self, minor: Option<String>) -> Self {
+        // String configuration came with 0.60.
+        if minor.as_deref().is_some_and(before_0_60) {
+            self.options = String::new();
+        }
+        self.opendal = minor;
+        self
     }
 
     /// The changed operator's layers in the order they are added, when the change adds one to
@@ -329,6 +383,7 @@ pub fn diff(a: &OperatorSpec, b: &OperatorSpec) -> OperatorDiff {
         }
     }
     OperatorDiff {
+        opendal: None,
         rust: rust_diff(a, b, &changes),
         toml: toml_diff(b, &changes),
         options: if changes.iter().any(|c| c.path.starts_with("layers.")) {

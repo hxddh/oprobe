@@ -918,12 +918,13 @@ fn render_with(
             "OPERATOR  (layers innermost first; ← the findings they remedy)",
         );
         let _ = writeln!(out, "  {}", view.operator.url);
-        let layers: &[_] = if r.is_trace() {
+        let undeclared = |r: &Report| (r.warnings.iter()).any(|w| w == crate::replay::UNDECLARED);
+        let layers: &[_] = if r.is_trace() && undeclared(r) {
             let _ = writeln!(
                 out,
                 "  {}",
                 dim(
-                    "layers and options not recorded: the trace saw the requests, not the application's operator"
+                    "layers and options not declared: the trace saw the requests, not the application's operator"
                 )
             );
             &[]

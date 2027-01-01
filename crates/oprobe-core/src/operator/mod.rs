@@ -220,6 +220,25 @@ impl Default for Retry {
     }
 }
 
+impl Retry {
+    /// How long a service can be away before the attempts of an operation run out: the waits
+    /// between them (jitter only adds to them).
+    pub(crate) fn outlasts(&self) -> std::time::Duration {
+        let max = self.max_delay.get().as_secs_f64();
+        let mut wait = self.min_delay.get().as_secs_f64();
+        let mut all = 0.0;
+        // No sum worth telling apart is beyond a day.
+        for _ in 0..self.max_times.min(100_000) {
+            all += wait.min(max);
+            wait *= f64::from(self.factor.max(1.0));
+            if all > 86_400.0 {
+                break;
+            }
+        }
+        std::time::Duration::from_secs_f64(all.min(86_400.0))
+    }
+}
+
 /// `TimeoutLayer` (OpenDAL's defaults: 60 s per operation, 10 s per I/O).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, default)]

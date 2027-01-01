@@ -114,6 +114,10 @@ const SENTENCES: &[(&str, &str)] = &[
     ),
     ("upload multipart parts concurrently", "并发上传各个分片"),
     (
+        "cache these reads in the application, or move it to OpenDAL 0.60: CacheLayer came with it, and the OpenDAL this application is built with has none (to see what it would bring, prove a replay with `--with layers.cache.memory=SIZE`)",
+        "请在应用里缓存这些读取，或升级到 OpenDAL 0.60：CacheLayer 从该版本开始提供，应用现在使用的 OpenDAL 没有它（想知道效果，可以用 `--with layers.cache.memory=SIZE` 证明一次回放）",
+    ),
+    (
         "cache these reads outside OpenDAL (on disk, or in the application): one object read is larger than the in-memory CacheLayer oprobe sizes, so this is advice, not a layer to prove",
         "在 OpenDAL 之外缓存这些读取（磁盘上或应用内）：单个对象的读取已大于 oprobe 能设定的内存 CacheLayer，所以这是建议，不是可证明的 layer",
     ),
@@ -357,6 +361,46 @@ const SENTENCES: &[(&str, &str)] = &[
         "现在 {} % 的操作失败，之前是 {} %",
     ),
     (
+        "compared by operation, not by unit of work: the before trace holds no labelled unit",
+        "按操作比较，而不是按业务：改动前的录制没有带标签的业务",
+    ),
+    (
+        "compared by operation, not by unit of work: the after trace holds no labelled unit",
+        "按操作比较，而不是按业务：改动后的录制没有带标签的业务",
+    ),
+    (
+        "compared by operation, not by unit of work: only {} % of the operation time is inside a label",
+        "按操作比较，而不是按业务：只有 {} % 的操作时间在标签之内",
+    ),
+    (
+        "the before trace holds {} of work, fewer than the {} a comparison needs: record a longer one",
+        "改动前的录制只有 {} 业务，少于比较所需的 {} 个：请录制更长时间",
+    ),
+    (
+        "the after trace holds {} of work, fewer than the {} a comparison needs: record a longer one",
+        "改动后的录制只有 {} 业务，少于比较所需的 {} 个：请录制更长时间",
+    ),
+    (
+        "the p99 is not compared: it needs {} units of work",
+        "未比较 p99：它需要 {} 次业务",
+    ),
+    (
+        "a trace's operations came in a few bursts: record a longer one",
+        "有一份录制的操作集中在几个时间段：请录制更长时间",
+    ),
+    (
+        "a trace's units of work came in a few bursts: record a longer one",
+        "有一份录制的业务集中在几个时间段：请录制更长时间",
+    ),
+    (
+        "{} of {} operations ran outside any label, and are in no unit of work: a task the application spawns starts without one (wrap it in `oprobe_trace::same_label`)",
+        "{}/{} 个操作不在任何标签内，不属于任何一次业务：应用新建的任务不会自动带上标签（请用 `oprobe_trace::same_label` 包住它）",
+    ),
+    (
+        "{} of the bytes read had been read before; {}",
+        "读取的字节中有 {} 之前已经读过；{}",
+    ),
+    (
         "the traces vary too much within themselves to tell: record longer ones",
         "录制自身波动太大，无法判断：请录制更长时间",
     ),
@@ -420,6 +464,31 @@ const SENTENCES: &[(&str, &str)] = &[
     // What a proof notes (`app/prove`), then why a step of it was kept or dropped
     // (`ProveStep::explain`): a result of several parts, each a sentence of its own.
     ("{}: the verdict is inconclusive", "{}：因此无法定论"),
+    (
+        "the run's operations fail for want of a retry: judged on how many fail, since the latency and goodput of such a run describe failures",
+        "本次运行的操作因缺少重试而失败：按失败的多少判断，因为这种运行的延迟和有效吞吐反映的是失败本身",
+    ),
+    (
+        "cost: the retries outlast {} without the service, {} before: an operation that meets a longer outage fails (more `layers.retry.max_times` outlast more)",
+        "代价：重试能扛过 {} 的服务中断，之前是 {}：遇到更长的中断，操作会失败（加大 `layers.retry.max_times` 能扛得更久）",
+    ),
+    (
+        "cost: the retries outlast {} without the service, {} with OpenDAL's defaults: an operation that meets a longer outage fails (more `layers.retry.max_times` outlast more)",
+        "代价：重试能扛过 {} 的服务中断，用 OpenDAL 默认值是 {}：遇到更长的中断，操作会失败（加大 `layers.retry.max_times` 能扛得更久）",
+    ),
+    (
+        "cost: {}× the requests per operation ({} → {}), and a service bills each",
+        "代价：每个操作的请求数变为 {} 倍（{} → {}），而服务按请求收费",
+    ),
+    (
+        "cost: the application's OpenDAL {} has no CacheLayer (0.60 adds it): this was proven on {}, and needs that upgrade",
+        "代价：应用使用的 OpenDAL {} 没有 CacheLayer（0.60 才有）：这是在 {} 上证明的，需要先升级",
+    ),
+    (
+        "cost: the application's OpenDAL {} has a TailCutLayer that cuts nothing in its first 10 s: what was proven on {} begins there, and only for a layer that lives longer than that",
+        "代价：应用使用的 OpenDAL {} 的 TailCutLayer 在最初 10 s 内不会截断任何请求：在 {} 上证明的效果从那之后才开始，而且该层必须存活超过这段时间",
+    ),
+    ("failed operations {} → {}", "失败的操作 {} → {}"),
     (
         "a replay does the work that was recorded, no more: judged on how long it takes, not on goodput",
         "回放只做录制到的工作，不会更多：按耗时判断，而不是按有效吞吐",
@@ -862,6 +931,8 @@ mod tests {
                     .replace("{FAILS_MORE}", "trade-off: with the change, ")
                     .replace("{METHOD_NOTE}", "the A/B order of the pairs is")
                     .replace("{ELSEWHERE}", "this environment's numbers: ")
+                    .replace("{COST}", "cost: ")
+                    .replace("{than}", "before")
                     // What only some proofs add: with it, a sentence of its own.
                     .replace("{retries}", "")
                     .replace("{more_pairs}", "");

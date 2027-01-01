@@ -45,6 +45,11 @@ pub(super) fn ab_pair(
             ProveObjective::Goodput => 0.0,
             ProveObjective::P99 => a.p99_spread_ratio.hypot(b.p99_spread_ratio),
             ProveObjective::UnitMean => a.unit_mean_error_ratio.hypot(b.unit_mean_error_ratio),
+            // A count of few: the spread of the log ratio of two alike, whose mean is theirs
+            // (what the test asks is whether they are).
+            ProveObjective::Failures => {
+                (2.0 / ((a.failed_ops() + b.failed_ops()) / 2.0 + 0.5)).sqrt()
+            }
         },
         candidate_first,
     }
@@ -159,7 +164,7 @@ fn gated(verdict: ProveVerdict, note: String) -> (ProveVerdict, Option<String>) 
 /// The other performance metric of an objective, and whether lower is worse for it.
 pub(super) fn counterpart(obj: ProveObjective) -> (&'static str, bool) {
     match obj {
-        ProveObjective::P99 => ("goodput_ops_per_s", true),
+        ProveObjective::P99 | ProveObjective::Failures => ("goodput_ops_per_s", true),
         ProveObjective::Goodput | ProveObjective::UnitMean => ("p99_ms", false),
     }
 }
@@ -170,6 +175,9 @@ pub(super) fn counterpart(obj: ProveObjective) -> (&'static str, bool) {
 /// p99 of a cap under a token bucket decided in 3 pairs, before its goodput cost could show,
 /// and the cap was called `improved`).
 pub(super) fn counterpart_open(obj: ProveObjective, secondary: &[SecondaryMetric]) -> bool {
+    if obj == ProveObjective::Failures {
+        return false;
+    }
     let (metric, lower_is_worse) = counterpart(obj);
     secondary.iter().any(|m| {
         let i = &m.change;
@@ -193,7 +201,9 @@ pub(super) fn trade_off_gate(
     obj: ProveObjective,
     secondary: &[SecondaryMetric],
 ) -> (ProveVerdict, Option<String>) {
-    if verdict != ProveVerdict::Improved {
+    // An operation that waits for its retry takes longer than one that fails at once: that is
+    // what not failing costs, shown beside it, and nobody's reason to keep the failures.
+    if verdict != ProveVerdict::Improved || obj == ProveObjective::Failures {
         return (verdict, None);
     }
     let (metric, lower_is_worse) = counterpart(obj);
@@ -212,7 +222,7 @@ pub(super) fn trade_off_gate(
         return (verdict, None);
     };
     let what = match obj {
-        ProveObjective::P99 => "goodput",
+        ProveObjective::P99 | ProveObjective::Failures => "goodput",
         ProveObjective::Goodput | ProveObjective::UnitMean => "p99",
     };
     let note = format!(
@@ -227,10 +237,7 @@ pub(super) fn trade_off_gate(
 /// The operations of `trials` that failed for reasons other than throttling, and all of them.
 pub(crate) fn failures(trials: &[&ProveTrial]) -> (f64, f64) {
     let ops: u64 = trials.iter().map(|t| t.ops_count).sum();
-    let failed: f64 = trials
-        .iter()
-        .map(|t| (t.error_ratio * t.ops_count as f64).round())
-        .sum();
+    let failed: f64 = trials.iter().map(|t| t.failed_ops()).sum();
     (failed, ops as f64)
 }
 
@@ -475,7 +482,7 @@ pub(super) fn secondary(
         }
     };
     match obj {
-        ProveObjective::Goodput | ProveObjective::UnitMean => {
+        ProveObjective::Goodput | ProveObjective::UnitMean | ProveObjective::Failures => {
             let sq = |t: &ProveTrial| t.p99_spread_ratio.powi(2);
             v.push(positive(
                 "p99_ms",
@@ -483,14 +490,15 @@ pub(super) fn secondary(
                 (mean(a, sq) + mean(b, sq)).sqrt(),
             ));
         }
-        ProveObjective::P99 => {
-            let fewest = a.iter().chain(b).map(|t| t.ops_count).min();
-            v.push(positive(
-                "goodput_ops_per_s",
-                |t| t.goodput_ops_per_s,
-                fewest.map_or(0.0, count_resolution),
-            ));
-        }
+        ProveObjective::P99 => {}
+    }
+    if matches!(obj, ProveObjective::P99 | ProveObjective::Failures) {
+        let fewest = a.iter().chain(b).map(|t| t.ops_count).min();
+        v.push(positive(
+            "goodput_ops_per_s",
+            |t| t.goodput_ops_per_s,
+            fewest.map_or(0.0, count_resolution),
+        ));
     }
     // The cost side (9.4): what the change sends per operation, and what it transfers per
     // byte the application asked for. A hedge or a tail cut sends more requests; a cache
@@ -530,6 +538,9 @@ pub(super) fn secondary(
         candidate: kb / nb.max(1.0),
         change: ratio_difference(ka, na, kb, nb),
     });
+    if obj == ProveObjective::Failures {
+        return v;
+    }
     let err = |ts: &[&ProveTrial]| {
         ts.iter()
             .map(|t| t.error_ratio * t.ops_count as f64)

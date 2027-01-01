@@ -401,13 +401,22 @@ fn a_10_1_trace_file_still_opens() {
     assert!(head.starts_with("oprobe-trace 10.1.0 "), "{head}");
 }
 
-/// One 404 in a production trace (an application reading a key that is not there) is not
-/// an `errors` finding: a trace's failures meet the same minimum share as a run's (K14). Many
-/// of them are.
+/// What an application asks for and is told is not there (a cache's miss) is an answer, one of
+/// them (K14) or many: no failure and no `errors` finding, and counted apart. Until 18.5 many
+/// were "failed operations".
 #[tokio::test(flavor = "multi_thread")]
-async fn one_missing_key_in_a_trace_is_not_an_errors_finding() {
+async fn missing_keys_in_a_trace_are_answers() {
     let dir = tempfile::tempdir().unwrap();
-    let codes = |file: &Path| -> Vec<String> {
+    for missing in [1, 20] {
+        let file = dir.path().join(format!("{missing}-404.oprobe"));
+        traced_workload_with(
+            &file,
+            LabConfig::default(),
+            oprobe::trace::Config::default(),
+            2,
+            missing,
+        )
+        .await;
         let o = oprobe(dir.path(), &["show", file.to_str().unwrap(), "-o", "json"]);
         assert_eq!(
             o.status.code(),
@@ -415,35 +424,17 @@ async fn one_missing_key_in_a_trace_is_not_an_errors_finding() {
             "{}",
             String::from_utf8_lossy(&o.stderr)
         );
-        json(&o)["report"]["findings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|f| f["code"].as_str().unwrap().to_owned())
-            .collect()
-    };
-    let one = dir.path().join("one-404.oprobe");
-    traced_workload_with(
-        &one,
-        LabConfig::default(),
-        oprobe::trace::Config::default(),
-        2,
-        1,
-    )
-    .await;
-    let c = codes(&one);
-    assert!(!c.iter().any(|x| x == "errors"), "{c:?}");
-    let many = dir.path().join("many-404.oprobe");
-    traced_workload_with(
-        &many,
-        LabConfig::default(),
-        oprobe::trace::Config::default(),
-        2,
-        20,
-    )
-    .await;
-    let c = codes(&many);
-    assert!(c.iter().any(|x| x == "errors"), "{c:?}");
+        let r = &json(&o)["report"];
+        let findings = r["findings"].as_array().unwrap();
+        assert!(
+            !findings.iter().any(|f| f["code"] == "errors"),
+            "{findings:#?}"
+        );
+        // The reads, and twenty `exists` for each.
+        let absent = r["resilience"]["absent_ops_count"].as_u64().unwrap();
+        assert_eq!(absent, 21 * missing as u64, "{missing}");
+        assert_eq!(r["summary"]["failed_ops_count"], 0, "{missing}");
+    }
 }
 
 /// Stragglers and connections dialled for every request show in a trace's findings too:

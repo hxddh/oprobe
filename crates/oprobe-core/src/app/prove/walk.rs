@@ -239,6 +239,17 @@ impl ProveStep {
                 "goodput {:.0} → {:.0} ops/s",
                 a.goodput_ops_per_s, b.goodput_ops_per_s
             ),
+            ProveObjective::Failures => {
+                let of = |k| {
+                    let (n, all) = failures(&paired(&self.trials, k, self.pairs_count));
+                    crate::util::percent(n / all.max(1.0), 2)
+                };
+                format!(
+                    "failed operations {} → {}",
+                    of(TrialKind::Baseline),
+                    of(TrialKind::Candidate)
+                )
+            }
         };
         let (metric, _) = counterpart(self.objective);
         let cost = (self.secondary.iter())
@@ -348,6 +359,15 @@ pub(super) fn remedies(findings: &[Finding]) -> Vec<&Finding> {
         )
     });
     v
+}
+
+/// What counts as the same change tried again: the finding, but of failed requests the remedy
+/// too. Retries (`layers.retry`) come first, and how long they wait is another question.
+fn tried_key(f: &Finding) -> String {
+    match &f.remedy.path {
+        Some(p) if f.code == "errors" => format!("{} {p}", f.code),
+        _ => f.code.to_string(),
+    }
 }
 
 /// `(attempts, changes kept before the last attempt)` of each finding tried.
@@ -582,12 +602,13 @@ pub(super) async fn prove_operator(
         let k = kept(&steps);
         let todo: Vec<&Finding> = remedies(&current.report.findings)
             .into_iter()
-            .filter(|f| tried.allows(&f.code, k))
+            .filter(|f| tried.allows(&tried_key(f), k))
             .collect();
         let Some(f) = todo.first().copied() else {
             break Stop::Done;
         };
         let code = f.code.to_string();
+        let key = tried_key(f);
         // The total proof is owed as soon as this is not the only change tried.
         let reserve = if steps.is_empty() && todo.len() == 1 {
             Duration::ZERO
@@ -610,12 +631,12 @@ pub(super) async fn prove_operator(
         let planned = match plan {
             Ok(Some(p)) => p,
             Ok(None) => {
-                tried.add(&code, usize::MAX);
+                tried.add(&key, usize::MAX);
                 continue;
             }
             Err(e) => {
                 notes.push(format!("{code} was not tried: {e:#}"));
-                tried.add(&code, usize::MAX);
+                tried.add(&key, usize::MAX);
                 continue;
             }
         };
@@ -635,7 +656,12 @@ pub(super) async fn prove_operator(
         ctx.out.bus().emit(crate::events::EventKind::ProveStep {
             step: steps.len() as u64,
             finding: Some(code.clone()),
-            objective: objective_of(&step_req, Some(&code), &run.report.spec.profile.workload),
+            objective: objective_of(
+                &step_req,
+                Some(&code),
+                for_retries(&current.report, Some(&code), &planned.change.paths()),
+                &run.report.spec.profile.workload,
+            ),
         });
         let (warm, window) = (planned.change.long_warmup, planned.change.min_window);
         pair_s = pair_s.max(planned.times.a_s + planned.times.b_warm_s + planned.times.cool_s);
@@ -652,7 +678,7 @@ pub(super) async fn prove_operator(
         let step_sets = m.sets.clone();
         measured.push(m);
         // A kept change is in the operator: what is left of its finding is not its to change.
-        tried.add(&code, if is_kept { usize::MAX } else { kept(&steps) });
+        tried.add(&key, if is_kept { usize::MAX } else { kept(&steps) });
         if is_kept {
             sets = merged(&sets, &step_sets);
             long_warmup |= warm;
@@ -743,7 +769,12 @@ pub(super) async fn prove_operator(
             ctx.out.bus().emit(crate::events::EventKind::ProveStep {
                 step: steps.len() as u64,
                 finding: None,
-                objective: objective_of(&total_req, None, &run.report.spec.profile.workload),
+                objective: objective_of(
+                    &total_req,
+                    None,
+                    for_retries(&run.report, None, &[]),
+                    &run.report.spec.profile.workload,
+                ),
             });
             match proof(ctx, run, &total_req, s, planned).await {
                 Ok(m) if m.pairs > 0 => {
@@ -813,6 +844,8 @@ fn either_metric(run: &Run, mut m: Measured) -> Measured {
     let other = match m.obj {
         ProveObjective::Goodput => ProveObjective::P99,
         ProveObjective::P99 | ProveObjective::UnitMean => ProveObjective::Goodput,
+        // Nothing else of such a run can be judged.
+        ProveObjective::Failures => return m,
     };
     let min_pairs = crate::config::defaults()
         .prove

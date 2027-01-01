@@ -87,7 +87,8 @@ race on the same workload. Workload: `--preset small-files|large-objects|range-r
   the bottleneck); also `errors` (→ `layers.retry.min_delay` + `layers.retry.jitter` when retries
   recovered the failures, `layers.retry` or `layers.retry.max_times` when they did not, a longer `layers.timeout.io` / `.op`
   when the operator's own timeout cut requests the service was still answering, raise `layers.throttle.burst` when ThrottleLayer refused writes larger
-  than it, else none) and `invalid_run`.
+  than it, else none) and `invalid_run`. Failures that a retry would end lead before `invalid_run`, and `prove` judges them on
+  how many operations fail (`objective: failures`).
 - `prove` (`oprobe.prove/11`): `verdict` (`improved`, `trade_off`, `worse`, `inconclusive`), `objective`,
   `objective_delta` (estimate with interval), `pairs_count`, `secondary[]` (each with its
   `interval`; shown, never decisive), `lead` (the result in one sentence), `settings` (the change typed:

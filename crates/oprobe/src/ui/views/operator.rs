@@ -435,6 +435,13 @@ fn prove(s: Store, is_trace: bool, has_remedies: bool, edited_spec: Edited) -> V
                             .test_id("prove-objective-per-step")
                             .into_element();
                     }
+                    // Nothing else of a run that fails for want of a retry can be judged.
+                    if s.objective.get() == ProveObjective::Failures {
+                        let what = tr(proved::objective_key(ProveObjective::Failures));
+                        return small(format!("{} · {what}", tr("operator.objective")))
+                            .test_id("prove-objective-failures")
+                            .into_element();
+                    }
                     view()
                         .flex_row()
                         .items_center()

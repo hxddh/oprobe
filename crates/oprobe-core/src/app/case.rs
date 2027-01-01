@@ -220,7 +220,13 @@ pub(crate) fn observed(
     if change.verdict == ChangeVerdict::NotComparable {
         return Ok(());
     }
-    let (Some(w), Some(p99)) = (&before.recorded_workload, change.p99) else {
+    // Of few units of work the p99 is not compared: how long a typical one takes is.
+    let (objective, moved) = match (change.p99, change.p50) {
+        (Some(p99), _) => (ProveObjective::P99, p99),
+        (None, Some(p50)) => (ProveObjective::UnitMean, p50),
+        (None, None) => return Ok(()),
+    };
+    let Some(w) = &before.recorded_workload else {
         return Ok(());
     };
     let store = app.store();
@@ -262,8 +268,8 @@ pub(crate) fn observed(
         let seen = CaseObserved {
             file: change.after.clone(),
             verdict: Some(change.verdict),
-            objective: ProveObjective::P99,
-            observed_ratio: p99.estimate,
+            objective,
+            observed_ratio: moved.estimate,
         };
         // The app shows a comparison many times: only news is written.
         if rec.observed.as_ref() != Some(&seen) {

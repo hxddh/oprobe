@@ -20,7 +20,7 @@ With `opendal-core` alone (no `opendal` facade), install an executor before buil
 
 ```toml
 [dependencies]
-oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v18.4.0" }
+oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v18.5.0" }
 ```
 
 `oprobe-trace` is not on crates.io yet: the git dependency above is the one that resolves today
@@ -60,13 +60,57 @@ let op = op.layer(cache_layer).layer(handle.cache_layer());
 oprobe-trace builds against one OpenDAL minor, 0.60 by default. For another, turn the default off:
 
 ```toml
-oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v18.4.0", default-features = false, features = ["opendal-0-59"] }
+oprobe-trace = { git = "https://github.com/hxddh/oprobe", tag = "v18.5.0", default-features = false, features = ["opendal-0-59"] }
 ```
 
 `opendal-0-58`, `opendal-0-59` and `opendal-0-60` are exclusive: with none or two of them the build
 stops and says so. The wrong one shows up as trait errors about `Layer` or `Service`. The same
 tests run on all three. (Redirects are followed as each OpenDAL does it: 0.58 leaves them to the
 HTTP client.)
+
+The file records the minor (`service.opendal`), and a remedy keeps to what that OpenDAL has: `CacheLayer` came with 0.60,
+as did string configuration, and the `TailCutLayer` of 0.58 and 0.59 cuts nothing in its first 10 s. Changes are proved on oprobe's own 0.60.
+
+## Build a layer once
+
+Some layers work by what they have counted or learnt, and keep it in themselves: `TailCutLayer` the latencies its deadline comes
+from, `ConcurrentLimitLayer` its permits, `ThrottleLayer` the bytes it let through, `CacheLayer` what it cached (and oprobe-trace
+what it recorded). Their clones share it. An application or library that builds an operator for each file or request, and the
+layers with it, has as many limits as operators, each of its own, and a tail cut that never sees enough requests to cut one: the
+change is in the code and does nothing. Keep the layers, and give each operator a clone:
+
+```rust
+use std::sync::OnceLock;
+use opendal::layers::{ConcurrentLimitLayer, RetryLayer, TailCutLayer};
+
+struct Layers {
+    trace: oprobe_trace::TraceLayer,
+    handle: oprobe_trace::Handle,
+    limit: ConcurrentLimitLayer,
+    cut: TailCutLayer,
+}
+
+fn layers() -> &'static Layers {
+    static LAYERS: OnceLock<Layers> = OnceLock::new();
+    LAYERS.get_or_init(|| {
+        let (trace, handle) = oprobe_trace::layer(oprobe_trace::Config::default());
+        let limit = ConcurrentLimitLayer::new(1024).with_http_concurrent_limit(16);
+        Layers { trace, handle, limit, cut: TailCutLayer::new() }
+    })
+}
+
+/// Called for every file.
+fn operator(bucket: &str) -> opendal::Result<opendal::Operator> {
+    let l = layers();
+    Ok(opendal::Operator::new(opendal::services::S3::default().bucket(bucket))?
+        .layer(l.trace.clone())
+        .layer(l.limit.clone())
+        .layer(l.cut.clone())
+        .layer(RetryLayer::new().with_notify(l.handle.retry_notify())))
+}
+```
+
+`RetryLayer` and `TimeoutLayer` hold nothing and may be built each time.
 
 ## Where the layer goes
 
@@ -200,7 +244,8 @@ hashed: see [The file](#the-file).
   loop. An inner label names its operations, which count in the units around it too. A future you
   spawn starts without a label: wrap it in `oprobe_trace::same_label(future)`. (OpenDAL's own
   concurrent reads need nothing; for an engine that spawns, see [DataFusion](#datafusion-and-other-engines).) A label is part of the file as you wrote it (at most 64
-  characters): name a kind of work, not a customer or a key. A profile tells 64 labels apart; it
+  characters): name a kind of work, not a customer or a key. When 5 % of the operations or more ran outside every label, the
+  profile says so: they are in no unit of work. A profile tells 64 labels apart; it
   counts the operations of the rest as `(other)`, and does not measure their units.
 - **Client stalls**: the layer notices when the process itself stood still for 100 ms or more (a
   frozen container, a paused VM, a blocked runtime): `client.stalled_ms` in the snapshot, a
@@ -485,7 +530,8 @@ DataFusion has to gain what was proved, within 15 % of a round's time.
 
 **iceberg-rust** (0.11) builds its operators inside `iceberg-storage-opendal`, with a timeout and a retry layer, and takes no
 layer from outside: it cannot be traced as it is. What works without a change to it is a `StorageFactory` of your own
-for its `FileIO`, over an operator you build.
+for its `FileIO`, over an operator you build. It asks its storage for an operator for every file it opens, so
+[build the layers once](#build-a-layer-once); it also spawns tasks, which start [without a label](#labels).
 
 ## The file
 
@@ -498,7 +544,7 @@ for its `FileIO`, over an operator you build.
 ```
 
 `service` is the OpenDAL service the layer was applied to: its scheme, name (the bucket or
-container), root, client posture (`http_version`, `keep_alive`, `max_inflight_count`) and what you
+container), root, client posture (`http_version`, `keep_alive`, `max_inflight_count`), the OpenDAL minor (`opendal`) and what you
 [declared](#say-how-your-operator-is-built), with no credentials or options. A bare `snapshot.save` has neither `service` nor `rows`.
 `rows.ops` are the operations (each carrying its exact sampling `weight` when thinned); each
 request row names its operation (`op_id`), its strongly typed storage `api`, the length of the

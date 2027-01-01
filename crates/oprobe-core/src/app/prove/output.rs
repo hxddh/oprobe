@@ -176,6 +176,74 @@ pub(super) const METHOD_NOTE: &str = "the A/B order of the pairs is";
 /// How the note on what an inconclusive proof means starts.
 const TAKEAWAY: &str = "takeaway: ";
 
+/// How the note of what a proven change costs starts: what its own trials do not show as worse.
+const COST: &str = "cost: ";
+
+/// What a proven change costs besides the metrics it was judged on: an outage its retries no
+/// longer outlast (trials of seconds meet none: 18.4 shortened a first backoff to 20 ms, and a
+/// backup that had ridden out 3 s without its store then failed), and the requests it sends for
+/// the same work, which are paid for.
+pub(super) fn costs(
+    before: &OperatorSpec,
+    after: &OperatorSpec,
+    secondary: &[SecondaryMetric],
+) -> Vec<String> {
+    let mut v = Vec::new();
+    if let Some(b) = &after.layers.retry {
+        // An operator without retries outlasts nothing: OpenDAL's defaults are what it could have.
+        let default = crate::operator::Retry::default();
+        let (a, than) = match &before.layers.retry {
+            Some(a) => (a, "before"),
+            None => (&default, "with OpenDAL's defaults"),
+        };
+        let (a, b) = (a.outlasts(), b.outlasts());
+        if b < a / 2 {
+            let ms = |d: std::time::Duration| crate::util::fmt_ms(d.as_secs_f64() * 1000.0);
+            v.push(format!(
+                "{COST}the retries outlast {} without the service, {} {than}: an operation that meets a longer outage fails (more `layers.retry.max_times` outlast more)",
+                ms(b),
+                ms(a)
+            ));
+        }
+    }
+    let sent = secondary.iter().find(|m| m.metric == "requests_per_op");
+    if let Some(m) = sent.filter(|m| m.change.low > 0.0 && m.change.estimate >= MORE_REQUESTS) {
+        v.push(format!(
+            "{COST}{:.1}× the requests per operation ({:.1} → {:.1}), and a service bills each",
+            m.candidate / m.baseline.max(1e-9),
+            m.baseline,
+            m.candidate
+        ));
+    }
+    v
+}
+
+/// What an application on OpenDAL `minor`, older than the one that proved the change, does not
+/// have of it, or has differently.
+pub(super) fn older_opendal(
+    minor: &str,
+    before: &OperatorSpec,
+    after: &OperatorSpec,
+) -> Vec<String> {
+    let mut v = Vec::new();
+    if before.layers.cache.is_none() && after.layers.cache.is_some() {
+        v.push(format!(
+            "{COST}the application's OpenDAL {minor} has no CacheLayer (0.60 adds it): this was proven on {}, and needs that upgrade",
+            crate::operator::diff::OPENDAL
+        ));
+    }
+    if before.layers.tail_cut.is_none() && after.layers.tail_cut.is_some() {
+        v.push(format!(
+            "{COST}the application's OpenDAL {minor} has a TailCutLayer that cuts nothing in its first 10 s: what was proven on {} begins there, and only for a layer that lives longer than that",
+            crate::operator::diff::OPENDAL
+        ));
+    }
+    v
+}
+
+/// The rise of the requests per operation that is worth a word.
+const MORE_REQUESTS: f64 = 0.5;
+
 /// How the note starts that says the proof's numbers are not production's.
 pub(super) const ELSEWHERE: &str = "this environment's numbers: ";
 
@@ -257,13 +325,20 @@ impl ProveOutput {
             }
             ProveObjective::UnitMean => crate::util::fmt_ms(v),
             ProveObjective::Goodput => format!("{v:.0} ops/s"),
+            ProveObjective::Failures => crate::util::percent(v, 2),
         };
-        let moved = match self.arm_means() {
+        let arm = |k| ab::failures(&ab::paired(&self.trials, k, u64::MAX));
+        // Counted over all trials: the mean of their ratios holds half a failure of each.
+        let counted = (self.objective == ProveObjective::Failures).then(|| {
+            let of = |(k, n): (f64, f64)| (k / n.max(1.0), false);
+            (of(arm(TrialKind::Baseline)), of(arm(TrialKind::Candidate)))
+        });
+        let moved = match counted.or_else(|| self.arm_means()) {
             Some((a, b)) => format!("{obj} {} → {}", value(a), value(b)),
             None => format!("{obj} {} %", pct(self.objective_delta.estimate)),
         };
         let (other, other_label) = match self.objective {
-            ProveObjective::P99 => ("goodput_ops_per_s", "goodput"),
+            ProveObjective::P99 | ProveObjective::Failures => ("goodput_ops_per_s", "goodput"),
             ProveObjective::Goodput | ProveObjective::UnitMean => ("p99_ms", "p99"),
         };
         let other = (self.secondary.iter())
@@ -278,7 +353,6 @@ impl ProveOutput {
         } else {
             "moderate"
         };
-        let arm = |k| ab::failures(&ab::paired(&self.trials, k, u64::MAX));
         let fails = ab::failures_rose(arm(TrialKind::Baseline), arm(TrialKind::Candidate))
             .map(ab::failures_text);
         // The typical one may pay for the mean or the tail.
@@ -360,7 +434,11 @@ impl ProveOutput {
                     o += &dim(&format!("{n}\n"));
                 }
             }
-            for n in self.notes.iter().filter(|n| n.starts_with(ELSEWHERE)) {
+            for n in self
+                .notes
+                .iter()
+                .filter(|n| n.starts_with(COST) || n.starts_with(ELSEWHERE))
+            {
                 o += &dim(&format!("{n}\n"));
             }
             return o + &self.change_text(measured, detail);
@@ -505,6 +583,9 @@ impl ProveOutput {
         }
         if let Some(needs) = self.diff.rust_needs() {
             o += &dim(&format!("Cargo.toml: {needs}\n"));
+        }
+        if let Some(shared) = self.diff.shared_layers() {
+            o += &dim(&format!("{shared}\n"));
         }
         if !self.diff.toml.is_empty() {
             o += &format!("{}\n{}", dim("op.toml:"), self.diff.toml);

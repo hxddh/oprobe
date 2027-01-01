@@ -112,6 +112,10 @@ pub enum ProveObjective {
     /// an application is judged on (17.0). Its tail counts by how often it comes, so far fewer
     /// units tell two operators apart than a p99 needs.
     UnitMean,
+    /// The share of operations that fail: what an operator without retries (or with too few) is
+    /// judged on (18.5). Its latency and goodput describe failures, so no proof stood on them,
+    /// and the one remedy that mattered could not be proved.
+    Failures,
 }
 
 impl ProveObjective {
@@ -123,11 +127,23 @@ impl ProveObjective {
         }
     }
 
+    /// The objective the remedy of finding `code` of report `r` is proved on.
+    pub fn of(r: &crate::model::Report, code: &str) -> Self {
+        let path = (r.findings.iter())
+            .find(|f| f.code == code)
+            .and_then(|f| f.remedy.path.as_deref());
+        match for_retries(r, Some(code), &path.into_iter().collect::<Vec<_>>()) {
+            ForRetries::No => Self::of_finding(code),
+            _ => Self::Failures,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Goodput => "goodput",
             Self::P99 => "p99",
             Self::UnitMean => "time per unit of work",
+            Self::Failures => "failed operations",
         }
     }
 
@@ -137,6 +153,7 @@ impl ProveObjective {
             Self::Goodput => "goodput_ops_per_s",
             Self::P99 => "p99_ms",
             Self::UnitMean => "unit_mean_ms",
+            Self::Failures => "error_ratio",
         }
     }
 
@@ -147,6 +164,9 @@ impl ProveObjective {
             Self::P99 => t.p99_ms,
             // A trial without a unit has nothing to compare ([`AbPair::comparable`]).
             Self::UnitMean => t.unit_mean_ms.unwrap_or_default(),
+            // Half a failure more than were counted: none at all is the best answer, and is
+            // compared as a ratio like the rest.
+            Self::Failures => (t.failed_ops() + 0.5) / (t.ops_count as f64 + 1.0),
         }
     }
 
@@ -159,7 +179,7 @@ impl ProveObjective {
     fn within(self, v: f64, best: f64) -> bool {
         match self {
             Self::Goodput => v >= best * (1.0 - KNEE_RATIO),
-            Self::P99 | Self::UnitMean => v <= best * (1.0 + KNEE_RATIO),
+            Self::P99 | Self::UnitMean | Self::Failures => v <= best * (1.0 + KNEE_RATIO),
         }
     }
 
@@ -167,7 +187,7 @@ impl ProveObjective {
     fn better(self, a: f64, b: f64) -> bool {
         match self {
             Self::Goodput => a > b,
-            Self::P99 | Self::UnitMean => a < b,
+            Self::P99 | Self::UnitMean | Self::Failures => a < b,
         }
     }
 }
@@ -320,6 +340,13 @@ pub struct ProveTrial {
     pub unit_mean_ms: Option<f64>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub unit_mean_error_ratio: f64,
+}
+
+impl ProveTrial {
+    /// The operations that failed for reasons other than throttling.
+    pub(crate) fn failed_ops(&self) -> f64 {
+        (self.error_ratio * self.ops_count as f64).round()
+    }
 }
 
 /// The time one stage takes of a trial's mean operation.
@@ -545,6 +572,11 @@ async fn prove_one(ctx: &Ctx, run: &Run, req: &ProveRequest, s: &Session) -> Res
     let obj = objective_of(
         req,
         planned.change.finding.as_deref(),
+        for_retries(
+            &run.report,
+            planned.change.finding.as_deref(),
+            &planned.change.paths(),
+        ),
         &planned.base.workload,
     );
     ctx.out.info(format!(
@@ -630,10 +662,14 @@ async fn proof(
         breach: None,
         stalled: (0, 0),
     };
-    let obj = objective_of(req, change.finding.as_deref(), &base.workload);
+    let retries = for_retries(&run.report, change.finding.as_deref(), &change.paths());
+    let obj = objective_of(req, change.finding.as_deref(), retries, &base.workload);
     // Step 2: size.
     let mut notes = change.notes.clone();
     notes.extend(window_note);
+    if obj == ProveObjective::Failures && req.objective.is_some_and(|o| o != obj) {
+        notes.push("the run's operations fail for want of a retry: judged on how many fail, since the latency and goodput of such a run describe failures".to_owned());
+    }
     if base.workload.replay.is_some() && req.objective == Some(ProveObjective::Goodput) {
         notes.push("a replay does the work that was recorded, no more: judged on how long it takes, not on goodput".to_owned());
     }
@@ -736,12 +772,39 @@ async fn proof(
     })
 }
 
+/// Whether a change is there to make fewer operations fail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ForRetries {
+    /// The run fails so many of them that nothing else of it can be judged.
+    Alone,
+    /// The change gives a failed request another attempt.
+    ByDefault,
+    No,
+}
+
+/// What a change of `paths` on the run of report `r` is for.
+fn for_retries(r: &crate::model::Report, finding: Option<&str>, paths: &[&str]) -> ForRetries {
+    use crate::analysis::findings::{WANTS_RETRIES, wants_retries};
+    if wants_retries(r) {
+        ForRetries::Alone
+    } else if finding == Some("errors") && paths.iter().any(|p| WANTS_RETRIES.contains(p)) {
+        ForRetries::ByDefault
+    } else {
+        ForRetries::No
+    }
+}
+
 /// What a proof is judged on: the request's, else the finding's own (9.7 P1).
 fn objective_of(
     req: &ProveRequest,
     finding: Option<&str>,
+    retries: ForRetries,
     w: &crate::config::WorkloadSpec,
 ) -> ProveObjective {
+    match (retries, req.objective) {
+        (ForRetries::Alone, _) | (ForRetries::ByDefault, None) => return ProveObjective::Failures,
+        _ => {}
+    }
     match (&w.replay, req.objective) {
         // A replay starts its operations when the recording did, whatever the operator: only
         // how long they take can improve, and the units of work they belong to when the

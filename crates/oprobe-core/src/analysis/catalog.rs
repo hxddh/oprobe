@@ -132,7 +132,7 @@ const ENTRIES: &[Entry] = &[
         code: "repeated_reads",
         title: "The same bytes are read again and again",
         severity: Severity::Info,
-        meaning: "Replaying the reads through an in-memory cache saves a large share of the read requests (judged only on real objects or a stated skew, never on a generated uniform dataset).",
+        meaning: "Replaying the reads through an in-memory cache saves a large share of the read requests, and a good part of the bytes read had been read before (judged only on real objects or a stated skew, never on a generated uniform dataset).",
         causes: &["hot objects (metadata, footers, small lookups) re-read by every task"],
     },
     Entry {
@@ -174,7 +174,7 @@ const ENTRIES: &[Entry] = &[
         code: "errors",
         title: "Requests or operations failed",
         severity: Severity::Warning,
-        meaning: "Operations failed for reasons other than throttling, or requests failed with a 5xx (including 503s that follow no load pattern) or a lost connection and retries absorbed them. When retries recovered the failures (every operation, or all but a few that ran out of attempts on the same 5xx or lost connections), the time goes to the retry backoff (OpenDAL waits a full second first): the remedy is a shorter first backoff with jitter, `layers.retry.min_delay` sized by prove; not when the failures came together in time (an outage), which a short backoff would not outlast. An object that does not exist is an answer to a `stat` and never a failure; asked for by a read, it is a failed operation, and the finding says that the objects are not there. A production trace that does not link its retries cannot tell a failed attempt from a failed operation: add `.with_notify(handle.retry_notify())`. Writes that OpenDAL's ThrottleLayer refuses because they are larger than `layers.throttle.burst` fail as rate-limited with no 429/503 from the service: raise the burst. Requests that the operator's own TimeoutLayer cut while the service was still answering fail as `timeout` or are sent again: raise `layers.timeout.io` (or `layers.timeout.op`, whichever is shorter), sized by prove when the run can be judged. Transient failures that reach the application because the operator has no RetryLayer, or its attempts ran out, name `layers.retry` or `layers.retry.max_times`. Other failures that reach the application are not a layer: fix their cause.",
+        meaning: "Operations failed for reasons other than throttling, or requests failed with a 5xx (including 503s that follow no load pattern) or a lost connection and retries absorbed them. When retries recovered the failures (every operation, or all but a few that ran out of attempts on the same 5xx or lost connections), the time goes to the retry backoff (OpenDAL waits a full second first): the remedy is a shorter first backoff with jitter, `layers.retry.min_delay` sized by prove; not when the failures came together in time (an outage), which a short backoff would not outlast. An object that does not exist is an answer to a `stat` and never a failure; asked for by a read, it is a failed operation in a run oprobe drives, and the finding says that the objects are not there; in an application's trace it is an answer too (a cache's miss), counted apart. A production trace that does not link its retries cannot tell a failed attempt from a failed operation: add `.with_notify(handle.retry_notify())`. Writes that OpenDAL's ThrottleLayer refuses because they are larger than `layers.throttle.burst` fail as rate-limited with no 429/503 from the service: raise the burst. Requests that the operator's own TimeoutLayer cut while the service was still answering fail as `timeout` or are sent again: raise `layers.timeout.io` (or `layers.timeout.op`, whichever is shorter), sized by prove when the run can be judged. Transient failures that reach the application because the operator has no RetryLayer, or its attempts ran out, name `layers.retry` or `layers.retry.max_times`, and are proved on how many operations fail. Other failures that reach the application are not a layer: fix their cause.",
         causes: &[
             "missing permissions or wrong credentials",
             "objects or buckets that do not exist",
@@ -187,7 +187,7 @@ const ENTRIES: &[Entry] = &[
         code: "invalid_run",
         title: "The run cannot be judged on performance",
         severity: Severity::Warning,
-        meaning: "No operation completed, more operations failed (for reasons other than throttling) than 1 % of them, or the window is shorter than the warmup. Performance findings are suppressed; throttling and errors are kept.",
+        meaning: "No operation completed, more operations failed (for reasons other than throttling) than 1 % of them, or the window is shorter than the warmup. Performance findings are suppressed; throttling and errors are kept, and lead when a retry would end them.",
         causes: &[
             "wrong credentials or endpoint",
             "a window too short for the workload",

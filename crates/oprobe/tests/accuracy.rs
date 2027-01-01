@@ -625,13 +625,16 @@ fn insight_shows_what_the_lab_injected() {
     );
 
     // Four servers behind a queue, asked for up to 16: past about four, more in flight only
-    // waits longer.
+    // waits longer. Twelve seconds: each level is held for a fraction of the run, and the
+    // service times are exponential. The wait has to grow by at least half of what the added
+    // requests explain; the low estimate of that was 0.57 to 0.65 in most runs of four seconds,
+    // and macOS CI now and then could not tell. In twelve it was 0.72 or more (63 runs).
     let (i, _) = insight(
         dir,
         &[
             "lab://queueing",
             "-d",
-            "4s",
+            "12s",
             "--set",
             "shape=step:40,380/1s",
         ],

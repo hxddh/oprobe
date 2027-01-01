@@ -2075,6 +2075,7 @@ impl SizingView {
                     ProveObjective::Goodput => (t.goodput_ops_per_s, t.p99_ms),
                     ProveObjective::P99 => (t.p99_ms, t.goodput_ops_per_s),
                     ProveObjective::UnitMean => (objective.value(t), t.p99_ms),
+                    ProveObjective::Failures => (objective.value(t), t.p99_ms),
                 };
                 Self {
                     value: t.value.clone().unwrap_or_default(),
@@ -2116,7 +2117,12 @@ pub struct ProveView {
 impl ProveView {
     pub fn of(p: &crate::app::prove::ProveOutput) -> Self {
         use crate::app::prove::{ProveObjective, TrialKind};
-        let obj = |t: &crate::app::prove::ProveTrial| p.objective.value(t);
+        let scale = if p.objective == ProveObjective::Failures {
+            100.0
+        } else {
+            1.0
+        };
+        let obj = |t: &crate::app::prove::ProveTrial| p.objective.value(t) * scale;
         let sizing = SizingView::of(&p.trials, p.sizing.as_ref(), p.objective);
         let mut pairs = Vec::new();
         for i in 0..p.pairs_count {
@@ -2150,6 +2156,7 @@ impl ProveView {
             objective_unit: match p.objective {
                 ProveObjective::Goodput => "ops/s".into(),
                 ProveObjective::P99 | ProveObjective::UnitMean => "ms".into(),
+                ProveObjective::Failures => "%".into(),
             },
             delta: p.objective_delta,
             noise_floor_ratio: p.noise_floor_ratio,
@@ -3287,6 +3294,8 @@ pub struct RetryView {
     pub client_errors_count: u64,
     pub network_errors_count: u64,
     pub failed_ops_count: u64,
+    /// Operations answered "not found": no failures.
+    pub absent_ops_count: u64,
     /// Failure classes, most frequent first.
     pub classes: Vec<(String, u64)>,
     /// The trace's retries were not linked (an embedded layer without
@@ -3316,6 +3325,7 @@ impl RetryView {
             client_errors_count: x.client_errors,
             network_errors_count: x.network_errors,
             failed_ops_count: x.failed_ops,
+            absent_ops_count: x.absent_ops,
             classes,
             unlinked: x.retry_linking == crate::trace::RetryLinking::Unlinked,
             attempts: crate::analysis::findings::unsettled(r) > 0,
@@ -3349,10 +3359,22 @@ impl RetryView {
     /// 1.4s waiting · 429 ×10 · 503 ×2 · errors 5xx 2 / 4xx 0 / network 0 · 1 failed op ·
     /// classes: throttled ×10, timeout ×2`.
     pub(crate) fn line(&self) -> String {
+        let absent = (self.absent_ops_count > 0).then(|| {
+            format!(
+                "{} {} answered \"not found\" (no failure)",
+                self.absent_ops_count,
+                if self.absent_ops_count == 1 {
+                    "operation"
+                } else {
+                    "operations"
+                }
+            )
+        });
         if self.quiet()
             && self.server_errors_count + self.client_errors_count + self.network_errors_count == 0
         {
-            return "no retries, no failed operations".to_owned();
+            let quiet = "no retries, no failed operations";
+            return absent.map_or_else(|| quiet.to_owned(), |a| format!("{quiet} · {a}"));
         }
         let mut s = format!(
             "{} {} · {} waiting · 429 ×{} · 503 ×{}",
@@ -3406,6 +3428,9 @@ impl RetryView {
                     .collect::<Vec<_>>()
                     .join(", ")
             );
+        }
+        if let Some(a) = absent {
+            s += &format!(" · {a}");
         }
         s
     }

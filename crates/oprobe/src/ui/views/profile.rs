@@ -169,7 +169,10 @@ fn content(s: Store, m: Rc<ProfileModel>, open: Opened) -> View {
         .child(time_went(&m, cx))
         .child(verbs_section(&m, cx))
         .child(requests(&m, cx))
-        .child((!m.retry.quiet() || m.capacity.is_some()).then(|| retries(&m, cx)));
+        .child(
+            (!m.retry.quiet() || m.retry.absent_ops_count > 0 || m.capacity.is_some())
+                .then(|| retries(&m, cx)),
+        );
     if !m.slowest.is_empty() {
         v = v.child(slowest_section(&m, cx));
     }
@@ -1127,6 +1130,7 @@ fn retries(m: &ProfileModel, cx: Ctx) -> View {
             }),
             n(r.failed_ops_count),
         ))
+        .child((r.absent_ops_count > 0).then(|| prop(tr("retry.absent"), n(r.absent_ops_count))))
         .child((!r.classes.is_empty()).then(|| {
             prop(
                 tr("retry.classes"),

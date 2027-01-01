@@ -6,6 +6,7 @@ use nsh_core::prelude::*;
 use crate::app::ProveObjective;
 use crate::app::prove::{ArmMeans, ProveStep, StageDelta, StepOutcome};
 use crate::report::view::SizingView;
+use crate::ui::chart::Unit;
 use crate::ui::chart::chart;
 use crate::ui::i18n::{core_text, finding_title, stage, tr, trf};
 use crate::ui::kit::{self, Tone, caption, small, strong};
@@ -216,17 +217,26 @@ pub fn objective_key(objective: ProveObjective) -> &'static str {
         ProveObjective::Goodput => "metric.goodput",
         ProveObjective::P99 => "metric.p99",
         ProveObjective::UnitMean => "metric.unit_mean",
+        ProveObjective::Failures => "metric.failed_ops",
     }
 }
 
 /// A sizing sweep: the objective and the other metric at each value tried, whose readout says
 /// how much was throttled and sent there.
 pub fn sizing(v: &[SizingView], path: Option<&str>, objective: ProveObjective) -> Option<View> {
-    let time = !objective.higher_is_better();
-    let main = plots::sizing(v, time, false)?;
+    let unit = match objective {
+        ProveObjective::Goodput => Unit::Rate,
+        ProveObjective::P99 | ProveObjective::UnitMean => Unit::Ms,
+        ProveObjective::Failures => Unit::Share,
+    };
+    let main = plots::sizing(v, unit, false)?;
     // Beside a unit's time, its p99: a time too.
-    let other_time = objective != ProveObjective::P99;
-    let other = plots::sizing(v, other_time, true);
+    let other_unit = if objective == ProveObjective::P99 {
+        Unit::Rate
+    } else {
+        Unit::Ms
+    };
+    let other = plots::sizing(v, other_unit, true);
     let heading = match path {
         Some(path) => trf("plot.sizing_of", &[&path]),
         None => tr("plot.sizing").to_owned(),
